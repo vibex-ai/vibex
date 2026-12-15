@@ -131,7 +131,7 @@ pub fn segmented_control(
         }
 
         if let Some(ic) = item.icon {
-            seg = seg.child(svg(ic).size(px(12.0)).text_color(fg));
+            seg = seg.child(svg(ic).size(px(14.0)).flex_shrink_0().text_color(fg));
         }
 
         seg = seg.child(
@@ -193,7 +193,12 @@ pub fn secondary_btn(
         .active(|s| s.opacity(0.84));
 
     if let Some(ic) = icon {
-        btn = btn.child(svg(ic).size(px(12.5)).text_color(theme.fg_secondary));
+        btn = btn.child(
+            svg(ic)
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_secondary),
+        );
     }
 
     btn.child(
@@ -243,7 +248,7 @@ pub fn ghost_btn(
         .active(|s| s.opacity(0.82));
 
     if let Some(ic) = icon {
-        btn = btn.child(svg(ic).size(px(12.5)).text_color(fg));
+        btn = btn.child(svg(ic).size(px(14.0)).flex_shrink_0().text_color(fg));
     }
 
     btn.child(
@@ -319,8 +324,10 @@ pub fn filter_trigger_btn(
     };
     let icon_fg = if is_filtered {
         theme.primary
+    } else if is_open {
+        theme.fg
     } else {
-        theme.fg_muted
+        theme.fg_secondary
     };
     let hover_bg = if is_filtered {
         with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.18 })
@@ -336,10 +343,10 @@ pub fn filter_trigger_btn(
         .on_press(on_press)
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .h(px(28.0))
         .max_w(px(210.0))
-        .px(px(9.0))
+        .px(px(10.0))
         .rounded(px(8.0))
         .flex_shrink_0()
         .bg(bg)
@@ -348,10 +355,15 @@ pub fn filter_trigger_btn(
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
         .active(|s| s.opacity(0.84))
-        .child(svg(filter_icon(kind)).size(px(12.5)).text_color(icon_fg))
+        .child(
+            svg(filter_icon(kind))
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(icon_fg),
+        )
         .child(
             text(label)
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .font_weight(if is_filtered {
                     FontWeight::MEDIUM
                 } else {
@@ -366,8 +378,9 @@ pub fn filter_trigger_btn(
             } else {
                 icons::chevron_down()
             })
-            .size(px(11.0))
-            .text_color(theme.fg_muted),
+            .size(px(12.0))
+            .flex_shrink_0()
+            .text_color(theme.fg_secondary),
         )
 }
 
@@ -428,8 +441,9 @@ pub fn filter_dropdown_popover(
             .bg(theme.surface_card)
             .child(
                 svg(icons::search())
-                    .size(px(12.0))
-                    .text_color(theme.fg_muted),
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_secondary),
             )
             .child(
                 view().flex_1().min_w(px(0.0)).child(
@@ -457,8 +471,9 @@ pub fn filter_dropdown_popover(
                     .hover(move |s| s.bg(theme.surface_hover))
                     .child(
                         svg(icons::x_mark())
-                            .size(px(11.0))
-                            .text_color(theme.fg_muted),
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_secondary),
                     )
                     .into_element()
             } else {
@@ -504,11 +519,12 @@ pub fn filter_dropdown_popover(
         )
         .child(if is_all {
             svg(icons::check())
-                .size(px(13.0))
+                .size(px(14.0))
+                .flex_shrink_0()
                 .text_color(theme.primary)
                 .into_element()
         } else {
-            view().size(px(13.0)).into_element()
+            view().size(px(14.0)).flex_shrink_0().into_element()
         });
     popover = popover.child(all_row);
 
@@ -576,11 +592,12 @@ pub fn filter_dropdown_popover(
                 )
                 .child(if checked {
                     svg(icons::check())
-                        .size(px(13.0))
+                        .size(px(14.0))
+                        .flex_shrink_0()
                         .text_color(theme.primary)
                         .into_element()
                 } else {
-                    view().size(px(13.0)).into_element()
+                    view().size(px(14.0)).flex_shrink_0().into_element()
                 });
             list = list.child(row);
         }
@@ -724,20 +741,22 @@ pub fn active_filter_chips_bar(
             .tooltip(usage_tooltip(full_tip, theme))
             .child(
                 svg(filter_icon(kind))
-                    .size(px(11.0))
+                    .size(px(12.0))
+                    .flex_shrink_0()
                     .text_color(theme.primary),
             )
             .child(
                 text(display)
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg)
                     .truncate(),
             )
             .child(
                 svg(icons::x_mark())
-                    .size(px(10.5))
-                    .text_color(theme.fg_muted),
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_secondary),
             );
 
         row = row.child(chip);
@@ -806,6 +825,7 @@ pub fn status_banner(
             .child(
                 svg(icons::alert_triangle())
                     .size(px(14.0))
+                    .flex_shrink_0()
                     .text_color(theme.warning),
             )
             .child(
@@ -828,7 +848,8 @@ pub fn status_banner(
                     .child(
                         svg(icons::x_mark())
                             .size(px(12.0))
-                            .text_color(theme.fg_muted),
+                            .flex_shrink_0()
+                            .text_color(theme.fg_secondary),
                     ),
             ),
     )

@@ -200,9 +200,10 @@ pub fn render_toolbar(
                     clear_search.set(String::new());
                 },
             );
-            // Align Session popover right-anchored so wide 420px menu doesn't
+            // Right-anchor the trailing filter popovers so wide menus never
             // overflow past the right edge of the dashboard.
-            let positioned = if kind == UsageFilterKind::Session {
+            let positioned = if matches!(kind, UsageFilterKind::Project | UsageFilterKind::Session)
+            {
                 view()
                     .absolute()
                     .top(px(33.0))
@@ -222,22 +223,6 @@ pub fn render_toolbar(
 
         filters_row = filters_row.child(wrapper);
     }
-
-    let b_refresh = bridge.clone();
-    let refresh_btn = secondary_btn(
-        if snap.loading {
-            locale.tr("Refreshing…", "刷新中…", "重新整理中…")
-        } else {
-            locale.tr("Refresh", "刷新", "重新整理")
-        },
-        Some(icons::refresh()),
-        snap.loading || !snap.has_backend,
-        false,
-        28.0,
-        theme,
-        move || b_refresh.send(UsageCommand::RefreshAll),
-    );
-    filters_row = filters_row.child(refresh_btn);
 
     let main_bar = view()
         .flex_row()
@@ -813,34 +798,73 @@ pub fn render_trend_card(
         ),
     };
 
+    let header = if viewport_width >= 840.0 {
+        view()
+            .flex_row()
+            .w_full()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        text(section_title)
+                            .min_w(px(0.0))
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    ),
+            )
+            .child(view().flex_shrink_0().child(view_switcher))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(trailing_control),
+            )
+    } else {
+        view()
+            .flex_col()
+            .w_full()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(section_title)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    )
+                    .child(trailing_control),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .child(view_switcher),
+            )
+    };
+
     usage_card(theme)
         .gap(px(12.0))
         .px(px(16.0))
         .py(px(14.0))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            text(section_title)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(view_switcher),
-                )
-                .child(trailing_control),
-        )
+        .child(header)
         .child(chart_body)
 }
 
@@ -1991,8 +2015,9 @@ pub fn render_dimensions_table_card(
         .bg(theme.surface_tile)
         .child(
             svg(icons::search())
-                .size(px(12.0))
-                .text_color(theme.fg_muted),
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_secondary),
         )
         .child(
             view().flex_1().min_w(px(0.0)).child(
@@ -2017,8 +2042,9 @@ pub fn render_dimensions_table_card(
                 .hover(move |s| s.bg(theme.surface_hover))
                 .child(
                     svg(icons::x_mark())
-                        .size(px(11.0))
-                        .text_color(theme.fg_muted),
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_secondary),
                 )
                 .into_element()
         } else {
@@ -2153,11 +2179,13 @@ pub fn render_dimensions_table_card(
                             .text_color(if is_sorted { theme.fg } else { theme.fg_muted })
                             .truncate(),
                     )
-                    .child(svg(sort_icon).size(px(11.0)).text_color(if is_sorted {
-                        theme.primary
-                    } else {
-                        with_alpha(theme.fg_muted, 0.6)
-                    })),
+                    .child(svg(sort_icon).size(px(12.0)).flex_shrink_0().text_color(
+                        if is_sorted {
+                            theme.primary
+                        } else {
+                            with_alpha(theme.fg_muted, 0.7)
+                        },
+                    )),
             );
         } else {
             thead = thead.child(
