@@ -36,7 +36,7 @@ mod session_clone;
 mod session_images;
 use remote_read_pacing::{
     AUTO_CONTINUE_PROBE_MAX_BYTES, AUTO_CONTINUE_PROBE_PAGE_LIMIT, AgentOverviewTrigger,
-    DELEGATED_REMOTE_FALLBACK_INTERVAL, OverviewRequest, RemoteReadPacing, RemoteReadState,
+    DELEGATED_REMOTE_FALLBACK_INTERVAL, OverviewRequest, RemoteReadState, RemoteRoute,
     SESSION_SEARCH_INDEX_PAGE_MAX_BYTES, WORKSPACE_CONTEXT_READ_CONCURRENCY,
 };
 #[path = "timeline_activity.rs"]
@@ -7433,6 +7433,21 @@ fn backend_event_invalidates_sidebar(event: &BackendEvent) -> bool {
     )
 }
 
+/// Whether a backend event says the authority's git state moved.
+///
+/// The authority publishes this after a git mutation from any client — a
+/// commit, checkout or stage made from a phone — and asks for a resync of the
+/// same domain when its stream lagged. Neither touches a session, so without
+/// this the branch and dirty badges of a paired runtime's workspaces would
+/// wait for a session to move in them.
+fn backend_event_invalidates_git(event: &BackendEvent) -> bool {
+    match event {
+        BackendEvent::ProjectionInvalidated(BackendProjection::Git) => true,
+        BackendEvent::Lagged { refetch, .. } => refetch.projection == Some(BackendProjection::Git),
+        _ => false,
+    }
+}
+
 /// Maps a backend event onto its identical desktop twin. The payload types
 /// are the same `vibex_core` contracts the native event bridge passes
 /// through, so this is a lossless 1:1 conversion except for variants the
@@ -7513,6 +7528,9 @@ enum RuntimeUiSignal {
     /// arrives. Its arrangement is the shell's own and is not what the
     /// authority is speaking about.
     SidebarInvalidated,
+    /// The authority's git state moved without a session behind it, so every
+    /// workspace context it holds may show a stale branch or dirty state.
+    GitInvalidated,
     Shutdown,
 }
 
@@ -23897,13 +23915,12 @@ impl VibexWorkbench {
         );
         self.ensure_pooled_sidebar_pump(runtime_id.clone(), client.clone(), cx);
         self.disconnect_remote_client(cx);
-        // A relay-only runtime pays for every frame against the room's byte
-        // budget, so its background passes run further apart.
-        self.remote_reads.pacing = Some(if client.credential.is_relay_only() {
-            RemoteReadPacing::RelayOnly
-        } else {
-            RemoteReadPacing::Direct
-        });
+        // The Relay pays for every frame against the room's byte budget, so
+        // background passes run further apart while it carries the link. The
+        // route is read when each pass is scheduled, not here: a pairing with
+        // Direct and Relay candidates fails over between them while driven.
+        let transport = client.backend.transport().clone();
+        self.remote_reads.route = Some(RemoteRoute::new(move || transport.is_relay_route()));
         self.remote_client = Some(client);
         self.refresh_runtime_compatibility(&runtime_id);
         self.activate_sidebar_authority(&sidebar_authority, cx);
@@ -26438,7 +26455,7 @@ impl VibexWorkbench {
         let Some(client) = self.remote_client.take() else {
             return false;
         };
-        self.remote_reads.pacing = None;
+        self.remote_reads.route = None;
         if !self.runtime_pool.has_online_client(&client.runtime_id) {
             gpui_tokio::Tokio::handle(cx).spawn(async move {
                 let _ = client.backend.disconnect().await;
@@ -31241,6 +31258,14 @@ impl VibexWorkbench {
                                 {
                                     return;
                                 }
+                                if backend_event_invalidates_git(&event)
+                                    && signal_tx
+                                        .send(RuntimeUiSignal::GitInvalidated)
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
                                 let Some(desktop_event) = map_backend_event(event) else {
                                     continue;
                                 };
@@ -31464,6 +31489,11 @@ impl VibexWorkbench {
                     self.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
                     repaint.merge(RuntimeUiRepaint::shell());
                 }
+                RuntimeUiSignal::GitInvalidated => {
+                    // Names no workspace, so every context is re-read, on the
+                    // same paced path an overview uses.
+                    self.invalidate_workspace_contexts(cx);
+                }
             }
         }
         if !timeline_events.is_empty() {
@@ -31669,6 +31699,9 @@ impl VibexWorkbench {
         // A provider mutation makes every in-flight enriched catalog stale. A
         // pass that does not read the catalogue leaves those reads alone.
         if include_agent_catalog {
+            // This pass reads the catalogue a queued reconnect asked for, so
+            // the follow-up behind it can stay light.
+            self.remote_reads.overview_needs_catalog = false;
             self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
         }
         let catalog_generation = self.agent_catalog_generation;
@@ -32152,6 +32185,20 @@ impl VibexWorkbench {
         self.start_workspace_context_refresh(None, cx);
     }
 
+    /// Re-reads workspace contexts because the authority's git state moved.
+    ///
+    /// A git invalidation does not say which workspace moved and leaves every
+    /// session timestamp alone, so against a paired runtime every recorded
+    /// read is forgotten and the overview's paced refresh re-reads them, at
+    /// most once per interval with one trailing refresh.
+    fn invalidate_workspace_contexts(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() {
+            return;
+        }
+        self.remote_reads.workspace_contexts.invalidate_all();
+        self.refresh_workspace_contexts_after_overview(cx);
+    }
+
     /// Refreshes the workspace contexts an overview made stale.
     ///
     /// The embedded runtime keeps re-reading them all. A paired runtime pays
@@ -32161,7 +32208,7 @@ impl VibexWorkbench {
     /// together than [`remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL`].
     /// The workspace list itself comes from the overview that just landed.
     fn refresh_workspace_contexts_after_overview(&mut self, cx: &mut Context<Self>) {
-        if self.remote_reads.pacing.is_none() {
+        if self.remote_reads.route.is_none() {
             self.refresh_workspace_contexts(cx);
             return;
         }
@@ -32386,7 +32433,7 @@ impl VibexWorkbench {
                     });
                     // Workspaces that went stale while this read was on the
                     // wire are read next, once the interval allows.
-                    if this.remote_reads.pacing.is_some()
+                    if this.remote_reads.route.is_some()
                         && this.remote_reads.workspace_contexts.take_pending()
                     {
                         this.refresh_workspace_contexts_after_overview(cx);
@@ -35055,7 +35102,7 @@ impl VibexWorkbench {
     /// every completed overview, which is what each session update already
     /// causes, and the interval is only a backstop.
     fn delegated_refresh_interval(&self) -> Duration {
-        if self.remote_reads.pacing.is_some() {
+        if self.remote_reads.route.is_some() {
             DELEGATED_REMOTE_FALLBACK_INTERVAL
         } else {
             DELEGATED_REFRESH_INTERVAL
@@ -35065,7 +35112,7 @@ impl VibexWorkbench {
     /// Whether an unprompted (timer) pass may read the tree. A paired
     /// runtime's fallback is spent only while the sidebar is on screen.
     fn delegated_fallback_pass_allowed(&self) -> bool {
-        self.remote_reads.pacing.is_none() || self.sidebar_active_visible()
+        self.remote_reads.route.is_none() || self.sidebar_active_visible()
     }
 
     /// Asks for a delegated-tree pass after the session list changed.
@@ -35074,7 +35121,7 @@ impl VibexWorkbench {
     /// only when its minimum interval has passed; otherwise the pass loop is
     /// woken and runs one trailing pass when the interval allows.
     fn request_delegated_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.remote_reads.pacing.is_none()
+        if self.remote_reads.route.is_none()
             || self.delegated_refresh_task.is_none()
             || self
                 .remote_reads
@@ -40422,7 +40469,7 @@ impl VibexWorkbench {
         wait: Duration,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_reads.pacing.is_none()
+        if self.remote_reads.route.is_none()
             || self.remote_reads.token_usage_trailing_task.is_some()
         {
             return;

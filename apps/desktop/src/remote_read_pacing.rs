@@ -19,6 +19,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,9 +32,9 @@ use vibex_core::{
 /// Minimum spacing between two invalidation-driven overview passes over a
 /// Direct (LAN or Tailnet) route.
 pub(super) const REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT: Duration = Duration::from_secs(1);
-/// Minimum spacing between two invalidation-driven overview passes when the
-/// runtime is reachable only through the Relay, where every frame counts
-/// against the room's byte budget.
+/// Minimum spacing between two invalidation-driven overview passes while the
+/// runtime is reached through the Relay, where every frame counts against the
+/// room's byte budget.
 pub(super) const REMOTE_OVERVIEW_MIN_INTERVAL_RELAY: Duration = Duration::from_secs(3);
 /// Minimum spacing between two delegated-tree passes against a paired runtime.
 ///
@@ -66,15 +67,63 @@ pub(super) const SESSION_SEARCH_INDEX_PAGE_MAX_BYTES: u32 = 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RemoteReadPacing {
     Direct,
-    RelayOnly,
+    Relay,
 }
 
 impl RemoteReadPacing {
+    pub(super) fn for_route(is_relay_route: bool) -> Self {
+        if is_relay_route {
+            Self::Relay
+        } else {
+            Self::Direct
+        }
+    }
+
     pub(super) fn overview_min_interval(self) -> Duration {
         match self {
             Self::Direct => REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT,
-            Self::RelayOnly => REMOTE_OVERVIEW_MIN_INTERVAL_RELAY,
+            Self::Relay => REMOTE_OVERVIEW_MIN_INTERVAL_RELAY,
         }
+    }
+}
+
+/// The route a paired runtime is reached over, read when a pass is scheduled.
+///
+/// A pairing with both Direct and Relay candidates is not relay-only, yet its
+/// transport fails over to the Relay whenever the Direct candidates are out of
+/// reach, and back again. The pacing therefore follows the transport's active
+/// route at each scheduling decision instead of the credential it was paired
+/// with.
+#[derive(Clone)]
+pub(super) struct RemoteRoute {
+    is_relay_route: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl RemoteRoute {
+    pub(super) fn new(is_relay_route: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            is_relay_route: Arc::new(is_relay_route),
+        }
+    }
+
+    /// A route that never changes, for tests that do not exercise failover.
+    #[cfg(test)]
+    pub(super) fn fixed(pacing: RemoteReadPacing) -> Self {
+        let is_relay_route = pacing == RemoteReadPacing::Relay;
+        Self::new(move || is_relay_route)
+    }
+
+    pub(super) fn pacing(&self) -> RemoteReadPacing {
+        RemoteReadPacing::for_route((self.is_relay_route)())
+    }
+}
+
+impl fmt::Debug for RemoteRoute {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("RemoteRoute")
+            .field(&self.pacing())
+            .finish()
     }
 }
 
@@ -185,6 +234,9 @@ pub(super) struct WorkspaceContextFreshness {
     last_refresh_at: Option<Instant>,
     in_flight: bool,
     pending: bool,
+    /// The refresh in flight was issued before the last [`Self::invalidate_all`],
+    /// so what it read may predate the change and must not be recorded.
+    invalidated_in_flight: bool,
 }
 
 impl WorkspaceContextFreshness {
@@ -226,6 +278,7 @@ impl WorkspaceContextFreshness {
     pub(super) fn started(&mut self, now: Instant) {
         self.in_flight = true;
         self.pending = false;
+        self.invalidated_in_flight = false;
         self.last_refresh_at = Some(now);
     }
 
@@ -245,6 +298,17 @@ impl WorkspaceContextFreshness {
         std::mem::take(&mut self.pending)
     }
 
+    /// Forgets every recorded read, so the next check finds each workspace
+    /// stale.
+    ///
+    /// A git change the authority announces without a session behind it — a
+    /// commit, checkout or stage from another client — names no workspace and
+    /// moves no session timestamp, so nothing else would mark it.
+    pub(super) fn invalidate_all(&mut self) {
+        self.marks.clear();
+        self.invalidated_in_flight = self.in_flight;
+    }
+
     /// Records the contexts a refresh read, against the session activity the
     /// shell had seen when the refresh was issued.
     pub(super) fn record(
@@ -252,6 +316,9 @@ impl WorkspaceContextFreshness {
         refreshed: &[(ProjectRecord, WorkspaceRecord)],
         newest: &BTreeMap<String, i64>,
     ) {
+        if self.invalidated_in_flight {
+            return;
+        }
         for (project, workspace) in refreshed {
             let id = workspace.id.as_str().to_string();
             let newest_session_update_ms = newest.get(id.as_str()).copied().unwrap_or(i64::MIN);
@@ -288,7 +355,7 @@ pub(super) fn newest_session_update_by_workspace<'a>(
 /// Background-read state scoped to the authority the shell drives.
 pub(super) struct RemoteReadState {
     /// `Some` while a paired runtime is installed; `None` for the embedded one.
-    pub(super) pacing: Option<RemoteReadPacing>,
+    pub(super) route: Option<RemoteRoute>,
     pub(super) overview: OverviewCoalescer,
     pub(super) overview_followup_task: Option<Task<()>>,
     /// Set by the coalesced path right before it starts a pass that may skip
@@ -311,7 +378,7 @@ pub(super) struct RemoteReadState {
 impl Default for RemoteReadState {
     fn default() -> Self {
         Self {
-            pacing: None,
+            route: None,
             overview: OverviewCoalescer::default(),
             overview_followup_task: None,
             overview_light_next: false,
@@ -328,26 +395,31 @@ impl Default for RemoteReadState {
 }
 
 impl RemoteReadState {
-    /// Forgets everything learned about the authority being left. The pacing
+    /// Forgets everything learned about the authority being left. The route
     /// is owned by the remote client install and survives.
     pub(super) fn reset_authority(&mut self) {
-        let pacing = self.pacing;
+        let route = self.route.take();
         let probe_permits = self.probe_permits.clone();
         *self = Self {
-            pacing,
+            route,
             probe_permits,
             ..Self::default()
         };
     }
 
+    /// The pacing of the route the paired runtime is reached over right now.
+    pub(super) fn pacing(&self) -> Option<RemoteReadPacing> {
+        self.route.as_ref().map(RemoteRoute::pacing)
+    }
+
     pub(super) fn overview_min_interval(&self) -> Duration {
-        self.pacing
+        self.pacing()
             .map_or(Duration::ZERO, RemoteReadPacing::overview_min_interval)
     }
 
     /// How long the token-usage read for `session_id` still has to wait.
     pub(super) fn token_usage_wait(&self, session_id: &VibexSessionId, now: Instant) -> Duration {
-        if self.pacing.is_none() {
+        if self.route.is_none() {
             return Duration::ZERO;
         }
         self.token_usage_last_read
@@ -361,7 +433,7 @@ impl RemoteReadState {
 
     /// How long a delegated-tree pass still has to wait.
     pub(super) fn delegated_pass_wait(&self, now: Instant) -> Duration {
-        if self.pacing.is_none() {
+        if self.route.is_none() {
             return Duration::ZERO;
         }
         self.delegated_last_pass_at.map_or(Duration::ZERO, |last| {
@@ -583,7 +655,7 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(state.delegated_pass_wait(at(base, 500)), Duration::ZERO);
-        state.pacing = Some(RemoteReadPacing::Direct);
+        state.route = Some(RemoteRoute::fixed(RemoteReadPacing::Direct));
         assert_eq!(
             state.token_usage_wait(&session, at(base, 500)),
             Duration::from_millis(1_500)
@@ -598,16 +670,96 @@ mod tests {
             DELEGATED_REMOTE_MIN_INTERVAL - Duration::from_secs(1)
         );
         state.reset_authority();
-        assert_eq!(state.pacing, Some(RemoteReadPacing::Direct));
+        assert_eq!(state.pacing(), Some(RemoteReadPacing::Direct));
         assert!(state.token_usage_last_read.is_none());
         assert_eq!(
             state.overview_min_interval(),
             REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT
         );
-        state.pacing = Some(RemoteReadPacing::RelayOnly);
+        state.route = Some(RemoteRoute::fixed(RemoteReadPacing::Relay));
         assert_eq!(
             state.overview_min_interval(),
             REMOTE_OVERVIEW_MIN_INTERVAL_RELAY
+        );
+    }
+
+    /// A Direct+Relay pairing is not relay-only, but its transport fails over
+    /// to the Relay off-network. The pacing follows the active route.
+    #[test]
+    fn overview_pacing_follows_the_active_route() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let relay = Arc::new(AtomicBool::new(false));
+        let probe = relay.clone();
+        let mut state = RemoteReadState {
+            route: Some(RemoteRoute::new(move || probe.load(Ordering::SeqCst))),
+            ..RemoteReadState::default()
+        };
+        assert_eq!(state.pacing(), Some(RemoteReadPacing::Direct));
+        assert_eq!(
+            state.overview_min_interval(),
+            REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT
+        );
+        relay.store(true, Ordering::SeqCst);
+        assert_eq!(state.pacing(), Some(RemoteReadPacing::Relay));
+        assert_eq!(
+            state.overview_min_interval(),
+            REMOTE_OVERVIEW_MIN_INTERVAL_RELAY
+        );
+        state.reset_authority();
+        assert_eq!(
+            state.pacing(),
+            Some(RemoteReadPacing::Relay),
+            "switching authority keeps the installed route"
+        );
+        relay.store(false, Ordering::SeqCst);
+        assert_eq!(
+            state.overview_min_interval(),
+            REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT,
+            "and the route recovering to Direct speeds passes back up"
+        );
+    }
+
+    #[test]
+    fn a_git_invalidation_makes_every_workspace_stale() {
+        let mut freshness = WorkspaceContextFreshness::default();
+        let workspaces = vec![record("a", 1), record("b", 1)];
+        let newest = newest_session_update_by_workspace(std::iter::empty());
+        freshness.record(&workspaces, &newest);
+        assert!(
+            freshness
+                .stale_workspace_ids(&workspaces, &newest, |_| true)
+                .is_empty(),
+            "no record and no session moved"
+        );
+        freshness.invalidate_all();
+        assert_eq!(
+            freshness
+                .stale_workspace_ids(&workspaces, &newest, |_| true)
+                .len(),
+            2
+        );
+
+        // A refresh that was already on the wire may have read the state from
+        // before the change, so what it read does not count as fresh.
+        let base = Instant::now();
+        freshness.started(base);
+        freshness.invalidate_all();
+        freshness.finished();
+        freshness.record(&workspaces, &newest);
+        assert_eq!(
+            freshness
+                .stale_workspace_ids(&workspaces, &newest, |_| true)
+                .len(),
+            2
+        );
+        freshness.started(base);
+        freshness.finished();
+        freshness.record(&workspaces, &newest);
+        assert!(
+            freshness
+                .stale_workspace_ids(&workspaces, &newest, |_| true)
+                .is_empty(),
+            "the next refresh records again"
         );
     }
 

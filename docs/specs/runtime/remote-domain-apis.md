@@ -107,7 +107,8 @@ Correct: list metadata -> select a session -> fetch its paginated history
 
 ```text
 apps/desktop/src/remote_read_pacing.rs
-  RemoteReadPacing::{Direct, RelayOnly}             // from DesktopRemoteCredential::is_relay_only
+  RemoteReadPacing::{Direct, Relay}                 // from RemoteTransport::is_relay_route
+  RemoteRoute (read at each scheduling decision)
   RemoteReadState (VibexWorkbench.remote_reads)
   OverviewCoalescer::{request, started, finished, take_followup}
   WorkspaceContextFreshness::{stale_workspace_ids, record, wait}
@@ -122,9 +123,11 @@ VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
   root the ownership tree cannot place go through
   `request_agent_overview_refresh`. It never aborts the pass in flight; requests
   that arrive meanwhile fold into one follow-up, and passes start at least 1 s
-  apart over Direct and 3 s apart for a relay-only runtime. Direct
-  `load_agent_overview` callers (mutations, registry changes) keep their
-  immediate pass.
+  apart over Direct and 3 s apart over the Relay. The route is the transport's
+  active one when the pass is scheduled, so a Direct+Relay pairing that fails
+  over to the Relay gets the Relay cadence. Direct `load_agent_overview`
+  callers (mutations, registry changes) keep their immediate pass; one that
+  reads the catalogue also answers a queued reconnect's catalogue request.
 - **Light passes.** An invalidation-driven pass reads `ListSessions`,
   `ListWorkspaces` and `GetSidebarOrganization` only. `ListAgents`,
   `ListProfiles` and the follow-up `ListRuntimeOptions` run on the first pass
@@ -144,7 +147,10 @@ VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
   workspaces with a new or changed record, no context, or a session updated
   since their last read are refreshed, from the overview's workspace list (no
   second `ListWorkspaces`), at most every 30 s with a trailing refresh. All
-  context refreshes read at most 3 workspaces concurrently. Direct callers of
+  context refreshes read at most 3 workspaces concurrently. A `git` projection
+  invalidation (or resync) names no workspace and moves no session, so it marks
+  every workspace stale and goes through the same paced refresh; a refresh that
+  was on the wire when it arrived is not recorded as fresh. Direct callers of
   `refresh_workspace_contexts` keep the full list-and-read refresh.
 - **Token usage.** The selected session's `GetSessionTokenUsage` is read at
   most once per 2 s on a paired runtime; a request inside the window or behind
@@ -171,6 +177,9 @@ VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
 | Twenty auto-continue sessions settle at once | At most 4 probe reads in flight; each reads one bounded turn. |
 | An overview changes no workspace record and no session moved | No git reads. |
 | A peer that ignores `max_turns` / `max_bytes` | Probes fall back to 64 items; index pages to 500 items. |
+| The latest turn is larger than the 128 KiB probe budget | The page keeps the turn's newest rows and the verdict is judged from them. |
+| The transport fails over from Direct to Relay | The next overview follow-up is spaced 3 s, and 1 s again once Direct recovers. |
+| Another client commits or checks out on the runtime | The git invalidation re-reads the workspace contexts, paced like an overview refresh. |
 
 ### 5. Good / Base / Bad Cases
 
@@ -189,7 +198,10 @@ VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
   follow-up, minimum interval, direct pass absorbs the follow-up), workspace
   staleness and throttling, and token/tree pacing.
 - `remote_read_pacing_tests` (GPUI) count the reads a fake authority receives:
-  21 invalidations -> 2 overview passes; no remote tree read over 60 s of quiet;
+  21 invalidations -> 2 overview passes; a failover to the Relay spaces the
+  follow-up 3 s; a git invalidation re-reads contexts with no session change;
+  a probe of a turn over 128 KiB still yields a verdict; no remote tree read
+  over 60 s of quiet;
   a wake burst -> one immediate and one trailing pass; the embedded tree still
   walks at 3 s; probes peak at 4 and are not repeated for a judged revision;
   workspace contexts read only the changed workspace, without `ListWorkspaces`,

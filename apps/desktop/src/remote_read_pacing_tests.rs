@@ -7,9 +7,10 @@
 
 use super::*;
 use gpui::{TestAppContext, VisualTestContext};
+use remote_read_pacing::RemoteReadPacing;
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use vibex_backend::{
     BackendCapabilitySnapshot, BackendEventSubscription, BackendFuture, DisconnectedBackend,
@@ -363,6 +364,10 @@ struct Fixture<'a> {
 }
 
 fn fixture(cx: &mut TestAppContext, pacing: Option<RemoteReadPacing>) -> Fixture<'_> {
+    fixture_with_route(cx, pacing.map(RemoteRoute::fixed))
+}
+
+fn fixture_with_route(cx: &mut TestAppContext, route: Option<RemoteRoute>) -> Fixture<'_> {
     // Backend calls complete on Tokio's executor.
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -397,7 +402,7 @@ fn fixture(cx: &mut TestAppContext, pacing: Option<RemoteReadPacing>) -> Fixture
                 cx,
             );
             view.backend = Some(facade);
-            view.remote_reads.pacing = pacing;
+            view.remote_reads.route = route;
             view.sessions_loaded = true;
             view
         });
@@ -494,6 +499,190 @@ async fn invalidations_during_an_overview_cost_one_follow_up_pass(cx: &mut TestA
         2,
         "twenty-one invalidations cost two overview passes"
     );
+}
+
+/// A pairing with Direct and Relay candidates is not relay-only, yet it fails
+/// over to the Relay off-network. The follow-up an invalidation queues is
+/// spaced by the route the transport is on when it is scheduled.
+#[gpui::test]
+async fn overview_follow_ups_are_paced_by_the_active_route(cx: &mut TestAppContext) {
+    let relay = Arc::new(AtomicBool::new(false));
+    let probe = relay.clone();
+    let Fixture {
+        workbench,
+        cx,
+        agent,
+        ..
+    } = fixture_with_route(
+        cx,
+        Some(RemoteRoute::new(move || probe.load(Ordering::SeqCst))),
+    );
+    let lists = |agent: &PacedAgent| agent.counters.list_sessions.load(Ordering::SeqCst);
+    let request = |workbench: &Entity<VibexWorkbench>, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
+        });
+    };
+    let settled = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            !workbench.remote_reads.overview.in_flight()
+        })
+    };
+
+    request(&workbench, cx);
+    pump_until(cx, |_| lists(&agent) == 1);
+    request(&workbench, cx);
+    // The Direct candidates dropped while the pass was on the wire.
+    relay.store(true, Ordering::SeqCst);
+    agent.list_gate.add_permits(1);
+    pump_until(cx, settled);
+    cx.executor()
+        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
+    settle(cx);
+    assert_eq!(
+        lists(&agent),
+        1,
+        "a Relay route does not get the Direct cadence"
+    );
+    cx.executor().advance_clock(
+        remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_RELAY
+            - remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT,
+    );
+    pump_until(cx, |_| lists(&agent) == 2);
+    agent.list_gate.add_permits(1);
+    pump_until(cx, settled);
+
+    // Back on the LAN, the next follow-up runs at the Direct cadence again.
+    relay.store(false, Ordering::SeqCst);
+    cx.executor()
+        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_RELAY);
+    request(&workbench, cx);
+    pump_until(cx, |_| lists(&agent) == 3);
+    request(&workbench, cx);
+    agent.list_gate.add_permits(1);
+    pump_until(cx, settled);
+    cx.executor()
+        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
+    pump_until(cx, |_| lists(&agent) == 4);
+    agent.list_gate.add_permits(1);
+    pump_until(cx, settled);
+}
+
+/// A direct pass that reads the catalogue answers a reconnect queued behind
+/// it, so the coalesced follow-up stays a light pass.
+#[gpui::test]
+async fn a_direct_full_pass_clears_a_queued_catalogue_request(cx: &mut TestAppContext) {
+    let Fixture {
+        workbench,
+        cx,
+        agent,
+        ..
+    } = fixture(cx, Some(RemoteReadPacing::Direct));
+    agent.list_gate.add_permits(100);
+    workbench.update(cx, |workbench, cx| {
+        workbench.remote_reads.overview_catalog_loaded = true;
+        workbench.remote_reads.overview_needs_catalog = true;
+        workbench.load_agent_overview(cx);
+        assert!(
+            !workbench.remote_reads.overview_needs_catalog,
+            "the direct pass already reads the catalogue"
+        );
+    });
+    pump_until(cx, |cx| {
+        workbench.read_with(cx, |workbench, _| {
+            !workbench.remote_reads.overview.in_flight()
+        })
+    });
+
+    // A light pass leaves a queued catalogue request for a later pass.
+    workbench.update(cx, |workbench, cx| {
+        workbench.remote_reads.overview_needs_catalog = true;
+        workbench.remote_reads.overview_light_next = true;
+        workbench.load_agent_overview(cx);
+        assert!(workbench.remote_reads.overview_needs_catalog);
+    });
+}
+
+/// A git change made from another client (a commit, checkout or stage on a
+/// phone) touches no session, so only the authority's git invalidation says
+/// the branch and dirty badges are stale.
+#[gpui::test]
+async fn a_remote_git_invalidation_rereads_workspace_contexts(cx: &mut TestAppContext) {
+    let Fixture {
+        workbench,
+        cx,
+        workspaces,
+        git,
+        ..
+    } = fixture(cx, Some(RemoteReadPacing::Direct));
+    let records = (0..3).map(workspace_record).collect::<Vec<_>>();
+    let reads = |git: &CountingGit| git.reads.lock().unwrap().len();
+    let settled = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            !workbench.remote_reads.workspace_contexts.in_flight()
+        })
+    };
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspaces = records.clone();
+        workbench.sessions = (0..3).map(session).collect();
+        workbench.refresh_workspace_contexts_after_overview(cx);
+    });
+    pump_until(cx, |cx| settled(cx) && reads(&git) == 3 * records.len());
+    cx.executor()
+        .advance_clock(remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL);
+    workbench.update(cx, |workbench, cx| {
+        workbench.refresh_workspace_contexts_after_overview(cx);
+    });
+    settle(cx);
+    assert_eq!(
+        reads(&git),
+        3 * records.len(),
+        "an overview with no session activity reads no git state"
+    );
+
+    assert!(backend_event_invalidates_git(
+        &BackendEvent::ProjectionInvalidated(BackendProjection::Git)
+    ));
+    assert!(backend_event_invalidates_git(&BackendEvent::Lagged {
+        stream: vibex_backend::BackendEventStream::Fanout,
+        skipped: 0,
+        refetch: vibex_backend::BackendRefetch {
+            session_id: None,
+            timeline: false,
+            runtime: false,
+            runtime_selection: false,
+            projection: Some(BackendProjection::Git),
+        },
+        observed_live: false,
+    }));
+    assert!(!backend_event_invalidates_git(
+        &BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+    ));
+    workbench.update(cx, |workbench, cx| {
+        workbench.apply_runtime_ui_signals(vec![RuntimeUiSignal::GitInvalidated], cx);
+    });
+    pump_until(cx, |cx| settled(cx) && reads(&git) == 6 * records.len());
+    assert_eq!(
+        workspaces.lists.load(Ordering::SeqCst),
+        0,
+        "the workspace list is the overview's"
+    );
+
+    // A burst of git invalidations is paced like any other context refresh.
+    for _ in 0..10 {
+        workbench.update(cx, |workbench, cx| {
+            workbench.apply_runtime_ui_signals(vec![RuntimeUiSignal::GitInvalidated], cx);
+        });
+    }
+    settle(cx);
+    assert_eq!(reads(&git), 6 * records.len());
+    cx.executor()
+        .advance_clock(remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL);
+    pump_until(cx, |cx| settled(cx) && reads(&git) == 9 * records.len());
+    cx.executor()
+        .advance_clock(remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL * 3);
+    settle(cx);
+    assert_eq!(reads(&git), 9 * records.len(), "one trailing refresh");
 }
 
 /// The ownership tree of a paired runtime is refreshed by what changes it,
@@ -844,4 +1033,131 @@ async fn the_session_search_index_is_lazy_and_incremental(cx: &mut TestAppContex
             );
         }
     });
+}
+
+/// A completion probe reads one turn within 128 KiB. A turn whose tool output
+/// alone is larger than that is cut by the authority's own windowing, newest
+/// rows first, so the page loses the user message that opens the turn. The
+/// verdict must still come from what the page kept instead of falling to
+/// `None`, which would spend the retry budget re-reading the same page.
+#[test]
+fn a_probe_of_a_turn_larger_than_its_byte_budget_still_judges_the_turn() {
+    let path = std::env::temp_dir().join(format!(
+        "vibex-desktop-probe-budget-{}.db",
+        RequestId::new().as_str()
+    ));
+    let mut conn = vibex_db::open_database(&path).unwrap();
+    vibex_db::apply_migrations(&mut conn).unwrap();
+    let workspace_root = std::env::temp_dir().join("vibex-desktop-probe-budget");
+    let (_project, workspace) = vibex_db::WorkspaceRepository::ensure(
+        &conn,
+        &workspace_root,
+        WorkspaceMode::CurrentCheckout,
+    )
+    .unwrap();
+    let oversized_output = "x".repeat(AUTO_CONTINUE_PROBE_MAX_BYTES as usize * 2);
+    let tool_call = |output: &str| {
+        TimelinePayload::ToolCall(ToolCallPayload {
+            tool_call_id: "tool-1".into(),
+            tool_name: "shell".into(),
+            status: ToolCallStatus::Completed,
+            summary: "Ran the build".into(),
+            input_summary: None,
+            output_summary: Some(output.to_string()),
+            raw_extension: None,
+        })
+    };
+    let final_message = TimelinePayload::AgentMessage(AgentMessagePayload {
+        text: "Done.".into(),
+        is_final: true,
+    });
+    let notice = TimelinePayload::SystemNotice(SystemNoticePayload {
+        level: SystemNoticeLevel::Info,
+        message: "Context compacted".into(),
+    });
+    let mut probe = |turn: Vec<(TimelineSource, TimelinePayload)>| {
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            ..session(0)
+        };
+        vibex_db::SessionRepository::insert(&conn, &session).unwrap();
+        vibex_db::SessionRepository::update_state(&conn, &session.id, AgentSessionState::Idle)
+            .unwrap();
+        for (source, payload) in [(
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Build it".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        )]
+        .into_iter()
+        .chain(turn)
+        {
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                source,
+                payload,
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+        }
+        // The exact read `start_auto_continue_probe` issues.
+        let page = vibex_db::TimelineRepository::fetch_window(
+            &conn,
+            &session.id,
+            None,
+            None,
+            AUTO_CONTINUE_PROBE_PAGE_LIMIT,
+            Some(1),
+            Some(AUTO_CONTINUE_PROBE_MAX_BYTES),
+            TimelinePayloadDepth::Summary,
+        )
+        .unwrap();
+        assert!(
+            page.items
+                .iter()
+                .all(|item| item.kind != TimelineItemKind::UserMessage),
+            "the oversized turn is cut below its user message"
+        );
+        latest_timeline_turn_ended_normally(&page.items)
+    };
+
+    assert_eq!(
+        probe(vec![
+            (TimelineSource::Agent, tool_call(&oversized_output)),
+            (TimelineSource::Agent, final_message.clone()),
+        ]),
+        Some(true),
+        "a final answer after an oversized tool output ended the turn"
+    );
+    assert_eq!(
+        probe(vec![
+            (TimelineSource::Agent, final_message.clone()),
+            (TimelineSource::Agent, tool_call(&oversized_output)),
+        ]),
+        Some(false),
+        "a turn that stopped on an oversized tool output did not end normally"
+    );
+    assert_eq!(
+        probe(vec![
+            (TimelineSource::Agent, tool_call(&oversized_output)),
+            (TimelineSource::Agent, final_message),
+            (TimelineSource::System, notice),
+        ]),
+        Some(true),
+        "a notice after the answer does not hide the answer"
+    );
+
+    drop(conn);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
 }
