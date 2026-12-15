@@ -64806,6 +64806,17 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// The Utility / Helper AI preferences, for helpers outside the settings
+    /// page (the Git panel's commit-message button).
+    pub(crate) fn helper_ai_preferences(&self) -> &HelperAiUiState {
+        &self.ui_state.helper_ai
+    }
+
+    /// Opens Settings on the Helper AI page.
+    pub(crate) fn open_helper_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_section(SettingsSection::HelperAi, window, cx);
+    }
+
     fn set_reduced_motion(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.ui_state.appearance.reduced_motion = enabled;
         self.queue_ui_state();
@@ -131726,21 +131737,8 @@ fn helper_ai_saved_provider_missing(state: &HelperAiUiState, catalog: &HelperAiC
 
 /// The Test button's request, or `None` when the source is off or incomplete.
 fn helper_ai_test_request(state: &HelperAiUiState) -> Option<vibex_core::HelperCompletionRequest> {
-    let target = match state.source {
-        HelperAiSource::Off => return None,
-        HelperAiSource::Gateway => vibex_core::HelperTarget::Gateway {
-            model: state.gateway_model.clone()?,
-        },
-        HelperAiSource::Provider => vibex_core::HelperTarget::Provider {
-            profile_id: vibex_core::ModelProviderProfileId::parse(
-                state.provider_profile_id.clone()?,
-            )
-            .ok()?,
-            model: state.provider_model.clone()?,
-        },
-    };
     Some(vibex_core::HelperCompletionRequest {
-        target,
+        target: state.target()?,
         system: "You are a connectivity check. Reply with exactly: OK".to_string(),
         user: "Reply with OK".to_string(),
         temperature: Some(state.temperature()),

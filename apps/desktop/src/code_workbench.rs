@@ -1,3 +1,4 @@
+mod commit_message;
 mod editor_commands;
 mod formatter;
 mod outline;
@@ -110,7 +111,9 @@ use crate::app::{VibexWorkbench, session_search_keyword_highlight, session_searc
 use crate::assets::{BUNDLED_SANS_FAMILY, agent_brand_icon, file_icon, open_tool_brand_icon};
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent, OrphanTextures};
 use crate::directory_picker::{DirectoryPickHandler, DirectoryPickerDialog};
-use crate::gpui_ext::{ScrollGutter as _, solid_empty_border, tab_strip_drop_cue};
+use crate::gpui_ext::{
+    PinnedScrollbar as _, ScrollGutter as _, solid_empty_border, tab_strip_drop_cue,
+};
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::ImageEditSession;
 use crate::locale;
@@ -127,6 +130,12 @@ use crate::skeleton;
 use crate::spinner::Spinner;
 use crate::terminal_surface::TerminalSurface;
 use crate::theme;
+use commit_message::{
+    COMMIT_DIFF_CONCURRENCY, COMMIT_RECENT_SUBJECTS, CommitAssistRun, CommitDiffRead,
+    CommitMessageAssist, SuggestionPlacement, build_commit_prompt, clean_commit_reply,
+    commit_assist_failure, commit_assist_run, commit_diff_reads, commit_prompt_files, read_bounded,
+    suggestion_placement,
+};
 
 const FILE_ROW_HEIGHT: f32 = 28.0;
 const FILE_TREE_INDENT: f32 = 20.0;
@@ -147,6 +156,8 @@ const GIT_HISTORY_LOAD_MORE_THRESHOLD_PX: f32 = 192.0;
 /// guessing it.
 const GIT_HISTORY_LOADING_ROWS: usize = 8;
 const GIT_COMMIT_MESSAGE_HEIGHT: f32 = 80.0;
+/// The tallest the Helper AI's suggested message gets before it scrolls.
+const COMMIT_SUGGESTION_MAX_HEIGHT: f32 = 120.0;
 /// A commit tab shows a shortened subject. The strip keeps a fixed budget per
 /// commit tab instead of widening with an arbitrarily long message.
 const COMMIT_TAB_LABEL_MAX_CHARS: usize = 48;
@@ -1446,6 +1457,7 @@ struct CodeRightRailRevision {
     auto_reveal_active_file: bool,
     active_file_path: Option<String>,
     is_local_authority: bool,
+    commit_assist: CommitMessageAssist,
 }
 
 #[derive(Clone)]
@@ -1549,6 +1561,8 @@ struct CodeRightRailProjection {
     workspace_root_available: bool,
     commit_message: Entity<TextareaState>,
     amend_commit: bool,
+    /// The commit box's Helper AI state: running, a notice or a suggestion.
+    commit_assist: CommitMessageAssist,
     selected_git_path: Option<String>,
     lifecycle_view: Option<WorktreeLifecycleView>,
     lifecycle_confirmation: Option<WorktreeLifecycleConfirmation>,
@@ -2012,6 +2026,10 @@ pub struct CodeWorkbench {
     pub(crate) commit_message: Entity<TextareaState>,
     pub(crate) amend_commit: bool,
     commit_reset_window: Option<AnyWindowHandle>,
+    /// What the commit box shows about an AI-generated message.
+    commit_assist: CommitMessageAssist,
+    /// The running generation; dropping it cancels the request.
+    commit_assist_task: Option<Task<()>>,
     /// The failure the workbench still owes the hint layer.
     ///
     /// There is no fixed error band to fill: a failure this workbench reports is
@@ -2298,6 +2316,8 @@ impl CodeWorkbench {
             commit_message,
             amend_commit: false,
             commit_reset_window: None,
+            commit_assist: CommitMessageAssist::Idle,
+            commit_assist_task: None,
             pending_error: None,
             pending_note: None,
             pending_warning: None,
@@ -2721,6 +2741,7 @@ impl CodeWorkbench {
             auto_reveal_active_file: self.auto_reveal_active_file,
             active_file_path: self.active_preview_file_path(),
             is_local_authority: self.is_local_authority,
+            commit_assist: self.commit_assist.clone(),
         }
     }
 
@@ -2772,6 +2793,7 @@ impl CodeWorkbench {
             workspace_root_available: self.workspace_root_available,
             commit_message: self.commit_message.clone(),
             amend_commit: self.amend_commit,
+            commit_assist: self.commit_assist.clone(),
             selected_git_path: self.selected_git_path.clone(),
             lifecycle_view: self.worktree_lifecycle_view(),
             lifecycle_confirmation: self.lifecycle_confirmation.clone(),
@@ -4096,6 +4118,9 @@ impl CodeWorkbench {
             return;
         }
         self.is_local_authority = is_local;
+        // The Helper AI runs only on a local runtime, and whatever it was
+        // writing was for the runtime the workbench just left.
+        self.discard_commit_assist();
         if !is_local {
             self.local_workspace_root = None;
             self.file_watch = None;
@@ -4413,6 +4438,9 @@ impl CodeWorkbench {
         self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
         self.set_preview_panel_fullscreen(false, cx);
         self.workspace_generation = self.workspace_generation.wrapping_add(1).max(1);
+        // A commit message written for the previous workspace's changes is
+        // not one for this workspace.
+        self.discard_commit_assist();
         self.workspace = None;
         self.pending_workspace = None;
         self.restored_workspace_id = None;
@@ -4561,6 +4589,9 @@ impl CodeWorkbench {
         self.clear_pending_feedback();
         self.restored_workspace_id = None;
         self.workspace_generation = self.workspace_generation.saturating_add(1).max(1);
+        // A commit message written for the previous workspace's changes is
+        // not one for this workspace.
+        self.discard_commit_assist();
         self.mutation_task = None;
         self.file_mutation_pending = false;
         // The file browser reads the local disk, so a project that is not on
@@ -14093,6 +14124,175 @@ impl CodeWorkbench {
         );
     }
 
+    /// Asks the Helper AI for a message describing the changes selected for
+    /// this commit and fills the commit box with it.
+    ///
+    /// A press while a request runs cancels it. With the Helper AI off,
+    /// incomplete or on a remote runtime nothing is sent: the box explains why
+    /// and links to its settings instead.
+    pub(crate) fn generate_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_assist_task.take().is_some() {
+            self.commit_assist = CommitMessageAssist::Idle;
+            cx.notify();
+            return;
+        }
+        let preferences = self
+            .parent
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|parent| parent.read(cx).helper_ai_preferences().clone());
+        let run = match commit_assist_run(preferences.as_ref(), self.is_local_authority) {
+            Ok(run) => run,
+            Err(blocked) => {
+                self.commit_assist = blocked.notice();
+                cx.notify();
+                return;
+            }
+        };
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let changes = self.commit_message_changes();
+        if changes.is_empty() {
+            self.commit_assist =
+                commit_assist_failure(commit_message::COMMIT_MESSAGE_NOTHING_SELECTED);
+            cx.notify();
+            return;
+        }
+        let at_request = self.commit_message.read(cx).value().to_string();
+        let window_handle = window.window_handle();
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let runner = gpui_tokio::Tokio::spawn(
+            cx,
+            generate_commit_message_text(backend, workspace.id, changes, run),
+        );
+        self.commit_assist = CommitMessageAssist::Running;
+        self.commit_assist_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.commit_assist_task = None;
+                this.commit_assist = CommitMessageAssist::Idle;
+                if workspace_fence.matches(this.workspace.as_ref()) {
+                    match outcome {
+                        Ok(Ok(message)) => {
+                            this.place_commit_suggestion(&at_request, message, window_handle, cx)
+                        }
+                        Ok(Err(code)) => this.commit_assist = commit_assist_failure(&code),
+                        Err(_) => this.commit_assist = commit_assist_failure(""),
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Puts a generated message in the commit box — unless the user changed
+    /// the box while it was being written, in which case it is only offered.
+    fn place_commit_suggestion(
+        &mut self,
+        at_request: &str,
+        message: String,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.commit_message.read(cx).value().to_string();
+        if suggestion_placement(at_request, &now) == SuggestionPlacement::Fill {
+            let input = self.commit_message.clone();
+            let text = message.clone();
+            // `replace_all` records the change, so Ctrl+Z brings back the
+            // text the box held before.
+            let filled = cx
+                .update_window(window, |_, window, cx| {
+                    input.update(cx, |input, cx| input.replace_all(text, window, cx));
+                })
+                .is_ok();
+            if filled {
+                self.commit_assist = CommitMessageAssist::Idle;
+                return;
+            }
+        }
+        self.commit_assist = CommitMessageAssist::Suggestion(message);
+    }
+
+    /// Replaces the commit box with the suggestion it was offered.
+    pub(crate) fn accept_commit_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let CommitMessageAssist::Suggestion(message) = &self.commit_assist else {
+            return;
+        };
+        let message = message.clone();
+        self.commit_assist = CommitMessageAssist::Idle;
+        self.commit_message
+            .update(cx, |input, cx| input.replace_all(message, window, cx));
+        cx.notify();
+    }
+
+    /// Drops everything the commit box holds from the Helper AI: a running
+    /// request is cancelled (dropping its task aborts the call, so no late
+    /// answer can land) and a notice or suggestion is cleared.
+    ///
+    /// Called whenever the changes a message was written for stop being the
+    /// ones the box will commit: a commit starting or finishing, a revert, a
+    /// workspace switch, a switch between local and remote runtimes.
+    fn discard_commit_assist(&mut self) {
+        self.commit_assist_task = None;
+        self.commit_assist = CommitMessageAssist::Idle;
+    }
+
+    /// Empties the commit form after a commit or amend went through: the
+    /// amend toggle, the box and anything the Helper AI offered for it.
+    ///
+    /// The box is emptied only when `commit()` recorded the window to do it
+    /// in; the Helper AI state is cleared regardless.
+    fn reset_commit_form(&mut self, cx: &mut Context<Self>) {
+        self.amend_commit = false;
+        self.discard_commit_assist();
+        if let Some(window_handle) = self.commit_reset_window.take() {
+            let input = self.commit_message.clone();
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        }
+    }
+
+    /// Clears a notice or an offered suggestion. A running request stays.
+    pub(crate) fn dismiss_commit_assist(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.commit_assist,
+            CommitMessageAssist::Notice { .. } | CommitMessageAssist::Suggestion(_)
+        ) {
+            self.commit_assist = CommitMessageAssist::Idle;
+            cx.notify();
+        }
+    }
+
+    /// Opens Settings on the Helper AI page.
+    pub(crate) fn open_helper_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_assist = CommitMessageAssist::Idle;
+        if let Some(parent) = self.parent.as_ref().and_then(WeakEntity::upgrade) {
+            parent.update(cx, |parent, cx| parent.open_helper_ai_settings(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The changes the next commit takes: the selected rows of the panel.
+    fn commit_message_changes(&self) -> Vec<GitChange> {
+        let selected = self
+            .git
+            .selected_change_paths()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        self.git
+            .status
+            .as_ref()
+            .into_iter()
+            .flat_map(|status| status.changes.iter())
+            .filter(|change| selected.contains(&commit_change_path_key(&change.path)))
+            .cloned()
+            .collect()
+    }
+
     /// The refresh control fetches, so the panel sees upstream commits without
     /// moving the branch; a workspace with no repository to fetch from still
     /// reloads what it has locally instead of failing on a fetch it cannot run.
@@ -14323,6 +14523,8 @@ impl CodeWorkbench {
         };
         let reset_commit_form =
             matches!(scope.kind, GitMutationKind::Commit | GitMutationKind::Amend);
+        // A revert throws away the very changes a message would describe.
+        let discards_commit_assist = reset_commit_form || scope.kind == GitMutationKind::Revert;
         if !self.git.begin_mutation(scope.clone()) {
             if reset_commit_form {
                 self.commit_reset_window = None;
@@ -14330,6 +14532,13 @@ impl CodeWorkbench {
             self.pending_error = Some("Another Git mutation is already running".into());
             cx.notify();
             return;
+        }
+        if discards_commit_assist {
+            // The commit takes the box as it stands: a message still being
+            // generated, or one offered under the box, describes changes that
+            // are about to be committed (or reverted) and must not reach the
+            // box.
+            self.discard_commit_assist();
         }
         let notification_window = window.map(|window| window.window_handle());
         let workspace_generation = self.workspace_generation;
@@ -14426,13 +14635,7 @@ impl CodeWorkbench {
                         let status = outcome.status;
                         this.git.finish_mutation(&operation_id, status.clone());
                         if reset_commit_form {
-                            this.amend_commit = false;
-                            if let Some(window_handle) = this.commit_reset_window.take() {
-                                let input = this.commit_message.clone();
-                                let _ = cx.update_window(window_handle, |_, window, cx| {
-                                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                                });
-                            }
+                            this.reset_commit_form(cx);
                         }
                         if let Some(status) = status {
                             this.file_tree.set_git_changes(&status.changes);
@@ -20692,6 +20895,8 @@ pub struct CodeRightRail {
     file_search_generation: u64,
     file_search_task: Option<Task<()>>,
     file_search_scroll: ScrollHandle,
+    /// The Helper AI suggestion preview's scroll position.
+    commit_assist_scroll: ScrollHandle,
     history_search_input: Entity<InputState>,
     history_search_generation: u64,
     history_search_task: Option<Task<()>>,
@@ -20982,6 +21187,7 @@ impl CodeRightRail {
             file_search_generation: 0,
             file_search_task: None,
             file_search_scroll: ScrollHandle::new(),
+            commit_assist_scroll: ScrollHandle::new(),
             history_search_input,
             history_search_generation: 0,
             history_search_task: None,
@@ -26442,6 +26648,8 @@ impl CodeRightRail {
         let pending_kind = self.projection.git.pending_kind;
         let commit_message = self.projection.commit_message.clone();
         let amend = self.projection.amend_commit;
+        let commit_assist = self.projection.commit_assist.clone();
+        let commit_assist_running = commit_assist == CommitMessageAssist::Running;
         let selected_count = self.projection.git.selected_count;
         let scroll_handle = self.projection.git.scroll.clone();
         let conflict_context = self
@@ -26558,42 +26766,99 @@ impl CodeRightRail {
                     .bg(rail_surface(cx).opacity(0.95))
                     .p_3()
                     .child(
-                        h_flex().gap_2().mb_2().child(
-                            Button::new("toggle-amend")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .tooltip(locale::text(
-                                    "Amend last commit",
-                                    "修正上次提交",
-                                    "修正上次提交",
-                                ))
-                                .child(git_selection_indicator(
-                                    if amend {
-                                        GitPathSelectionState::Checked
-                                    } else {
-                                        GitPathSelectionState::Unchecked
-                                    },
-                                    cx,
-                                ))
-                                .child(
+                        h_flex()
+                            .gap_2()
+                            .mb_2()
+                            .items_center()
+                            .child(
+                                Button::new("toggle-amend")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .tooltip(locale::text(
+                                        "Amend last commit",
+                                        "修正上次提交",
+                                        "修正上次提交",
+                                    ))
+                                    .child(git_selection_indicator(
+                                        if amend {
+                                            GitPathSelectionState::Checked
+                                        } else {
+                                            GitPathSelectionState::Unchecked
+                                        },
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().sidebar_foreground.opacity(0.70))
+                                            .child("amend"),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.amend_commit = !workbench.amend_commit;
+                                            cx.notify();
+                                        })
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .when(commit_assist_running, |this| {
+                                this.child(
                                     div()
                                         .text_xs()
-                                        .text_color(cx.theme().sidebar_foreground.opacity(0.70))
-                                        .child("amend"),
+                                        .text_color(cx.theme().sidebar_foreground.opacity(0.55))
+                                        .child(locale::text(
+                                            "Writing message…",
+                                            "正在生成提交信息…",
+                                            "正在產生提交訊息…",
+                                        )),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.amend_commit = !workbench.amend_commit;
-                                        cx.notify();
+                            })
+                            .child(
+                                // The Helper AI writes the message from the
+                                // selected changes; a second press cancels.
+                                Button::new("generate-commit-message")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .when(commit_assist_running, |this| {
+                                        this.child(Spinner::new().with_size(Size::Small))
                                     })
-                                })),
-                        ),
+                                    .when(!commit_assist_running, |this| {
+                                        this.icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                                    })
+                                    .tooltip(if commit_assist_running {
+                                        locale::text(
+                                            "Cancel generating the commit message",
+                                            "取消生成提交信息",
+                                            "取消產生提交訊息",
+                                        )
+                                    } else {
+                                        locale::text(
+                                            "Generate commit message",
+                                            "生成提交信息",
+                                            "產生提交訊息",
+                                        )
+                                    })
+                                    .disabled(
+                                        !commit_assist_running
+                                            && (action_pending || selected_count == 0),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.generate_commit_message(window, cx)
+                                        })
+                                    })),
+                            ),
                     )
                     .child(
                         Textarea::new(&commit_message)
                             .h(px(GIT_COMMIT_MESSAGE_HEIGHT))
                             .w_full(),
+                    )
+                    .when_some(
+                        self.render_commit_assist(&commit_assist, cx),
+                        |this, notice| this.child(notice),
                     )
                     .child(
                         h_flex()
@@ -26697,6 +26962,156 @@ impl CodeRightRail {
                     ),
             )
             .into_any_element()
+    }
+
+    /// What the commit box says about the Helper AI under the message: why
+    /// nothing was generated, or a suggestion the user has not taken yet.
+    /// The suggested message under the commit box, scrolling once it is
+    /// taller than [`COMMIT_SUGGESTION_MAX_HEIGHT`] so the whole message can
+    /// be read before it replaces the box.
+    ///
+    /// The frame around it is an auto-height column, so this is plain overflow
+    /// on a tracked handle rather than `overflow_y_scrollbar()`: that wraps the
+    /// body in a `size_full()` root, whose percentage height against an
+    /// auto-height parent resolves to zero and collapses the preview.
+    fn render_commit_suggestion_preview(
+        message: String,
+        scroll: &ScrollHandle,
+        cx: &App,
+    ) -> AnyElement {
+        div()
+            .id("commit-assist-suggestion")
+            .w_full()
+            .min_w_0()
+            .max_h(px(COMMIT_SUGGESTION_MAX_HEIGHT))
+            // Keep the bar off the message's line ends.
+            .scroll_gutter()
+            .track_scroll(scroll)
+            .overflow_y_scroll()
+            .pinned_scrollbar(scroll, ScrollbarAxis::Vertical)
+            .debug_selector(|| "commit-assist-suggestion".to_string())
+            .text_xs()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_color(cx.theme().foreground)
+            .child(message)
+            .into_any_element()
+    }
+
+    fn render_commit_assist(
+        &self,
+        assist: &CommitMessageAssist,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let muted = cx.theme().sidebar_foreground.opacity(0.70);
+        let dismiss = Button::new("commit-assist-dismiss")
+            .xsmall()
+            .ghost()
+            .compact()
+            .icon(IconName::Close)
+            .tooltip(locale::text("Dismiss", "关闭", "關閉"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_workbench(cx, |workbench, cx| workbench.dismiss_commit_assist(cx))
+            }));
+        let frame = v_flex()
+            .mt_2()
+            .gap_1p5()
+            .p_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(cx.theme().border);
+        if !matches!(assist, CommitMessageAssist::Suggestion(_)) {
+            // A new suggestion only ever follows a run, so the next one opens
+            // at its first line rather than where the last one was left.
+            self.commit_assist_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        match assist {
+            CommitMessageAssist::Idle | CommitMessageAssist::Running => None,
+            CommitMessageAssist::Notice {
+                text,
+                settings_link,
+            } => Some(
+                frame
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(text.clone()),
+                            )
+                            .child(dismiss),
+                    )
+                    .when(*settings_link, |this| {
+                        this.child(
+                            h_flex().child(
+                                Button::new("commit-assist-open-settings")
+                                    .xsmall()
+                                    .link()
+                                    .label(locale::text(
+                                        "Open Helper AI settings",
+                                        "打开辅助 AI 设置",
+                                        "開啟輔助 AI 設定",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.open_helper_ai_settings(window, cx)
+                                        })
+                                    })),
+                            ),
+                        )
+                    })
+                    .into_any_element(),
+            ),
+            CommitMessageAssist::Suggestion(message) => Some(
+                frame
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale::text(
+                                        "You edited the message while it was being written, so it was left as is. Suggested message:",
+                                        "生成期间你修改了提交信息，因此未覆盖。建议的提交信息：",
+                                        "產生期間你修改了提交訊息，因此未覆寫。建議的提交訊息：",
+                                    )),
+                            )
+                            .child(dismiss),
+                    )
+                    .child(Self::render_commit_suggestion_preview(
+                        message.clone(),
+                        &self.commit_assist_scroll,
+                        cx,
+                    ))
+                    .child(
+                        h_flex().child(
+                            Button::new("commit-assist-use")
+                                .xsmall()
+                                .secondary()
+                                .label(locale::text(
+                                    "Replace message",
+                                    "替换提交信息",
+                                    "取代提交訊息",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.accept_commit_suggestion(window, cx)
+                                    })
+                                })),
+                        ),
+                    )
+                    .into_any_element(),
+            ),
+        }
     }
 
     fn render_git_tree_row(
@@ -30353,6 +30768,90 @@ const COMMIT_FILE_ROW_HEIGHT: f32 = 36.0;
 /// additions and deletions are readable while scanning the gutter.
 const DIFF_CHANGE_RAIL_WIDTH: f32 = 3.0;
 
+/// A status path spelled the way the panel's selection spells it.
+fn commit_change_path_key(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .trim_start_matches("./")
+        .to_string()
+}
+
+/// Reads what a commit-message request needs and runs it: the recent commit
+/// subjects, each selected file's diff, then the Helper AI call. Errors come
+/// back as their code.
+///
+/// Every Git read is a synchronous `git` process, so the reads run on Tokio's
+/// blocking pool — the history beside the diffs, the diffs
+/// [`COMMIT_DIFF_CONCURRENCY`] at a time — instead of one after another on an
+/// async worker.
+async fn generate_commit_message_text(
+    backend: BackendFacade,
+    workspace_id: WorkspaceId,
+    changes: Vec<GitChange>,
+    run: CommitAssistRun,
+) -> Result<String, String> {
+    let runtime = tokio::runtime::Handle::current();
+    let history = {
+        let git = backend.git().clone();
+        let runtime = runtime.clone();
+        let request = GitHistoryRequest {
+            workspace_id: workspace_id.clone(),
+            limit: Some(COMMIT_RECENT_SUBJECTS),
+            before_commit: None,
+            ref_name: None,
+            author: None,
+            query: None,
+            authored_after_ms: None,
+            authored_before_ms: None,
+        };
+        tokio::task::spawn_blocking(move || runtime.block_on(git.git_history(request)))
+    };
+    let reads = commit_diff_reads(&changes);
+    let texts = {
+        let git = backend.git().clone();
+        read_bounded(
+            reads.clone(),
+            COMMIT_DIFF_CONCURRENCY,
+            move |read: CommitDiffRead| {
+                let request = GitDiffRequest {
+                    workspace_id: workspace_id.clone(),
+                    path: read.path,
+                    staged: read.staged,
+                };
+                runtime
+                    .block_on(git.git_diff(request))
+                    .ok()
+                    .map(|diff| (diff.diff, diff.truncated))
+            },
+        )
+        .await
+        .into_iter()
+        .map(Option::flatten)
+        .collect::<Vec<_>>()
+    };
+    let subjects = history
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|history| {
+            history
+                .commits
+                .into_iter()
+                .map(|commit| commit.subject)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let files = commit_prompt_files(changes, &reads, texts);
+    let prompt = build_commit_prompt(&files, &subjects).map_err(str::to_string)?;
+    let completion = backend
+        .management()
+        .helper_complete(run.request(prompt))
+        .await
+        .map_err(|error| error.code)?;
+    clean_commit_reply(&completion.text).ok_or_else(|| vibex_core::HELPER_EMPTY_REPLY.to_string())
+}
+
 /// The body lines worth drawing: the message without its subject line and
 /// without the blank separator git leaves between the two. A folded body that
 /// opened on a blank line would waste its first row on nothing.
@@ -32571,6 +33070,253 @@ mod tests {
     }
 
     #[test]
+    fn the_commit_message_button_sits_beside_the_commit_box() {
+        let source = include_str!("code_workbench.rs");
+        let changes = source
+            .split_once("    fn render_git_changes(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_commit_assist("))
+            .map(|(body, _)| body)
+            .expect("the Git changes footer should remain inspectable");
+        let amend = changes.find("Button::new(\"toggle-amend\")").unwrap();
+        let generate = changes
+            .find("Button::new(\"generate-commit-message\")")
+            .expect("the commit box keeps its sparkle button");
+        let textarea = changes.find("Textarea::new(&commit_message)").unwrap();
+        let notice = changes.find("self.render_commit_assist(").unwrap();
+        let commit = changes
+            .find("DropdownButton::new(\"commit-actions\")")
+            .unwrap();
+        // The button rides the row above the box, after the amend toggle; the
+        // notice or suggestion sits under the box, before the commit action.
+        assert!(amend < generate && generate < textarea);
+        assert!(textarea < notice && notice < commit);
+        let button = &changes[generate..textarea];
+        assert!(button.contains("icons/vibex/sparkles.svg"));
+        assert!(button.contains("\"Generate commit message\""));
+        assert!(button.contains("Spinner::new()"));
+        assert!(button.contains("!commit_assist_running"));
+        assert!(button.contains("selected_count == 0"));
+        assert!(button.contains("workbench.generate_commit_message(window, cx)"));
+
+        // A generated message keeps the box's undo history.
+        let place = source
+            .split_once("    fn place_commit_suggestion(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn accept_commit_suggestion("))
+            .map(|(body, _)| body)
+            .expect("the commit suggestion path should remain inspectable");
+        assert!(place.contains("input.replace_all("));
+        assert!(!place.contains("set_value("));
+        assert!(place.contains("suggestion_placement(at_request, &now)"));
+    }
+
+    #[gpui::test]
+    fn the_commit_message_button_explains_an_unconfigured_helper(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = fixture_workbench(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.generate_commit_message(window, cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            // No settings to read means Off: nothing is sent, the box says why
+            // and links to the Helper AI page.
+            assert!(workbench.commit_assist_task.is_none());
+            assert!(matches!(
+                &workbench.commit_assist,
+                CommitMessageAssist::Notice {
+                    settings_link: true,
+                    ..
+                }
+            ));
+            assert_eq!(
+                workbench.right_rail_projection().commit_assist,
+                workbench.commit_assist
+            );
+        });
+        workbench.update(cx, |workbench, cx| workbench.dismiss_commit_assist(cx));
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[gpui::test]
+    fn the_commit_message_button_on_a_remote_runtime_offers_no_settings_link(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.is_local_authority = false;
+            workbench.generate_commit_message(window, cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            // No setting makes helpers run remotely, so the hint only explains.
+            assert!(workbench.commit_assist_task.is_none());
+            assert_eq!(
+                workbench.commit_assist,
+                commit_message::CommitAssistBlocked::Remote.notice()
+            );
+            assert!(matches!(
+                &workbench.commit_assist,
+                CommitMessageAssist::Notice {
+                    settings_link: false,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn a_commit_drops_the_helper_ai_state_so_no_late_message_lands(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let window = cx.update(|window, _| window.window_handle());
+        let input = workbench.read_with(cx, |workbench, _| workbench.commit_message.clone());
+        let box_text = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |input, _| input.value().to_string())
+        };
+
+        // Generate was pressed on an empty box; the request is still out when
+        // the user types their own message and commits it.
+        let (answer, answered) = futures_channel::oneshot::channel::<String>();
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_assist = CommitMessageAssist::Running;
+            workbench.commit_assist_task = Some(cx.spawn(
+                async move |entity: WeakEntity<CodeWorkbench>, cx| {
+                    let Ok(message) = answered.await else {
+                        return;
+                    };
+                    let _ = entity.update(cx, |this, cx| {
+                        this.commit_assist_task = None;
+                        this.place_commit_suggestion("", message, window, cx);
+                    });
+                },
+            ));
+            workbench.amend_commit = true;
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value("fix: typed by hand", window, cx)
+            })
+        });
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_reset_window = Some(window);
+            workbench.reset_commit_form(cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert!(
+                workbench.commit_assist_task.is_none(),
+                "the request is cancelled"
+            );
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+            assert!(!workbench.amend_commit);
+        });
+        assert_eq!(box_text(cx), "");
+
+        // The answer for the committed changes finds nobody listening, and the
+        // emptied box stays empty. A cancelled task's future, and with it the
+        // request's receiver, is dropped once the executor next runs.
+        cx.run_until_parked();
+        assert!(
+            answer.send("feat: stale".to_string()).is_err(),
+            "dropping the task drops the request's receiver"
+        );
+        cx.run_until_parked();
+        assert_eq!(box_text(cx), "");
+
+        // A suggestion still offered when the commit lands goes with it, even
+        // when there is no window left to empty the box in.
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_assist = CommitMessageAssist::Suggestion("feat: old".to_string());
+            workbench.reset_commit_form(cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[test]
+    fn a_commit_discards_the_helper_ai_state_when_it_starts_and_finishes() {
+        let source = include_str!("code_workbench.rs");
+        let mutation = source
+            .split_once("    fn run_git_mutation(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("run_git_mutation should remain inspectable");
+        let begun = mutation.find("self.git.begin_mutation(").unwrap();
+        let discard = mutation
+            .find("self.discard_commit_assist();")
+            .expect("starting a commit discards the Helper AI state");
+        let spawn = mutation.find("gpui_tokio::Tokio::spawn(").unwrap();
+        // Only once the commit really starts, before anything runs.
+        assert!(begun < discard && discard < spawn);
+        assert!(mutation[..discard].contains("if discards_commit_assist {"));
+        assert!(mutation.contains("reset_commit_form || scope.kind == GitMutationKind::Revert"));
+        assert!(mutation.contains("this.reset_commit_form(cx);"));
+
+        let reset = source
+            .split_once("    fn reset_commit_form(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn dismiss_commit_assist("))
+            .map(|(body, _)| body)
+            .expect("reset_commit_form should remain inspectable");
+        assert!(reset.contains("self.discard_commit_assist();"));
+
+        let authority = source
+            .split_once("    pub(crate) fn set_local_authority(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn "))
+            .map(|(body, _)| body)
+            .expect("set_local_authority should remain inspectable");
+        assert!(
+            authority.contains("self.discard_commit_assist();"),
+            "leaving a runtime drops what the Helper AI was writing for it"
+        );
+    }
+
+    #[gpui::test]
+    fn a_generated_commit_message_never_overwrites_text_typed_meanwhile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let window = cx.update(|window, _| window.window_handle());
+        let input = workbench.read_with(cx, |workbench, _| workbench.commit_message.clone());
+        let set_box = |text: &'static str, cx: &mut gpui::VisualTestContext| {
+            let input = input.clone();
+            cx.update(|window, cx| input.update(cx, |input, cx| input.set_value(text, window, cx)));
+        };
+        let box_text = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |input, _| input.value().to_string())
+        };
+
+        // Unchanged since the request left: the message fills the box.
+        set_box("draft", cx);
+        workbench.update(cx, |workbench, cx| {
+            workbench.place_commit_suggestion("draft", "feat: add x".to_string(), window, cx)
+        });
+        assert_eq!(box_text(cx), "feat: add x");
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+
+        // Typed meanwhile: the text stays, the message is only offered.
+        set_box("fix: my own words", cx);
+        workbench.update(cx, |workbench, cx| {
+            workbench.place_commit_suggestion("feat: add x", "feat: add y".to_string(), window, cx)
+        });
+        assert_eq!(box_text(cx), "fix: my own words");
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(
+                workbench.commit_assist,
+                CommitMessageAssist::Suggestion("feat: add y".to_string())
+            );
+        });
+
+        // Taking the offer replaces the box.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.accept_commit_suggestion(window, cx)
+        });
+        assert_eq!(box_text(cx), "feat: add y");
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[test]
     fn git_changes_toolbar_uses_the_commit_action_above_the_trigger() {
         let source = include_str!("code_workbench.rs");
         let changes = source
@@ -32953,6 +33699,36 @@ mod tests {
 
     struct FileSearchScrollProbe {
         scroll: ScrollHandle,
+    }
+
+    struct CommitSuggestionScrollProbe {
+        message: String,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for CommitSuggestionScrollProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // The same auto-height frame `render_commit_assist` puts the
+            // preview in: nothing above it gives the preview a definite height.
+            div().w(px(280.0)).child(
+                v_flex()
+                    .mt_2()
+                    .gap_1p5()
+                    .p_2()
+                    .border_1()
+                    .child(div().text_xs().child("Suggested message:"))
+                    .child(CodeRightRail::render_commit_suggestion_preview(
+                        self.message.clone(),
+                        &self.scroll,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .h(px(24.0))
+                            .debug_selector(|| "commit-assist-after-preview".to_string()),
+                    ),
+            )
+        }
     }
 
     impl Render for FileSearchScrollProbe {
@@ -34312,6 +35088,87 @@ mod tests {
             Some((tab_id.as_str().to_string(), "src/App.tsx".to_string(), 40)),
             "a hit still goes through and does not need a banner"
         );
+    }
+
+    /// The suggestion preview sits in an auto-height column. It must keep a
+    /// real height there — content-sized, capped at 120px — and scroll a
+    /// longer message instead of collapsing to nothing or spilling over the
+    /// Replace button below it.
+    #[gpui::test]
+    fn commit_suggestion_preview_is_capped_and_scrolls_in_an_auto_height_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let scroll = ScrollHandle::new();
+        let observed_scroll = scroll.clone();
+        let long_message = (0..60)
+            .map(|index| format!("- change number {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (probe, cx) = cx.add_window_view(|_, _| CommitSuggestionScrollProbe {
+            message: long_message,
+            scroll,
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        draw(cx);
+        let preview = cx
+            .debug_bounds("commit-assist-suggestion")
+            .expect("the suggestion preview should be laid out");
+        assert!(
+            preview.size.height > px(0.0),
+            "the preview collapsed: {preview:?}"
+        );
+        assert!(
+            preview.size.height <= px(COMMIT_SUGGESTION_MAX_HEIGHT),
+            "the preview outgrew its cap: {preview:?}"
+        );
+        assert!(
+            observed_scroll.max_offset().y > px(0.0),
+            "a long message must leave something to scroll"
+        );
+        let after = cx
+            .debug_bounds("commit-assist-after-preview")
+            .expect("the row under the preview should be laid out");
+        assert!(
+            after.origin.y >= preview.bottom(),
+            "the row under the preview must not be painted over: {preview:?} / {after:?}"
+        );
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: preview.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(
+            observed_scroll.offset().y < px(0.0),
+            "the wheel must scroll the preview"
+        );
+
+        // A short message is content-sized, not stretched to the cap.
+        probe.update(cx, |probe, cx| {
+            probe.message = "feat: add x".to_string();
+            probe.scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        draw(cx);
+        let preview = cx
+            .debug_bounds("commit-assist-suggestion")
+            .expect("the suggestion preview should be laid out");
+        assert!(preview.size.height > px(0.0), "{preview:?}");
+        assert!(
+            preview.size.height < px(COMMIT_SUGGESTION_MAX_HEIGHT),
+            "a one-line message must not take the whole cap: {preview:?}"
+        );
+        assert_eq!(observed_scroll.max_offset().y, px(0.0));
     }
 
     #[gpui::test]

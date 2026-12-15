@@ -510,6 +510,51 @@ mod tests {
     }
 
     #[test]
+    fn commit_message_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let commit_message_keys = [
+            "Writing message…",
+            "Cancel generating the commit message",
+            "Generate commit message",
+            "Open Helper AI settings",
+            "You edited the message while it was being written, so it was left as is. Suggested message:",
+            "Turn on the Helper AI in Settings → Helper AI to generate commit messages.",
+            "Choose a model for the Helper AI in Settings → Helper AI.",
+            "The Helper AI runs only on a local runtime, so commit messages can't be generated for this remote workspace.",
+            "Select the changes to commit first.",
+            "The Helper AI isn't fully set up. Check its model or Provider in Settings → Helper AI.",
+            "The Model Gateway isn't running. Start it, or choose a Provider in Settings → Helper AI.",
+            "The Helper AI took too long to answer. Try again, or allow more time in Settings → Helper AI.",
+            "The model couldn't be reached or refused the request. Try again later.",
+            "The model answered with an empty message. Try again.",
+            "The Helper AI runs only on a local runtime.",
+            "Couldn't generate a commit message. Try again.",
+        ];
+
+        for key in commit_message_keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for commit-message key {key:?}")
+            });
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+            }
+        }
+    }
+
+    #[test]
     fn ad_hoc_split_copy_rows_cover_all_shipped_languages() {
         let added_locales = [
             Locale::Ja,
