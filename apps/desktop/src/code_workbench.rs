@@ -17787,11 +17787,6 @@ impl CodeWorkbench {
                     .map(editor_status)
                     .unwrap_or_else(|| "Loading".to_string())
             };
-            let file_name = Path::new(&path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path.as_str())
-                .to_string();
             let parent_path = relative_parent_path(&path).to_string();
             let breadcrumb_segments: Vec<(String, String)> =
                 if external_file || parent_path.is_empty() {
@@ -17880,41 +17875,11 @@ impl CodeWorkbench {
                                 .gap_2()
                                 .items_center()
                                 .child(
-                                    v_flex()
+                                    h_flex()
                                         .min_w_0()
                                         .flex_1()
-                                        .gap_0p5()
-                                        .child(
-                                            h_flex()
-                                                .min_w_0()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(file_name),
-                                                )
-                                                .when(dirty, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .bg(cx.theme().warning),
-                                                    )
-                                                })
-                                                .when(external_conflict, |this| {
-                                                    this.child(
-                                                        Icon::new(IconName::TriangleAlert)
-                                                            .size(px(13.0))
-                                                            .text_color(cx.theme().warning),
-                                                    )
-                                                }),
-                                        )
+                                        .gap_1p5()
+                                        .items_center()
                                         .when(!breadcrumb_segments.is_empty(), |this| {
                                             this.child(self.render_editor_breadcrumbs(
                                                 &path,
@@ -17934,7 +17899,23 @@ impl CodeWorkbench {
                                                         .child(parent_path.clone()),
                                                 )
                                             },
-                                        ),
+                                        )
+                                        .when(dirty, |this| {
+                                            this.child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .flex_none()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().warning),
+                                            )
+                                        })
+                                        .when(external_conflict, |this| {
+                                            this.child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(13.0))
+                                                    .text_color(cx.theme().warning),
+                                            )
+                                        }),
                                 )
                                 .when(agent_edited_notice, |this| {
                                     this.child(
