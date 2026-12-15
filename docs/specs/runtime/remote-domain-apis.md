@@ -90,6 +90,131 @@ Wrong: list sessions -> bundle every history preview -> exceed frame budget
 Correct: list metadata -> select a session -> fetch its paginated history
 ```
 
+## Scenario: Desktop Remote Client Background Read Pacing
+
+### 1. Scope / Trigger
+
+- Trigger: changing any read the desktop workbench issues on its own against a
+  paired runtime (no reader is waiting on it): the overview pass, the delegated
+  ownership tree, auto-continue completion probes, workspace git contexts,
+  selected-session token usage, or the command-palette session search index.
+- Every remote read costs the authority a SQLite connection, an authentication
+  write and two audit rows, and the client cannot cancel a read it abandoned.
+  A client-side amplifier therefore turns directly into server load and
+  `remote_rpc_concurrency_limit` failures (issue #61).
+
+### 2. Signatures
+
+```text
+apps/desktop/src/remote_read_pacing.rs
+  RemoteReadPacing::{Direct, Relay}                 // from RemoteTransport::is_relay_route
+  RemoteRoute (read at each scheduling decision)
+  RemoteReadState (VibexWorkbench.remote_reads)
+  OverviewCoalescer::{request, started, finished, take_followup}
+  WorkspaceContextFreshness::{stale_workspace_ids, record, wait}
+VibexWorkbench::request_agent_overview_refresh(AgentOverviewTrigger, cx)
+VibexWorkbench::request_delegated_refresh(cx)
+VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
+```
+
+### 3. Contracts
+
+- **Overview single-flight.** `SidebarInvalidated`, `RemoteReconnected` and a
+  root the ownership tree cannot place go through
+  `request_agent_overview_refresh`. It never aborts the pass in flight; requests
+  that arrive meanwhile fold into one follow-up, and passes start at least 1 s
+  apart over Direct and 3 s apart over the Relay. The route is the transport's
+  active one when the pass is scheduled, so a Direct+Relay pairing that fails
+  over to the Relay gets the Relay cadence. Direct `load_agent_overview`
+  callers (mutations, registry changes) keep their immediate pass; one that
+  reads the catalogue also answers a queued reconnect's catalogue request.
+- **Light passes.** An invalidation-driven pass reads `ListSessions`,
+  `ListWorkspaces` and `GetSidebarOrganization` only. `ListAgents`,
+  `ListProfiles` and the follow-up `ListRuntimeOptions` run on the first pass
+  for an authority, on reconnect, and on every direct call; provider changes
+  arrive as their own management invalidation.
+- **Delegated tree.** Against a paired runtime the tree is walked when an
+  overview completes or a session cannot be placed, at most once per 5 s with
+  one trailing pass for wakes inside that window. The timer is a 120 s fallback
+  spent only while the sidebar is visible. The embedded runtime keeps its 3 s
+  in-process cadence.
+- **Completion probes.** At most 4 probes are on the wire at once (a shared
+  permit pool, released when a probe ends or is dropped). A probe reads
+  `FetchTimeline { limit: 64, max_turns: 1, max_bytes: 128 KiB }`. A revision
+  with a cached verdict is never probed again; the per-revision attempt budget
+  is unchanged.
+- **Workspace contexts.** After an overview against a paired runtime, only
+  workspaces with a new or changed record, no context, or a session updated
+  since their last read are refreshed, from the overview's workspace list (no
+  second `ListWorkspaces`), at most every 30 s with a trailing refresh. All
+  context refreshes read at most 3 workspaces concurrently. A `git` projection
+  invalidation (or resync) names no workspace and moves no session, so it marks
+  every workspace stale and goes through the same paced refresh; a refresh that
+  was on the wire when it arrived is not recorded as fresh. Direct callers of
+  `refresh_workspace_contexts` keep the full list-and-read refresh.
+- **Token usage.** The selected session's `GetSessionTokenUsage` is read at
+  most once per 2 s on a paired runtime; a request inside the window or behind
+  the read in flight schedules one trailing read.
+- **Search index.** Opening the palette reads nothing. The first non-empty
+  query brings the index up to date; the index survives closing the palette.
+  A changed session is re-read from its newest indexed user message
+  (`after_sequence = resume - 1`); documents below that message are kept. A
+  delta whose first item is not that user message falls back to a full read.
+  Pages carry `max_bytes = 1 MiB` and sessions are indexed one at a time.
+- **No cross-authority invalidation.** While a paired runtime is driven,
+  `publish_sidebar_invalidation` does not publish on the parked embedded
+  runtime's gateway; nothing read from or changed on the paired runtime is in
+  that catalogue.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| N invalidations arrive during one overview pass | The pass completes; exactly one follow-up pass runs after the minimum interval. |
+| A mutation calls `load_agent_overview` while a coalesced follow-up is queued | The direct pass starts now and absorbs the follow-up. |
+| The transport reconnects | One coalesced pass that also re-reads the Agent/Profile catalogue. |
+| Paired runtime idle with the sidebar hidden | No delegated, overview, context or token reads. |
+| Twenty auto-continue sessions settle at once | At most 4 probe reads in flight; each reads one bounded turn. |
+| An overview changes no workspace record and no session moved | No git reads. |
+| A peer that ignores `max_turns` / `max_bytes` | Probes fall back to 64 items; index pages to 500 items. |
+| The latest turn is larger than the 128 KiB probe budget | The page keeps the turn's newest rows and the verdict is judged from them. |
+| The transport fails over from Direct to Relay | The next overview follow-up is spaced 3 s, and 1 s again once Direct recovers. |
+| Another client commits or checks out on the runtime | The git invalidation re-reads the workspace contexts, paced like an overview refresh. |
+
+### 5. Good / Base / Bad Cases
+
+- Good: a 76-session runtime with Agents streaming costs one light overview
+  (3 reads) per second at most, plus a tree walk every 5 s and the workspaces
+  that actually changed; idle it costs at most one fallback tree walk every
+  2 minutes while the sidebar shows.
+- Base: the embedded runtime keeps its existing cadence and full refreshes.
+- Bad: abort-and-restart the overview on every invalidation, poll the tree
+  every 3 s, probe every session with a 500-item read in parallel, or re-read
+  every workspace's git state after each overview.
+
+### 6. Tests Required
+
+- `remote_read_pacing::tests` cover the coalescer (N requests -> one
+  follow-up, minimum interval, direct pass absorbs the follow-up), workspace
+  staleness and throttling, and token/tree pacing.
+- `remote_read_pacing_tests` (GPUI) count the reads a fake authority receives:
+  21 invalidations -> 2 overview passes; a failover to the Relay spaces the
+  follow-up 3 s; a git invalidation re-reads contexts with no session change;
+  a probe of a turn over 128 KiB still yields a verdict; no remote tree read
+  over 60 s of quiet;
+  a wake burst -> one immediate and one trailing pass; the embedded tree still
+  walks at 3 s; probes peak at 4 and are not repeated for a judged revision;
+  workspace contexts read only the changed workspace, without `ListWorkspaces`,
+  at most 3 at a time; token usage reads once per window plus one trailing
+  read; the search index reads nothing on open and only the delta afterwards.
+
+### 7. Wrong vs Correct
+
+```text
+Wrong: sidebar invalidation -> drop the overview task -> start 5 serial reads again
+Correct: sidebar invalidation -> queue one follow-up -> finish the pass -> one light pass
+```
+
 ## Scenario: Authority Directory Browsing
 
 ### 1. Scope / Trigger

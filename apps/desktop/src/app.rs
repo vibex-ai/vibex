@@ -28,10 +28,17 @@ mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
+#[path = "remote_read_pacing.rs"]
+mod remote_read_pacing;
 #[path = "session_clone.rs"]
 mod session_clone;
 #[path = "session_images.rs"]
 mod session_images;
+use remote_read_pacing::{
+    AUTO_CONTINUE_PROBE_MAX_BYTES, AUTO_CONTINUE_PROBE_PAGE_LIMIT, AgentOverviewTrigger,
+    DELEGATED_REMOTE_FALLBACK_INTERVAL, OverviewRequest, RemoteReadState, RemoteRoute,
+    SESSION_SEARCH_INDEX_PAGE_MAX_BYTES, WORKSPACE_CONTEXT_READ_CONCURRENCY,
+};
 #[path = "timeline_activity.rs"]
 mod timeline_activity;
 #[path = "timeline_disclosure.rs"]
@@ -117,6 +124,9 @@ use timeline_loading::{PreparedTimeline, TimelineInstall};
 #[cfg(test)]
 #[path = "perf_probe_tests.rs"]
 mod perf_probe_tests;
+#[cfg(test)]
+#[path = "remote_read_pacing_tests.rs"]
+mod remote_read_pacing_tests;
 #[cfg(test)]
 #[path = "team_tests.rs"]
 mod team_tests;
@@ -3859,6 +3869,83 @@ async fn fetch_authoritative_timeline_via_backend(
     }
 }
 
+/// Reads one session's history from `after_sequence` onward for the search
+/// index, one byte-bounded page at a time.
+///
+/// The index is the only reader that wants whole histories, so its pages
+/// carry a byte budget: a session full of file snapshots moves in bounded
+/// steps instead of 500-item pages of unknown size.
+async fn fetch_session_search_timeline(
+    backend: BackendFacade,
+    session_id: VibexSessionId,
+    mut after_sequence: i64,
+) -> vibex_core::VibexResult<Vec<vibex_core::TimelineItem>> {
+    let mut items = Vec::new();
+    loop {
+        let page = backend
+            .agent()
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: session_id.clone(),
+                after_sequence: Some(after_sequence),
+                before_sequence: None,
+                limit: AGENT_TIMELINE_FETCH_PAGE_LIMIT,
+                max_turns: None,
+                max_bytes: Some(SESSION_SEARCH_INDEX_PAGE_MAX_BYTES),
+            })
+            .await
+            .map_err(remote_error_into_vibex)?;
+        let next_cursor = next_authoritative_timeline_cursor(&session_id, after_sequence, &page)
+            .map_err(TimelineRestoreError::into_vibex_error)?;
+        items.extend(page.items);
+        let Some(next_cursor) = next_cursor else {
+            return Ok(items);
+        };
+        after_sequence = next_cursor;
+    }
+}
+
+/// Indexes one session: from where its last index left off when that is
+/// still a turn boundary, from its first item otherwise.
+async fn index_session_search_documents(
+    backend: BackendFacade,
+    session_id: VibexSessionId,
+    previous: Option<(Arc<Vec<SessionSearchDocument>>, i64)>,
+) -> Option<(Vec<SessionSearchDocument>, Option<i64>)> {
+    if let Some((documents, resume_from)) = previous
+        && let Ok(items) = fetch_session_search_timeline(
+            backend.clone(),
+            session_id.clone(),
+            resume_from.saturating_sub(1).max(0),
+        )
+        .await
+        && remote_read_pacing::session_search_delta_is_contiguous(&items, resume_from)
+    {
+        // Projecting documents is pure CPU over what was read; it runs on the
+        // blocking pool so it does not hold a shared Tokio worker.
+        return tokio::task::spawn_blocking(move || {
+            let resume = remote_read_pacing::session_search_resume_sequence(&items);
+            let mut merged = documents
+                .iter()
+                .filter(|document| document.first_sequence < resume_from)
+                .cloned()
+                .collect::<Vec<_>>();
+            merged.extend(session_search_documents(&items));
+            (merged, resume)
+        })
+        .await
+        .ok();
+    }
+    let items = fetch_session_search_timeline(backend, session_id, 0)
+        .await
+        .ok()?;
+    tokio::task::spawn_blocking(move || {
+        let resume = remote_read_pacing::session_search_resume_sequence(&items);
+        (session_search_documents(&items), resume)
+    })
+    .await
+    .ok()
+}
+
 /// The newest window of one session, banded or contiguous.
 ///
 /// The banded window is what makes a running session open onto its history
@@ -7346,6 +7433,21 @@ fn backend_event_invalidates_sidebar(event: &BackendEvent) -> bool {
     )
 }
 
+/// Whether a backend event says the authority's git state moved.
+///
+/// The authority publishes this after a git mutation from any client — a
+/// commit, checkout or stage made from a phone — and asks for a resync of the
+/// same domain when its stream lagged. Neither touches a session, so without
+/// this the branch and dirty badges of a paired runtime's workspaces would
+/// wait for a session to move in them.
+fn backend_event_invalidates_git(event: &BackendEvent) -> bool {
+    match event {
+        BackendEvent::ProjectionInvalidated(BackendProjection::Git) => true,
+        BackendEvent::Lagged { refetch, .. } => refetch.projection == Some(BackendProjection::Git),
+        _ => false,
+    }
+}
+
 /// Maps a backend event onto its identical desktop twin. The payload types
 /// are the same `vibex_core` contracts the native event bridge passes
 /// through, so this is a lossless 1:1 conversion except for variants the
@@ -7426,6 +7528,9 @@ enum RuntimeUiSignal {
     /// arrives. Its arrangement is the shell's own and is not what the
     /// authority is speaking about.
     SidebarInvalidated,
+    /// The authority's git state moved without a session behind it, so every
+    /// workspace context it holds may show a stale branch or dirty state.
+    GitInvalidated,
     Shutdown,
 }
 
@@ -13214,6 +13319,10 @@ struct SessionSearchIndexEntry {
     /// Shared with the scan snapshots so handing the index to a background
     /// thread clones a pointer instead of the session's full text.
     documents: Arc<Vec<SessionSearchDocument>>,
+    /// The newest user message the indexed history held. Every document below
+    /// it is final, so a changed session is re-read from here rather than
+    /// from its first item.
+    resume_from_sequence: Option<i64>,
 }
 
 /// One session's slice of the search index, resolved on the UI thread and
@@ -14859,6 +14968,10 @@ pub struct VibexWorkbench {
     boot_task: Option<Task<()>>,
     event_task: Option<Task<()>>,
     agent_overview_task: Option<Task<()>>,
+    /// Pacing and single-flight state for the background reads this shell
+    /// issues on its own: overview passes, the delegated tree, completion
+    /// probes, workspace contexts and token usage.
+    remote_reads: RemoteReadState,
     agent_catalog_task: Option<Task<()>>,
     /// The one delayed retry of a failed runtime catalogue read.
     ///
@@ -16806,6 +16919,7 @@ impl VibexWorkbench {
             boot_task: None,
             event_task: None,
             agent_overview_task: None,
+            remote_reads: RemoteReadState::default(),
             agent_catalog_task: None,
             agent_catalog_retry_task: None,
             new_session_agent_download_task: None,
@@ -18633,7 +18747,12 @@ impl VibexWorkbench {
     }
 
     fn publish_sidebar_invalidation(&self) {
-        let Some(runtime) = self.runtime.as_ref() else {
+        // While a paired runtime is driven the embedded one is only parked:
+        // its gateway serves its own catalogue to its own devices, and nothing
+        // this shell reads from or changes on the paired runtime is in it.
+        // Publishing there made every phone paired with this desktop re-read
+        // an unchanged catalogue once per remote overview pass.
+        let Some(runtime) = self.local_authority() else {
             return;
         };
         if let Err(error) = runtime.remote().gateway().publish_sidebar_invalidation() {
@@ -23796,6 +23915,12 @@ impl VibexWorkbench {
         );
         self.ensure_pooled_sidebar_pump(runtime_id.clone(), client.clone(), cx);
         self.disconnect_remote_client(cx);
+        // The Relay pays for every frame against the room's byte budget, so
+        // background passes run further apart while it carries the link. The
+        // route is read when each pass is scheduled, not here: a pairing with
+        // Direct and Relay candidates fails over between them while driven.
+        let transport = client.backend.transport().clone();
+        self.remote_reads.route = Some(RemoteRoute::new(move || transport.is_relay_route()));
         self.remote_client = Some(client);
         self.refresh_runtime_compatibility(&runtime_id);
         self.activate_sidebar_authority(&sidebar_authority, cx);
@@ -26330,6 +26455,7 @@ impl VibexWorkbench {
         let Some(client) = self.remote_client.take() else {
             return false;
         };
+        self.remote_reads.route = None;
         if !self.runtime_pool.has_online_client(&client.runtime_id) {
             gpui_tokio::Tokio::handle(cx).spawn(async move {
                 let _ = client.backend.disconnect().await;
@@ -26379,6 +26505,7 @@ impl VibexWorkbench {
         // sidebar order and folders against foreign project ids.
         self.agent_overview_generation = self.agent_overview_generation.wrapping_add(1);
         self.agent_overview_task = None;
+        self.remote_reads.reset_authority();
         self.workspace_context_generation = self.workspace_context_generation.wrapping_add(1);
         self.workspace_context_task = None;
         self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
@@ -31131,6 +31258,14 @@ impl VibexWorkbench {
                                 {
                                     return;
                                 }
+                                if backend_event_invalidates_git(&event)
+                                    && signal_tx
+                                        .send(RuntimeUiSignal::GitInvalidated)
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
                                 let Some(desktop_event) = map_backend_event(event) else {
                                     continue;
                                 };
@@ -31319,7 +31454,7 @@ impl VibexWorkbench {
                         .to_string(),
                     );
                     self.sync_connections_live_status(cx);
-                    self.load_agent_overview(cx);
+                    self.request_agent_overview_refresh(AgentOverviewTrigger::Reconnected, cx);
                     repaint.merge(RuntimeUiRepaint::shell());
                 }
                 RuntimeUiSignal::RuntimeRenamed(display_name) => {
@@ -31347,9 +31482,17 @@ impl VibexWorkbench {
                     // The invalidation is the whole message: it does not say
                     // which row changed, and it is the only notice a creation
                     // gets, so the authoritative list is re-read rather than
-                    // patched.
-                    self.load_agent_overview(cx);
+                    // patched. The authority publishes one per session update,
+                    // up to four a second while Agents work, so the re-read is
+                    // coalesced: the pass in flight finishes and at most one
+                    // follow-up runs behind it.
+                    self.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
                     repaint.merge(RuntimeUiRepaint::shell());
+                }
+                RuntimeUiSignal::GitInvalidated => {
+                    // Names no workspace, so every context is re-read, on the
+                    // same paced path an overview uses.
+                    self.invalidate_workspace_contexts(cx);
                 }
             }
         }
@@ -31465,19 +31608,102 @@ impl VibexWorkbench {
         ));
     }
 
+    /// Re-reads the overview because the authority said something changed.
+    ///
+    /// Unlike [`Self::load_agent_overview`], this never aborts a pass in
+    /// flight: the client cannot cancel the server's half of it, so an aborted
+    /// pass still costs the runtime its reads while the sidebar waits for a
+    /// pass that never finishes. Requests that arrive meanwhile fold into one
+    /// follow-up, and passes against a paired runtime start no closer together
+    /// than its route allows.
+    fn request_agent_overview_refresh(
+        &mut self,
+        trigger: AgentOverviewTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.is_none() {
+            return;
+        }
+        if trigger.needs_agent_catalog() {
+            self.remote_reads.overview_needs_catalog = true;
+        }
+        let now = cx.background_executor().now();
+        let min_interval = self.remote_reads.overview_min_interval();
+        match self.remote_reads.overview.request(now, min_interval) {
+            OverviewRequest::StartNow => self.start_coalesced_agent_overview(cx),
+            OverviewRequest::Wait(wait) => self.schedule_agent_overview_followup(wait, cx),
+            OverviewRequest::Queued => {}
+        }
+    }
+
+    /// Starts the pass a coalesced request asked for, skipping the Agent and
+    /// Profile catalogue unless a reconnect asked for it or none is loaded.
+    fn start_coalesced_agent_overview(&mut self, cx: &mut Context<Self>) {
+        let needs_catalog = std::mem::take(&mut self.remote_reads.overview_needs_catalog);
+        self.remote_reads.overview_light_next = !needs_catalog;
+        self.load_agent_overview(cx);
+        self.remote_reads.overview_light_next = false;
+    }
+
+    /// Marks the overview pass settled and schedules the follow-up a request
+    /// queued behind it.
+    fn finish_coalesced_agent_overview(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let min_interval = self.remote_reads.overview_min_interval();
+        if let Some(wait) = self.remote_reads.overview.finished(now, min_interval) {
+            self.schedule_agent_overview_followup(wait, cx);
+        }
+    }
+
+    fn schedule_agent_overview_followup(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        if self.remote_reads.overview_followup_task.is_some() {
+            return;
+        }
+        self.remote_reads.overview_followup_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                let _ = entity.update(cx, |this, cx| {
+                    this.remote_reads.overview_followup_task = None;
+                    if this.remote_reads.overview.take_followup() {
+                        this.start_coalesced_agent_overview(cx);
+                    }
+                });
+            },
+        ));
+    }
+
     fn load_agent_overview(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
         self.agent_overview_generation = self.agent_overview_generation.wrapping_add(1);
         let generation = self.agent_overview_generation;
+        // This pass reads everything a queued invalidation asked about, so the
+        // follow-up folds into it.
+        self.remote_reads
+            .overview
+            .started(cx.background_executor().now());
+        self.remote_reads.overview_followup_task = None;
+        // Only the coalesced path may skip the Agent and Profile catalogue: an
+        // invalidation says session rows changed, while every direct caller is
+        // a mutation or a registry change that may have touched the catalogue.
+        let include_agent_catalog = !std::mem::take(&mut self.remote_reads.overview_light_next)
+            || !self.remote_reads.overview_catalog_loaded;
         let authority = self.ui_state.sidebar.active_authority().to_string();
         let reconciles_optimistic_session_deletions =
             self.optimistic_session_deletion_reconciliation_pending;
         let reconciles_optimistic_project_deletions =
             self.optimistic_project_deletion_reconciliation_pending;
-        // A provider mutation makes every in-flight enriched catalog stale.
-        self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
+        // A provider mutation makes every in-flight enriched catalog stale. A
+        // pass that does not read the catalogue leaves those reads alone.
+        if include_agent_catalog {
+            // This pass reads the catalogue a queued reconnect asked for, so
+            // the follow-up behind it can stay light.
+            self.remote_reads.overview_needs_catalog = false;
+            self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
+        }
         let catalog_generation = self.agent_catalog_generation;
         let sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch;
         let shared_agent = self
@@ -31519,15 +31745,20 @@ impl VibexWorkbench {
                 .into_iter()
                 .map(|summary| (summary.project, summary.workspace))
                 .collect();
-            let agents = backend
-                .management()
-                .list_agents(AgentListRequest {
-                    include_disabled: true,
-                })
-                .await
-                .map(|response| new_session_agent_snapshots(response.agents))
-                .unwrap_or_default();
-            let profiles = backend.management().list_profiles().await?;
+            let agent_catalog = if include_agent_catalog {
+                let agents = backend
+                    .management()
+                    .list_agents(AgentListRequest {
+                        include_disabled: true,
+                    })
+                    .await
+                    .map(|response| new_session_agent_snapshots(response.agents))
+                    .unwrap_or_default();
+                let profiles = backend.management().list_profiles().await?;
+                Some((agents, profiles))
+            } else {
+                None
+            };
             let remote_sidebar_organization = if local_authority.is_none() {
                 backend.sidebar().sidebar_organization().await.ok()
             } else {
@@ -31537,8 +31768,7 @@ impl VibexWorkbench {
                 sessions,
                 pending_submissions,
                 workspaces,
-                agents,
-                profiles,
+                agent_catalog,
                 remote_sidebar_organization,
             ))
         });
@@ -31546,9 +31776,13 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.agent_overview_generation != generation
-                        || this.ui_state.sidebar.active_authority() != authority
-                    {
+                    if this.agent_overview_generation != generation {
+                        return;
+                    }
+                    // The pass settled whatever it answered, so a queued
+                    // follow-up may start once its interval allows.
+                    this.finish_coalesced_agent_overview(cx);
+                    if this.ui_state.sidebar.active_authority() != authority {
                         return;
                     }
                     match outcome {
@@ -31556,8 +31790,7 @@ impl VibexWorkbench {
                             sessions,
                             pending_submissions,
                             workspaces,
-                            agents,
-                            profiles,
+                            agent_catalog,
                             remote_sidebar_organization,
                         ))) => {
                             if reconciles_optimistic_session_deletions {
@@ -31688,31 +31921,36 @@ impl VibexWorkbench {
                                 })
                                 .cloned()
                                 .or_else(|| sessions.first().map(|session| session.id.clone()));
-                            let preferred_new_session_agent =
-                                this.new_session_agent_id.clone().or_else(|| {
-                                    this.runtime_selection
-                                        .as_ref()
-                                        .map(|state| state.desired.agent_id.clone())
-                                });
-                            this.new_session_agent_id = default_new_session_agent_id(
-                                &agents,
-                                preferred_new_session_agent.as_ref(),
-                            );
-                            this.sync_home_arena_agent(cx);
-                            if this.agent_catalog_generation == catalog_generation
-                                && this.runtime_catalog.is_none()
-                            {
-                                this.runtime_catalog =
-                                    Some(Rc::new(build_runtime_option_catalog_for_agents(
-                                        &agents,
-                                        &profiles,
-                                        &BTreeMap::new(),
-                                        &BTreeMap::new(),
-                                    )));
+                            // A pass that skipped the catalogue keeps the
+                            // Agents and Profiles the last full pass installed.
+                            if let Some((agents, profiles)) = agent_catalog {
+                                this.remote_reads.overview_catalog_loaded = true;
+                                let preferred_new_session_agent =
+                                    this.new_session_agent_id.clone().or_else(|| {
+                                        this.runtime_selection
+                                            .as_ref()
+                                            .map(|state| state.desired.agent_id.clone())
+                                    });
+                                this.new_session_agent_id = default_new_session_agent_id(
+                                    &agents,
+                                    preferred_new_session_agent.as_ref(),
+                                );
+                                this.sync_home_arena_agent(cx);
+                                if this.agent_catalog_generation == catalog_generation
+                                    && this.runtime_catalog.is_none()
+                                {
+                                    this.runtime_catalog =
+                                        Some(Rc::new(build_runtime_option_catalog_for_agents(
+                                            &agents,
+                                            &profiles,
+                                            &BTreeMap::new(),
+                                            &BTreeMap::new(),
+                                        )));
+                                }
+                                this.runtime_provider_profiles = profiles;
+                                this.agent_snapshots = agents;
+                                this.watch_new_session_agent_downloads(cx);
                             }
-                            this.runtime_provider_profiles = profiles;
-                            this.agent_snapshots = agents;
-                            this.watch_new_session_agent_downloads(cx);
                             // Same rule the per-snapshot merge keeps: an
                             // authoritative list is one read, and a terminal
                             // session read without its link is not the
@@ -31735,8 +31973,10 @@ impl VibexWorkbench {
                             // The delegated children are read after the root
                             // list, from the runtime's ownership edges, so a
                             // child that is not a navigation row still has a
-                            // registry entry and a tree node.
-                            this.refresh_delegated_sessions(cx);
+                            // registry entry and a tree node. Against a paired
+                            // runtime the walk is paced, because this list is
+                            // re-read on every sidebar invalidation.
+                            this.request_delegated_refresh(cx);
                             // Root metadata is now available. Owned sessions
                             // remain lazy and must not lose restored queues just
                             // because the overview does not enumerate them.
@@ -31847,7 +32087,7 @@ impl VibexWorkbench {
                             this.schedule_composer_queue_flush(cx);
                             this.recover_session_group_presentations(cx);
                             this.publish_sidebar_invalidation();
-                            this.refresh_workspace_contexts(cx);
+                            this.refresh_workspace_contexts_after_overview(cx);
                             if this.reconcile_new_session_runtime_selection()
                                 && this.new_session_open
                             {
@@ -31899,8 +32139,13 @@ impl VibexWorkbench {
                             // would otherwise overwrite, and it loads the
                             // runtime catalogue on both success and failure.
                             // Loading here too would cancel those newer
-                            // snapshots on the way to the same catalogue.
-                            if this.agent_catalog_generation == catalog_generation {
+                            // snapshots on the way to the same catalogue. A
+                            // pass that skipped the catalogue invalidated
+                            // nothing, so the catalogue it would reload is the
+                            // one already installed.
+                            if this.agent_catalog_generation == catalog_generation
+                                && include_agent_catalog
+                            {
                                 this.load_agent_runtime_catalog(cx);
                             }
                         }
@@ -31915,7 +32160,9 @@ impl VibexWorkbench {
                             // here too so a failed session/workspace read cannot
                             // strand the provisional options this shell already
                             // installed.
-                            this.load_agent_runtime_catalog(cx);
+                            if include_agent_catalog {
+                                this.load_agent_runtime_catalog(cx);
+                            }
                         }
                         Err(error) => {
                             if this.sessions.is_empty() && this.timeline.session_id.is_none() {
@@ -31923,7 +32170,9 @@ impl VibexWorkbench {
                             }
                             this.agent_error = Some(format!("agent overview task failed: {error}"));
                             this.finish_startup_loading(cx);
-                            this.load_agent_runtime_catalog(cx);
+                            if include_agent_catalog {
+                                this.load_agent_runtime_catalog(cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -31933,72 +32182,188 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn refresh_workspace_contexts(&mut self, cx: &mut Context<Self>) {
+        self.start_workspace_context_refresh(None, cx);
+    }
+
+    /// Re-reads workspace contexts because the authority's git state moved.
+    ///
+    /// A git invalidation does not say which workspace moved and leaves every
+    /// session timestamp alone, so against a paired runtime every recorded
+    /// read is forgotten and the overview's paced refresh re-reads them, at
+    /// most once per interval with one trailing refresh.
+    fn invalidate_workspace_contexts(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() {
+            return;
+        }
+        self.remote_reads.workspace_contexts.invalidate_all();
+        self.refresh_workspace_contexts_after_overview(cx);
+    }
+
+    /// Refreshes the workspace contexts an overview made stale.
+    ///
+    /// The embedded runtime keeps re-reading them all. A paired runtime pays
+    /// a git round trip per read and runs `git status` for each, so only the
+    /// workspaces that changed — a new or edited record, a missing context, or
+    /// a session active inside since the last read — are read, no closer
+    /// together than [`remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL`].
+    /// The workspace list itself comes from the overview that just landed.
+    fn refresh_workspace_contexts_after_overview(&mut self, cx: &mut Context<Self>) {
+        if self.remote_reads.route.is_none() {
+            self.refresh_workspace_contexts(cx);
+            return;
+        }
+        let newest = remote_read_pacing::newest_session_update_by_workspace(
+            self.sessions.iter().chain(self.delegated_sessions.values()),
+        );
+        let stale = self.remote_reads.workspace_contexts.stale_workspace_ids(
+            &self.workspaces,
+            &newest,
+            |id| self.workspace_contexts.contains_key(id),
+        );
+        if stale.is_empty() {
+            return;
+        }
+        let wait = self
+            .remote_reads
+            .workspace_contexts
+            .wait(cx.background_executor().now());
+        if self.remote_reads.workspace_contexts.in_flight() || !wait.is_zero() {
+            self.remote_reads.workspace_contexts.mark_pending();
+            self.schedule_trailing_workspace_context_refresh(wait, cx);
+            return;
+        }
+        self.start_workspace_context_refresh(Some(stale), cx);
+    }
+
+    fn schedule_trailing_workspace_context_refresh(
+        &mut self,
+        wait: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        // A refresh in flight re-checks what is pending when it settles.
+        if wait.is_zero() || self.remote_reads.workspace_context_trailing_task.is_some() {
+            return;
+        }
+        self.remote_reads.workspace_context_trailing_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(wait).await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.remote_reads.workspace_context_trailing_task = None;
+                    if this.remote_reads.workspace_contexts.take_pending() {
+                        this.refresh_workspace_contexts_after_overview(cx);
+                    }
+                });
+            },
+        ));
+    }
+
+    /// Reads workspace contexts: every workspace the authority lists when
+    /// `only` is `None`, or just the named ones out of the list the workbench
+    /// already holds.
+    ///
+    /// Each workspace costs up to three git reads, so workspaces are read a
+    /// few at a time instead of one long serial chain, and never all at once.
+    fn start_workspace_context_refresh(
+        &mut self,
+        only: Option<BTreeSet<String>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
         self.workspace_context_generation = self.workspace_context_generation.wrapping_add(1);
         let generation = self.workspace_context_generation;
+        self.remote_reads
+            .workspace_contexts
+            .started(cx.background_executor().now());
+        self.remote_reads.workspace_context_trailing_task = None;
+        let newest = remote_read_pacing::newest_session_update_by_workspace(
+            self.sessions.iter().chain(self.delegated_sessions.values()),
+        );
         let authority = self.ui_state.sidebar.active_authority().to_string();
         let capabilities = backend.capabilities();
         let can_read_worktrees = capabilities.git.supports(BackendOperation::GitWorktreeRead);
         let can_read_status = capabilities.git.supports(BackendOperation::GitStatus);
+        let known = only.map(|only| {
+            self.workspaces
+                .iter()
+                .filter(|(_, workspace)| only.contains(workspace.id.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let summaries = backend.workspace().list_workspaces().await?;
-            let mut contexts = BTreeMap::new();
-            for summary in &summaries {
-                let eligibility = if can_read_worktrees {
-                    backend
-                        .git()
-                        .git_worktree_eligibility(summary.workspace.id.clone())
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                let lifecycle = if can_read_worktrees {
-                    backend
-                        .git()
-                        .git_worktree_snapshot(summary.workspace.id.clone())
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                let status = if can_read_status {
-                    backend
-                        .git()
-                        .git_status(summary.workspace.id.clone())
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                let context = WorkspaceContextProjection::from_authoritative(
-                    &summary.project,
-                    &summary.workspace,
-                    eligibility.as_ref(),
-                    lifecycle.as_ref(),
-                    status.as_ref().and_then(|status| status.branch.as_deref()),
-                    status.as_ref().is_some_and(|status| status.dirty),
-                    status.is_some(),
-                );
-                contexts.insert(summary.workspace.id.as_str().to_string(), context);
-            }
-            Ok::<_, vibex_backend::BackendError>((summaries, contexts))
+            use futures_util::StreamExt as _;
+            let (summaries, targets) = match known {
+                Some(known) => (None, known),
+                None => {
+                    let summaries = backend.workspace().list_workspaces().await?;
+                    let targets = summaries
+                        .iter()
+                        .map(|summary| (summary.project.clone(), summary.workspace.clone()))
+                        .collect::<Vec<_>>();
+                    (Some(summaries), targets)
+                }
+            };
+            let contexts = futures_util::stream::iter(targets.iter().cloned())
+                .map(|(project, workspace)| {
+                    let backend = backend.clone();
+                    async move {
+                        let eligibility = if can_read_worktrees {
+                            backend
+                                .git()
+                                .git_worktree_eligibility(workspace.id.clone())
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        let lifecycle = if can_read_worktrees {
+                            backend
+                                .git()
+                                .git_worktree_snapshot(workspace.id.clone())
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        let status = if can_read_status {
+                            backend.git().git_status(workspace.id.clone()).await.ok()
+                        } else {
+                            None
+                        };
+                        let context = WorkspaceContextProjection::from_authoritative(
+                            &project,
+                            &workspace,
+                            eligibility.as_ref(),
+                            lifecycle.as_ref(),
+                            status.as_ref().and_then(|status| status.branch.as_deref()),
+                            status.as_ref().is_some_and(|status| status.dirty),
+                            status.is_some(),
+                        );
+                        (workspace.id.as_str().to_string(), context)
+                    }
+                })
+                .buffer_unordered(WORKSPACE_CONTEXT_READ_CONCURRENCY)
+                .collect::<BTreeMap<_, _>>()
+                .await;
+            Ok::<_, vibex_backend::BackendError>((summaries, targets, contexts))
         });
         self.workspace_context_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.workspace_context_generation != generation
-                        || this.ui_state.sidebar.active_authority() != authority
+                    if this.workspace_context_generation != generation {
+                        return;
+                    }
+                    this.remote_reads.workspace_contexts.finished();
+                    if this.ui_state.sidebar.active_authority() != authority
                         || !this.sessions_loaded
                     {
                         return;
                     }
                     this.workspace_context_task = None;
                     match outcome {
-                        Ok(Ok((summaries, contexts))) => {
+                        Ok(Ok((Some(summaries), targets, contexts))) => {
                             let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = summaries
                                 .into_iter()
                                 .map(|summary| (summary.project, summary.workspace))
@@ -32026,10 +32391,28 @@ impl VibexWorkbench {
                                     .iter()
                                     .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
                             });
+                            this.remote_reads
+                                .workspace_contexts
+                                .record(&targets, &newest);
                             this.reconcile_sidebar_state();
                             if workspaces_changed {
                                 this.publish_sidebar_invalidation();
                             }
+                        }
+                        Ok(Ok((None, targets, contexts))) => {
+                            // A partial refresh patches the contexts it read
+                            // into the map; the list it read them for is the
+                            // overview's, which already landed.
+                            this.workspace_contexts.extend(contexts);
+                            this.workspace_contexts.retain(|workspace_id, _| {
+                                this.workspaces
+                                    .iter()
+                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
+                            });
+                            this.remote_reads
+                                .workspace_contexts
+                                .record(&targets, &newest);
+                            this.reconcile_sidebar_state();
                         }
                         Ok(Err(error)) => {
                             this.runtime_note_error = Some(format!(
@@ -32041,6 +32424,19 @@ impl VibexWorkbench {
                             this.runtime_note_error =
                                 Some(format!("Workspace context task failed: {error}"));
                         }
+                    }
+                    let workspaces = &this.workspaces;
+                    this.remote_reads.workspace_contexts.retain(|id| {
+                        workspaces
+                            .iter()
+                            .any(|(_, workspace)| workspace.id.as_str() == id)
+                    });
+                    // Workspaces that went stale while this read was on the
+                    // wire are read next, once the interval allows.
+                    if this.remote_reads.route.is_some()
+                        && this.remote_reads.workspace_contexts.take_pending()
+                    {
+                        this.refresh_workspace_contexts_after_overview(cx);
                     }
                     cx.notify();
                 });
@@ -33332,19 +33728,29 @@ impl VibexWorkbench {
         let probe_key = session_id.as_str().to_string();
         let probe_session_id = session_id.clone();
         let task_probe_key = probe_key.clone();
+        let probe_permits = self.remote_reads.probe_permits.clone();
         let task = cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let request_session_id = probe_session_id.clone();
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    // Every enabled idle session is probed on connect and after
+                    // each settle, so the probes share a small pool instead of
+                    // each taking a slot of the authority's RPC budget. A probe
+                    // dropped while it waits gives its turn up with it.
+                    let _permit = probe_permits.acquire_owned().await;
+                    // The verdict reads only the newest turn: its last
+                    // conversational item and whether its retry budget ran out.
+                    // One budgeted turn answers that without moving the
+                    // session's history.
                     backend
                         .agent()
                         .fetch_timeline(FetchTimelineRequest {
                             session_id: request_session_id,
                             after_sequence: None,
                             before_sequence: None,
-                            limit: 500,
-                            max_turns: None,
-                            max_bytes: None,
+                            limit: AUTO_CONTINUE_PROBE_PAGE_LIMIT,
+                            max_turns: Some(1),
+                            max_bytes: Some(AUTO_CONTINUE_PROBE_MAX_BYTES),
                         })
                         .await
                 });
@@ -34590,23 +34996,47 @@ impl VibexWorkbench {
             self.delegated_refresh_task = Some(cx.spawn(
                 async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     loop {
+                        let Ok(interval) =
+                            entity.read_with(cx, |this, _| this.delegated_refresh_interval())
+                        else {
+                            break;
+                        };
                         // The interval keeps a passive pass passive; a session
                         // the workbench cannot place wakes it instead of waiting
                         // it out, because that is another client's creation
                         // arriving and the sidebar does not have the row yet.
-                        tokio::select! {
-                            _ = cx
-                                .background_executor()
-                                .timer(DELEGATED_REFRESH_INTERVAL) => {}
-                            _ = wake.notified() => {}
+                        // Against a paired runtime the overview wakes it too,
+                        // and the interval is only a slow fallback.
+                        let woken = tokio::select! {
+                            _ = cx.background_executor().timer(interval) => false,
+                            _ = wake.notified() => true,
+                        };
+                        // A paired runtime's pass is paced: a burst of wakes is
+                        // one pass per minimum interval, not one per wake.
+                        let Ok(wait) = entity.update(cx, |this, cx| {
+                            this.remote_reads
+                                .delegated_pass_wait(cx.background_executor().now())
+                        }) else {
+                            break;
+                        };
+                        if !wait.is_zero() {
+                            cx.background_executor().timer(wait).await;
                         }
+                        // The pass below reads the tree as it is now, so wakes
+                        // that arrived while it waited are answered by it.
+                        let _ = futures_util::FutureExt::now_or_never(wake.notified());
                         if entity
                             .update(cx, |this, cx| {
                                 if this.delegated_roots_dirty {
                                     this.delegated_roots_dirty = false;
-                                    this.load_agent_overview(cx);
+                                    this.request_agent_overview_refresh(
+                                        AgentOverviewTrigger::Invalidated,
+                                        cx,
+                                    );
                                 }
-                                this.refresh_delegated_sessions(cx);
+                                if woken || this.delegated_fallback_pass_allowed() {
+                                    this.refresh_delegated_sessions(cx);
+                                }
                             })
                             .is_err()
                         {
@@ -34616,6 +35046,7 @@ impl VibexWorkbench {
                 },
             ));
         }
+        self.remote_reads.delegated_last_pass_at = Some(cx.background_executor().now());
         // The root page is ownership metadata for rows the sidebar already
         // lists, so it advances by itself instead of waiting behind a footer
         // button: one page per pass keeps the background work flat while the
@@ -34660,6 +35091,46 @@ impl VibexWorkbench {
         }
         for parent in refresh {
             self.load_delegated_page(Some(parent), false, DelegatedPageLoad::Background, cx);
+        }
+    }
+
+    /// How long the delegated pass sleeps when nothing wakes it.
+    ///
+    /// The embedded runtime answers in process, so its tree keeps the short
+    /// cadence that also refreshes per-node progress counts. A paired runtime
+    /// pays a `GetSessionTree` round trip per page; its tree is refreshed by
+    /// every completed overview, which is what each session update already
+    /// causes, and the interval is only a backstop.
+    fn delegated_refresh_interval(&self) -> Duration {
+        if self.remote_reads.route.is_some() {
+            DELEGATED_REMOTE_FALLBACK_INTERVAL
+        } else {
+            DELEGATED_REFRESH_INTERVAL
+        }
+    }
+
+    /// Whether an unprompted (timer) pass may read the tree. A paired
+    /// runtime's fallback is spent only while the sidebar is on screen.
+    fn delegated_fallback_pass_allowed(&self) -> bool {
+        self.remote_reads.route.is_none() || self.sidebar_active_visible()
+    }
+
+    /// Asks for a delegated-tree pass after the session list changed.
+    ///
+    /// The embedded runtime walks at once. A paired runtime walks at once
+    /// only when its minimum interval has passed; otherwise the pass loop is
+    /// woken and runs one trailing pass when the interval allows.
+    fn request_delegated_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.remote_reads.route.is_none()
+            || self.delegated_refresh_task.is_none()
+            || self
+                .remote_reads
+                .delegated_pass_wait(cx.background_executor().now())
+                .is_zero()
+        {
+            self.refresh_delegated_sessions(cx);
+        } else {
+            self.delegated_refresh_wake.notify_one();
         }
     }
 
@@ -39944,13 +40415,24 @@ impl VibexWorkbench {
     /// Reads the live token snapshot from the paired runtime. Only one request
     /// per session is in flight so a burst of runtime events cannot queue
     /// duplicate RPCs.
+    ///
+    /// Runtime events arrive for every ACP message while the session streams,
+    /// so reads are also spaced: at most one per
+    /// [`remote_read_pacing::REMOTE_TOKEN_USAGE_MIN_INTERVAL`], with one
+    /// trailing read for a request that landed inside the window or behind the
+    /// read in flight — the last update of a turn still reaches the indicator.
     fn request_remote_token_usage(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
-        if self.remote_token_usage_in_flight.as_ref() == Some(&session_id) {
+        let now = cx.background_executor().now();
+        let wait = self.remote_reads.token_usage_wait(&session_id, now);
+        if self.remote_token_usage_in_flight.as_ref() == Some(&session_id) || !wait.is_zero() {
+            self.schedule_trailing_remote_token_usage(session_id, wait, cx);
             return;
         }
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        self.remote_reads.token_usage_trailing_task = None;
+        self.remote_reads.token_usage_last_read = Some((session_id.clone(), now));
         self.remote_token_usage_in_flight = Some(session_id.clone());
         let request_session_id = session_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -39978,6 +40460,38 @@ impl VibexWorkbench {
                 }
             });
         }));
+    }
+
+    /// Schedules the one read that follows a throttled or in-flight request.
+    fn schedule_trailing_remote_token_usage(
+        &mut self,
+        session_id: VibexSessionId,
+        wait: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_reads.route.is_none()
+            || self.remote_reads.token_usage_trailing_task.is_some()
+        {
+            return;
+        }
+        // A read in flight answers soon; its trailing read waits out at least
+        // one window so a stream of events cannot chain reads back to back.
+        let wait = if wait.is_zero() {
+            remote_read_pacing::REMOTE_TOKEN_USAGE_MIN_INTERVAL
+        } else {
+            wait
+        };
+        self.remote_reads.token_usage_trailing_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(wait).await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.remote_reads.token_usage_trailing_task = None;
+                    if this.selected_session_id.as_ref() == Some(&session_id) {
+                        this.request_remote_token_usage(session_id, cx);
+                    }
+                });
+            },
+        ));
     }
 
     fn sync_agent_generation_stats(&mut self, turn: &TimelineConversationTurn) {
@@ -62224,11 +62738,10 @@ impl VibexWorkbench {
         self.command_palette_host_filter = None;
         self.session_search_highlight_item_id = None;
         self.session_search_highlight_query = None;
-        // Opening shows the recent list, which only needs the sessions.
+        // Opening shows the recent list, which only needs the sessions. The
+        // index is built when the first query is typed, not here: opening the
+        // palette to run a command must not read any session's history.
         self.ensure_session_search_results();
-        // The index survives closing the palette; this refreshes the sessions
-        // that changed since it was built and is a no-op otherwise.
-        self.refresh_session_search_index(cx);
         self.ensure_global_search_nsh(window, cx);
         if let Some(host) = self.global_search_nsh.as_ref() {
             host.view.read(cx).focus_handle(cx).focus(window, cx);
@@ -62297,6 +62810,20 @@ impl VibexWorkbench {
             .cloned()
             .collect::<Vec<_>>();
         stale_sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
+        let stale_sessions = stale_sessions
+            .into_iter()
+            .map(|session| {
+                let previous =
+                    self.session_search_index
+                        .get(session.id.as_str())
+                        .and_then(|entry| {
+                            entry
+                                .resume_from_sequence
+                                .map(|resume_from| (entry.documents.clone(), resume_from))
+                        });
+                (session, previous)
+            })
+            .collect::<Vec<_>>();
         self.session_search_generation = self.session_search_generation.saturating_add(1);
         let generation = self.session_search_generation;
         if stale_sessions.is_empty() {
@@ -62307,19 +62834,16 @@ impl VibexWorkbench {
         self.session_search_index_loading = true;
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            for session in stale_sessions {
-                let Ok(items) =
-                    fetch_authoritative_timeline_via_backend(runtime.clone(), session.id.clone())
-                        .await
-                else {
-                    continue;
-                };
-                // Projecting a whole session into search documents is pure CPU
-                // over everything it contains. It runs on the blocking pool so
-                // it does not hold one of the two shared Tokio workers that
+            // One session at a time, one byte-bounded page at a time: the index
+            // is background work and must never crowd out what the reader is
+            // waiting on.
+            for (session, previous) in stale_sessions {
+                // The helper projects documents on the blocking pool, so the
+                // index never holds one of the two shared Tokio workers that
                 // every other async caller in the workbench depends on.
-                let Ok(documents) =
-                    tokio::task::spawn_blocking(move || session_search_documents(&items)).await
+                let Some((documents, resume_from_sequence)) =
+                    index_session_search_documents(runtime.clone(), session.id.clone(), previous)
+                        .await
                 else {
                     continue;
                 };
@@ -62327,6 +62851,7 @@ impl VibexWorkbench {
                     session_id: session.id,
                     session_updated_at_ms: session.updated_at_ms,
                     documents: Arc::new(documents),
+                    resume_from_sequence,
                 });
                 if signal_tx.send(signal).is_err() {
                     return;
@@ -62496,6 +63021,12 @@ impl VibexWorkbench {
         if normalized_session_search_query(&stripped).is_empty() {
             self.ensure_session_search_results();
         } else {
+            // The first query of a visit brings the index up to date: it
+            // survives closing the palette, so this reads only the sessions
+            // that changed since, and only from their last indexed turn.
+            if self.session_search_index_task.is_none() {
+                self.refresh_session_search_index(cx);
+            }
             self.schedule_session_search_scan(SESSION_SEARCH_DEBOUNCE, cx);
         }
         cx.notify();
@@ -146880,7 +147411,9 @@ mod tests {
             .map(|(body, _)| body)
             .expect("agent overview should remain inspectable");
         let success_guard = overview
-            .find("if this.agent_catalog_generation == catalog_generation {")
+            .find(
+                "if this.agent_catalog_generation == catalog_generation\n                                && include_agent_catalog",
+            )
             .expect("the success path should keep the newer-provider guard");
         let failure = overview
             .find("this.agent_error = Some(format!(\"{}: {}\", error.code, error.message));")
@@ -155063,11 +155596,12 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("delegated refresh should remain inspectable");
         assert!(
-            refresh.contains("timer(DELEGATED_REFRESH_INTERVAL)"),
+            refresh.contains("this.delegated_refresh_interval()")
+                && refresh.contains("timer(interval) => false"),
             "the interval stays the passive cadence of the pass"
         );
         assert!(
-            refresh.contains("_ = wake.notified() => {}"),
+            refresh.contains("_ = wake.notified() => true"),
             "the pass has to be woken out of its interval"
         );
 
@@ -159400,9 +159934,45 @@ Intro paragraph.
 
         assert!(refresh.contains("entry.session_updated_at_ms != session.updated_at_ms"));
         assert!(refresh.contains("if stale_sessions.is_empty()"));
+        // A changed session resumes from its last indexed turn.
+        assert!(refresh.contains("index_session_search_documents("));
+        assert!(refresh.contains(".resume_from_sequence"));
         // The index build must not hold one of the shared Tokio workers while
-        // it projects a session into documents.
-        assert!(refresh.contains("tokio::task::spawn_blocking"));
+        // it projects a session into documents, and it reads bounded pages.
+        let index = source
+            .split_once("async fn index_session_search_documents(")
+            .and_then(|(_, tail)| tail.split_once("\n/// The newest window of one session"))
+            .map(|(body, _)| body)
+            .expect("session indexing should remain inspectable");
+        assert!(index.contains("tokio::task::spawn_blocking"));
+        let fetch = source
+            .split_once("async fn fetch_session_search_timeline(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Indexes one session"))
+            .map(|(body, _)| body)
+            .expect("session search reads should remain inspectable");
+        assert!(fetch.contains("max_bytes: Some(SESSION_SEARCH_INDEX_PAGE_MAX_BYTES)"));
+    }
+
+    /// Opening the palette to run a command reads no history; the first query
+    /// is what brings the index up to date.
+    #[test]
+    fn the_session_search_index_is_built_on_the_first_query_not_on_open() {
+        let source = include_str!("app.rs");
+        let open = source
+            .split_once("    fn open_command_palette(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn close_command_palette("))
+            .map(|(body, _)| body)
+            .expect("palette open handler should remain inspectable");
+        assert!(!open.contains("self.refresh_session_search_index(cx);"));
+        let query = source
+            .split_once("    fn on_command_palette_query_changed(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Confirms the palette's highlighted row")
+            })
+            .map(|(body, _)| body)
+            .expect("palette query handler should remain inspectable");
+        assert!(query.contains("if self.session_search_index_task.is_none()"));
+        assert!(query.contains("self.refresh_session_search_index(cx);"));
     }
 
     #[test]
