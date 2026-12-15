@@ -665,7 +665,7 @@ impl RemoteRpcRequestV2 {
     /// Whether this request may use the RPC slots a connection keeps in
     /// reserve: interactive requests, and the catalogue reads a client needs
     /// before it can show anything (info, sessions, workspaces, runtime
-    /// options). Both the gateway and the client gate use this, so a burst of
+    /// options, sidebar organization). Both the gateway and the client gate use this, so a burst of
     /// session reads cannot starve them on either side.
     pub fn is_priority(&self) -> bool {
         if self.timeout_class == RemoteTimeoutClass::Interactive {
@@ -684,7 +684,10 @@ impl RemoteRpcRequestV2 {
                 .is_some_and(|kind| {
                     matches!(
                         kind,
-                        "list_sessions" | "list_runtime_options" | "list_workspaces"
+                        "list_sessions"
+                            | "list_runtime_options"
+                            | "list_workspaces"
+                            | "get_sidebar_organization"
                     )
                 }),
             _ => false,
@@ -2281,6 +2284,37 @@ pub struct RemoteDeviceBackupRestoreResponse {
 }
 
 impl RemoteDeviceRequest {
+    /// Whether the request only reads, so cancelling it part-way leaves
+    /// nothing behind. The Remote gateway cancels only these when an RPC
+    /// times out or its connection closes; every other request runs to
+    /// completion. The match is exhaustive so a new request has to be
+    /// classified here. When unsure, a request is not read-only: finishing it
+    /// costs a worker, cutting it short could apply half a change.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::LanPairingStatus(_)
+            | Self::ListDevices(_)
+            | Self::PairingPublications(_)
+            | Self::PairingOfferStatus(_)
+            | Self::ListAudit(_)
+            | Self::BackupInspect(_) => true,
+            Self::CreatePairingOffer(_)
+            | Self::CancelPairingOffer(_)
+            | Self::StartLanPairing(_)
+            | Self::StartZeroConfigLanPairing(_)
+            | Self::DecideLanPairing(_)
+            | Self::CancelLanPairing(_)
+            | Self::RevokeDevice(_)
+            | Self::RestoreDevice(_)
+            | Self::DeleteDevice(_)
+            | Self::RenameDevice(_)
+            | Self::RenameRuntime(_)
+            | Self::ExportDiagnostics(_)
+            | Self::BackupCreate(_)
+            | Self::BackupRestore(_) => false,
+        }
+    }
+
     pub const fn operation_kind(&self) -> RemoteDeviceOperationKind {
         match self {
             Self::CreatePairingOffer(_) => RemoteDeviceOperationKind::CreatePairingOffer,
@@ -2417,6 +2451,13 @@ mod tests {
         assert!(read(RemoteOperationKind::AgentSession, "list_sessions").is_priority());
         assert!(read(RemoteOperationKind::AgentSession, "list_runtime_options").is_priority());
         assert!(read(RemoteOperationKind::WorkspaceFile, "list_workspaces").is_priority());
+        assert!(
+            read(
+                RemoteOperationKind::AgentSession,
+                "get_sidebar_organization"
+            )
+            .is_priority()
+        );
         assert!(RemoteRpcRequestV2::new(RemoteOperationKind::Info, None).is_priority());
         assert!(!read(RemoteOperationKind::AgentSession, "read_session").is_priority());
 

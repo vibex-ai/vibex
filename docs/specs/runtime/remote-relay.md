@@ -468,8 +468,10 @@ RelayClientStatus {
   - `Limited` (other rate, bandwidth, queue or connection limits): ordinary
     backoff, but never sooner than 60 s, and never the 1 s reconnect a link
     that had heartbeated gets.
-  - Every wait gets up to 20 % jitter. A connection that heartbeats resets the
-    ban escalation. `traffic_limit_exceeded` stays fatal, as before.
+  - Every wait gets up to 20 % jitter, applied before the status message is
+    written so the wait it names matches `next_retry_at_ms`. A connection
+    that heartbeats resets the ban escalation, whether it then disconnects or
+    ends in a refusal. `traffic_limit_exceeded` stays fatal, as before.
   - `RemoteConnectivityController` reports the two refusal codes as the Relay
     method's `error_code`. The desktop shows "Blocked by the Relay" / "Daily
     limit reached", and `wait_for_relay_connected` returns the code at once
@@ -544,6 +546,8 @@ RelayClientStatus {
   (ban → long wait + `relay_network_blocked` status → reconnects once the ban
   lifts), `relay_daily_allowance_refusal_waits_for_the_reset`,
   `refusal_backoff_escalates_like_the_relay_but_stays_bounded`,
+  `refusal_after_a_healthy_connection_resets_ban_strikes`,
+  `refusal_message_names_the_jittered_delay`,
   `relay_refusals_are_classified_for_retry` (core), and
   `relay_limit_errors_name_the_relay_and_recognise_bans` (client).
 

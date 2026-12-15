@@ -1760,6 +1760,96 @@ pub enum RemoteAgentRequest {
 }
 
 impl RemoteAgentRequest {
+    /// Whether the request only reads, so cancelling it part-way leaves
+    /// nothing behind. The Remote gateway cancels only these when an RPC
+    /// times out or its connection closes; every other request runs to
+    /// completion. The match is exhaustive so a new request has to be
+    /// classified here. When unsure, a request is not read-only: finishing it
+    /// costs a worker, cutting it short could apply half a change.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::GetTeamSnapshot(_)
+            | Self::GetSessionTree(_)
+            | Self::ListSessions(_)
+            | Self::ListArchivedSessions(_)
+            | Self::GetSession(_)
+            | Self::FetchTimeline(_)
+            | Self::FetchTimelineItem(_)
+            | Self::FetchTurnIndex(_)
+            | Self::GetTimelineDisplaySettings(_)
+            | Self::GetComposerDraft(_)
+            | Self::ResolveOpaqueLocator(_)
+            | Self::ListRuntimeOptions(_)
+            | Self::ListAuthContexts(_)
+            | Self::ListAuthMethods(_)
+            | Self::GetAuthenticationOperation(_)
+            | Self::PreviewAuthLogout(_)
+            | Self::GetRuntimeSelection(_)
+            | Self::GetMessageSubmission(_)
+            | Self::DiscoverCommands(_)
+            | Self::ReadUiSurfaceHtml(_)
+            | Self::ReadUiSurfaceSnapshot(_)
+            | Self::CatchUp(_)
+            | Self::GetRuntimeSnapshot(_)
+            | Self::GetRuntimeProcessSnapshot(_)
+            | Self::GetSessionTokenUsage(_)
+            | Self::UsageStatistics(_)
+            | Self::GetSubscriptionQuota(_)
+            | Self::ListSubscriptionQuotas(_)
+            | Self::GetRuntimeEvents(_)
+            | Self::GetSidebarOrganization(_)
+            | Self::DownloadSessionCloneArtifactChunk(_) => true,
+            Self::SendMessageWithMentions(_)
+            | Self::SetSessionAccess(_)
+            | Self::DelegateSession(_)
+            | Self::ControlGoal(_)
+            | Self::ControlTeamTask(_)
+            | Self::PresentTeam(_)
+            | Self::AcknowledgeTeamEvents(_)
+            | Self::BotRpc(_)
+            | Self::ForgeRpc(_)
+            | Self::CreateSession(_)
+            | Self::CreateTerminalSession(_)
+            | Self::ForkSession(_)
+            | Self::RenameSession(_)
+            | Self::ArchiveSession(_)
+            | Self::UnarchiveSession(_)
+            | Self::DeleteSession(_)
+            | Self::RestartTerminalSession(_)
+            | Self::EnsureDefaultAuthContext(_)
+            | Self::RefreshAuthMethods(_)
+            | Self::UpdateAuthEnvironment(_)
+            | Self::AuthenticateAgent(_)
+            | Self::CancelAuthentication(_)
+            | Self::AuthenticateContext(_)
+            | Self::ForwardAuthCallback(_)
+            | Self::CancelContextAuthentication(_)
+            | Self::VerifyAuthContext(_)
+            | Self::RefreshAuthModels(_)
+            | Self::LogoutAuthContext(_)
+            | Self::SetDesiredRuntime(_)
+            | Self::CancelRuntimeSwitch(_)
+            | Self::ExecuteCommand(_)
+            | Self::LogoutAgent(_)
+            | Self::ReplaceUserMessage(_)
+            | Self::SendMessage(_)
+            | Self::ContinueTurn(_)
+            | Self::Interrupt(_)
+            | Self::ResolvePermission(_)
+            | Self::ResolveElicitation(_)
+            | Self::SubmitUiSurface(_)
+            | Self::DismissUiSurface(_)
+            | Self::SetUiSurfacePinned(_)
+            | Self::ProxyMcpAppBridge(_)
+            | Self::AttachRuntime(_)
+            | Self::DetachRuntime(_)
+            | Self::MutateSidebarOrganization(_)
+            | Self::ExportSessionCloneBundle(_)
+            | Self::ImportSessionCloneBundle(_)
+            | Self::UploadSessionCloneArtifactChunk(_) => false,
+        }
+    }
+
     pub const fn operation_kind(&self) -> RemoteAgentOperationKind {
         match self {
             Self::GetTeamSnapshot(_) => RemoteAgentOperationKind::GetTeamSnapshot,
@@ -2566,6 +2656,71 @@ pub enum RemoteWorkbenchRequest {
 }
 
 impl RemoteWorkbenchRequest {
+    /// Whether the request only reads, so cancelling it part-way leaves
+    /// nothing behind. The Remote gateway cancels only these when an RPC
+    /// times out or its connection closes; every other request runs to
+    /// completion. The match is exhaustive so a new request has to be
+    /// classified here. When unsure, a request is not read-only: finishing it
+    /// costs a worker, cutting it short could apply half a change.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::ListWorkspaces(_)
+            | Self::BrowseDirectories(_)
+            | Self::FileListTree(_)
+            | Self::FileRead(_)
+            | Self::FileSearch(_)
+            | Self::GitStatus(_)
+            | Self::GitDiff(_)
+            | Self::GitHistory(_)
+            | Self::GitCommitDetail(_)
+            | Self::GitBlame(_)
+            | Self::GitBranchList(_)
+            | Self::GitWorktreeEligibility(_)
+            | Self::GitWorktreeSnapshot(_)
+            | Self::GitWorktreeMergePlan(_)
+            | Self::GitWorktreeArchivePreflight(_)
+            | Self::GitWorktreeRestorePreflight(_)
+            | Self::GitWorktreeDiscardPreflight(_)
+            | Self::TerminalList(_)
+            | Self::TerminalSnapshot(_) => true,
+            Self::OpenWorkspace(_)
+            | Self::EnsureTemporarySessionRoot(_)
+            | Self::DeleteWorkspace(_)
+            | Self::DeleteProject(_)
+            | Self::RenameProject(_)
+            | Self::FileWrite(_)
+            | Self::FileDelete(_)
+            | Self::FileRename(_)
+            | Self::FileCreateDirectory(_)
+            | Self::FileCopy(_)
+            | Self::GitStage(_)
+            | Self::GitUnstage(_)
+            | Self::GitRevert(_)
+            | Self::GitCommit(_)
+            | Self::GitBranchCreate(_)
+            | Self::GitBranchCheckout(_)
+            | Self::GitMerge(_)
+            | Self::GitRebase(_)
+            | Self::GitRemoteAction(_)
+            | Self::GitWorktreeRenameBranch(_)
+            | Self::GitWorktreeCreate(_)
+            | Self::GitWorktreeSetReadiness(_)
+            | Self::GitWorktreeMerge(_)
+            | Self::GitWorktreeResolveConflict(_)
+            | Self::GitWorktreeStageConflicts(_)
+            | Self::GitWorktreeBindAssistanceSession(_)
+            | Self::GitWorktreeContinueMerge(_)
+            | Self::GitWorktreeAbortMerge(_)
+            | Self::GitWorktreeArchive(_)
+            | Self::GitWorktreeRestore(_)
+            | Self::GitWorktreeDiscard(_)
+            | Self::TerminalCreate(_)
+            | Self::TerminalWrite(_)
+            | Self::TerminalResize(_)
+            | Self::TerminalKill(_) => false,
+        }
+    }
+
     pub const fn operation_kind(&self) -> RemoteWorkbenchOperationKind {
         match self {
             Self::ListWorkspaces(_) => RemoteWorkbenchOperationKind::ListWorkspaces,
@@ -4579,6 +4734,144 @@ pub enum RemoteProviderRequest {
 }
 
 impl RemoteProviderRequest {
+    /// Whether the request only reads, so cancelling it part-way leaves
+    /// nothing behind. The Remote gateway cancels only these when an RPC
+    /// times out or its connection closes; every other request runs to
+    /// completion. The match is exhaustive so a new request has to be
+    /// classified here. When unsure, a request is not read-only: finishing it
+    /// costs a worker, cutting it short could apply half a change.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::ListAgentSummaries(_)
+            | Self::ListProfiles(_)
+            | Self::PreviewInjection(_)
+            | Self::ProjectionCapability(_)
+            | Self::ProjectionPreview(_)
+            | Self::GetRuntimeProbe(_)
+            | Self::ListRuntimeProbes(_)
+            | Self::ListHealthSummaries(_)
+            | Self::ListUsageSummaries(_)
+            | Self::ListFailoverRecommendations(_)
+            | Self::ListAgents(_)
+            | Self::ListModelProviderProfiles(_)
+            | Self::ListAgentRuntimeProfiles(_)
+            | Self::ListAgentModelProviderBindings(_)
+            | Self::GetAgentModelSourceDefault(_)
+            | Self::GetAgentModelProviderDisplayOrder(_)
+            | Self::ModelCapabilitySuggestion(_)
+            | Self::CatalogOfferedModels(_)
+            | Self::ModelCanonicalIds(_)
+            | Self::ModelGatewaySnapshot(_)
+            | Self::ListModelGatewayRequests(_)
+            | Self::ListCapabilitySummaries(_)
+            | Self::ListMcpServers(_)
+            | Self::ListMcpServerAgentMatrix(_)
+            | Self::ManagementSnapshot(_)
+            | Self::ListAgentCatalog(_)
+            | Self::ListAcpCatalogPresets(_)
+            | Self::GetAcpProfileConfig(_)
+            | Self::PreviewNativeImport(_)
+            | Self::PreviewNativeExport(_)
+            | Self::ListNativeExports(_)
+            | Self::SkillList(_)
+            | Self::SkillAgentMatrixList(_)
+            | Self::McpMarketSearch(_)
+            | Self::SkillMarketSearch(_)
+            | Self::SkillMarketDocument(_)
+            | Self::SkillMarketSummary(_)
+            | Self::PromptList(_)
+            | Self::HookList(_)
+            | Self::HookPreviewInstall(_)
+            | Self::OperatorStatus(_)
+            | Self::ListOperatorPrincipals(_)
+            | Self::ListOperatorAudit(_) => true,
+            Self::StartRuntimeProbe(_)
+            | Self::CancelRuntimeProbe(_)
+            | Self::RunHealthProbes(_)
+            | Self::UpdateAgentConfig(_)
+            | Self::RefreshAgentSnapshot(_)
+            | Self::ProbeAgentRuntimeOptions(_)
+            | Self::DiscoverOwnedModelCatalog(_)
+            | Self::InstallManagedAgent(_)
+            | Self::RollbackManagedAgent(_)
+            | Self::CheckManagedAgentUpdate(_)
+            | Self::UninstallManagedAgent(_)
+            | Self::DeleteAgentAuthCatalog(_)
+            | Self::CreateCustomAgent(_)
+            | Self::DeleteCustomAgent(_)
+            | Self::CreateModelProviderProfile(_)
+            | Self::UpdateModelProviderProfile(_)
+            | Self::CreateAgentRuntimeProfile(_)
+            | Self::UpdateAgentRuntimeProfile(_)
+            | Self::CreateAgentModelProviderBinding(_)
+            | Self::UpdateAgentModelProviderBinding(_)
+            | Self::MutateProviderCredentialSecret(_)
+            | Self::GetProviderCredentialSecret(_)
+            | Self::SetAgentModelProviderDefault(_)
+            | Self::SetAgentModelSourceDefault(_)
+            | Self::ClearAgentModelSourceDefault(_)
+            | Self::FetchModelProviderProfileModels(_)
+            | Self::TestModelProviderProfile(_)
+            | Self::TestModelProviderCredential(_)
+            | Self::DeleteAgentModelProviderProfile(_)
+            | Self::BindAgentModelProvider(_)
+            | Self::CreateAgentModelProviderProfile(_)
+            | Self::UpdateAgentModelProviderProfile(_)
+            | Self::MutateAgentModelProviderProfileSecret(_)
+            | Self::GetAgentModelProviderProfileSecret(_)
+            | Self::SetAgentModelProviderDisplayOrder(_)
+            | Self::TestAgentModelProviderProfile(_)
+            | Self::FetchAgentModelProviderProfileModels(_)
+            | Self::FetchAgentModelProviderDraftModels(_)
+            | Self::UpdateModelGatewaySettings(_)
+            | Self::AddModelProviderCredential(_)
+            | Self::RemoveModelProviderCredential(_)
+            | Self::SetModelGatewayEnabled(_)
+            | Self::SetModelGatewayAgent(_)
+            | Self::AnswerModelGatewayFailover(_)
+            | Self::ClearModelGatewayRequests(_)
+            | Self::RunCapabilityProbes(_)
+            | Self::CreateMcpServer(_)
+            | Self::UpdateMcpServer(_)
+            | Self::DeleteMcpServer(_)
+            | Self::SetMcpServerAgentMatrix(_)
+            | Self::DiscoverMcpSources(_)
+            | Self::ImportMcpServers(_)
+            | Self::ValidateMcpServer(_)
+            | Self::RefreshDetectedAgentVersions(_)
+            | Self::UpdateAcpProfileConfig(_)
+            | Self::CreateProfileFromImport(_)
+            | Self::ApplyNativeExport(_)
+            | Self::RollbackNativeExport(_)
+            | Self::SkillCreate(_)
+            | Self::SkillUpdate(_)
+            | Self::SkillDelete(_)
+            | Self::SkillAgentMatrixSet(_)
+            | Self::SkillDiscover(_)
+            | Self::SkillImport(_)
+            | Self::SkillValidate(_)
+            | Self::McpMarketIcon(_)
+            | Self::MarketAsset(_)
+            | Self::McpMarketInstall(_)
+            | Self::SkillMarketInstall(_)
+            | Self::PromptCreate(_)
+            | Self::PromptUpdate(_)
+            | Self::PromptDelete(_)
+            | Self::PromptValidate(_)
+            | Self::PromptRecordUsage(_)
+            | Self::HookCreate(_)
+            | Self::HookUpdate(_)
+            | Self::HookDelete(_)
+            | Self::UpdateOperatorConfig(_)
+            | Self::IssueOperatorToken(_)
+            | Self::RotateOperatorToken(_)
+            | Self::UpdateOperatorPrincipal(_)
+            | Self::RevokeOperatorPrincipal(_)
+            | Self::DeleteOperatorPrincipal(_)
+            | Self::RevealOperatorTokenSecret(_) => false,
+        }
+    }
+
     /// Whether the request changes Provider state. Mutations require
     /// `MutateProviderSettings`, an idempotency key, and an audit record.
     pub const fn is_mutation(&self) -> bool {
@@ -4948,6 +5241,26 @@ pub enum RemoteAutomationRequest {
 }
 
 impl RemoteAutomationRequest {
+    /// Whether the request only reads, so cancelling it part-way leaves
+    /// nothing behind. The Remote gateway cancels only these when an RPC
+    /// times out or its connection closes; every other request runs to
+    /// completion. The match is exhaustive so a new request has to be
+    /// classified here. When unsure, a request is not read-only: finishing it
+    /// costs a worker, cutting it short could apply half a change.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::ListGraphs(_) | Self::ListRuns(_) | Self::ListSteps(_) => true,
+            Self::CreateGraph(_)
+            | Self::UpdateGraph(_)
+            | Self::ReplaceDefinition(_)
+            | Self::SetStatus(_)
+            | Self::ArchiveGraph(_)
+            | Self::StartRun(_)
+            | Self::ResumeRun(_)
+            | Self::CancelRun(_) => false,
+        }
+    }
+
     pub const fn operation_kind(&self) -> RemoteAutomationOperationKind {
         match self {
             Self::ListGraphs(_) => RemoteAutomationOperationKind::ListGraphs,
@@ -5241,6 +5554,23 @@ pub enum RemoteScheduledRequest {
 }
 
 impl RemoteScheduledRequest {
+    /// Whether the request only reads, so cancelling it part-way leaves
+    /// nothing behind. The Remote gateway cancels only these when an RPC
+    /// times out or its connection closes; every other request runs to
+    /// completion. The match is exhaustive so a new request has to be
+    /// classified here. When unsure, a request is not read-only: finishing it
+    /// costs a worker, cutting it short could apply half a change.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::List(_) | Self::ListRuns(_) | Self::ListAttention(_) | Self::ListAudit(_) => true,
+            Self::Create(_)
+            | Self::Update(_)
+            | Self::SetStatus(_)
+            | Self::Delete(_)
+            | Self::ClaimDue(_) => false,
+        }
+    }
+
     pub const fn operation_kind(&self) -> RemoteScheduledOperationKind {
         match self {
             Self::List(_) => RemoteScheduledOperationKind::List,

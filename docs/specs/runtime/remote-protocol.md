@@ -227,19 +227,31 @@ SQLite migration v56 = runtime_identity(display_name)
     before any handler runs) and released as soon as the response exists. It is
     never held while the response waits for room in the outbound queue, which
     it shares with live events.
+  - A second, independent budget bounds what waits for that queue: each
+    admitted RPC also holds a pending permit (2 per slot, so 64 by default)
+    from admission until its response is queued. When a peer stops reading,
+    finished responses use up the budget and new RPCs are refused with
+    `remote_rpc_concurrency_limit`, even with execution slots free, so the
+    tasks and buffered responses a connection holds stay bounded.
   - One slot in eight (at most four) is reserved for priority RPCs:
     `RemoteRpcRequestV2::is_priority`, meaning `interactive` requests and
     non-mutating catalogue reads (`info`, `health`, `handshake`, `catch_up`,
-    `list_sessions`, `list_runtime_options`, `list_workspaces`). A burst of
-    session reads therefore cannot lock out the catalogue.
+    `list_sessions`, `list_runtime_options`, `list_workspaces`,
+    `get_sidebar_organization`). A burst of session reads therefore cannot
+    lock out the catalogue.
   - The timeout class (10 s interactive, 30 s standard/unknown, 120 s
     long-running, the budgets the client waits) bounds the whole RPC, not only
     the dispatcher call. At the deadline the client gets `remote_rpc_timeout`
     and the slot is freed even if the handler is stuck in synchronous work.
   - RPCs run as tasks the connection owns. When the socket closes, idles out or
     the Relay session is dropped, every in-flight RPC is aborted. A read is
-    also cancelled at its next await point on its deadline. A mutation is left
-    to finish on its worker so its idempotency record can answer a retry.
+    also cancelled at its next await point on its deadline. Anything else is
+    left to finish on its worker, so a mutation is never cut in half and its
+    idempotency record can answer a retry. "Read" is decided on the gateway
+    from the operation (`rpc_is_cancellable`: the request types'
+    `is_read_only`, an exhaustive match), never from whether the client
+    attached a mutation contract; a contract only makes a read run to the end
+    too, and an undecodable or unknown request is never cancelled.
   - There is no client cancel frame yet. A client that stops waiting only frees
     its own gate slot, and the gateway's slot frees at the deadline. Adding one
     needs a capability both sides advertise, because an older gateway closes
@@ -431,6 +443,8 @@ codes and `Public` deployment mode:
   `closing_a_direct_socket_aborts_its_in_flight_rpcs`,
   `ending_a_relay_session_aborts_its_in_flight_rpcs`,
   `finished_rpc_frees_its_slot_while_the_outbound_queue_is_full`,
+  `stalled_reader_bounds_pending_responses_and_refuses_new_rpcs`,
+  `rpc_cancellability_comes_from_the_operation_not_the_mutation_contract`,
   `priority_rpcs_keep_reserved_slots_when_ordinary_reads_fill_the_rest`; client:
   `rpc_burst_from_backends_sharing_a_transport_stays_below_gateway_limit`,
   `transport_clones_share_one_rpc_gate`,
