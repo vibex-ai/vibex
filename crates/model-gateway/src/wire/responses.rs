@@ -738,6 +738,7 @@ pub struct ResponsesEncoder {
     reasoning: String,
     output: Vec<Value>,
     usage: CanonicalUsage,
+    started: bool,
     finished: bool,
 }
 
@@ -755,6 +756,7 @@ impl ResponsesEncoder {
             reasoning: String::new(),
             output: Vec::new(),
             usage: CanonicalUsage::default(),
+            started: false,
             finished: false,
         }
     }
@@ -898,7 +900,8 @@ impl ResponsesEncoder {
                 })
             }
             OpenItem::ToolCall => {
-                let arguments = arguments.unwrap_or_else(|| self.tool.arguments());
+                let tool = std::mem::take(&mut self.tool);
+                let arguments = arguments.unwrap_or_else(|| tool.arguments());
                 let raw = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
                 output.push_str(&self.frame(
                     "response.function_call_arguments.done",
@@ -912,7 +915,7 @@ impl ResponsesEncoder {
                     "id": id,
                     "type": "function_call",
                     "call_id": id,
-                    "name": self.tool.name(),
+                    "name": tool.name(),
                     "arguments": raw,
                     "status": "completed",
                 })
@@ -962,7 +965,12 @@ impl ResponsesEncoder {
 impl StreamEncoder for ResponsesEncoder {
     fn encode(&mut self, event: &CanonicalEvent) -> GatewayResult<String> {
         Ok(match event {
-            CanonicalEvent::Start { id, model, .. } => {
+            CanonicalEvent::Start { id, model, usage } => {
+                if self.started {
+                    return Ok(String::new());
+                }
+                self.started = true;
+                self.usage.merge(usage);
                 self.id = if id.is_empty() {
                     format!("resp_{}", crate::wire::request_fingerprint(id))
                 } else {
@@ -1019,8 +1027,15 @@ impl StreamEncoder for ResponsesEncoder {
                 output.push_str(&self.begin(OpenItem::ToolCall));
                 output
             }
-            CanonicalEvent::ToolCallArgumentsDelta { fragment, .. } => {
-                let mut output = self.begin(OpenItem::ToolCall);
+            CanonicalEvent::ToolCallArgumentsDelta { id, fragment } => {
+                let mut output = if self.open == Some(OpenItem::ToolCall) {
+                    String::new()
+                } else {
+                    let mut closed = self.close();
+                    self.tool.start(id, "");
+                    closed.push_str(&self.begin(OpenItem::ToolCall));
+                    closed
+                };
                 self.tool.push_arguments(fragment);
                 output.push_str(&self.frame(
                     "response.function_call_arguments.delta",
@@ -1038,9 +1053,7 @@ impl StreamEncoder for ResponsesEncoder {
                 if self.open != Some(OpenItem::ToolCall) {
                     String::new()
                 } else {
-                    let output = self.close_with(Some(arguments.clone()));
-                    self.tool = ToolCallAccumulator::default();
-                    output
+                    self.close_with(Some(arguments.clone()))
                 }
             }
             CanonicalEvent::Usage(usage) => {
@@ -1048,12 +1061,19 @@ impl StreamEncoder for ResponsesEncoder {
                 String::new()
             }
             CanonicalEvent::Stop(reason) => {
+                if self.finished {
+                    return Ok(String::new());
+                }
                 self.finished = true;
                 let mut output = self.close();
                 output.push_str(&self.terminal(reason));
                 output
             }
             CanonicalEvent::Error { message, .. } => {
+                if self.finished {
+                    return Ok(String::new());
+                }
+                self.finished = true;
                 let mut output = self.close();
                 output.push_str(&self.frame(
                     "response.failed",
@@ -1418,5 +1438,118 @@ mod tests {
             .position(|kind| kind == "response.completed")
             .expect("the stream completed");
         assert!(added < done && done < completed, "{types:?}");
+    }
+
+    /// Repeated `Start` and post-terminal `Stop` / `Error` frames are ignored
+    /// so a stream never emits two `response.created` events or a
+    /// `response.completed` after `response.failed`.
+    #[test]
+    fn encoder_emits_at_most_one_created_and_one_terminal_event() {
+        let mut encoder = ResponsesEncoder::new("gpt-5".into());
+        let mut output = String::new();
+        for event in [
+            CanonicalEvent::Start {
+                id: "resp_1".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::Start {
+                id: "resp_2".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::TextDelta("partial".into()),
+            CanonicalEvent::Error {
+                status: 502,
+                message: "upstream broke".into(),
+            },
+            CanonicalEvent::Stop(StopReason::EndTurn),
+            CanonicalEvent::Stop(StopReason::EndTurn),
+        ] {
+            output.push_str(&encoder.encode(&event).unwrap());
+        }
+        output.push_str(&encoder.finish().unwrap());
+
+        let events = encoded_events(&output);
+        let types: Vec<_> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.created").count(),
+            1,
+            "{types:?}"
+        );
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.failed").count(),
+            1,
+            "{types:?}"
+        );
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.completed").count(),
+            0,
+            "must not emit completed after failed: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|&&t| t == "response.output_item.done")
+                .count(),
+            1,
+            "the open message must close once before response.failed: {types:?}"
+        );
+        let failed = events.last().expect("stream ends with response.failed");
+        assert_eq!(failed["type"], "response.failed");
+        assert_eq!(failed["response"]["id"], "resp_1");
+    }
+
+    /// Implicitly closing a tool call clears the accumulator so a subsequent
+    /// tool call delta does not inherit stale tool state or lose its own id.
+    #[test]
+    fn encoder_resets_tool_accumulator_on_implicit_close_and_keeps_delta_id() {
+        let mut encoder = ResponsesEncoder::new("gpt-5".into());
+        let mut output = String::new();
+        for event in [
+            CanonicalEvent::Start {
+                id: "resp_1".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::ToolCallStart {
+                id: "call-1".into(),
+                name: "read".into(),
+            },
+            CanonicalEvent::ToolCallArgumentsDelta {
+                id: "call-1".into(),
+                fragment: r#"{"path":"a"}"#.into(),
+            },
+            // Implicitly close call-1 without a ToolCallEnd.
+            CanonicalEvent::TextDelta("middle".into()),
+            // A second tool call arriving via arguments delta directly.
+            CanonicalEvent::ToolCallArgumentsDelta {
+                id: "call-2".into(),
+                fragment: r#"{"path":"b"}"#.into(),
+            },
+            CanonicalEvent::Stop(StopReason::ToolUse),
+        ] {
+            output.push_str(&encoder.encode(&event).unwrap());
+        }
+
+        let events = encoded_events(&output);
+        let completed = events
+            .last()
+            .filter(|event| event["type"] == "response.completed")
+            .expect("stream ends with response.completed");
+        let items = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[0]["call_id"], "call-1");
+        assert_eq!(items[0]["name"], "read");
+        assert_eq!(items[0]["arguments"], r#"{"path":"a"}"#);
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[2]["type"], "function_call");
+        assert_eq!(items[2]["call_id"], "call-2");
+        assert_eq!(items[2]["name"], "");
+        assert_eq!(items[2]["arguments"], r#"{"path":"b"}"#);
     }
 }
