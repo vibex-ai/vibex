@@ -80,9 +80,7 @@ use gpui_component::{
     checkbox::Checkbox,
     collapsible::Collapsible,
     dialog::{DialogAction, DialogClose, DialogFooter},
-    empty::{
-        Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle,
-    },
+    empty::{Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     hover_card::HoverCard,
     input::{
@@ -135,8 +133,10 @@ use vibex_app_update::{
 };
 use vibex_backend::{
     AgentBackend as _, BackendError, BackendEvent, BackendEventStream, BackendFacade,
-    BackendOperation, BackendProjection, BackendResult, MutationRequest, NativeBackend,
+    BackendOperation, BackendProjection, MutationRequest, NativeBackend,
 };
+#[cfg(test)]
+use vibex_backend::BackendResult;
 use vibex_browser::BrowserServiceEvent;
 use vibex_computer::ComputerServiceEvent;
 use vibex_core::{
@@ -197,8 +197,9 @@ use vibex_desktop_model::{
     SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
     SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
     SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
-    SidebarProjectProjection, SidebarQueuedSend, SidebarScheduledSend, SidebarSessionSort,
-    SidebarState, SidebarUiState, SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode,
+    SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
+    SidebarSessionSort, SidebarState, SidebarUiState, SidebarWorkspaceProjection,
+    StartupDestination, TerminalOpenMode,
     TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
     TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
     TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
@@ -436,15 +437,24 @@ fn home_owner_kind_display_label(kind: Option<&str>) -> &'static str {
     }
 }
 
-/// A paired remote runtime driving this workbench. Holds the runtime's
-/// registry id and the backend built from its credential; the workbench
-/// consumes the same facade slots the native backend fills, so no view knows
-/// which one is live.
-struct DesktopRemoteClient {
-    runtime_id: String,
-    credential: DesktopRemoteCredential,
-    backend: Arc<WebRemoteBackend>,
-}
+use crate::config_scope::{
+    ConfigScopeState, ConfigScopeTier, UsageRuntimeFilter, matches_global_search_host_filter,
+    parse_global_search_host_filter,
+};
+use crate::runtime_pool::{
+    DesktopRemoteClient, MAX_AUTO_CONNECT_REMOTES, RemoteRuntimeKind, RuntimeAttentionReason,
+    RuntimeConnectionPool, RuntimeConnectionState, RuntimeRouteBadge, credential_with_local_port,
+    select_auto_connect_candidates,
+};
+use crate::sidebar_aggregate::{
+    AggregatedSidebarModel, RuntimeDescriptor, RuntimeShortcutAction,
+    build_aggregated_sidebar_model, format_offline_relative_age, resolve_runtime_shortcut,
+    scoped_element_id,
+};
+use crate::sidebar_mirror::{
+    CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
+    SidebarSessionMirror, SidebarWorkspaceMirror, fetch_runtime_sidebar_mirror, write_cache_atomic,
+};
 
 /// Which stage of the runtime manager panel is showing. The panel keeps one
 /// floating surface and swaps its body, so management never stacks overlays.
@@ -461,21 +471,6 @@ enum RuntimeManagerStage {
 enum RuntimeConnectOrigin {
     Boot,
     Switch,
-}
-
-impl DesktopRemoteClient {
-    /// Builds the backend from the credential and verifies the handshake. The
-    /// caller writes the registry only after this succeeds, so a failed
-    /// connect leaves no stored grant behind.
-    async fn start(runtime_id: String, credential: DesktopRemoteCredential) -> BackendResult<Self> {
-        let backend = credential.backend()?;
-        backend.connect().await?;
-        Ok(Self {
-            runtime_id,
-            credential,
-            backend,
-        })
-    }
 }
 
 /// Sidebar authority key for a paired server, derived from the credential so
@@ -992,9 +987,23 @@ const UPDATE_PANEL_PRIORITY: usize = 3;
 // A dialog bands from `10 + layer`, so the panel's slot has to stay under it.
 const _: () = assert!(UPDATE_PANEL_PRIORITY < 10);
 /// The runtime manager rides one floating panel whose body swaps between the
-/// list and the detail stage, so management never stacks overlays.
+/// compact switcher list (`320px`) and the full detail stage (`400px`), so
+/// management never stacks overlays.
+const RUNTIME_MANAGER_SWITCHER_WIDTH: f32 = 320.0;
 const RUNTIME_MANAGER_PANEL_WIDTH: f32 = 400.0;
 const RUNTIME_MANAGER_PANEL_MAX_HEIGHT: f32 = 520.0;
+
+#[cfg(test)]
+fn runtime_shortcut_target_id_for_ids<'a>(
+    digit: usize,
+    remote_ids: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    match digit {
+        1 => Some(LOCAL_RUNTIME_ID.to_string()),
+        2..=9 => remote_ids.into_iter().nth(digit - 2).map(str::to_string),
+        _ => None,
+    }
+}
 /// The runtime manager glyph (`octicon:device-desktop-24`), resolved from the
 /// app asset bundle under `icons/vibex/`.
 const RUNTIME_MANAGER_ICON: &str = "icons/vibex/device-desktop.svg";
@@ -11535,6 +11544,8 @@ fn session_search_scan(
         if query.is_empty() {
             results.push(SessionSearchResult {
                 session_id: session.session_id.clone(),
+                runtime_id: None,
+                host_badge: None,
                 agent_id: session.agent_id.clone(),
                 session_title: session.session_title.clone(),
                 project_name: session.project_name.clone(),
@@ -11547,6 +11558,8 @@ fn session_search_scan(
         if !session_search_match_ranges(&session.session_title, query).is_empty() {
             results.push(SessionSearchResult {
                 session_id: session.session_id.clone(),
+                runtime_id: None,
+                host_badge: None,
                 agent_id: session.agent_id.clone(),
                 session_title: session.session_title.clone(),
                 project_name: session.project_name.clone(),
@@ -11564,6 +11577,8 @@ fn session_search_scan(
             };
             results.push(SessionSearchResult {
                 session_id: session.session_id.clone(),
+                runtime_id: None,
+                host_badge: None,
                 agent_id: session.agent_id.clone(),
                 session_title: session.session_title.clone(),
                 project_name: session.project_name.clone(),
@@ -12303,6 +12318,40 @@ impl Render for SidebarProjectDrag {
             .when(self.project_ids.len() > 1, |this| {
                 this.child(sidebar_drag_count_badge(self.project_ids.len(), cx))
             })
+    }
+}
+
+#[derive(Clone)]
+struct SidebarRuntimeSectionDrag {
+    runtime_id: String,
+    label: SharedString,
+}
+
+impl Render for SidebarRuntimeSectionDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w(px(SIDEBAR_DRAG_PREVIEW_WIDTH))
+            .h(px(SIDEBAR_REORDER_ROW_HEIGHT))
+            .min_w_0()
+            .gap_2()
+            .px_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(cx.theme().drag_border)
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .shadow_lg()
+            .opacity(0.94)
+            .child(sidebar_icon("icons/vibex/layers.svg"))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.label.clone()),
+            )
     }
 }
 
@@ -13250,6 +13299,8 @@ struct SessionSearchTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionSearchResult {
     session_id: VibexSessionId,
+    runtime_id: Option<String>,
+    host_badge: Option<String>,
     agent_id: AgentId,
     session_title: String,
     project_name: String,
@@ -13984,6 +14035,28 @@ pub struct VibexWorkbench {
     /// displayed — that is what makes switching non-destructive.
     runtime_registry: DesktopRuntimeRegistry,
     runtime_registry_store: Option<Arc<DesktopRuntimeRegistryStore>>,
+    /// Multi-instance background connection pool keeping SSH, WSL, and
+    /// direct/relay runtimes connected for instant O(1) focal switches.
+    runtime_pool: RuntimeConnectionPool,
+    /// L1 lightweight sidebar mirrors + debounced offline cache per remote.
+    sidebar_mirrors: SidebarMirrorRegistry,
+    /// In-page configuration target override for Management, Forge Hub, and
+    /// Instance-Scoped Settings (decoupled from focal sidebar authority).
+    config_scope: ConfigScopeState,
+    /// Runtime id currently bound into Management Center and Forge Hub views.
+    config_bound_runtime_id: Option<String>,
+    /// Active runtime filter for the cross-instance Usage dashboard.
+    usage_runtime_filter: UsageRuntimeFilter,
+    /// Selected host filter chip in Global Search (`None` = all hosts).
+    command_palette_host_filter: Option<String>,
+    /// Cross-instance session focus queued while switching focal authority.
+    pending_scoped_session_focus: Option<(String, VibexSessionId)>,
+    /// Cross-instance new-session composer request queued while switching focal authority.
+    pending_scoped_new_session_runtime: Option<String>,
+    /// Background L1 mirror pump keeping `"local"` live while a remote is focal.
+    local_sidebar_pump_task: Option<Task<()>>,
+    /// Active drop target runtime id while dragging an instance section header.
+    sidebar_runtime_drop_target: Option<String>,
     /// Last compatibility report per remote runtime id, captured on connect.
     runtime_compatibility: BTreeMap<String, crate::ssh_connection::compat::CompatibilityReport>,
     /// Persisted SSH profiles cached in memory to avoid disk reads on render.
@@ -16298,6 +16371,8 @@ impl VibexWorkbench {
                     .map(|id| (id, profile.distro.clone()))
             })
             .collect();
+        let sidebar_mirrors =
+            SidebarMirrorRegistry::new(config.as_ref().map(|config| config.home_dir.as_path()));
         let mut this = Self {
             focus_handle,
             session_terminal_surfaces: BTreeMap::new(),
@@ -16433,6 +16508,16 @@ impl VibexWorkbench {
             ssh_tunnel_task: None,
             runtime_registry,
             runtime_registry_store,
+            runtime_pool: RuntimeConnectionPool::new(),
+            sidebar_mirrors,
+            config_scope: ConfigScopeState::default(),
+            config_bound_runtime_id: None,
+            usage_runtime_filter: UsageRuntimeFilter::All,
+            command_palette_host_filter: None,
+            pending_scoped_session_focus: None,
+            pending_scoped_new_session_runtime: None,
+            local_sidebar_pump_task: None,
+            sidebar_runtime_drop_target: None,
             runtime_compatibility: BTreeMap::new(),
             ssh_profiles,
             wsl_profiles,
@@ -16848,6 +16933,15 @@ impl VibexWorkbench {
             // system installers finish in their own window.
             let install_on_exit = this.ui_state.desktop_behavior.auto_update
                 && matches!(this.update_snapshot.state, UpdateState::Staged { .. });
+            this.sidebar_mirrors.flush_now();
+            let pooled_clients = this.runtime_pool.shutdown_all();
+            let pooled_disconnect = (!pooled_clients.is_empty()).then(|| {
+                gpui_tokio::Tokio::spawn(cx, async move {
+                    for client in pooled_clients {
+                        let _ = client.backend.disconnect().await;
+                    }
+                })
+            });
             let remote_ui_browser_shutdown = this.remote_ui_browser_service.take().map(|service| {
                 gpui_tokio::Tokio::spawn(cx, async move {
                     service.shutdown().await;
@@ -16869,6 +16963,9 @@ impl VibexWorkbench {
                 })
             });
             async move {
+                if let Some(pooled_disconnect) = pooled_disconnect {
+                    let _ = pooled_disconnect.await;
+                }
                 if let Some(remote_ui_browser_shutdown) = remote_ui_browser_shutdown {
                     let _ = remote_ui_browser_shutdown.await;
                 }
@@ -17469,9 +17566,11 @@ impl VibexWorkbench {
         // cannot be reached, so a stale pairing never strands the workbench.
         if let Some(runtime) = self.boot_remote_runtime() {
             self.begin_active_remote_start(runtime, cx);
+            self.start_background_runtime_pool(cx);
             return;
         }
         self.boot_local_runtime(cx);
+        self.start_background_runtime_pool(cx);
     }
 
     /// Offers the one-time RC data import on a stable install's first launch.
@@ -20578,6 +20677,9 @@ impl VibexWorkbench {
     /// reader, while "Connecting…" describes work still in flight and has to
     /// survive the panel being opened to watch it.
     fn open_runtime_manager(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.workbench.sidebar_visible {
+            self.ui_state.workbench.sidebar_visible = true;
+        }
         self.runtime_manager_open = true;
         self.runtime_manager_stage = RuntimeManagerStage::List;
         self.runtime_manager_target = None;
@@ -23423,88 +23525,72 @@ impl VibexWorkbench {
                     .filter_map(|profile| profile.registered_runtime_id.clone()),
             )
             .collect::<std::collections::BTreeSet<_>>();
+        let client_row_status =
+            |client: &DesktopRemoteClient| match client.backend.connection_state().state {
+                RemoteConnectionState::Online | RemoteConnectionState::Degraded => {
+                    ConnectionRowStatus::Connected
+                }
+                RemoteConnectionState::Reconnecting => ConnectionRowStatus::Connecting,
+                RemoteConnectionState::Offline
+                | RemoteConnectionState::Revoked
+                | RemoteConnectionState::Incompatible => ConnectionRowStatus::NeedsAttention,
+                RemoteConnectionState::Idle
+                | RemoteConnectionState::Resolving
+                | RemoteConnectionState::Probing
+                | RemoteConnectionState::Connecting
+                | RemoteConnectionState::Authenticating
+                | RemoteConnectionState::Syncing => ConnectionRowStatus::Connecting,
+            };
+        let status_for_runtime = |runtime_id: &str| -> ConnectionRowStatus {
+            if self.runtime_switch_pending.as_deref() == Some(runtime_id) {
+                return ConnectionRowStatus::Connecting;
+            }
+            if let Some(pool_state) = self.runtime_pool.state(runtime_id) {
+                return match pool_state {
+                    RuntimeConnectionState::Online { .. } => self
+                        .runtime_pool
+                        .online_client(runtime_id)
+                        .map(|client| client_row_status(&client))
+                        .unwrap_or(ConnectionRowStatus::Connected),
+                    RuntimeConnectionState::Connecting { .. }
+                    | RuntimeConnectionState::Reconnecting { .. } => {
+                        ConnectionRowStatus::Connecting
+                    }
+                    RuntimeConnectionState::NeedsAttention { .. } => {
+                        ConnectionRowStatus::NeedsAttention
+                    }
+                    RuntimeConnectionState::Offline { .. } | RuntimeConnectionState::Paused => {
+                        ConnectionRowStatus::Offline
+                    }
+                };
+            }
+            if self.runtime_registry.active_runtime_id() != runtime_id {
+                return ConnectionRowStatus::Offline;
+            }
+            match self
+                .remote_client
+                .as_ref()
+                .filter(|client| client.runtime_id == runtime_id)
+            {
+                Some(client) => client_row_status(client),
+                None => ConnectionRowStatus::Offline,
+            }
+        };
         let mut live = BTreeMap::new();
         for profile in profiles {
-            let status = match profile.registered_runtime_id.as_deref() {
-                Some(runtime_id) => {
-                    if self.runtime_switch_pending.as_deref() == Some(runtime_id) {
-                        ConnectionRowStatus::Connecting
-                    } else if self.runtime_registry.active_runtime_id() != runtime_id {
-                        ConnectionRowStatus::Offline
-                    } else {
-                        match self
-                            .remote_client
-                            .as_ref()
-                            .filter(|client| client.runtime_id == runtime_id)
-                        {
-                            Some(client) => match client.backend.connection_state().state {
-                                RemoteConnectionState::Online | RemoteConnectionState::Degraded => {
-                                    ConnectionRowStatus::Connected
-                                }
-                                RemoteConnectionState::Reconnecting => {
-                                    ConnectionRowStatus::Connecting
-                                }
-                                RemoteConnectionState::Offline
-                                | RemoteConnectionState::Revoked
-                                | RemoteConnectionState::Incompatible => {
-                                    ConnectionRowStatus::NeedsAttention
-                                }
-                                RemoteConnectionState::Idle
-                                | RemoteConnectionState::Resolving
-                                | RemoteConnectionState::Probing
-                                | RemoteConnectionState::Connecting
-                                | RemoteConnectionState::Authenticating
-                                | RemoteConnectionState::Syncing => ConnectionRowStatus::Connecting,
-                            },
-                            None => ConnectionRowStatus::Offline,
-                        }
-                    }
-                }
-                None => ConnectionRowStatus::Offline,
-            };
+            let status = profile
+                .registered_runtime_id
+                .as_deref()
+                .map(&status_for_runtime)
+                .unwrap_or(ConnectionRowStatus::Offline);
             live.insert(profile.id.clone(), status);
         }
-        // WSL connections are local and carry their own store, but their
-        // liveness is the same registry/client fact as an SSH profile's. A WSL
-        // runtime that is not the active authority is offline, not connected.
         for profile in &self.wsl_profiles {
-            let status = match profile.registered_runtime_id.as_deref() {
-                Some(runtime_id) => {
-                    if self.runtime_switch_pending.as_deref() == Some(runtime_id) {
-                        ConnectionRowStatus::Connecting
-                    } else if self.runtime_registry.active_runtime_id() != runtime_id {
-                        ConnectionRowStatus::Offline
-                    } else {
-                        match self
-                            .remote_client
-                            .as_ref()
-                            .filter(|client| client.runtime_id == runtime_id)
-                        {
-                            Some(client) => match client.backend.connection_state().state {
-                                RemoteConnectionState::Online | RemoteConnectionState::Degraded => {
-                                    ConnectionRowStatus::Connected
-                                }
-                                RemoteConnectionState::Reconnecting => {
-                                    ConnectionRowStatus::Connecting
-                                }
-                                RemoteConnectionState::Offline
-                                | RemoteConnectionState::Revoked
-                                | RemoteConnectionState::Incompatible => {
-                                    ConnectionRowStatus::NeedsAttention
-                                }
-                                RemoteConnectionState::Idle
-                                | RemoteConnectionState::Resolving
-                                | RemoteConnectionState::Probing
-                                | RemoteConnectionState::Connecting
-                                | RemoteConnectionState::Authenticating
-                                | RemoteConnectionState::Syncing => ConnectionRowStatus::Connecting,
-                            },
-                            None => ConnectionRowStatus::Offline,
-                        }
-                    }
-                }
-                None => ConnectionRowStatus::Offline,
-            };
+            let status = profile
+                .registered_runtime_id
+                .as_deref()
+                .map(&status_for_runtime)
+                .unwrap_or(ConnectionRowStatus::Offline);
             live.insert(profile.id.clone(), status);
         }
         // Directly paired runtimes have no profile store of their own, so the
@@ -23513,40 +23599,12 @@ impl VibexWorkbench {
             if bound_runtime_ids.contains(runtime.id.as_str()) {
                 continue;
             }
-            let status = if self.runtime_switch_pending.as_deref() == Some(runtime.id.as_str()) {
-                ConnectionRowStatus::Connecting
-            } else if self.runtime_registry.active_runtime_id() != runtime.id {
-                ConnectionRowStatus::Offline
-            } else {
-                match self
-                    .remote_client
-                    .as_ref()
-                    .filter(|client| client.runtime_id == runtime.id)
-                {
-                    Some(client) => match client.backend.connection_state().state {
-                        RemoteConnectionState::Online | RemoteConnectionState::Degraded => {
-                            ConnectionRowStatus::Connected
-                        }
-                        RemoteConnectionState::Reconnecting => ConnectionRowStatus::Connecting,
-                        RemoteConnectionState::Offline
-                        | RemoteConnectionState::Revoked
-                        | RemoteConnectionState::Incompatible => {
-                            ConnectionRowStatus::NeedsAttention
-                        }
-                        RemoteConnectionState::Idle
-                        | RemoteConnectionState::Resolving
-                        | RemoteConnectionState::Probing
-                        | RemoteConnectionState::Connecting
-                        | RemoteConnectionState::Authenticating
-                        | RemoteConnectionState::Syncing => ConnectionRowStatus::Connecting,
-                    },
-                    None => ConnectionRowStatus::Offline,
-                }
-            };
-            live.insert(runtime.id.clone(), status);
+            live.insert(runtime.id.clone(), status_for_runtime(&runtime.id));
         }
+        let picker_snapshot = self.build_instance_scope_picker_snapshot();
         self.settings_view.update(cx, |settings, cx| {
             settings.connections_live_status = live;
+            settings.instance_scope_picker = picker_snapshot;
             cx.notify();
         });
     }
@@ -23693,7 +23751,11 @@ impl VibexWorkbench {
                 };
                 let tunnel = effects.take_tunnel_process();
                 match (tunnel, tunnel_spec) {
-                    (Some(tunnel), Some(spec)) => self.adopt_ssh_tunnel(tunnel, spec, cx),
+                    (Some(tunnel), Some(spec)) => {
+                        self.runtime_pool
+                            .reserve_external_port(&runtime_id, spec.local_port);
+                        self.adopt_ssh_tunnel(tunnel, spec, cx);
+                    }
                     (tunnel, _) => self.ssh_tunnel = tunnel,
                 }
                 self.ssh_provisioning_snapshot = Some(snapshot);
@@ -23800,7 +23862,12 @@ impl VibexWorkbench {
     /// terminals and Agent turns survive the round trip and switching back
     /// needs no boot.
     fn install_remote_client(&mut self, client: DesktopRemoteClient, cx: &mut Context<Self>) {
+        if self.runtime_registry.active_runtime_id() == LOCAL_RUNTIME_ID {
+            let local_snapshot = self.snapshot_focal_sidebar_mirror();
+            self.sidebar_mirrors.upsert(local_snapshot);
+        }
         self.park_local_runtime(cx);
+        self.ensure_local_background_sidebar_pump(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         let runtime_id = client.runtime_id.clone();
         self.runtime_connect_errors.remove(&runtime_id);
@@ -23840,6 +23907,16 @@ impl VibexWorkbench {
         self.sync_ssh_profile_display_name(&runtime_id, cx);
         let backend = client.backend.clone();
         let sidebar_authority = remote_authority_key(&client.credential);
+        let pool_kind = self.remote_runtime_kind_for(&runtime_id);
+        let pool_route = self.runtime_route_badge_for(&runtime_id, &client);
+        self.runtime_pool.install_online_client(
+            &runtime_id,
+            pool_kind,
+            pool_route,
+            client.clone(),
+            unix_timestamp_ms(),
+        );
+        self.ensure_pooled_sidebar_pump(runtime_id.clone(), client.clone(), cx);
         self.disconnect_remote_client(cx);
         self.remote_client = Some(client);
         self.refresh_runtime_compatibility(&runtime_id);
@@ -24445,14 +24522,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let conflict_policy = profile.home_conflict_policy;
-        self.begin_ssh_restore_with_policy(
-            runtime,
-            profile,
-            origin,
-            conflict_policy,
-            true,
-            cx,
-        );
+        self.begin_ssh_restore_with_policy(runtime, profile, origin, conflict_policy, true, cx);
     }
 
     fn begin_ssh_restore_with_policy(
@@ -24485,14 +24555,48 @@ impl VibexWorkbench {
             self.begin_remote_connect(runtime, origin, cx);
             return;
         }
-        // A tunnel that is dead or points somewhere else cannot be reused, and
-        // it still holds the loopback port. Close it before the replacement
+        if reuse_existing_tunnel
+            && let Some(pooled_port) = self
+                .runtime_pool
+                .live_ssh_tunnel_port_for_profile(&runtime.id, &profile)
+        {
+            self.runtime_status = RuntimeStatus::Starting;
+            self.runtime_note = Some(
+                locale::text(
+                    "Restoring SSH runtime…",
+                    "正在恢复 SSH 运行时…",
+                    "正在恢復 SSH 執行階段…",
+                )
+                .to_string(),
+            );
+            let mut runtime_for_connect = runtime.clone();
+            if pooled_port != profile.local_tunnel_port {
+                runtime_for_connect.credential =
+                    credential_with_local_port(&runtime.credential, pooled_port);
+            }
+            self.ssh_restore_fallback = Some((runtime, profile));
+            self.begin_remote_connect(runtime_for_connect, origin, cx);
+            return;
+        }
+        // A tunnel that is dead or belongs to this profile cannot be reused,
+        // and it still holds its loopback port. Close it before the replacement
         // binds, so the new forward does not die on `ExitOnForwardFailure`.
         self.ssh_restore_fallback = None;
-        self.ssh_tunnel = None;
-        self.ssh_tunnel_spec = None;
-        self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
-        self.ssh_tunnel_task = None;
+        self.runtime_pool.drop_ssh_tunnel(&runtime.id);
+        let legacy_matches_or_dead = self
+            .ssh_tunnel_spec
+            .as_ref()
+            .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, &profile))
+            || self
+                .ssh_tunnel
+                .as_mut()
+                .is_some_and(|tunnel| tunnel.try_wait().ok().flatten().is_some());
+        if legacy_matches_or_dead {
+            self.ssh_tunnel = None;
+            self.ssh_tunnel_spec = None;
+            self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
+            self.ssh_tunnel_task = None;
+        }
         let program = profile
             .ssh_client_path
             .clone()
@@ -24538,14 +24642,11 @@ impl VibexWorkbench {
             }
         };
         let launch = launch.with_runtime_home(profile.runtime_home_path());
-        let spec = match TunnelSpec::new(
-            command.program.clone(),
-            destination,
-            config_path,
-            profile.local_tunnel_port,
-            profile.remote_port,
-        ) {
-            Ok(spec) => spec,
+        let actual_local_port = match self
+            .runtime_pool
+            .allocate_loopback_port(&runtime.id, profile.local_tunnel_port)
+        {
+            Ok(port) => port,
             Err(error) => {
                 self.finish_runtime_connect_failure(
                     BackendError::offline(
@@ -24558,6 +24659,32 @@ impl VibexWorkbench {
                 return;
             }
         };
+        let spec = match TunnelSpec::new(
+            command.program.clone(),
+            destination,
+            config_path,
+            actual_local_port,
+            profile.remote_port,
+        ) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.runtime_pool.release_loopback_port(&runtime.id);
+                self.finish_runtime_connect_failure(
+                    BackendError::offline(
+                        "ssh_boot_tunnel_invalid",
+                        format!("{}: {}", error.code, error.message),
+                    ),
+                    origin,
+                    cx,
+                );
+                return;
+            }
+        };
+        let mut runtime_for_connect = runtime.clone();
+        if actual_local_port != profile.local_tunnel_port {
+            runtime_for_connect.credential =
+                credential_with_local_port(&runtime.credential, actual_local_port);
+        }
         self.runtime_switch_pending = Some(runtime.id.clone());
         self.runtime_status = RuntimeStatus::Starting;
         self.runtime_note = Some(
@@ -24693,14 +24820,20 @@ impl VibexWorkbench {
                     match outcome {
                         Ok(Ok((tunnel, monitor_spec))) => {
                             this.runtime_switch_pending = None;
-                            this.adopt_ssh_tunnel(tunnel, monitor_spec, cx);
-                            this.begin_remote_connect(runtime, origin, cx);
+                            this.adopt_pooled_ssh_tunnel(
+                                runtime_for_connect.id.clone(),
+                                tunnel,
+                                monitor_spec,
+                                cx,
+                            );
+                            this.begin_remote_connect(runtime_for_connect, origin, cx);
                         }
                         Ok(Err(SshRestoreError::HomeLocked {
                             message,
                             inspection,
                             upgrade_required,
                         })) => {
+                            this.runtime_pool.release_loopback_port(&runtime.id);
                             this.runtime_switch_pending = None;
                             let opened = this.open_ssh_home_conflict_dialog(
                                 SshHomeConflictTarget::Restore {
@@ -24727,6 +24860,7 @@ impl VibexWorkbench {
                             }
                         }
                         Ok(Err(SshRestoreError::Other(error))) => {
+                            this.runtime_pool.release_loopback_port(&runtime.id);
                             this.finish_runtime_connect_failure(
                                 BackendError::offline("ssh_boot_failed", error),
                                 origin,
@@ -24735,6 +24869,7 @@ impl VibexWorkbench {
                             this.runtime_switch_pending = None;
                         }
                         Err(_) => {
+                            this.runtime_pool.release_loopback_port(&runtime.id);
                             this.finish_runtime_connect_failure(
                                 BackendError::offline(
                                     "ssh_boot_task_failed",
@@ -24774,9 +24909,7 @@ impl VibexWorkbench {
             SshHomeConflictTarget::Provisioning { profile_id } => profile_id.clone(),
             SshHomeConflictTarget::Restore { profile, .. } => profile.id.clone(),
         };
-        let owner_kind = inspection
-            .as_ref()
-            .and_then(|item| item.owner_kind.clone());
+        let owner_kind = inspection.as_ref().and_then(|item| item.owner_kind.clone());
         let version_suffix = inspection
             .as_ref()
             .and_then(|item| item.version.as_deref())
@@ -24990,7 +25123,10 @@ impl VibexWorkbench {
                         });
                     })
                     .content(move |content, _, _| {
-                        content.min_h_0().size_full().child(view_for_content.clone())
+                        content
+                            .min_h_0()
+                            .size_full()
+                            .child(view_for_content.clone())
                     })
             });
         });
@@ -25225,6 +25361,7 @@ impl VibexWorkbench {
                             && let Some((fallback_runtime, fallback_profile)) = fallback
                             && fallback_runtime.id == target_runtime_id
                         {
+                            this.runtime_pool.drop_ssh_tunnel(&fallback_runtime.id);
                             this.ssh_tunnel = None;
                             this.ssh_tunnel_spec = None;
                             this.ssh_tunnel_generation = this.ssh_tunnel_generation.wrapping_add(1);
@@ -26313,21 +26450,25 @@ impl VibexWorkbench {
         self.runtime.clone()
     }
 
-    /// Detaches the installed remote client and closes its WebSocket transport
+    /// Detaches the installed focal remote client. If the runtime is not
+    /// retained online in `runtime_pool`, closes its WebSocket transport
     /// cleanly so the remote gateway releases the connection slot immediately.
     fn disconnect_remote_client(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(client) = self.remote_client.take() else {
             return false;
         };
-        gpui_tokio::Tokio::handle(cx).spawn(async move {
-            let _ = client.backend.disconnect().await;
-        });
+        if !self.runtime_pool.has_online_client(&client.runtime_id) {
+            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                let _ = client.backend.disconnect().await;
+            });
+        }
         true
     }
 
     /// Makes the embedded runtime authoritative again. A parked runtime is
     /// reused as-is; only a shell that never started one pays for a boot.
     fn activate_local_runtime(&mut self, cx: &mut Context<Self>) {
+        self.local_sidebar_pump_task = None;
         let leaving_remote = self.disconnect_remote_client(cx)
             || self.ui_state.sidebar.active_authority() != SidebarUiState::LOCAL_AUTHORITY;
         if leaving_remote {
@@ -26503,6 +26644,26 @@ impl VibexWorkbench {
         let Some(runtime) = self.runtime_registry.remote(&id).cloned() else {
             return;
         };
+        if let Some(client) = self.runtime_pool.online_client(&id) {
+            self.install_remote_client(client, cx);
+            return;
+        }
+        if let Some((inspection, upgrade_required)) = self.runtime_pool.pending_home_conflict(&id)
+            && let Some(profile) = self.ssh_profile_for_runtime(&id)
+        {
+            self.open_ssh_home_conflict_dialog(
+                SshHomeConflictTarget::Restore {
+                    runtime: Box::new(runtime),
+                    profile: Box::new(profile),
+                    origin: RuntimeConnectOrigin::Switch,
+                },
+                inspection,
+                upgrade_required,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         if let Some(profile) = self.wsl_profile_for_runtime(&id) {
             self.begin_wsl_restore(runtime, profile, RuntimeConnectOrigin::Switch, cx);
         } else if let Some(profile) = self.ssh_profile_for_runtime(&id) {
@@ -26610,6 +26771,24 @@ impl VibexWorkbench {
             was_active_wsl || self.wsl_keepalive_runtime_id.as_deref() == Some(id.as_str());
         if !self.runtime_registry.remove(&id) {
             return;
+        }
+        if let Some(pooled_client) = self.runtime_pool.remove_runtime(&id) {
+            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                let _ = pooled_client.backend.disconnect().await;
+            });
+        }
+        if self.sidebar_mirrors.remove(&id) {
+            self.schedule_sidebar_mirror_flush(cx);
+        }
+        self.config_scope.prune_removed_runtime(&id);
+        if self.config_bound_runtime_id.as_deref() == Some(id.as_str()) {
+            self.config_bound_runtime_id = None;
+        }
+        if self.usage_runtime_filter.instance_id() == Some(id.as_str()) {
+            self.usage_runtime_filter = UsageRuntimeFilter::All;
+        }
+        if self.command_palette_host_filter.as_deref() == Some(id.as_str()) {
+            self.command_palette_host_filter = None;
         }
         self.runtime_compatibility.remove(&id);
         self.remove_ssh_profile_for_runtime(&id);
@@ -26801,109 +26980,357 @@ impl VibexWorkbench {
         self.park_local_runtime(cx);
     }
 
-    /// The title-bar entry point. In local mode it stays a quiet icon with a
-    /// status dot; whenever a remote instance is active or being connected, it
-    /// expands into a tinted pill naming that remote machine and surfacing any
-    /// degraded/reconnecting/offline state so the operator never forgets which
-    /// host their sessions and terminals are bound to.
+    fn runtime_shortcut_action(&self, digit: usize) -> Option<RuntimeShortcutAction> {
+        resolve_runtime_shortcut(
+            digit,
+            self.runtime_registry
+                .runtimes
+                .iter()
+                .map(|runtime| runtime.id.as_str()),
+        )
+    }
+
+    fn local_runtime_os_kind(&self) -> vibex_topbar_ui::RuntimeOsKind {
+        #[cfg(target_os = "macos")]
+        {
+            vibex_topbar_ui::RuntimeOsKind::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            vibex_topbar_ui::RuntimeOsKind::Windows
+        }
+        #[cfg(target_os = "linux")]
+        {
+            vibex_topbar_ui::RuntimeOsKind::Linux
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            vibex_topbar_ui::RuntimeOsKind::Unknown
+        }
+    }
+
+    fn remote_runtime_os_kind(&self, runtime_id: &str) -> vibex_topbar_ui::RuntimeOsKind {
+        if self.wsl_runtime_labels.contains_key(runtime_id) {
+            return vibex_topbar_ui::RuntimeOsKind::Wsl;
+        }
+        let os_hint = self
+            .ssh_profile_for_runtime(runtime_id)
+            .and_then(|profile| profile.remote_os);
+        vibex_topbar_ui::RuntimeOsKind::from_os_hint(os_hint.as_deref())
+    }
+
+    fn active_runtime_session_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| session_belongs_on_sidebar(session))
+            .count()
+    }
+
+    /// Top-of-sidebar instance switcher container.
+    ///
+    /// When only the local device is configured, pairs the lightweight switcher
+    /// strip with a quiet `+` shortcut that hands off to Settings -> Remote
+    /// instances. Once one or more remotes are configured (or local is attached
+    /// to a background host), the switcher expands across the full sidebar
+    /// width.
+    fn render_sidebar_instance_switcher(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let single_host =
+            self.runtime_registry.runtimes.is_empty() && self.local_attached.is_none();
+        if single_host {
+            return h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.render_runtime_manager_trigger(window, cx)),
+                )
+                .child(
+                    Button::new("sidebar-add-instance")
+                        .small()
+                        .ghost()
+                        .compact()
+                        .size(px(32.0))
+                        .px_0()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .tooltip(locale::text("Add instance", "添加实例", "新增執行個體"))
+                        .child(
+                            Icon::new(IconName::Plus)
+                                .size(px(15.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_remote_instances_settings(window, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+        div()
+            .w_full()
+            .child(self.render_runtime_manager_trigger(window, cx))
+            .into_any_element()
+    }
+
+    /// The sidebar top instance switcher trigger and anchored NSH popover.
+    ///
+    /// Renders a borderless tonal host row with a compact device/transport icon
+    /// tile, tucked connection status dot, active/pending instance name, and
+    /// switcher chevrons when multiple instances exist.
     fn render_runtime_manager_trigger(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (state, label) = self.active_runtime_presentation(cx);
-        let tooltip = format!("{}: {label}", locale::text("Runtime", "运行时", "執行階段"));
-        let dot = runtime_state_color(state, cx);
         let open = self.runtime_manager_open;
+        let has_remotes = !self.runtime_registry.runtimes.is_empty();
+        let multi_host = has_remotes || self.local_attached.is_some();
+        let scope = self.ui_state.sidebar.runtime_scope.clone();
+        let aggregated_scope = has_remotes && scope.is_aggregated();
+        let online_count = 1 + self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .filter(|rt| {
+                self.runtime_pool.has_online_client(&rt.id)
+                    || self
+                        .remote_client
+                        .as_ref()
+                        .is_some_and(|c| c.runtime_id == rt.id)
+            })
+            .count();
+        let any_remote_needs_attention = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .any(|rt| self.runtime_pool.pending_home_conflict(&rt.id).is_some());
+
         let active_remote_name = self.active_or_pending_remote_label();
-        // No `on_click`: `Popover` toggles the panel on mouse-down and applies
-        // its own selected state, so a second toggle here would close the panel
-        // again on mouse-up. `on_open_change` below is what records the state.
-        let trigger = if let Some(remote_name) = active_remote_name {
-            let accent = match state {
-                RuntimeStatePresentation::Ready => cx.theme().primary,
-                RuntimeStatePresentation::Connecting
-                | RuntimeStatePresentation::Reconnecting
-                | RuntimeStatePresentation::Degraded => cx.theme().warning,
-                RuntimeStatePresentation::Offline
-                | RuntimeStatePresentation::Revoked
-                | RuntimeStatePresentation::Failed
-                | RuntimeStatePresentation::Incompatible => cx.theme().danger,
-                RuntimeStatePresentation::Stopped => cx.theme().muted_foreground,
-            };
-            let pill_surface = ButtonCustomVariant::new(cx)
+        let is_remote = active_remote_name.is_some();
+        let display_name = if aggregated_scope {
+            match scope {
+                SidebarRuntimeScope::Online => locale::text(
+                    "Online instances ({})",
+                    "在线实例 ({})",
+                    "在線執行個體 ({})",
+                )
+                .replace("{}", &online_count.to_string()),
+                SidebarRuntimeScope::All | SidebarRuntimeScope::Single { .. } => {
+                    locale::text("All instances", "全部实例", "全部執行個體").to_string()
+                }
+            }
+        } else {
+            active_remote_name.unwrap_or_else(|| self.local_runtime_label())
+        };
+        let tooltip = format!(
+            "{}: {}",
+            locale::text("Switch instance", "切换实例", "切換執行個體"),
+            if aggregated_scope {
+                display_name.as_str()
+            } else {
+                label.as_str()
+            }
+        );
+        let active_or_pending_id = self
+            .runtime_switch_pending
+            .as_deref()
+            .unwrap_or_else(|| self.runtime_registry.active_runtime_id());
+        let is_wsl = is_remote && self.wsl_runtime_labels.contains_key(active_or_pending_id);
+        let state_cue = (!aggregated_scope && state != RuntimeStatePresentation::Ready)
+            .then(|| runtime_state_label(state));
+        let show_status_dot = if aggregated_scope {
+            matches!(scope, SidebarRuntimeScope::Online)
+        } else {
+            is_remote || state != RuntimeStatePresentation::Ready || self.local_attached.is_some()
+        };
+        let dot = if aggregated_scope {
+            cx.theme().success
+        } else {
+            runtime_state_color(state, cx)
+        };
+
+        let accent = match state {
+            RuntimeStatePresentation::Ready => cx.theme().primary,
+            RuntimeStatePresentation::Connecting
+            | RuntimeStatePresentation::Reconnecting
+            | RuntimeStatePresentation::Degraded
+            | RuntimeStatePresentation::NeedsAttention => cx.theme().warning,
+            RuntimeStatePresentation::Offline
+            | RuntimeStatePresentation::Revoked
+            | RuntimeStatePresentation::Failed
+            | RuntimeStatePresentation::Incompatible => cx.theme().danger,
+            RuntimeStatePresentation::Stopped | RuntimeStatePresentation::Paused => {
+                cx.theme().muted_foreground
+            }
+        };
+        let trigger_surface = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
+            ButtonCustomVariant::new(cx)
                 .color(accent.opacity(0.10))
                 .foreground(cx.theme().foreground)
                 .hover(accent.opacity(0.16))
-                .active(accent.opacity(0.22));
-            let state_cue =
-                (state != RuntimeStatePresentation::Ready).then(|| runtime_state_label(state));
-            Button::new("open-runtime-manager")
-                .small()
-                .custom(pill_surface)
-                .h(px(28.0))
-                .px_2()
-                .rounded_full()
-                .tooltip(tooltip)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot))
-                        .child(Icon::default().path(RUNTIME_MANAGER_ICON).size(px(14.0)))
-                        .child(
-                            div()
-                                .max_w(px(140.0))
-                                .truncate()
-                                .text_xs()
-                                .font_medium()
-                                .child(remote_name),
-                        )
-                        .when_some(state_cue, |this, cue| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(runtime_state_text_color(state, cx))
-                                    .child(format!("· {cue}")),
-                            )
+                .active(accent.opacity(0.22))
+        } else if open {
+            ButtonCustomVariant::new(cx)
+                .color(cx.theme().secondary.opacity(0.85))
+                .foreground(cx.theme().foreground)
+                .hover(cx.theme().secondary)
+                .active(cx.theme().secondary)
+        } else if multi_host {
+            ButtonCustomVariant::new(cx)
+                .color(
+                    cx.theme()
+                        .secondary
+                        .opacity(if is_remote || aggregated_scope {
+                            0.65
+                        } else {
+                            0.45
                         }),
                 )
+                .foreground(cx.theme().foreground)
+                .hover(cx.theme().secondary.opacity(0.85))
+                .active(cx.theme().secondary)
         } else {
-            Button::new("open-runtime-manager")
-                .small()
-                .ghost()
-                .compact()
-                .size(px(32.0))
-                .px_0()
-                .tooltip(tooltip)
-                .child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .child(Icon::default().path(RUNTIME_MANAGER_ICON).size(px(18.0)))
-                        .child(
+            ButtonCustomVariant::new(cx)
+                .color(cx.theme().secondary.opacity(0.0))
+                .foreground(cx.theme().foreground)
+                .hover(cx.theme().secondary.opacity(0.70))
+                .active(cx.theme().secondary.opacity(0.90))
+        };
+
+        let tile_bg = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
+            accent.opacity(0.16)
+        } else if aggregated_scope || is_remote {
+            cx.theme().primary.opacity(0.14)
+        } else {
+            cx.theme().secondary.opacity(0.85)
+        };
+        let tile_fg = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
+            runtime_state_text_color(state, cx)
+        } else if aggregated_scope || is_remote {
+            cx.theme().primary
+        } else {
+            cx.theme().foreground
+        };
+        let host_icon = if aggregated_scope {
+            Icon::default()
+                .path("icons/vibex/layers.svg")
+                .size(px(14.0))
+                .text_color(tile_fg)
+        } else if is_wsl {
+            Icon::new(IconName::SquareTerminal)
+                .size(px(14.0))
+                .text_color(tile_fg)
+        } else if is_remote {
+            Icon::default()
+                .path("icons/vibex/server.svg")
+                .size(px(14.0))
+                .text_color(tile_fg)
+        } else {
+            Icon::default()
+                .path(RUNTIME_MANAGER_ICON)
+                .size(px(14.0))
+                .text_color(tile_fg)
+        };
+
+        // No `on_click`: `Popover` toggles the panel on mouse-down and applies
+        // its own selected state, so a second toggle here would close the panel
+        // again on mouse-up. `on_open_change` below is what records the state.
+        let trigger = Button::new("open-runtime-manager")
+            .small()
+            .custom(trigger_surface)
+            .w_full()
+            .h(px(36.0))
+            .px_2()
+            .justify_start()
+            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+            .tooltip(tooltip)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(tile_bg)
+                            .child(host_icon)
+                            .when(show_status_dot, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(-1.0))
+                                        .bottom(px(-1.0))
+                                        .size(px(6.5))
+                                        .rounded_full()
+                                        .bg(dot),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_medium()
+                                    .child(display_name),
+                            )
+                            .when_some(state_cue, |this, cue| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(runtime_state_text_color(state, cx))
+                                        .child(format!("· {cue}")),
+                                )
+                            }),
+                    )
+                    .when(any_remote_needs_attention && !open, |this| {
+                        this.child(
                             div()
-                                .absolute()
-                                .right(px(0.0))
-                                .bottom(px(0.0))
+                                .flex_none()
                                 .size(px(6.0))
                                 .rounded_full()
-                                .bg(dot),
-                        ),
-                )
-        };
+                                .bg(cx.theme().warning),
+                        )
+                    })
+                    .when(multi_host, |this| {
+                        this.child(
+                            Icon::new(IconName::ChevronsUpDown)
+                                .size(px(14.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                    }),
+            );
         let panel = self.render_runtime_manager_panel(window, cx);
         div()
-            .flex_none()
+            .w_full()
             .child(
                 Popover::new("runtime-manager-popover")
-                    .anchor(Anchor::TopRight)
+                    .anchor(Anchor::TopLeft)
                     .appearance(false)
                     .open(open)
-                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                         if *open {
+                            this.begin_sidebar_menu_hover(cx);
                             // The popover opens the same panel the command
                             // does, so it takes the same path: one entry point
                             // keeps the two from disagreeing about what a
@@ -26913,6 +27340,7 @@ impl VibexWorkbench {
                             }
                             cx.notify();
                         } else {
+                            this.end_sidebar_menu_hover(window, cx);
                             this.close_runtime_manager(cx);
                         }
                     }))
@@ -26936,33 +27364,39 @@ impl VibexWorkbench {
             return div().into_any_element();
         };
 
+        let panel_width = match self.runtime_manager_stage {
+            RuntimeManagerStage::List => RUNTIME_MANAGER_SWITCHER_WIDTH,
+            RuntimeManagerStage::Detail => RUNTIME_MANAGER_PANEL_WIDTH,
+        };
         let panel_height = match self.runtime_manager_stage {
             RuntimeManagerStage::Detail => 480.0_f32.min(RUNTIME_MANAGER_PANEL_MAX_HEIGHT),
             RuntimeManagerStage::List => {
                 let remotes_count = self.runtime_registry.runtimes.len();
-                let mut h = 186.0_f32;
+                let mut h = 158.0_f32;
                 if self.local_attached.is_some() {
-                    h += 48.0;
+                    h += 42.0;
                 }
                 if self.runtime_note.is_some() {
-                    h += 46.0;
+                    h += 44.0;
                 }
                 if remotes_count == 0 {
-                    h += 126.0;
+                    h += 42.0;
                 } else {
                     if remotes_count > 3 {
-                        h += 44.0;
+                        h += 40.0;
                     }
-                    h += 32.0 + (remotes_count as f32 * 56.0);
+                    // Divider + `All instances` + `Online instances (N)` rows.
+                    h += 116.0;
+                    h += remotes_count as f32 * 52.0;
                 }
-                h.clamp(280.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
+                h.clamp(200.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
             }
         };
 
         v_flex()
             .id("runtime-manager-content")
             .role(Role::ListBox)
-            .w(px(RUNTIME_MANAGER_PANEL_WIDTH))
+            .w(px(panel_width))
             .h(px(panel_height))
             .max_h(px(RUNTIME_MANAGER_PANEL_MAX_HEIGHT))
             .min_h_0()
@@ -26980,7 +27414,8 @@ impl VibexWorkbench {
         cx: &Context<Self>,
     ) -> vibex_topbar_ui::RuntimeManagerSnapshot {
         use vibex_topbar_ui::{
-            RuntimeListItem, RuntimeManagerSnapshot, RuntimeManagerStageKind, RuntimeTone,
+            RuntimeListItem, RuntimeManagerSnapshot, RuntimeManagerStageKind, RuntimeScopeKind,
+            RuntimeTone,
         };
 
         let tone_of = |state: RuntimeStatePresentation| -> RuntimeTone {
@@ -26988,43 +27423,87 @@ impl VibexWorkbench {
                 RuntimeStatePresentation::Ready => RuntimeTone::Success,
                 RuntimeStatePresentation::Connecting
                 | RuntimeStatePresentation::Reconnecting
-                | RuntimeStatePresentation::Degraded => RuntimeTone::Warning,
+                | RuntimeStatePresentation::Degraded
+                | RuntimeStatePresentation::NeedsAttention => RuntimeTone::Warning,
                 RuntimeStatePresentation::Offline
                 | RuntimeStatePresentation::Revoked
                 | RuntimeStatePresentation::Failed
                 | RuntimeStatePresentation::Incompatible => RuntimeTone::Danger,
-                RuntimeStatePresentation::Stopped => RuntimeTone::Muted,
+                RuntimeStatePresentation::Stopped | RuntimeStatePresentation::Paused => {
+                    RuntimeTone::Muted
+                }
             }
         };
 
         let active_id = self.runtime_registry.active_runtime_id().to_string();
         let switching = self.runtime_switch_pending.as_deref();
+        let show_shortcuts = !self.runtime_registry.runtimes.is_empty();
+        let shortcut_prefix = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        let active_sessions = self.active_runtime_session_count();
+        let locale = crate::topbar_nsh::current_topbar_locale();
+        let now_ms = unix_timestamp_ms();
+        let scope = if self.runtime_registry.runtimes.is_empty() {
+            RuntimeScopeKind::Single
+        } else {
+            match self.ui_state.sidebar.runtime_scope {
+                SidebarRuntimeScope::Single { .. } => RuntimeScopeKind::Single,
+                SidebarRuntimeScope::All => RuntimeScopeKind::All,
+                SidebarRuntimeScope::Online => RuntimeScopeKind::Online,
+            }
+        };
+
         let local_state = self.runtime_state(RuntimeTarget::Local);
+        let local_active = active_id == LOCAL_RUNTIME_ID;
+        let local_session_count = if local_active {
+            Some(active_sessions)
+        } else {
+            self.sidebar_mirrors
+                .visible_session_count(LOCAL_RUNTIME_ID)
+        };
         let local_runtime = RuntimeListItem {
             id: LOCAL_RUNTIME_ID.to_string(),
             name: self.local_runtime_label(),
             meta: self.local_runtime_meta(),
             transport_tag: None,
+            is_local: true,
+            os_kind: self.local_runtime_os_kind(),
+            session_count: local_session_count,
+            shortcut_hint: show_shortcuts.then(|| format!("{shortcut_prefix}1")),
             state_label: runtime_state_label(local_state).to_string(),
             state_tone: tone_of(local_state),
-            active: active_id == LOCAL_RUNTIME_ID,
+            offline_since_label: None,
+            active: local_active && scope == RuntimeScopeKind::Single,
             switching: switching == Some(LOCAL_RUNTIME_ID),
+            can_reconnect: false,
             detail_available: true,
             issue_note: self.runtime_connect_errors.get(LOCAL_RUNTIME_ID).cloned(),
         };
 
-        let local_attached_owner = self
-            .local_attached
-            .as_ref()
-            .map(|attached| home_owner_kind_display_label(Some(attached.owner_kind.as_str())).to_string());
+        let local_attached_owner = self.local_attached.as_ref().map(|attached| {
+            home_owner_kind_display_label(Some(attached.owner_kind.as_str())).to_string()
+        });
 
+        let mut online_count = 1usize;
         let remotes: Vec<RuntimeListItem> = self
             .runtime_registry
             .runtimes
             .iter()
-            .map(|runtime| {
+            .enumerate()
+            .map(|(index, runtime)| {
                 let id = runtime.id.clone();
                 let state = self.runtime_state(RuntimeTarget::Remote(id.as_str()));
+                let is_remote_online = self.runtime_pool.has_online_client(&id)
+                    || self
+                        .remote_client
+                        .as_ref()
+                        .is_some_and(|c| c.runtime_id == id);
+                if is_remote_online {
+                    online_count += 1;
+                }
                 let transport_tag = if self.ssh_profile_for_runtime(&id).is_some() {
                     Some("SSH".to_string())
                 } else if self.wsl_runtime_labels.contains_key(id.as_str()) {
@@ -27032,20 +27511,81 @@ impl VibexWorkbench {
                 } else {
                     None
                 };
+                let is_active = active_id == id;
+                let is_switching = switching == Some(id.as_str());
+                let session_count = if is_active {
+                    Some(active_sessions)
+                } else {
+                    self.sidebar_mirrors.visible_session_count(&id)
+                };
+                let can_reconnect = !is_switching
+                    && (self
+                        .runtime_pool
+                        .state(&id)
+                        .is_some_and(RuntimeConnectionState::can_reconnect)
+                        || matches!(
+                            state,
+                            RuntimeStatePresentation::Offline
+                                | RuntimeStatePresentation::Stopped
+                                | RuntimeStatePresentation::Paused
+                                | RuntimeStatePresentation::NeedsAttention
+                                | RuntimeStatePresentation::Failed
+                        ));
+                let offline_since_label = if !is_remote_online
+                    && !is_switching
+                    && !matches!(
+                        state,
+                        RuntimeStatePresentation::Connecting
+                            | RuntimeStatePresentation::Reconnecting
+                            | RuntimeStatePresentation::NeedsAttention
+                    ) {
+                    self.runtime_pool
+                        .slot(&id)
+                        .and_then(|slot| slot.last_online_at_ms)
+                        .or_else(|| self.sidebar_mirrors.get(&id).and_then(|m| m.synced_at_ms))
+                        .or(runtime.last_connected_at_ms)
+                        .map(|ts| format_offline_relative_age(ts, now_ms))
+                } else {
+                    None
+                };
+                let issue_note = if self.runtime_pool.pending_home_conflict(&id).is_some() {
+                    Some(
+                        locale::text(
+                            "Remote home in use · click to choose",
+                            "远端目录正在使用 · 点击选择",
+                            "遠端目錄正在使用 · 點擊選擇",
+                        )
+                        .to_string(),
+                    )
+                } else {
+                    self.runtime_connect_errors.get(&id).cloned().or_else(|| {
+                        self.runtime_pool
+                            .slot(&id)
+                            .and_then(|slot| slot.last_error.clone())
+                    })
+                };
                 RuntimeListItem {
                     id: id.clone(),
                     name: runtime.display_label(),
                     meta: self.remote_runtime_meta(runtime),
                     transport_tag,
+                    is_local: false,
+                    os_kind: self.remote_runtime_os_kind(&id),
+                    session_count,
+                    shortcut_hint: (show_shortcuts && index < 6)
+                        .then(|| format!("{shortcut_prefix}{}", index + 2)),
                     state_label: runtime_state_label(state).to_string(),
                     state_tone: tone_of(state),
-                    active: active_id == id,
-                    switching: switching == Some(id.as_str()),
+                    offline_since_label,
+                    active: is_active && scope == RuntimeScopeKind::Single,
+                    switching: is_switching,
+                    can_reconnect,
                     detail_available: true,
-                    issue_note: self.runtime_connect_errors.get(&id).cloned(),
+                    issue_note,
                 }
             })
             .collect();
+        let total_count = 1 + remotes.len();
 
         let (stage, detail) = match self.runtime_manager_stage {
             RuntimeManagerStage::Detail => match self.build_runtime_detail_snapshot() {
@@ -27057,7 +27597,7 @@ impl VibexWorkbench {
 
         RuntimeManagerSnapshot {
             revision,
-            locale: crate::topbar_nsh::current_topbar_locale(),
+            locale,
             dark_mode: cx.theme().is_dark(),
             theme_palette: Some(crate::topbar_nsh::build_topbar_theme_palette(cx)),
             appearance: crate::topbar_nsh::current_topbar_appearance(
@@ -27065,6 +27605,11 @@ impl VibexWorkbench {
                 cx,
             ),
             stage,
+            scope,
+            online_count,
+            total_count,
+            all_shortcut_hint: show_shortcuts.then(|| format!("{shortcut_prefix}9")),
+            online_shortcut_hint: show_shortcuts.then(|| format!("{shortcut_prefix}8")),
             switch_pending: self.runtime_switch_pending.is_some(),
             runtime_note: self.runtime_note.clone(),
             local_runtime,
@@ -27099,12 +27644,15 @@ impl VibexWorkbench {
             RuntimeStatePresentation::Ready => RuntimeTone::Success,
             RuntimeStatePresentation::Connecting
             | RuntimeStatePresentation::Reconnecting
-            | RuntimeStatePresentation::Degraded => RuntimeTone::Warning,
+            | RuntimeStatePresentation::Degraded
+            | RuntimeStatePresentation::NeedsAttention => RuntimeTone::Warning,
             RuntimeStatePresentation::Offline
             | RuntimeStatePresentation::Revoked
             | RuntimeStatePresentation::Failed
             | RuntimeStatePresentation::Incompatible => RuntimeTone::Danger,
-            RuntimeStatePresentation::Stopped => RuntimeTone::Muted,
+            RuntimeStatePresentation::Stopped | RuntimeStatePresentation::Paused => {
+                RuntimeTone::Muted
+            }
         };
         let is_active = self.runtime_registry.active_runtime_id() == id;
         let upgrade_profile = if is_local {
@@ -27192,22 +27740,29 @@ impl VibexWorkbench {
                     .map(relative_time_label)
                     .unwrap_or_else(|| locale::text("Never", "从未", "從未").to_string())
             })
-            .unwrap_or_else(|| locale::text("Active locally", "本地运行中", "本機執行中").to_string());
+            .unwrap_or_else(|| {
+                locale::text("Active locally", "本地运行中", "本機執行中").to_string()
+            });
 
         let last_error = self.runtime_connect_errors.get(&id).cloned();
 
         let home_conflict_policy =
-            upgrade_profile.as_ref().map(|profile| match profile.home_conflict_policy {
-                RemoteHomeConflictPolicy::Ask => RuntimeHomeConflictPolicyKind::Ask,
-                RemoteHomeConflictPolicy::Attach => RuntimeHomeConflictPolicyKind::Attach,
-                RemoteHomeConflictPolicy::TakeOver => RuntimeHomeConflictPolicyKind::TakeOver,
-            });
+            upgrade_profile
+                .as_ref()
+                .map(|profile| match profile.home_conflict_policy {
+                    RemoteHomeConflictPolicy::Ask => RuntimeHomeConflictPolicyKind::Ask,
+                    RemoteHomeConflictPolicy::Attach => RuntimeHomeConflictPolicyKind::Attach,
+                    RemoteHomeConflictPolicy::TakeOver => RuntimeHomeConflictPolicyKind::TakeOver,
+                });
 
-        let ssh_upgrade_policy = upgrade_profile.as_ref().map(|profile| match profile.upgrade_policy {
-            SshUpgradePolicy::Notify => RuntimeUpgradePolicyKind::Notify,
-            SshUpgradePolicy::WhenIdle => RuntimeUpgradePolicyKind::WhenIdle,
-            SshUpgradePolicy::Pinned => RuntimeUpgradePolicyKind::Pin,
-        });
+        let ssh_upgrade_policy =
+            upgrade_profile
+                .as_ref()
+                .map(|profile| match profile.upgrade_policy {
+                    SshUpgradePolicy::Notify => RuntimeUpgradePolicyKind::Notify,
+                    SshUpgradePolicy::WhenIdle => RuntimeUpgradePolicyKind::WhenIdle,
+                    SshUpgradePolicy::Pinned => RuntimeUpgradePolicyKind::Pin,
+                });
 
         let macos_lifecycle = upgrade_profile.as_ref().and_then(|profile| {
             profile
@@ -27225,16 +27780,17 @@ impl VibexWorkbench {
                 })
         });
 
-        let show_update_runtime = upgrade_profile.as_ref().zip(compatibility_report.as_ref()).is_some_and(
-            |(profile, report)| {
+        let show_update_runtime = upgrade_profile
+            .as_ref()
+            .zip(compatibility_report.as_ref())
+            .is_some_and(|(profile, report)| {
                 profile.upgrade_policy != SshUpgradePolicy::Pinned
                     && matches!(
                         report.state,
                         crate::ssh_connection::compat::RuntimeCompatibility::UpdateRecommended
                             | crate::ssh_connection::compat::RuntimeCompatibility::UpdateRequired
                     )
-            },
-        );
+            });
         let show_update_vibex = compatibility_report.as_ref().is_some_and(|report| {
             report.state
                 == crate::ssh_connection::compat::RuntimeCompatibility::DesktopUpdateRequired
@@ -27243,10 +27799,20 @@ impl VibexWorkbench {
         let mut tech_details = Vec::new();
         if let Some(rt) = runtime.as_ref() {
             if upgrade_profile.is_some() {
+                let tunnel_url = self
+                    .runtime_pool
+                    .allocated_port_for(&rt.id)
+                    .map(|port| {
+                        crate::runtime_pool::rewrite_url_port(
+                            &rt.credential.record.server_url,
+                            port,
+                        )
+                    })
+                    .unwrap_or_else(|| rt.credential.record.server_url.clone());
                 tech_details.push(RuntimeTechDetailItem {
                     key: "tunnel".to_string(),
                     label: locale::text("Tunnel", "本地隧道", "本機通道").to_string(),
-                    value: rt.credential.record.server_url.clone(),
+                    value: tunnel_url,
                     copyable: true,
                 });
             }
@@ -27280,6 +27846,23 @@ impl VibexWorkbench {
             }
         }
 
+        let auto_connect = runtime.as_ref().is_none_or(|rt| rt.auto_connect);
+        let pool_state = self.runtime_pool.state(&id);
+        let can_reconnect = !is_local
+            && self.runtime_switch_pending.as_deref() != Some(id.as_str())
+            && (pool_state.is_some_and(RuntimeConnectionState::can_reconnect)
+                || matches!(
+                    state,
+                    RuntimeStatePresentation::Offline
+                        | RuntimeStatePresentation::Stopped
+                        | RuntimeStatePresentation::Paused
+                        | RuntimeStatePresentation::NeedsAttention
+                        | RuntimeStatePresentation::Failed
+                ));
+        let can_disconnect = !is_local
+            && (pool_state.is_some_and(|s| s.is_online() || s.is_connecting_or_reconnecting())
+                || (is_active && self.remote_client.is_some()));
+
         Some(RuntimeDetailSnapshot {
             runtime_id: id,
             name: name.clone(),
@@ -27287,6 +27870,9 @@ impl VibexWorkbench {
             is_active,
             is_ssh,
             is_wsl,
+            auto_connect,
+            can_reconnect,
+            can_disconnect,
             state_label: runtime_state_label(state).to_string(),
             state_tone,
             type_label,
@@ -27324,8 +27910,7 @@ impl VibexWorkbench {
 
         if self.runtime_manager_nsh.is_none() {
             let initial = self.build_runtime_manager_snapshot(1, cx);
-            let (bridge, mut cmd_rx) =
-                vibex_topbar_ui::RuntimeManagerBridge::new(initial.clone());
+            let (bridge, mut cmd_rx) = vibex_topbar_ui::RuntimeManagerBridge::new(initial.clone());
             let (view, env) = crate::topbar_nsh::mount_topbar_nsh_view::<
                 vibex_topbar_ui::RuntimeManagerRoot,
                 _,
@@ -27384,7 +27969,13 @@ impl VibexWorkbench {
                 cx.open_url(DOCS_SELF_HOSTED_SERVER_URL);
             }
             RuntimeManagerCommand::SwitchRuntime(id) => {
-                self.switch_to_runtime(id, cx);
+                self.select_single_runtime_scope(id, cx);
+            }
+            RuntimeManagerCommand::SetScopeAll => {
+                self.set_sidebar_runtime_scope(SidebarRuntimeScope::All, cx);
+            }
+            RuntimeManagerCommand::SetScopeOnline => {
+                self.set_sidebar_runtime_scope(SidebarRuntimeScope::Online, cx);
             }
             RuntimeManagerCommand::OpenDetail(id) => {
                 self.open_runtime_detail(id, cx);
@@ -27465,6 +28056,18 @@ impl VibexWorkbench {
             RuntimeManagerCommand::DismissSshUninstallError => {
                 self.ssh_uninstall_error = None;
                 cx.notify();
+            }
+            RuntimeManagerCommand::ReconnectRuntime(runtime_id) => {
+                self.reconnect_pooled_runtime(runtime_id, cx);
+            }
+            RuntimeManagerCommand::DisconnectRuntime(runtime_id) => {
+                self.disconnect_pooled_runtime(runtime_id, cx);
+            }
+            RuntimeManagerCommand::SetAutoConnect {
+                runtime_id,
+                enabled,
+            } => {
+                self.set_runtime_auto_connect(runtime_id, enabled, cx);
             }
             RuntimeManagerCommand::ConfirmRemoveRuntime(runtime_id) => {
                 self.remove_runtime(runtime_id, cx);
@@ -27773,6 +28376,47 @@ impl VibexWorkbench {
                 if self.runtime_switch_pending.as_deref() == Some(id) {
                     return RuntimeStatePresentation::Connecting;
                 }
+                if let Some(pool_state) = self.runtime_pool.state(id) {
+                    return match pool_state {
+                        RuntimeConnectionState::Online { .. } => self
+                            .runtime_pool
+                            .online_client(id)
+                            .map(|client| match client.backend.connection_state().state {
+                                RemoteConnectionState::Online => RuntimeStatePresentation::Ready,
+                                RemoteConnectionState::Degraded => {
+                                    RuntimeStatePresentation::Degraded
+                                }
+                                RemoteConnectionState::Reconnecting => {
+                                    RuntimeStatePresentation::Reconnecting
+                                }
+                                RemoteConnectionState::Offline => RuntimeStatePresentation::Offline,
+                                RemoteConnectionState::Revoked => RuntimeStatePresentation::Revoked,
+                                RemoteConnectionState::Incompatible => {
+                                    RuntimeStatePresentation::Incompatible
+                                }
+                                RemoteConnectionState::Idle
+                                | RemoteConnectionState::Resolving
+                                | RemoteConnectionState::Probing
+                                | RemoteConnectionState::Connecting
+                                | RemoteConnectionState::Authenticating
+                                | RemoteConnectionState::Syncing => {
+                                    RuntimeStatePresentation::Connecting
+                                }
+                            })
+                            .unwrap_or(RuntimeStatePresentation::Ready),
+                        RuntimeConnectionState::Connecting { .. } => {
+                            RuntimeStatePresentation::Connecting
+                        }
+                        RuntimeConnectionState::Reconnecting { .. } => {
+                            RuntimeStatePresentation::Reconnecting
+                        }
+                        RuntimeConnectionState::NeedsAttention { .. } => {
+                            RuntimeStatePresentation::NeedsAttention
+                        }
+                        RuntimeConnectionState::Offline { .. } => RuntimeStatePresentation::Offline,
+                        RuntimeConnectionState::Paused => RuntimeStatePresentation::Paused,
+                    };
+                }
                 let is_active = self.runtime_registry.active_runtime_id() == id;
                 if !is_active {
                     return RuntimeStatePresentation::Stopped;
@@ -27800,6 +28444,2755 @@ impl VibexWorkbench {
                 }
             }
         }
+    }
+
+    fn remote_runtime_kind_for(&self, runtime_id: &str) -> RemoteRuntimeKind {
+        if self.ssh_profile_for_runtime(runtime_id).is_some() {
+            RemoteRuntimeKind::Ssh
+        } else if self.wsl_profile_for_runtime(runtime_id).is_some()
+            || self.wsl_runtime_labels.contains_key(runtime_id)
+        {
+            RemoteRuntimeKind::Wsl
+        } else {
+            RemoteRuntimeKind::DirectOrRelay
+        }
+    }
+
+    fn runtime_route_badge_for(
+        &self,
+        runtime_id: &str,
+        client: &DesktopRemoteClient,
+    ) -> RuntimeRouteBadge {
+        match self.remote_runtime_kind_for(runtime_id) {
+            RemoteRuntimeKind::Ssh => RuntimeRouteBadge::Ssh,
+            RemoteRuntimeKind::Wsl => RuntimeRouteBadge::Wsl,
+            RemoteRuntimeKind::DirectOrRelay => {
+                if client.credential.is_relay_only() {
+                    RuntimeRouteBadge::Relay
+                } else {
+                    RuntimeRouteBadge::LocalNetwork
+                }
+            }
+        }
+    }
+
+    /// Starts background connections for registered remotes with `auto_connect`
+    /// enabled (capped at [`MAX_AUTO_CONNECT_REMOTES`]), while marking opt-out
+    /// remotes as `Paused`. Never pops modal dialogs on background conflicts.
+    fn start_background_runtime_pool(&mut self, cx: &mut Context<Self>) {
+        if std::env::var_os("VIBEX_DISABLE_REMOTE_CLIENT").is_some() {
+            return;
+        }
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let active_remote_id = (active_id != LOCAL_RUNTIME_ID).then_some(active_id.as_str());
+        let paused_ids: Vec<(String, RemoteRuntimeKind)> = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .filter(|rt| !rt.auto_connect && active_remote_id != Some(rt.id.as_str()))
+            .map(|rt| (rt.id.clone(), self.remote_runtime_kind_for(&rt.id)))
+            .collect();
+        for (id, kind) in paused_ids {
+            self.runtime_pool.mark_paused(&id, kind);
+        }
+        let candidates = select_auto_connect_candidates(
+            &self.runtime_registry.runtimes,
+            active_remote_id,
+            MAX_AUTO_CONNECT_REMOTES,
+        );
+        for runtime in candidates {
+            self.connect_pooled_runtime_in_background(runtime, cx);
+        }
+        self.sync_connections_live_status(cx);
+    }
+
+    /// Adopts an SSH tunnel into `runtime_pool` with a per-runtime watchdog
+    /// that triggers exponential backoff reconnect if the forward exits.
+    fn adopt_pooled_ssh_tunnel(
+        &mut self,
+        runtime_id: String,
+        tunnel: TunnelProcess,
+        spec: TunnelSpec,
+        cx: &mut Context<Self>,
+    ) {
+        let tunnel_gen = self
+            .runtime_pool
+            .install_ssh_tunnel(&runtime_id, tunnel, spec, None);
+        let watched_id = runtime_id.clone();
+        let watchdog = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let exited = entity.update(cx, |this, cx| {
+                        let Some(slot) = this.runtime_pool.slot_mut(&watched_id) else {
+                            return Some(false);
+                        };
+                        let Some(managed) = slot.ssh_tunnel.as_mut() else {
+                            return Some(false);
+                        };
+                        if managed.generation != tunnel_gen {
+                            return Some(false);
+                        }
+                        managed.process.try_wait().ok().flatten()?;
+                        let stderr = managed.process.stderr_tail();
+                        let paused = slot.state.is_paused();
+                        this.runtime_pool.drop_ssh_tunnel(&watched_id);
+                        this.sidebar_mirrors.mark_offline(&watched_id);
+                        if !paused {
+                            let auto_connect = this
+                                .runtime_registry
+                                .remote(&watched_id)
+                                .is_some_and(|rt| rt.auto_connect);
+                            let reason = (!stderr.is_empty()).then_some(stderr);
+                            if auto_connect {
+                                this.schedule_pooled_reconnect(watched_id.clone(), reason, cx);
+                            } else {
+                                this.runtime_pool.mark_offline(
+                                    &watched_id,
+                                    RemoteRuntimeKind::Ssh,
+                                    reason,
+                                );
+                            }
+                            this.sync_connections_live_status(cx);
+                            cx.notify();
+                        }
+                        Some(true)
+                    });
+                    if !matches!(exited, Ok(None)) {
+                        break;
+                    }
+                }
+            },
+        );
+        self.runtime_pool
+            .set_ssh_tunnel_watchdog(&runtime_id, Some(watchdog));
+    }
+
+    /// Connects a registered remote runtime in the background without stealing
+    /// focal workbench authority or popping modal conflict dialogs.
+    fn connect_pooled_runtime_in_background(
+        &mut self,
+        runtime: RegisteredRuntime,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime_id = runtime.id.clone();
+        if self.runtime_pool.has_online_client(&runtime_id)
+            || self
+                .runtime_pool
+                .state(&runtime_id)
+                .is_some_and(|s| matches!(s, RuntimeConnectionState::Connecting { .. }))
+        {
+            return;
+        }
+        let kind = self.remote_runtime_kind_for(&runtime_id);
+        let generation = self
+            .runtime_pool
+            .mark_connecting(&runtime_id, kind, "connecting");
+        self.sync_connections_live_status(cx);
+
+        match kind {
+            RemoteRuntimeKind::Ssh => {
+                let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) else {
+                    self.runtime_pool.mark_offline(
+                        &runtime_id,
+                        kind,
+                        Some("SSH profile missing".to_string()),
+                    );
+                    return;
+                };
+                let reused_port = self
+                    .runtime_pool
+                    .live_ssh_tunnel_port_for_profile(&runtime_id, &profile);
+                let actual_local_port = match reused_port {
+                    Some(port) => port,
+                    None => match self
+                        .runtime_pool
+                        .allocate_loopback_port(&runtime_id, profile.local_tunnel_port)
+                    {
+                        Ok(port) => port,
+                        Err(error) => {
+                            self.handle_pooled_connect_failure(
+                                runtime_id,
+                                kind,
+                                generation,
+                                format!("{}: {}", error.code, error.message),
+                                cx,
+                            );
+                            return;
+                        }
+                    },
+                };
+                let credential = if actual_local_port != profile.local_tunnel_port {
+                    credential_with_local_port(&runtime.credential, actual_local_port)
+                } else {
+                    runtime.credential.clone()
+                };
+                let need_new_tunnel = reused_port.is_none();
+                let program = profile
+                    .ssh_client_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("ssh"));
+                let destination = profile.ssh_destination();
+                let config_path = profile.ssh_config_path.clone();
+                let conflict_policy = profile.home_conflict_policy;
+                let connect_id = runtime_id.clone();
+
+                struct BgSshReady {
+                    client: DesktopRemoteClient,
+                    tunnel: Option<(TunnelProcess, TunnelSpec)>,
+                }
+
+                struct BgSshHomeLocked {
+                    message: String,
+                    inspection: Option<RemoteHomeInspection>,
+                    upgrade_required: bool,
+                }
+
+                enum BgSshOutcome {
+                    Ready(Box<BgSshReady>),
+                    HomeLocked(Box<BgSshHomeLocked>),
+                    Failed(String),
+                }
+
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    let spawned_tunnel = if need_new_tunnel {
+                        let command = match SshCommand::for_destination(
+                            program,
+                            &destination,
+                            config_path.as_deref(),
+                        ) {
+                            Ok(cmd) => cmd,
+                            Err(e) => {
+                                return BgSshOutcome::Failed(format!("{}: {}", e.code, e.message));
+                            }
+                        };
+                        let launch = match LaunchConfig::new(
+                            &profile.remote_home,
+                            &profile.remote_install_root,
+                            &profile.workspace_roots,
+                            profile.remote_port,
+                        ) {
+                            Ok(launch)
+                                if profile.macos_lifecycle == SshMacOsLifecycle::LaunchAgent =>
+                            {
+                                launch.with_launch_agent(
+                                    crate::ssh_connection::launchd::label_for_profile(&profile.id),
+                                )
+                            }
+                            Ok(launch) => launch,
+                            Err(e) => {
+                                return BgSshOutcome::Failed(format!("{}: {}", e.code, e.message));
+                            }
+                        }
+                        .with_runtime_home(profile.runtime_home_path());
+
+                        let mut spawn_spec = match TunnelSpec::new(
+                            command.program.clone(),
+                            destination,
+                            config_path,
+                            actual_local_port,
+                            profile.remote_port,
+                        ) {
+                            Ok(spec) => spec,
+                            Err(e) => {
+                                return BgSshOutcome::Failed(format!("{}: {}", e.code, e.message));
+                            }
+                        };
+
+                        let start_once = |cmd: &SshCommand, cfg: &LaunchConfig| {
+                            if let Some(label) = cfg.launch_agent_label.as_deref() {
+                                crate::ssh_connection::launchd::ensure_started(cmd, cfg, label)
+                                    .map_err(|e| (e.code, e.message))
+                            } else {
+                                supervisor::ensure_started(cmd, cfg)
+                                    .map_err(|e| (e.code, e.message))
+                            }
+                        };
+
+                        match start_once(&command, &launch) {
+                            Ok(_) => {}
+                            Err((code, message)) if code == "ssh_runtime_home_locked" => {
+                                match conflict_policy {
+                                    RemoteHomeConflictPolicy::Ask => {
+                                        let (inspection, upgrade_required) =
+                                            match supervisor::inspect_remote_home(&command, &launch)
+                                            {
+                                                Ok(insp) => (Some(insp), false),
+                                                Err(err) => {
+                                                    (None, err.is_legacy_home_command_unsupported())
+                                                }
+                                            };
+                                        return BgSshOutcome::HomeLocked(Box::new(
+                                            BgSshHomeLocked {
+                                                message: format!("{code}: {message}"),
+                                                inspection,
+                                                upgrade_required,
+                                            },
+                                        ));
+                                    }
+                                    RemoteHomeConflictPolicy::Attach => {
+                                        let gateway = match supervisor::ensure_remote_local_gateway(
+                                            &command, &launch,
+                                        ) {
+                                            Ok(gw) => gw,
+                                            Err(err) => {
+                                                if err.is_legacy_home_command_unsupported() {
+                                                    return BgSshOutcome::HomeLocked(Box::new(
+                                                        BgSshHomeLocked {
+                                                            message: format!("{code}: {message}"),
+                                                            inspection: None,
+                                                            upgrade_required: true,
+                                                        },
+                                                    ));
+                                                }
+                                                return BgSshOutcome::Failed(format!(
+                                                    "{}: {}",
+                                                    err.code, err.message
+                                                ));
+                                            }
+                                        };
+                                        spawn_spec.remote_port = gateway.port;
+                                    }
+                                    RemoteHomeConflictPolicy::TakeOver => {
+                                        let outcome = match supervisor::takeover_remote_home(
+                                            &command,
+                                            &launch,
+                                            "vibex-ssh-remote",
+                                            true,
+                                            15_000,
+                                        ) {
+                                            Ok(out) => out,
+                                            Err(err) => {
+                                                if err.is_legacy_home_command_unsupported() {
+                                                    return BgSshOutcome::HomeLocked(Box::new(
+                                                        BgSshHomeLocked {
+                                                            message: format!("{code}: {message}"),
+                                                            inspection: None,
+                                                            upgrade_required: true,
+                                                        },
+                                                    ));
+                                                }
+                                                return BgSshOutcome::Failed(format!(
+                                                    "{}: {}",
+                                                    err.code, err.message
+                                                ));
+                                            }
+                                        };
+                                        if !matches!(
+                                            outcome.status.as_str(),
+                                            "yielded" | "already_free"
+                                        ) {
+                                            return BgSshOutcome::Failed(
+                                                outcome.reason.unwrap_or_else(|| {
+                                                    "remote home owner declined takeover"
+                                                        .to_string()
+                                                }),
+                                            );
+                                        }
+                                        if let Err((c, m)) = start_once(&command, &launch) {
+                                            return BgSshOutcome::Failed(format!("{c}: {m}"));
+                                        }
+                                    }
+                                }
+                            }
+                            Err((code, message)) => {
+                                return BgSshOutcome::Failed(format!("{code}: {message}"));
+                            }
+                        }
+
+                        let mut tunnel = match TunnelProcess::spawn(&spawn_spec) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                return BgSshOutcome::Failed(format!("{}: {}", e.code, e.message));
+                            }
+                        };
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while !crate::ssh_connection::wsl::localhost_forwarded(
+                            spawn_spec.local_port,
+                        ) {
+                            if std::time::Instant::now() >= deadline
+                                || tunnel.try_wait().ok().flatten().is_some()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Some((tunnel, spawn_spec))
+                    } else {
+                        None
+                    };
+
+                    match DesktopRemoteClient::start(connect_id, credential).await {
+                        Ok(client) => BgSshOutcome::Ready(Box::new(BgSshReady {
+                            client,
+                            tunnel: spawned_tunnel,
+                        })),
+                        Err(err) => BgSshOutcome::Failed(format!("{} — {}", err.code, err.message)),
+                    }
+                });
+
+                let finish_id = runtime_id.clone();
+                let task = cx.spawn(
+                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let outcome = runner.await;
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.runtime_pool.generation(&finish_id) != generation {
+                                return;
+                            }
+                            match outcome {
+                                Ok(BgSshOutcome::Ready(ready)) => {
+                                    let BgSshReady { client, tunnel } = *ready;
+                                    if let Some((process, spec)) = tunnel {
+                                        this.adopt_pooled_ssh_tunnel(
+                                            finish_id.clone(),
+                                            process,
+                                            spec,
+                                            cx,
+                                        );
+                                    }
+                                    this.finish_pooled_connect_success(
+                                        finish_id,
+                                        RemoteRuntimeKind::Ssh,
+                                        client,
+                                        cx,
+                                    );
+                                }
+                                Ok(BgSshOutcome::HomeLocked(locked)) => {
+                                    let BgSshHomeLocked {
+                                        message,
+                                        inspection,
+                                        upgrade_required,
+                                    } = *locked;
+                                    this.runtime_pool.release_loopback_port(&finish_id);
+                                    this.runtime_pool.mark_needs_attention(
+                                        &finish_id,
+                                        RemoteRuntimeKind::Ssh,
+                                        RuntimeAttentionReason::RemoteHomeConflict {
+                                            inspection,
+                                            upgrade_required,
+                                        },
+                                        Some(message),
+                                    );
+                                    this.sync_connections_live_status(cx);
+                                    cx.notify();
+                                }
+                                Ok(BgSshOutcome::Failed(error)) => {
+                                    this.runtime_pool.release_loopback_port(&finish_id);
+                                    this.handle_pooled_connect_failure(
+                                        finish_id,
+                                        RemoteRuntimeKind::Ssh,
+                                        generation,
+                                        error,
+                                        cx,
+                                    );
+                                }
+                                Err(_) => {
+                                    this.runtime_pool.release_loopback_port(&finish_id);
+                                    this.handle_pooled_connect_failure(
+                                        finish_id,
+                                        RemoteRuntimeKind::Ssh,
+                                        generation,
+                                        "background SSH connect task stopped".to_string(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    },
+                );
+                self.runtime_pool
+                    .set_connect_task(&runtime_id, kind, Some(task));
+            }
+            RemoteRuntimeKind::Wsl => {
+                let Some(profile) = self.wsl_profile_for_runtime(&runtime_id) else {
+                    self.runtime_pool.mark_offline(
+                        &runtime_id,
+                        kind,
+                        Some("WSL profile missing".to_string()),
+                    );
+                    return;
+                };
+                let home_dir = self
+                    .config
+                    .as_ref()
+                    .map(|config| config.home_dir.clone())
+                    .unwrap_or_default();
+                let provisioner = match WslProvisioner::new(
+                    "wsl.exe",
+                    &profile.distro,
+                    &profile.remote_home,
+                    &profile.install_root,
+                    &profile.workspace_roots,
+                    profile.remote_port,
+                    home_dir,
+                ) {
+                    Ok(p) => p,
+                    Err(error) => {
+                        self.handle_pooled_connect_failure(
+                            runtime_id,
+                            kind,
+                            generation,
+                            error.message,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let port = profile.remote_port;
+                let connect_id = runtime_id.clone();
+                let credential = runtime.credential.clone();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    let (keepalive, _) = provisioner
+                        .start_foreground()
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                    while !crate::ssh_connection::wsl::localhost_forwarded(port) {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("WSL2 localhost forwarding is unavailable".to_string());
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    let client = DesktopRemoteClient::start(connect_id, credential)
+                        .await
+                        .map_err(|e| format!("{} — {}", e.code, e.message))?;
+                    Ok::<
+                        (
+                            crate::ssh_connection::wsl::WslKeepalive,
+                            DesktopRemoteClient,
+                        ),
+                        String,
+                    >((keepalive, client))
+                });
+                let finish_id = runtime_id.clone();
+                let task = cx.spawn(
+                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let outcome = runner.await;
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.runtime_pool.generation(&finish_id) != generation {
+                                return;
+                            }
+                            match outcome {
+                                Ok(Ok((keepalive, client))) => {
+                                    this.runtime_pool
+                                        .install_wsl_keepalive(&finish_id, keepalive, None);
+                                    this.finish_pooled_connect_success(
+                                        finish_id,
+                                        RemoteRuntimeKind::Wsl,
+                                        client,
+                                        cx,
+                                    );
+                                }
+                                Ok(Err(error)) => {
+                                    this.handle_pooled_connect_failure(
+                                        finish_id,
+                                        RemoteRuntimeKind::Wsl,
+                                        generation,
+                                        error,
+                                        cx,
+                                    );
+                                }
+                                Err(_) => {
+                                    this.handle_pooled_connect_failure(
+                                        finish_id,
+                                        RemoteRuntimeKind::Wsl,
+                                        generation,
+                                        "background WSL connect task stopped".to_string(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    },
+                );
+                self.runtime_pool
+                    .set_connect_task(&runtime_id, kind, Some(task));
+            }
+            RemoteRuntimeKind::DirectOrRelay => {
+                let connect_id = runtime_id.clone();
+                let credential = runtime.credential.clone();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    DesktopRemoteClient::start(connect_id, credential)
+                        .await
+                        .map_err(|e| format!("{} — {}", e.code, e.message))
+                });
+                let finish_id = runtime_id.clone();
+                let task = cx.spawn(
+                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let outcome = runner.await;
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.runtime_pool.generation(&finish_id) != generation {
+                                return;
+                            }
+                            match outcome {
+                                Ok(Ok(client)) => {
+                                    this.finish_pooled_connect_success(
+                                        finish_id,
+                                        RemoteRuntimeKind::DirectOrRelay,
+                                        client,
+                                        cx,
+                                    );
+                                }
+                                Ok(Err(error)) => {
+                                    this.handle_pooled_connect_failure(
+                                        finish_id,
+                                        RemoteRuntimeKind::DirectOrRelay,
+                                        generation,
+                                        error,
+                                        cx,
+                                    );
+                                }
+                                Err(_) => {
+                                    this.handle_pooled_connect_failure(
+                                        finish_id,
+                                        RemoteRuntimeKind::DirectOrRelay,
+                                        generation,
+                                        "background remote connect task stopped".to_string(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    },
+                );
+                self.runtime_pool
+                    .set_connect_task(&runtime_id, kind, Some(task));
+            }
+        }
+    }
+
+    fn finish_pooled_connect_success(
+        &mut self,
+        runtime_id: String,
+        kind: RemoteRuntimeKind,
+        client: DesktopRemoteClient,
+        cx: &mut Context<Self>,
+    ) {
+        self.runtime_connect_errors.remove(&runtime_id);
+        if let Some(info) = client.backend.transport().server_info() {
+            let server_kind = info.server_kind;
+            let display_name = info.server_display_name.clone();
+            if let Some(runtime) = self.runtime_registry.remote_mut(&runtime_id) {
+                let kind_changed = runtime.observe_server_kind(server_kind);
+                let name_changed = runtime.observe_server_display_name(&display_name);
+                if kind_changed || name_changed {
+                    self.persist_runtime_registry(cx);
+                }
+            }
+        }
+        let route = self.runtime_route_badge_for(&runtime_id, &client);
+        self.runtime_pool.install_online_client(
+            &runtime_id,
+            kind,
+            route,
+            client.clone(),
+            unix_timestamp_ms(),
+        );
+        self.ensure_pooled_sidebar_pump(runtime_id.clone(), client, cx);
+        if self.resolve_config_target_runtime_id() == runtime_id {
+            self.config_bound_runtime_id = None;
+            self.sync_config_target_views(cx);
+        }
+        if self.ui_state.workbench.active_tab == "usage" {
+            self.sync_usage_view_backends(cx);
+        }
+        self.sync_connections_live_status(cx);
+        cx.notify();
+    }
+
+    fn handle_pooled_connect_failure(
+        &mut self,
+        runtime_id: String,
+        kind: RemoteRuntimeKind,
+        generation: u64,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_pool.generation(&runtime_id) != generation {
+            return;
+        }
+        let paused = self
+            .runtime_pool
+            .state(&runtime_id)
+            .is_some_and(RuntimeConnectionState::is_paused);
+        if paused {
+            return;
+        }
+        self.sidebar_mirrors.mark_offline(&runtime_id);
+        let auto_connect = self
+            .runtime_registry
+            .remote(&runtime_id)
+            .is_some_and(|rt| rt.auto_connect);
+        if auto_connect {
+            self.schedule_pooled_reconnect(runtime_id, Some(error), cx);
+        } else {
+            self.runtime_pool
+                .mark_offline(&runtime_id, kind, Some(error));
+            self.sync_connections_live_status(cx);
+            cx.notify();
+        }
+    }
+
+    fn schedule_pooled_reconnect(
+        &mut self,
+        runtime_id: String,
+        last_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = self.remote_runtime_kind_for(&runtime_id);
+        let generation = self.runtime_pool.generation(&runtime_id);
+        let (_attempt, delay) =
+            self.runtime_pool
+                .mark_reconnecting(&runtime_id, kind, unix_timestamp_ms(), last_error);
+        let retry_id = runtime_id.clone();
+        let task = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(delay).await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.runtime_pool.generation(&retry_id) != generation {
+                        return;
+                    }
+                    if this
+                        .runtime_pool
+                        .state(&retry_id)
+                        .is_some_and(RuntimeConnectionState::is_paused)
+                    {
+                        return;
+                    }
+                    let Some(runtime) = this.runtime_registry.remote(&retry_id).cloned() else {
+                        return;
+                    };
+                    if !runtime.auto_connect {
+                        return;
+                    }
+                    this.connect_pooled_runtime_in_background(runtime, cx);
+                });
+            },
+        );
+        self.runtime_pool
+            .set_reconnect_task(&runtime_id, Some(task));
+        self.sync_connections_live_status(cx);
+        cx.notify();
+    }
+
+    /// Starts the L1 lightweight sidebar mirror event pump for an online pooled
+    /// remote runtime if one is not already active.
+    fn ensure_pooled_sidebar_pump(
+        &mut self,
+        runtime_id: String,
+        client: DesktopRemoteClient,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .runtime_pool
+            .slot(&runtime_id)
+            .is_some_and(|slot| slot.sidebar_pump_task.is_some())
+        {
+            return;
+        }
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        enum MirrorSignal {
+            Snapshot(crate::sidebar_mirror::RuntimeSidebarMirror),
+            Renamed(String),
+            Disconnected,
+        }
+
+        let display_name = self
+            .runtime_registry
+            .remote(&runtime_id)
+            .map(RegisteredRuntime::display_label)
+            .unwrap_or_else(|| runtime_id.clone());
+        let (tx, mut rx) = mpsc::channel::<MirrorSignal>(16);
+        let pump_runtime_id = runtime_id.clone();
+        let pump_backend = client.backend.clone();
+        let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
+            let facade = pump_backend.facade();
+            let mut current_name = display_name;
+            if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                pump_runtime_id.clone(),
+                current_name.clone(),
+                &facade,
+                unix_timestamp_ms(),
+            )
+            .await
+                && tx.send(MirrorSignal::Snapshot(mirror)).await.is_err()
+            {
+                return;
+            }
+            let Ok(mut subscription) = pump_backend.subscribe() else {
+                let _ = tx.send(MirrorSignal::Disconnected).await;
+                return;
+            };
+            let mut last_refresh = std::time::Instant::now();
+            loop {
+                match subscription.next().await {
+                    Ok(Some(BackendEvent::Disconnected)) => {
+                        let _ = tx.send(MirrorSignal::Disconnected).await;
+                        return;
+                    }
+                    Ok(Some(BackendEvent::RuntimeRenamed(renamed))) => {
+                        current_name = renamed.display_name.clone();
+                        if tx
+                            .send(MirrorSignal::Renamed(renamed.display_name))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await
+                            && tx.send(MirrorSignal::Snapshot(mirror)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Some(event)) if backend_event_invalidates_sidebar(&event) => {
+                        let elapsed = last_refresh.elapsed();
+                        let min_gap = Duration::from_millis(400);
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                        last_refresh = std::time::Instant::now();
+                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await
+                            && tx.send(MirrorSignal::Snapshot(mirror)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        let _ = tx.send(MirrorSignal::Disconnected).await;
+                        return;
+                    }
+                }
+            }
+        }));
+
+        let drain_id = runtime_id.clone();
+        let generation = self.runtime_pool.generation(&runtime_id);
+        let drain_task = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _guard = pump_guard;
+                while let Some(signal) = rx.recv().await {
+                    let keep_going = entity.update(cx, |this, cx| {
+                        if this.runtime_pool.generation(&drain_id) != generation {
+                            return false;
+                        }
+                        match signal {
+                            MirrorSignal::Snapshot(mirror) => {
+                                if this.sidebar_mirrors.upsert(mirror) {
+                                    this.schedule_sidebar_mirror_flush(cx);
+                                }
+                                cx.notify();
+                                true
+                            }
+                            MirrorSignal::Renamed(new_name) => {
+                                if let Some(rt) = this.runtime_registry.remote_mut(&drain_id)
+                                    && rt.observe_server_display_name(&new_name)
+                                {
+                                    this.persist_runtime_registry(cx);
+                                }
+                                cx.notify();
+                                true
+                            }
+                            MirrorSignal::Disconnected => {
+                                this.sidebar_mirrors.mark_offline(&drain_id);
+                                let paused = this
+                                    .runtime_pool
+                                    .state(&drain_id)
+                                    .is_some_and(RuntimeConnectionState::is_paused);
+                                if !paused {
+                                    let auto_connect = this
+                                        .runtime_registry
+                                        .remote(&drain_id)
+                                        .is_some_and(|rt| rt.auto_connect);
+                                    if auto_connect {
+                                        this.schedule_pooled_reconnect(drain_id.clone(), None, cx);
+                                    } else {
+                                        let kind = this.remote_runtime_kind_for(&drain_id);
+                                        this.runtime_pool.mark_offline(&drain_id, kind, None);
+                                        this.sync_connections_live_status(cx);
+                                        cx.notify();
+                                    }
+                                }
+                                false
+                            }
+                        }
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        break;
+                    }
+                }
+            },
+        );
+        self.runtime_pool
+            .set_sidebar_pump_task(&runtime_id, Some(drain_task));
+    }
+
+    fn schedule_sidebar_mirror_flush(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(CACHE_FLUSH_DEBOUNCE).await;
+                let payload = entity
+                    .update(cx, |this, _| {
+                        this.sidebar_mirrors.take_cache_payload_for_flush()
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((path, bytes)) = payload {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let _ = write_cache_atomic(&path, &bytes);
+                        })
+                        .await;
+                }
+            },
+        );
+        self.sidebar_mirrors.set_flush_task(Some(task));
+    }
+
+    fn set_runtime_auto_connect(
+        &mut self,
+        runtime_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.runtime_registry.set_auto_connect(&runtime_id, enabled) {
+            return;
+        }
+        self.persist_runtime_registry(cx);
+        if enabled {
+            let should_connect = self.runtime_pool.state(&runtime_id).is_none_or(|state| {
+                matches!(
+                    state,
+                    RuntimeConnectionState::Paused | RuntimeConnectionState::Offline { .. }
+                )
+            });
+            if should_connect
+                && let Some(runtime) = self.runtime_registry.remote(&runtime_id).cloned()
+            {
+                self.connect_pooled_runtime_in_background(runtime, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn reconnect_pooled_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime_registry.remote(&runtime_id).cloned() else {
+            return;
+        };
+        if let Some((inspection, upgrade_required)) =
+            self.runtime_pool.pending_home_conflict(&runtime_id)
+            && let Some(profile) = self.ssh_profile_for_runtime(&runtime_id)
+        {
+            self.close_runtime_manager(cx);
+            self.open_ssh_home_conflict_dialog(
+                SshHomeConflictTarget::Restore {
+                    runtime: Box::new(runtime),
+                    profile: Box::new(profile),
+                    origin: RuntimeConnectOrigin::Switch,
+                },
+                inspection,
+                upgrade_required,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.runtime_connect_errors.remove(&runtime_id);
+        let kind = self.remote_runtime_kind_for(&runtime_id);
+        self.runtime_pool.bump_generation(&runtime_id, kind);
+        self.connect_pooled_runtime_in_background(runtime, cx);
+        cx.notify();
+    }
+
+    fn disconnect_pooled_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        if let Some(client) = self.runtime_pool.pause_runtime(&runtime_id) {
+            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                let _ = client.backend.disconnect().await;
+            });
+        } else {
+            let kind = self.remote_runtime_kind_for(&runtime_id);
+            self.runtime_pool.mark_paused(&runtime_id, kind);
+        }
+        self.sidebar_mirrors.mark_offline(&runtime_id);
+        let was_active = self.runtime_registry.active_runtime_id() == runtime_id
+            && self
+                .remote_client
+                .as_ref()
+                .is_some_and(|client| client.runtime_id == runtime_id);
+        if was_active {
+            self.activate_local_runtime(cx);
+        } else {
+            self.sync_connections_live_status(cx);
+            cx.notify();
+        }
+    }
+
+    /// Cancels an in-flight runtime switch (triggered via `Esc`) without
+    /// disturbing the currently active workbench canvas.
+    fn cancel_pending_runtime_switch(&mut self, cx: &mut Context<Self>) {
+        let Some(pending_id) = self.runtime_switch_pending.take() else {
+            return;
+        };
+        if self.backend.is_none() {
+            // Do not cancel the initial boot before any authority exists.
+            self.runtime_switch_pending = Some(pending_id);
+            return;
+        }
+        self.boot_task = None;
+        self.ssh_restore_fallback = None;
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_new_session_runtime = None;
+        self.runtime_pool.release_loopback_port(&pending_id);
+        self.runtime_note = None;
+        self.runtime_status = RuntimeStatus::Ready;
+        self.sync_connections_live_status(cx);
+        cx.notify();
+    }
+
+    /// Snapshots the currently authoritative focal runtime into an L1
+    /// [`RuntimeSidebarMirror`] so aggregated sidebar projection treats focal
+    /// and background runtimes uniformly with zero extra IPC.
+    fn snapshot_focal_sidebar_mirror(&self) -> RuntimeSidebarMirror {
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let display_name = if active_id == LOCAL_RUNTIME_ID {
+            self.local_runtime_label()
+        } else {
+            self.runtime_registry
+                .remote(&active_id)
+                .map(RegisteredRuntime::display_label)
+                .unwrap_or_else(|| active_id.clone())
+        };
+
+        let mut project_map: BTreeMap<String, SidebarProjectMirror> = BTreeMap::new();
+        let mut workspaces = Vec::new();
+        for (project, ws) in &self.workspaces {
+            if self.is_bot_home_workspace_record(ws) {
+                continue;
+            }
+            project_map
+                .entry(project.id.as_str().to_string())
+                .or_insert_with(|| SidebarProjectMirror {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    root_path: project.root_path.clone(),
+                });
+            workspaces.push(SidebarWorkspaceMirror {
+                id: ws.id.clone(),
+                project_id: ws.project_id.clone(),
+                root_path: ws.root_path.clone(),
+                branch: None,
+                is_worktree: ws.mode == WorkspaceMode::VibexWorktree,
+            });
+        }
+
+        let mut sessions = Vec::new();
+        let mut attention_session_ids = BTreeSet::new();
+        let mut running_session_count = 0usize;
+        for session in &self.sessions {
+            if !session_belongs_on_sidebar(session) {
+                continue;
+            }
+            let row_state = self.sidebar_session_row_state(session);
+            let state_str = match row_state {
+                AgentSessionState::NeedsInput => "needs_input",
+                AgentSessionState::Running => "running",
+                AgentSessionState::Error => "error",
+                AgentSessionState::Initializing => "initializing",
+                AgentSessionState::Closed => "closed",
+                AgentSessionState::Archived => "archived",
+                AgentSessionState::Idle => "idle",
+            };
+            let needs_attention = matches!(
+                row_state,
+                AgentSessionState::NeedsInput | AgentSessionState::Error
+            );
+            let is_running = matches!(
+                row_state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            );
+            if needs_attention {
+                attention_session_ids.insert(session.id.clone());
+            }
+            if is_running {
+                running_session_count += 1;
+            }
+            sessions.push(SidebarSessionMirror {
+                id: session.id.clone(),
+                workspace_id: session.workspace_id.clone(),
+                project_id: session.project_id.clone(),
+                title: session.title.clone(),
+                agent_id: session.agent_id.to_string(),
+                state: state_str.to_string(),
+                created_at_ms: session.created_at_ms,
+                updated_at_ms: session.updated_at_ms,
+                archived_at_ms: session.archived_at_ms,
+                deleted_at_ms: session.deleted_at_ms,
+                needs_attention,
+                is_running,
+            });
+        }
+
+        RuntimeSidebarMirror {
+            runtime_id: active_id,
+            display_name,
+            is_live: true,
+            synced_at_ms: Some(unix_timestamp_ms()),
+            projects: project_map.into_values().collect(),
+            workspaces,
+            sessions,
+            session_groups: Vec::new(),
+            attention_session_ids,
+            running_session_count,
+        }
+    }
+
+    /// Keeps `"local"` live in [`Self::sidebar_mirrors`] while a remote runtime
+    /// holds the focal workbench canvas, so local approvals and sessions remain
+    /// real-time in `All` / `Online` aggregated sidebar modes.
+    fn ensure_local_background_sidebar_pump(&mut self, cx: &mut Context<Self>) {
+        if self.local_sidebar_pump_task.is_some() {
+            return;
+        }
+        let Some(local_runtime) = self.runtime.clone() else {
+            return;
+        };
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let display_name = self.local_runtime_label();
+        let (tx, mut rx) = mpsc::channel::<RuntimeSidebarMirror>(8);
+        let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
+            let facade = Arc::new(NativeBackend::new(local_runtime.clone())).facade();
+            if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                LOCAL_RUNTIME_ID.to_string(),
+                display_name.clone(),
+                &facade,
+                unix_timestamp_ms(),
+            )
+            .await
+                && tx.send(mirror).await.is_err()
+            {
+                return;
+            }
+            let mut events = local_runtime.subscribe();
+            let mut last_refresh = std::time::Instant::now();
+            while let Ok(event) = events.recv().await {
+                if matches!(&event, DesktopEvent::Shutdown) {
+                    return;
+                }
+                if matches!(
+                    &event,
+                    DesktopEvent::Timeline(e) if timeline_live_event_is_streaming_only(e)
+                ) {
+                    continue;
+                }
+                let elapsed = last_refresh.elapsed();
+                let min_gap = Duration::from_millis(400);
+                if elapsed < min_gap {
+                    tokio::time::sleep(min_gap - elapsed).await;
+                }
+                last_refresh = std::time::Instant::now();
+                if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                    LOCAL_RUNTIME_ID.to_string(),
+                    display_name.clone(),
+                    &facade,
+                    unix_timestamp_ms(),
+                )
+                .await
+                    && tx.send(mirror).await.is_err()
+                {
+                    return;
+                }
+            }
+        }));
+
+        self.local_sidebar_pump_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _guard = pump_guard;
+                while let Some(mirror) = rx.recv().await {
+                    let keep_going = entity.update(cx, |this, cx| {
+                        if this.runtime_registry.active_runtime_id() == LOCAL_RUNTIME_ID {
+                            return false;
+                        }
+                        if this.sidebar_mirrors.upsert(mirror) {
+                            this.schedule_sidebar_mirror_flush(cx);
+                        }
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        break;
+                    }
+                }
+            },
+        ));
+    }
+
+    /// Switches the sidebar view scope (`All` / `Online` / `Single`) without
+    /// disturbing the currently active focal authority or workbench canvas.
+    fn set_sidebar_runtime_scope(&mut self, scope: SidebarRuntimeScope, cx: &mut Context<Self>) {
+        self.close_runtime_manager(cx);
+        if self.ui_state.sidebar.runtime_scope != scope {
+            self.ui_state.sidebar.runtime_scope = scope;
+            self.queue_ui_state();
+        }
+        cx.notify();
+    }
+
+    /// Selects a single runtime scope and activates that runtime as the focal
+    /// workbench authority.
+    fn select_single_runtime_scope(&mut self, id: String, cx: &mut Context<Self>) {
+        let target_scope = SidebarRuntimeScope::single(&id);
+        if self.ui_state.sidebar.runtime_scope != target_scope {
+            self.ui_state.sidebar.runtime_scope = target_scope;
+            self.queue_ui_state();
+        }
+        self.switch_to_runtime(id, cx);
+    }
+
+    /// Selects a session owned by `runtime_id` from an aggregated sidebar or
+    /// cross-instance "Waiting for you" list. Swaps focal authority on demand
+    /// without altering the user's chosen `All` / `Online` sidebar scope.
+    fn select_scoped_session(
+        &mut self,
+        runtime_id: String,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str() {
+            self.pending_scoped_session_focus = None;
+            self.select_session(session_id, cx);
+            return;
+        }
+        self.pending_scoped_new_session_runtime = None;
+        self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
+        self.switch_to_runtime(runtime_id, cx);
+    }
+
+    /// Opens the new-session composer targeting `runtime_id`. Swaps focal
+    /// authority on demand when the requested runtime is not currently focal.
+    fn open_new_session_on_runtime(
+        &mut self,
+        runtime_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str() {
+            self.pending_scoped_new_session_runtime = None;
+            self.open_new_session(None, window, cx);
+            return;
+        }
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
+        self.switch_to_runtime(runtime_id, cx);
+    }
+
+    /// Returns whether `runtime_id` currently has an active online backend.
+    fn is_runtime_online(&self, runtime_id: &str) -> bool {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            return self.runtime.is_some() || self.local_attached.is_some();
+        }
+        self.runtime_pool.has_online_client(runtime_id)
+            || self
+                .remote_client
+                .as_ref()
+                .is_some_and(|client| client.runtime_id == runtime_id)
+    }
+
+    /// Returns the human-friendly display label for `runtime_id`.
+    fn runtime_display_label(&self, runtime_id: &str) -> String {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            return self.local_runtime_label();
+        }
+        self.runtime_registry
+            .remote(runtime_id)
+            .map(RegisteredRuntime::display_label)
+            .unwrap_or_else(|| runtime_id.to_string())
+    }
+
+    /// Resolves which runtime instance-scoped configuration surfaces
+    /// (Management Center, Forge Hub, and Instance-Scoped Settings) target.
+    fn resolve_config_target_runtime_id(&self) -> String {
+        let active_id = self.runtime_registry.active_runtime_id();
+        self.config_scope.resolve_target_runtime_id(
+            &self.ui_state.sidebar.runtime_scope,
+            active_id,
+            |id| self.runtime_registry.remote(id).is_some(),
+            |id| self.is_runtime_online(id),
+        )
+    }
+
+    /// Builds a [`BackendFacade`] for any currently online runtime without
+    /// changing `active_authority_id` or disturbing the focal session.
+    fn backend_facade_for_runtime(&self, runtime_id: &str) -> Option<BackendFacade> {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            if let Some(attached) = self.local_attached.as_ref() {
+                return Some(attached.backend.facade());
+            }
+            if let Some(runtime) = self.runtime.as_ref() {
+                return Some(Arc::new(NativeBackend::new(runtime.clone())).facade());
+            }
+            return None;
+        }
+        if let Some(client) = self.runtime_pool.online_client(runtime_id) {
+            return Some(client.backend.facade());
+        }
+        self.remote_client
+            .as_ref()
+            .filter(|client| client.runtime_id == runtime_id)
+            .map(|client| client.backend.facade())
+    }
+
+    /// Active backend facade for Instance-Scoped Settings subviews
+    /// (`OperatorAccessView`, `ImChannelsView`) that follow the in-page
+    /// `InstanceScopePicker` rather than the focal sidebar session.
+    pub(crate) fn config_target_backend_facade(&self) -> Option<BackendFacade> {
+        let target_id = self.resolve_config_target_runtime_id();
+        self.backend_facade_for_runtime(&target_id)
+            .or_else(|| self.backend.clone())
+    }
+
+    /// Builds the immutable picker snapshot shared by Management Center,
+    /// Forge Hub, and Instance-Scoped Settings headers.
+    fn build_instance_scope_picker_snapshot(&self) -> InstanceScopePickerSnapshot {
+        let visible = !self.runtime_registry.runtimes.is_empty();
+        let target_runtime_id = self.resolve_config_target_runtime_id();
+        let target_is_local = target_runtime_id == LOCAL_RUNTIME_ID;
+        let target_is_online = self.is_runtime_online(&target_runtime_id);
+        let target_label = self.runtime_display_label(&target_runtime_id);
+        let target_os_kind = if target_is_local {
+            self.local_runtime_os_kind()
+        } else {
+            self.remote_runtime_os_kind(&target_runtime_id)
+        };
+
+        let mut options = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+        options.push(InstanceScopeOption {
+            runtime_id: LOCAL_RUNTIME_ID.to_string(),
+            label: self.local_runtime_label(),
+            is_local: true,
+            is_online: self.is_runtime_online(LOCAL_RUNTIME_ID),
+            os_kind: self.local_runtime_os_kind(),
+        });
+        for rt in &self.runtime_registry.runtimes {
+            options.push(InstanceScopeOption {
+                runtime_id: rt.id.clone(),
+                label: rt.display_label(),
+                is_local: false,
+                is_online: self.is_runtime_online(&rt.id),
+                os_kind: self.remote_runtime_os_kind(&rt.id),
+            });
+        }
+
+        InstanceScopePickerSnapshot {
+            visible,
+            target_runtime_id,
+            target_label,
+            target_is_local,
+            target_is_online,
+            target_os_kind,
+            options,
+        }
+    }
+
+    /// Selects an explicit in-page configuration target for Management Center,
+    /// Forge Hub, and Instance-Scoped Settings without disturbing
+    /// `active_authority_id` or the sidebar's `All` / `Online` scope.
+    fn select_config_target_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        self.config_scope.set_override(runtime_id);
+        self.config_bound_runtime_id = None;
+        self.sync_config_target_views(cx);
+        self.sync_connections_live_status(cx);
+        cx.notify();
+    }
+
+    /// Initiates a background pooled connection for an offline configuration
+    /// target so Management Center / Forge Hub can bind without stealing focal
+    /// workbench authority.
+    fn connect_config_target_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        if let Some(runtime) = self.runtime_registry.remote(&runtime_id).cloned() {
+            self.connect_pooled_runtime_in_background(runtime, cx);
+        }
+    }
+
+    /// Rebinds Management Center, Forge Hub, and Instance-Scoped Settings
+    /// subviews to the currently resolved configuration target runtime.
+    fn sync_config_target_views(&mut self, cx: &mut Context<Self>) {
+        let target_id = self.resolve_config_target_runtime_id();
+        let is_online = self.is_runtime_online(&target_id);
+        if !is_online {
+            return;
+        }
+        let binding_key = Some(target_id.clone());
+        let target_changed = self.config_bound_runtime_id != binding_key;
+        if !target_changed {
+            return;
+        }
+
+        if target_id == LOCAL_RUNTIME_ID {
+            if let Some(runtime) = self.runtime.clone()
+                && self.local_attached.is_none()
+            {
+                let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
+                self.management_view
+                    .update(cx, |management, cx| management.set_runtime(runtime, cx));
+                self.forge_hub_view
+                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
+                self.config_bound_runtime_id = binding_key;
+            } else if let Some(facade) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
+                self.management_view.update(cx, |management, cx| {
+                    management.set_backend(facade.clone(), cx)
+                });
+                self.forge_hub_view
+                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
+                self.config_bound_runtime_id = binding_key;
+            }
+        } else if let Some(facade) = self.backend_facade_for_runtime(&target_id) {
+            self.management_view.update(cx, |management, cx| {
+                management.set_backend(facade.clone(), cx)
+            });
+            self.forge_hub_view
+                .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
+            self.config_bound_runtime_id = binding_key;
+        }
+
+        if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {
+            self.settings_view.update(cx, |settings, cx| {
+                if settings.active_section == SettingsSection::OperatorAccess {
+                    settings
+                        .operator_access_view
+                        .update(cx, |view, cx| view.reload_public(cx));
+                } else if settings.active_section == SettingsSection::Channels {
+                    settings
+                        .im_channels_view
+                        .update(cx, |view, cx| view.reload_public(cx));
+                }
+            });
+        }
+    }
+
+    /// Selects a runtime filter for the cross-instance Usage dashboard without
+    /// changing `active_authority_id` or the sidebar scope.
+    fn select_usage_runtime_filter(
+        &mut self,
+        filter: UsageRuntimeFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage_runtime_filter != filter {
+            self.usage_runtime_filter = filter;
+            self.sync_usage_view_backends(cx);
+            cx.notify();
+        }
+    }
+
+    /// Pushes the active [`UsageRuntimeFilter`]'s online backend set to
+    /// [`UsageView`] so `All instances` aggregates usage across every online
+    /// machine while a single-instance filter queries only that host.
+    fn sync_usage_view_backends(&mut self, cx: &mut Context<Self>) {
+        let resolved = self
+            .usage_runtime_filter
+            .resolved(|id| self.runtime_registry.remote(id).is_some());
+        self.usage_runtime_filter = resolved.clone();
+
+        let backends: Vec<BackendFacade> = match resolved {
+            UsageRuntimeFilter::All => {
+                let mut list = Vec::new();
+                if let Some(local) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
+                    list.push(local);
+                }
+                for rt in &self.runtime_registry.runtimes {
+                    if let Some(remote) = self.backend_facade_for_runtime(&rt.id) {
+                        list.push(remote);
+                    }
+                }
+                list
+            }
+            UsageRuntimeFilter::Instance(ref runtime_id) => self
+                .backend_facade_for_runtime(runtime_id)
+                .into_iter()
+                .collect(),
+        };
+
+        if backends.is_empty() {
+            self.usage_view
+                .update(cx, |usage, cx| usage.clear_backend(cx));
+        } else {
+            self.usage_view
+                .update(cx, |usage, cx| usage.set_backends(backends, cx));
+        }
+    }
+
+    /// Renders the compact borderless tonal `InstanceScopePicker` strip at the
+    /// top of Management Center and Forge Hub when remote instances exist.
+    fn render_instance_scope_picker_bar(
+        &self,
+        id: &'static str,
+        picker: &InstanceScopePickerSnapshot,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let pill_bg = if !picker.target_is_local {
+            cx.theme().primary.opacity(if is_dark { 0.18 } else { 0.12 })
+        } else {
+            cx.theme().secondary.opacity(if is_dark { 0.55 } else { 0.72 })
+        };
+        let pill_fg = if !picker.target_is_local {
+            cx.theme().primary
+        } else {
+            cx.theme().foreground
+        };
+        let entity = cx.weak_entity();
+        let target_id = picker.target_runtime_id.clone();
+        let options = picker.options.clone();
+
+        h_flex()
+            .id(id)
+            .flex_none()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_5()
+            .py_2()
+            .bg(cx.theme().secondary.opacity(if is_dark { 0.24 } else { 0.32 }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text(
+                                "Configuration target",
+                                "配置目标",
+                                "設定目標",
+                            )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{id}-btn")))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .bg(pill_bg)
+                            .text_color(pill_fg)
+                            .rounded(px(7.0))
+                            .px_2p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(render_runtime_scope_icon(
+                                        picker.target_os_kind,
+                                        picker.target_is_local,
+                                        picker.target_is_online,
+                                        pill_fg,
+                                    ))
+                                    .child(
+                                        div()
+                                            .max_w(px(200.0))
+                                            .truncate()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(pill_fg)
+                                            .child(picker.target_label.clone()),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.0))
+                                            .text_color(pill_fg.opacity(0.75)),
+                                    ),
+                            )
+                            .dropdown_menu(move |mut menu, _window, _cx| {
+                                for opt in &options {
+                                    let opt_id = opt.runtime_id.clone();
+                                    let checked = opt_id == target_id;
+                                    let ent = entity.clone();
+                                    let label = if opt.is_online || opt.is_local {
+                                        opt.label.clone()
+                                    } else {
+                                        format!(
+                                            "{} · {}",
+                                            opt.label,
+                                            locale::text("Offline", "离线", "離線")
+                                        )
+                                    };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(checked)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = ent.update(cx, |this, cx| {
+                                                    this.select_config_target_runtime(
+                                                        opt_id.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders a calm borderless offline state card when an instance-scoped
+    /// configuration surface targets a currently disconnected remote runtime.
+    fn render_instance_offline_card(
+        &self,
+        id: &'static str,
+        runtime_id: &str,
+        runtime_label: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let connect_id = runtime_id.to_string();
+        let title = locale::text(
+            "{} is currently offline",
+            "{} 当前离线",
+            "{} 目前離線",
+        )
+        .replace("{}", runtime_label);
+        let subtitle = locale::text(
+            "Connect to this instance to manage its Agents, Skills, MCP servers, and settings.",
+            "连接此实例以管理其 Agents、Skills、MCP 服务器及实例配置。",
+            "連線此執行個體以管理其 Agents、Skills、MCP 伺服器及執行個體設定。",
+        );
+
+        div()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w(px(420.0))
+                    .max_w_full()
+                    .items_center()
+                    .gap_4()
+                    .p_6()
+                    .rounded(px(14.0))
+                    .bg(cx.theme().secondary.opacity(if is_dark { 0.32 } else { 0.48 }))
+                    .child(
+                        div()
+                            .size(px(40.0))
+                            .rounded(px(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(cx.theme().secondary.opacity(if is_dark { 0.7 } else { 0.85 }))
+                            .child(
+                                Icon::default()
+                                    .path("icons/vibex/server.svg")
+                                    .size(px(18.0))
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_center()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(SharedString::from(format!("{id}-connect")))
+                                    .small()
+                                    .primary()
+                                    .label(locale::text("Connect now", "立即连接", "立即連線"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.connect_config_target_runtime(connect_id.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("{id}-local")))
+                                    .small()
+                                    .ghost()
+                                    .label(locale::text(
+                                        "Switch to local",
+                                        "切回本机",
+                                        "切回本機",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_config_target_runtime(
+                                            LOCAL_RUNTIME_ID.to_string(),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the compact borderless `UsageRuntimeFilter` bar at the top of
+    /// Usage Statistics when remote instances exist.
+    fn render_usage_runtime_filter_bar(&self, cx: &Context<Self>) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let active_filter = self.usage_runtime_filter.clone();
+        let mut online_count = usize::from(self.is_runtime_online(LOCAL_RUNTIME_ID));
+        for rt in &self.runtime_registry.runtimes {
+            if self.is_runtime_online(&rt.id) {
+                online_count += 1;
+            }
+        }
+
+        let current_label = match &active_filter {
+            UsageRuntimeFilter::All => format!(
+                "{} ({online_count})",
+                locale::text("All instances", "全部实例", "全部執行個體")
+            ),
+            UsageRuntimeFilter::Instance(id) => self.runtime_display_label(id),
+        };
+        let is_filtered_remote = matches!(
+            &active_filter,
+            UsageRuntimeFilter::Instance(id) if id != LOCAL_RUNTIME_ID
+        );
+        let pill_bg = if is_filtered_remote {
+            cx.theme().primary.opacity(if is_dark { 0.18 } else { 0.12 })
+        } else {
+            cx.theme().secondary.opacity(if is_dark { 0.55 } else { 0.72 })
+        };
+        let pill_fg = if is_filtered_remote {
+            cx.theme().primary
+        } else {
+            cx.theme().foreground
+        };
+
+        let entity = cx.weak_entity();
+        let mut items: Vec<(UsageRuntimeFilter, String, bool)> =
+            Vec::with_capacity(2 + self.runtime_registry.runtimes.len());
+        items.push((
+            UsageRuntimeFilter::All,
+            format!(
+                "{} ({online_count})",
+                locale::text("All instances", "全部实例", "全部執行個體")
+            ),
+            true,
+        ));
+        items.push((
+            UsageRuntimeFilter::Instance(LOCAL_RUNTIME_ID.to_string()),
+            self.local_runtime_label(),
+            self.is_runtime_online(LOCAL_RUNTIME_ID),
+        ));
+        for rt in &self.runtime_registry.runtimes {
+            items.push((
+                UsageRuntimeFilter::Instance(rt.id.clone()),
+                rt.display_label(),
+                self.is_runtime_online(&rt.id),
+            ));
+        }
+
+        h_flex()
+            .id("usage-runtime-filter-bar")
+            .flex_none()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_5()
+            .py_2()
+            .bg(cx.theme().secondary.opacity(if is_dark { 0.24 } else { 0.32 }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text("Usage scope", "统计范围", "統計範圍")),
+                    )
+                    .child(
+                        Button::new("usage-runtime-filter-btn")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .bg(pill_bg)
+                            .text_color(pill_fg)
+                            .rounded(px(7.0))
+                            .px_2p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .max_w(px(220.0))
+                                            .truncate()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(pill_fg)
+                                            .child(current_label),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.0))
+                                            .text_color(pill_fg.opacity(0.75)),
+                                    ),
+                            )
+                            .dropdown_menu(move |mut menu, _window, _cx| {
+                                for (opt_filter, opt_label, is_online) in &items {
+                                    let checked = *opt_filter == active_filter;
+                                    let next_filter = opt_filter.clone();
+                                    let ent = entity.clone();
+                                    let label = if *is_online {
+                                        opt_label.clone()
+                                    } else {
+                                        format!(
+                                            "{} · {}",
+                                            opt_label,
+                                            locale::text("Offline", "离线", "離線")
+                                        )
+                                    };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(checked)
+                                            .disabled(!*is_online)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = ent.update(cx, |this, cx| {
+                                                    this.select_usage_runtime_filter(
+                                                        next_filter.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Builds the pure Phase 3 aggregated sidebar projection across local and
+    /// all registered remote runtimes.
+    fn build_aggregated_sidebar_model_for_render(&self) -> AggregatedSidebarModel {
+        let active_id = self.runtime_registry.active_runtime_id();
+        let focal_mirror = self.snapshot_focal_sidebar_mirror();
+        let mut descriptors = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+        descriptors.push(RuntimeDescriptor {
+            runtime_id: LOCAL_RUNTIME_ID.to_string(),
+            authority_key: SidebarUiState::LOCAL_AUTHORITY.to_string(),
+            display_name: self.local_runtime_label(),
+            is_local: true,
+            os_kind: self.local_runtime_os_kind(),
+            is_online: true,
+            is_connecting: self.runtime_switch_pending.as_deref() == Some(LOCAL_RUNTIME_ID),
+            needs_attention_home_conflict: false,
+            route_badge: None,
+            last_online_at_ms: None,
+        });
+        for runtime in &self.runtime_registry.runtimes {
+            let id = runtime.id.as_str();
+            let is_online = self.runtime_pool.has_online_client(id)
+                || self
+                    .remote_client
+                    .as_ref()
+                    .is_some_and(|client| client.runtime_id == id);
+            let is_connecting = self.runtime_switch_pending.as_deref() == Some(id)
+                || self
+                    .runtime_pool
+                    .state(id)
+                    .is_some_and(RuntimeConnectionState::is_connecting_or_reconnecting);
+            let route_badge = self
+                .runtime_pool
+                .state(id)
+                .and_then(|state| match state {
+                    RuntimeConnectionState::Online { route } => Some(*route),
+                    _ => None,
+                })
+                .map(|badge| match badge {
+                    RuntimeRouteBadge::Ssh => "SSH".to_string(),
+                    RuntimeRouteBadge::Wsl => "WSL".to_string(),
+                    RuntimeRouteBadge::LocalNetwork => "LAN".to_string(),
+                    RuntimeRouteBadge::Relay => "Relay".to_string(),
+                })
+                .or_else(|| {
+                    if self.ssh_profile_for_runtime(id).is_some() {
+                        Some("SSH".to_string())
+                    } else if self.wsl_runtime_labels.contains_key(id) {
+                        Some("WSL".to_string())
+                    } else {
+                        None
+                    }
+                });
+            let last_online_at_ms = self
+                .runtime_pool
+                .slot(id)
+                .and_then(|slot| slot.last_online_at_ms)
+                .or(runtime.last_connected_at_ms);
+            descriptors.push(RuntimeDescriptor {
+                runtime_id: runtime.id.clone(),
+                authority_key: remote_authority_key(&runtime.credential),
+                display_name: runtime.display_label(),
+                is_local: false,
+                os_kind: self.remote_runtime_os_kind(id),
+                is_online,
+                is_connecting,
+                needs_attention_home_conflict: self.runtime_pool.pending_home_conflict(id).is_some(),
+                route_badge,
+                last_online_at_ms,
+            });
+        }
+        build_aggregated_sidebar_model(
+            &self.ui_state.sidebar.runtime_scope,
+            &descriptors,
+            active_id,
+            self.selected_session_id.as_ref(),
+            &focal_mirror,
+            &self.sidebar_mirrors,
+            &self.ui_state.sidebar,
+            unix_timestamp_ms(),
+        )
+    }
+
+    fn render_aggregated_runtime_os_icon(
+        os_kind: vibex_topbar_ui::RuntimeOsKind,
+        is_local: bool,
+        is_online: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let color = if is_online {
+            cx.theme().sidebar_foreground.opacity(0.82)
+        } else {
+            cx.theme().muted_foreground.opacity(0.65)
+        };
+        let icon = match os_kind {
+            vibex_topbar_ui::RuntimeOsKind::Wsl => Icon::new(IconName::SquareTerminal)
+                .size(px(13.0))
+                .text_color(color),
+            _ if is_local => Icon::default()
+                .path(RUNTIME_MANAGER_ICON)
+                .size(px(13.0))
+                .text_color(color),
+            _ => Icon::default()
+                .path("icons/vibex/server.svg")
+                .size(px(13.0))
+                .text_color(color),
+        };
+        icon.into_any_element()
+    }
+
+    /// Renders the Phase 3 aggregated sidebar (`All` / `Online` scopes):
+    /// 1. Inline connecting banner with `Esc` cancel when a switch is in flight.
+    /// 2. Cross-instance "Waiting for you" (`等你处理`) band with denoised host pills.
+    /// 3. Collapsible, draggable per-instance sections (`InstanceSection`) with
+    ///    scoped projects and session rows.
+    fn render_aggregated_sidebar_content(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let model = self.build_aggregated_sidebar_model_for_render();
+        let available_ids: Vec<String> = std::iter::once(LOCAL_RUNTIME_ID.to_string())
+            .chain(
+                self.runtime_registry
+                    .runtimes
+                    .iter()
+                    .map(|rt| rt.id.clone()),
+            )
+            .collect();
+        let mut elements: Vec<AnyElement> = Vec::new();
+
+        // 1. Inline connecting banner (Esc-cancellable)
+        if let Some(pending_id) = self.runtime_switch_pending.clone() {
+            let target_name = if pending_id == LOCAL_RUNTIME_ID {
+                self.local_runtime_label()
+            } else {
+                self.runtime_registry
+                    .remote(&pending_id)
+                    .map(RegisteredRuntime::display_label)
+                    .unwrap_or(pending_id)
+            };
+            let connecting_text = locale::text(
+                "Connecting to {} · press Esc to cancel",
+                "正在连接 {} · 按 Esc 取消",
+                "正在連線 {} · 按 Esc 取消",
+            )
+            .replace("{}", &target_name);
+            elements.push(
+                h_flex()
+                    .id("agg-connecting-banner")
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.0))
+                    .bg(cx.theme().warning.opacity(0.12))
+                    .child(Spinner::new().xsmall().color(cx.theme().warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(connecting_text),
+                    )
+                    .child(
+                        Button::new("agg-connecting-cancel")
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Cancel", "取消", "取消"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_pending_runtime_switch(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // 2. Cross-instance "Waiting for you" band
+        if !model.attention_items.is_empty() {
+            let attention_count = model.attention_items.len();
+            let mut attention_block = v_flex()
+                .id("agg-waiting-for-you")
+                .w_full()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1p5()
+                        .pb_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().sidebar_foreground.opacity(0.60))
+                                .child(locale::text("Waiting for you", "等你处理", "等你處理")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().sidebar_foreground.opacity(0.45))
+                                .child(attention_count.to_string()),
+                        ),
+                );
+            for item in model.attention_items {
+                let row_id = scoped_element_id(
+                    "agg-attn",
+                    &item.scoped_session_id.runtime_id,
+                    item.scoped_session_id.id.as_str(),
+                );
+                let rt_id = item.scoped_session_id.runtime_id.clone();
+                let sid = item.scoped_session_id.id.clone();
+                let show_pill = item.show_host_pill();
+                let host_pill_text = item.runtime_name.clone();
+                let dot_color = if item.is_error {
+                    cx.theme().danger
+                } else {
+                    cx.theme().warning
+                };
+                attention_block = attention_block.child(
+                    h_flex()
+                        .id(row_id)
+                        .w_full()
+                        .h(px(30.0))
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .bg(if item.is_selected {
+                            cx.theme().sidebar_accent
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.65)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_scoped_session(rt_id.clone(), sid.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(sidebar_agent_logo(&item.agent_id, item.is_selected, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(cx.theme().sidebar_foreground)
+                                .child(item.title),
+                        )
+                        .when(show_pill, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(96.0))
+                                    .truncate()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(cx.theme().secondary.opacity(0.75))
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(host_pill_text),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(dot_color),
+                        ),
+                );
+            }
+            elements.push(attention_block.into_any_element());
+            elements.push(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my_1()
+                    .bg(cx.theme().sidebar_border.opacity(0.45))
+                    .into_any_element(),
+            );
+        }
+
+        // 3. Draggable & collapsible per-instance sections
+        let weak_self = cx.entity().downgrade();
+        for (section_idx, section) in model.sections.into_iter().enumerate() {
+            if section_idx > 0 {
+                elements.push(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my_0p5()
+                        .bg(cx.theme().sidebar_border.opacity(0.35))
+                        .into_any_element(),
+                );
+            }
+
+            let rt_id = section.runtime_id.clone();
+            let authority_key = section.authority_key.clone();
+            let display_name = section.display_name.clone();
+            let is_local = section.is_local;
+            let is_online = section.is_online;
+            let is_conflict = section.needs_attention_home_conflict;
+            let hover_group = scoped_element_id("agg-rt-grp", &rt_id, "hdr");
+            let drop_active = self.sidebar_runtime_drop_target.as_deref() == Some(rt_id.as_str());
+
+            let drag_payload = SidebarRuntimeSectionDrag {
+                runtime_id: rt_id.clone(),
+                label: SharedString::from(display_name.clone()),
+            };
+
+            let quiet_status: Option<AnyElement> = if is_conflict {
+                Some(
+                    div()
+                        .flex_none()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(cx.theme().warning)
+                        .into_any_element(),
+                )
+            } else if section.is_connecting {
+                Some(Spinner::new().xsmall().into_any_element())
+            } else if section.collapsed && section.attention_count > 0 {
+                let text = locale::text("{} waiting", "{} 等待", "{} 等待")
+                    .replace("{}", &section.attention_count.to_string());
+                Some(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(cx.theme().warning),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().warning)
+                                .child(text),
+                        )
+                        .into_any_element(),
+                )
+            } else if section.collapsed && section.running_count > 0 {
+                let text = locale::text("{} running", "{} 运行中", "{} 執行中")
+                    .replace("{}", &section.running_count.to_string());
+                Some(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text),
+                        )
+                        .into_any_element(),
+                )
+            } else if !is_online {
+                section.offline_relative_label.clone().map(|label| {
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground.opacity(0.70))
+                        .child(label)
+                        .into_any_element()
+                })
+            } else if !is_local {
+                let route_label = section.route_badge.clone();
+                Some(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(cx.theme().success),
+                        )
+                        .when_some(route_label, |this, badge| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(badge),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let toggle_rt_id = rt_id.clone();
+            let move_rt_id = rt_id.clone();
+            let drop_rt_id = rt_id.clone();
+            let drop_available_ids = available_ids.clone();
+            let new_sess_rt_id = rt_id.clone();
+            let menu_entity = weak_self.clone();
+            let menu_rt_id = rt_id.clone();
+            let menu_available_ids = available_ids.clone();
+            let can_move_top = section_idx > 0;
+
+            let header = h_flex()
+                .id(scoped_element_id("agg-rt-hdr", &rt_id, "header"))
+                .group(hover_group.clone())
+                .relative()
+                .w_full()
+                .h(px(28.0))
+                .items_center()
+                .gap_1p5()
+                .px_1p5()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if drop_active {
+                    cx.theme().sidebar_accent.opacity(0.22)
+                } else {
+                    cx.theme().transparent
+                })
+                .hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.45)))
+                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                        let inside = event.bounds.contains(&event.event.position);
+                        let target = inside.then(|| move_rt_id.clone());
+                        if inside {
+                            if this.sidebar_runtime_drop_target != target {
+                                this.sidebar_runtime_drop_target = target;
+                                cx.notify();
+                            }
+                        } else if this.sidebar_runtime_drop_target.as_deref()
+                            == Some(move_rt_id.as_str())
+                        {
+                            this.sidebar_runtime_drop_target = None;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop(cx.listener(
+                    move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                        this.sidebar_runtime_drop_target = None;
+                        if drag.runtime_id != drop_rt_id {
+                            this.ui_state.sidebar.reorder_runtime(
+                                &drag.runtime_id,
+                                &drop_rt_id,
+                                &drop_available_ids,
+                            );
+                            this.queue_ui_state();
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    },
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ui_state.sidebar.toggle_runtime_collapsed(&toggle_rt_id);
+                    this.queue_ui_state();
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(if section.collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(px(12.0))
+                    .text_color(cx.theme().muted_foreground.opacity(0.75)),
+                )
+                .child(Self::render_aggregated_runtime_os_icon(
+                    section.os_kind,
+                    is_local,
+                    is_online,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(if is_online {
+                            cx.theme().sidebar_foreground
+                        } else {
+                            cx.theme().sidebar_foreground.opacity(0.58)
+                        })
+                        .child(display_name),
+                )
+                .when_some(quiet_status, |this, status| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .group_hover(&hover_group, |style| style.invisible())
+                            .child(status),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .absolute()
+                        .right_1()
+                        .top_0()
+                        .bottom_0()
+                        .items_center()
+                        .gap_0p5()
+                        .invisible()
+                        .group_hover(&hover_group, |style| style.visible())
+                        .child(
+                            Button::new(scoped_element_id("agg-rt-more", &rt_id, "menu"))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .size(px(22.0))
+                                .px_0()
+                                .icon(IconName::Ellipsis)
+                                .tooltip(locale::text("More", "更多", "更多"))
+                                .dropdown_menu(move |mut menu, _window, _cx| {
+                                    let e1 = menu_entity.clone();
+                                    let r1 = menu_rt_id.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "New session on this instance",
+                                            "在此实例新建会话",
+                                            "在此執行個體新建會話",
+                                        ))
+                                        .icon(IconName::Plus)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = e1.update(cx, |this, cx| {
+                                                this.open_new_session_on_runtime(
+                                                    r1.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    );
+                                    let e2 = menu_entity.clone();
+                                    let r2 = menu_rt_id.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Focus this instance",
+                                            "仅看此实例",
+                                            "僅看此執行個體",
+                                        ))
+                                        .icon(IconName::Eye)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = e2.update(cx, |this, cx| {
+                                                this.select_single_runtime_scope(r2.clone(), cx);
+                                            });
+                                        }),
+                                    );
+                                    let e3 = menu_entity.clone();
+                                    let r3 = menu_rt_id.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Instance details",
+                                            "实例详情",
+                                            "執行個體詳情",
+                                        ))
+                                        .icon(IconName::Settings)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = e3.update(cx, |this, cx| {
+                                                this.open_runtime_manager(cx);
+                                                this.open_runtime_detail(r3.clone(), cx);
+                                            });
+                                        }),
+                                    );
+                                    if !is_local {
+                                        let e4 = menu_entity.clone();
+                                        let r4 = menu_rt_id.clone();
+                                        if !is_online || is_conflict {
+                                            menu = menu.item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Reconnect",
+                                                    "重新连接",
+                                                    "重新連線",
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e4.update(cx, |this, cx| {
+                                                        this.reconnect_pooled_runtime(
+                                                            r4.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            );
+                                        } else {
+                                            menu = menu.item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Disconnect",
+                                                    "断开连接",
+                                                    "中斷連線",
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e4.update(cx, |this, cx| {
+                                                        this.disconnect_pooled_runtime(
+                                                            r4.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    if can_move_top {
+                                        let e5 = menu_entity.clone();
+                                        let r5 = menu_rt_id.clone();
+                                        let avail = menu_available_ids.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Move to top",
+                                                "置顶此实例",
+                                                "置頂此執行個體",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = e5.update(cx, |this, cx| {
+                                                    this.ui_state
+                                                        .sidebar
+                                                        .move_runtime_to_front(&r5, &avail);
+                                                    this.queue_ui_state();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        );
+                                    }
+                                    menu
+                                })
+                                .anchor(gpui::Anchor::TopRight),
+                        )
+                        .child(
+                            Button::new(scoped_element_id("agg-rt-new", &rt_id, "plus"))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .size(px(22.0))
+                                .px_0()
+                                .icon(IconName::Plus)
+                                .tooltip(locale::text(
+                                    "New session on this instance",
+                                    "在此实例新建会话",
+                                    "在此執行個體新建會話",
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_new_session_on_runtime(
+                                        new_sess_rt_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                );
+
+            let mut section_el = v_flex()
+                .id(scoped_element_id("agg-rt-sec", &rt_id, "section"))
+                .w_full()
+                .gap_0p5()
+                .child(header);
+
+            if !section.collapsed {
+                if is_conflict {
+                    let conflict_rt_id = rt_id.clone();
+                    section_el = section_el.child(
+                        h_flex()
+                            .id(scoped_element_id("agg-rt-conflict", &rt_id, "notice"))
+                            .w_full()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(cx.theme().warning.opacity(0.12))
+                            .hover(|s| s.bg(cx.theme().warning.opacity(0.18)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.switch_to_runtime(conflict_rt_id.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().warning),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().warning)
+                                    .child(locale::text(
+                                        "Remote home in use · click to choose",
+                                        "远端目录正在使用 · 点击选择",
+                                        "遠端目錄正在使用 · 點擊選擇",
+                                    )),
+                            ),
+                    );
+                }
+
+                if section.projects.is_empty() {
+                    if !is_conflict {
+                        section_el = section_el.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground.opacity(0.70))
+                                .child(locale::text(
+                                    "No sessions on this instance yet",
+                                    "此实例上还没有会话",
+                                    "此執行個體上還沒有會話",
+                                )),
+                        );
+                    }
+                } else {
+                    for project in section.projects {
+                        let pid_str = project.scoped_project_id.id.as_str().to_string();
+                        let proj_auth_key = authority_key.clone();
+                        let proj_id_for_toggle = pid_str.clone();
+                        let proj_row = h_flex()
+                            .id(scoped_element_id("agg-proj", &rt_id, &pid_str))
+                            .w_full()
+                            .h(px(26.0))
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.45)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ui_state.sidebar.mutate_arrangement_for(
+                                    &proj_auth_key,
+                                    |arr| {
+                                        if !arr.collapsed_project_ids.remove(&proj_id_for_toggle) {
+                                            arr.collapsed_project_ids
+                                                .insert(proj_id_for_toggle.clone());
+                                        }
+                                    },
+                                );
+                                this.queue_ui_state();
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if project.collapsed {
+                                    IconName::FolderClosed
+                                } else {
+                                    IconName::FolderOpen
+                                })
+                                .size(px(14.0))
+                                .text_color(if is_online {
+                                    cx.theme().primary.opacity(0.85)
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.60)
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if is_online {
+                                        cx.theme().sidebar_foreground.opacity(0.88)
+                                    } else {
+                                        cx.theme().sidebar_foreground.opacity(0.55)
+                                    })
+                                    .child(project.name),
+                            );
+                        section_el = section_el.child(proj_row);
+
+                        if !project.collapsed {
+                            for row in project.sessions {
+                                let sess_rt_id = row.scoped_session_id.runtime_id.clone();
+                                let sess_id = row.scoped_session_id.id.clone();
+                                let row_el_id = scoped_element_id(
+                                    "agg-sess",
+                                    &sess_rt_id,
+                                    sess_id.as_str(),
+                                );
+                                let sess_row = h_flex()
+                                    .id(row_el_id)
+                                    .w_full()
+                                    .h(px(30.0))
+                                    .items_center()
+                                    .gap_2()
+                                    .pl_6()
+                                    .pr_2()
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(if row.is_selected {
+                                        cx.theme().sidebar_accent
+                                    } else {
+                                        cx.theme().transparent
+                                    })
+                                    .hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.65)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_scoped_session(
+                                            sess_rt_id.clone(),
+                                            sess_id.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .opacity(if is_online { 1.0 } else { 0.55 })
+                                            .child(sidebar_agent_logo(
+                                                &row.agent_id,
+                                                row.is_selected,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(if is_online {
+                                                cx.theme().sidebar_foreground
+                                            } else {
+                                                cx.theme().sidebar_foreground.opacity(0.55)
+                                            })
+                                            .child(row.title),
+                                    )
+                                    .when(row.is_error, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .bg(cx.theme().danger),
+                                        )
+                                    })
+                                    .when(!row.is_error && row.needs_attention, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .bg(cx.theme().warning),
+                                        )
+                                    })
+                                    .when(
+                                        !row.is_error && !row.needs_attention && row.is_running,
+                                        |this| {
+                                            this.child(
+                                                Spinner::new()
+                                                    .xsmall()
+                                                    .color(cx.theme().primary),
+                                            )
+                                        },
+                                    );
+                                section_el = section_el.child(sess_row);
+                            }
+                        }
+                    }
+                }
+            }
+
+            elements.push(section_el.into_any_element());
+        }
+
+        elements
     }
 
     /// Remote twin of [`Self::attach_event_stream`]: pumps backend events
@@ -28406,6 +31799,28 @@ impl VibexWorkbench {
                                     this.selected_session_id = Some(reveal_sid);
                                     this.new_session_open = false;
                                 }
+                            }
+                            if let Some((target_rt, focus_sid)) =
+                                this.pending_scoped_session_focus.as_ref()
+                                && this.runtime_registry.active_runtime_id() == target_rt.as_str()
+                            {
+                                let focus_sid = focus_sid.clone();
+                                this.pending_scoped_session_focus = None;
+                                if sessions.iter().any(|s| s.id == focus_sid) {
+                                    this.selected_session_id = Some(focus_sid);
+                                    this.new_session_open = false;
+                                    this.ui_state.workbench.active_tab = "agent".to_string();
+                                    this.queue_ui_state();
+                                }
+                            }
+                            if let Some(target_rt) =
+                                this.pending_scoped_new_session_runtime.as_ref()
+                                && this.runtime_registry.active_runtime_id() == target_rt.as_str()
+                            {
+                                this.pending_scoped_new_session_runtime = None;
+                                this.new_session_open = true;
+                                this.ui_state.workbench.active_tab = "agent".to_string();
+                                this.queue_ui_state();
                             }
                             let preferred = this
                                 .selected_session_id
@@ -58958,6 +62373,7 @@ impl VibexWorkbench {
         }
         self.command_palette_open = true;
         self.command_palette_query.clear();
+        self.command_palette_host_filter = None;
         self.session_search_highlight_item_id = None;
         self.session_search_highlight_query = None;
         // Opening shows the recent list, which only needs the sessions.
@@ -59165,7 +62581,8 @@ impl VibexWorkbench {
     /// The scan for the palette's current query, recomputed on the UI thread
     /// when a scheduled scan has not landed yet.
     fn ensure_session_search_results(&mut self) -> Rc<Vec<SessionSearchResult>> {
-        let query = normalized_session_search_query(self.command_palette_query.as_str());
+        let (_, stripped) = parse_global_search_host_filter(self.command_palette_query.as_str());
+        let query = normalized_session_search_query(&stripped);
         if self.session_search_results_query.as_deref() != Some(query.as_str()) {
             let sessions = self.session_search_scan_sessions();
             self.session_search_results = Rc::new(session_search_scan(&query, &sessions));
@@ -59192,8 +62609,10 @@ impl VibexWorkbench {
                         if this.session_search_scan_generation != generation {
                             return None;
                         }
+                        let (_, stripped) =
+                            parse_global_search_host_filter(this.command_palette_query.as_str());
                         Some((
-                            normalized_session_search_query(this.command_palette_query.as_str()),
+                            normalized_session_search_query(&stripped),
                             this.session_search_scan_sessions(),
                         ))
                     })
@@ -59225,7 +62644,8 @@ impl VibexWorkbench {
     /// waits out the debounce.
     fn on_command_palette_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
         self.command_palette_query = query;
-        if normalized_session_search_query(self.command_palette_query.as_str()).is_empty() {
+        let (_, stripped) = parse_global_search_host_filter(self.command_palette_query.as_str());
+        if normalized_session_search_query(&stripped).is_empty() {
             self.ensure_session_search_results();
         } else {
             self.schedule_session_search_scan(SESSION_SEARCH_DEBOUNCE, cx);
@@ -59243,7 +62663,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let strings = self.strings();
-        let query = normalized_session_search_query(self.command_palette_query.as_str());
+        let query = self.command_palette_query.clone();
         let sections = self.command_palette_sections(&query, strings);
         let entry = sections
             .get(section)
@@ -59281,14 +62701,16 @@ impl VibexWorkbench {
         self.open_agent_auth_management(candidate.agent_id, cx);
     }
 
-    /// Opens a session result and jumps to the message it matched.
+    /// Opens a session result and jumps to the message it matched, swapping
+    /// focal authority on demand when the session belongs to another instance.
     fn activate_command_palette_session(
         &mut self,
         result: SessionSearchResult,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = normalized_session_search_query(self.command_palette_query.as_str());
+        let (_, stripped) = parse_global_search_host_filter(self.command_palette_query.as_str());
+        let query = normalized_session_search_query(&stripped);
         let target = result.target;
         self.session_search_highlight_item_id = None;
         self.session_search_highlight_query = target
@@ -59296,8 +62718,15 @@ impl VibexWorkbench {
             .and_then(|_| (!query.is_empty()).then_some(query));
         self.pending_session_search_jump = target;
         self.close_command_palette(window, cx);
-        self.select_session(result.session_id, cx);
-        self.apply_pending_session_search_jump(cx);
+        let active_id = self.runtime_registry.active_runtime_id();
+        if let Some(runtime_id) = result.runtime_id
+            && runtime_id != active_id
+        {
+            self.select_scoped_session(runtime_id, result.session_id, cx);
+        } else {
+            self.select_session(result.session_id, cx);
+            self.apply_pending_session_search_jump(cx);
+        }
     }
 
     /// Opens Settings on a matched entry's section and highlights that entry.
@@ -61343,11 +64772,7 @@ impl VibexWorkbench {
         self.management_view.update(cx, |management, cx| {
             management.collapse_dismissed_route_group_recommendations(cx);
         });
-        if let Some(runtime) = self.local_authority() {
-            self.management_view.update(cx, |management, cx| {
-                management.set_runtime(runtime.clone(), cx)
-            });
-        }
+        self.sync_config_target_views(cx);
         self.sync_management_agent_ordering(cx);
         self.sync_management_pairing_context(cx);
         // The cards carry the persisted per-Agent tool answers, and the local
@@ -61385,6 +64810,7 @@ impl VibexWorkbench {
         self.usage_session_filter = session_filter.clone();
         self.sync_agent_streaming_surface_visibility();
         self.queue_ui_state();
+        self.sync_usage_view_backends(cx);
         self.usage_view
             .update(cx, |usage, cx| usage.activate(session_filter, cx));
         self.push_current_navigation_entry();
@@ -61439,6 +64865,7 @@ impl VibexWorkbench {
             && !open_create_pr
             && resolved_ws.is_some()
         {
+            self.sync_config_target_views(cx);
             self.forge_hub_view.update(cx, |hub, cx| {
                 hub.activate(resolved_ws, None, false, cx);
             });
@@ -61451,6 +64878,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.active_tab = "forge".to_string();
         self.sync_agent_streaming_surface_visibility();
         self.queue_ui_state();
+        self.sync_config_target_views(cx);
         self.forge_hub_view.update(cx, |hub, cx| {
             hub.activate(resolved_ws, focus_pr_number, open_create_pr, cx);
         });
@@ -65810,11 +69238,6 @@ impl VibexWorkbench {
                             )
                             .child(
                                 div()
-                                    .id("runtime-manager-hover")
-                                    .child(self.render_runtime_manager_trigger(window, cx)),
-                            )
-                            .child(
-                                div()
                                     .id("pair-mobile-hover")
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         if this.pair_button_hovered != *hovered {
@@ -66433,6 +69856,9 @@ impl VibexWorkbench {
         let strings = self.strings();
         let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
         let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        let is_aggregated = !bot_mode
+            && !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_selected = !bot_mode && self.ui_state.workbench.active_tab == "forge";
@@ -66441,29 +69867,92 @@ impl VibexWorkbench {
         } else {
             strings.sidebar_new_session
         };
+        let new_session_targets: Vec<(String, String)> = if is_aggregated {
+            let mut targets = vec![(LOCAL_RUNTIME_ID.to_string(), self.local_runtime_label())];
+            for rt in &self.runtime_registry.runtimes {
+                targets.push((rt.id.clone(), rt.display_label()));
+            }
+            targets
+        } else {
+            Vec::new()
+        };
+        let new_session_target_entity = cx.weak_entity();
         let top_nav = v_flex()
             .flex_none()
             .gap_1()
             .px_4()
             .pt_3()
             .child(
-                Button::new("sidebar-new-session")
-                    .small()
-                    .ghost()
+                div()
+                    .mb_1()
+                    .child(self.render_sidebar_instance_switcher(window, cx)),
+            )
+            .child(
+                h_flex()
                     .w_full()
-                    .h(px(32.0))
-                    .justify_start()
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                    .icon(Icon::new(IconName::Plus).mr_2())
-                    .label(top_action_label)
-                    .child(div().flex_1())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.ui_state.developer.vibex_bot_beta && this.bot_shell.bot_mode {
-                            this.open_create_bot_home(cx);
-                        } else {
-                            this.open_new_session(None, window, cx);
-                        }
-                    })),
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Button::new("sidebar-new-session")
+                                .small()
+                                .ghost()
+                                .w_full()
+                                .h(px(32.0))
+                                .justify_start()
+                                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                                .icon(Icon::new(IconName::Plus).mr_2())
+                                .label(top_action_label)
+                                .child(div().flex_1())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.ui_state.developer.vibex_bot_beta
+                                        && this.bot_shell.bot_mode
+                                    {
+                                        this.open_create_bot_home(cx);
+                                    } else {
+                                        this.open_new_session(None, window, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                    .when(is_aggregated && new_session_targets.len() > 1, |this| {
+                        this.child(
+                            Button::new("sidebar-new-session-target-menu")
+                                .small()
+                                .ghost()
+                                .compact()
+                                .size(px(30.0))
+                                .px_0()
+                                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                                .icon(IconName::ChevronDown)
+                                .tooltip(locale::text(
+                                    "Select target instance",
+                                    "选择目标实例",
+                                    "選擇目標執行個體",
+                                ))
+                                .dropdown_menu(move |mut menu, _window, _cx| {
+                                    for (rt_id, rt_name) in &new_session_targets {
+                                        let target_entity = new_session_target_entity.clone();
+                                        let target_id = rt_id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(rt_name.clone()).on_click(
+                                                move |_, window, cx| {
+                                                    let _ = target_entity.update(cx, |this, cx| {
+                                                        this.open_new_session_on_runtime(
+                                                            target_id.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                })
+                                .anchor(gpui::Anchor::TopRight),
+                        )
+                    }),
             )
             .child(
                 Button::new("sidebar-config-center")
@@ -66584,15 +70073,25 @@ impl VibexWorkbench {
         // the row that owns them. The root page has no row here on purpose:
         // these rows are the complete session list already, so a footer pager
         // would page metadata nobody can see rather than more sessions.
-        let group_elements = self.render_sidebar_root_children(
-            &groups,
-            None,
-            selected_workspace_id,
-            reorder_enabled,
-            strings,
-            0,
-            cx,
-        );
+        let (aggregated_elements, group_elements) = if is_aggregated {
+            (
+                self.render_aggregated_sidebar_content(window, cx),
+                Vec::new(),
+            )
+        } else {
+            (
+                Vec::new(),
+                self.render_sidebar_root_children(
+                    &groups,
+                    None,
+                    selected_workspace_id,
+                    reorder_enabled,
+                    strings,
+                    0,
+                    cx,
+                ),
+            )
+        };
         let selected_count = self.sidebar_state.selected_ids.len();
         let group_creation = self.sidebar_group_creation_candidates();
         // The count beside the batch bar describes the rows the column paints:
@@ -66979,7 +70478,7 @@ impl VibexWorkbench {
                             }))
                             .px_4()
                             .py_3()
-                            .when(group_elements.is_empty(), |this| {
+                            .when(!is_aggregated && group_elements.is_empty(), |this| {
                                 // A narrowed column says so instead of claiming
                                 // there are no sessions: the reader can see the
                                 // filter is on, and the empty row is the moment
@@ -67039,7 +70538,8 @@ impl VibexWorkbench {
                                     ),
                                 )
                             })
-                            .children(group_elements)
+                            .when(is_aggregated, |this| this.children(aggregated_elements))
+                            .when(!is_aggregated, |this| this.children(group_elements))
                             // Keep root-only drops and the root context menu on a
                             // sibling hitbox instead of an ancestor of every row.
                             .child(
@@ -98308,17 +101808,22 @@ impl VibexWorkbench {
     /// what the row meant. The two agree by construction.
     fn command_palette_sections(
         &self,
-        query: &str,
+        raw_query: &str,
         strings: &'static Strings,
     ) -> Vec<CommandPaletteSection> {
+        let (inline_host_filter, stripped_query) = parse_global_search_host_filter(raw_query);
+        let normalized_query = normalized_session_search_query(&stripped_query);
+        let query = normalized_query.as_str();
         let query_empty = query.is_empty();
+        let has_host_filter =
+            inline_host_filter.is_some() || self.command_palette_host_filter.is_some();
         let mut sections = Vec::new();
 
         // An Agent name is a catalog identity rather than a full-text hit, so
         // when the query names one the jump into its Config Center leads the
         // list: session matches are the only rows that could bury it, and a
         // broad query can return dozens of them.
-        if !query_empty {
+        if !query_empty && !has_host_filter {
             let agents = command_palette_agent_candidates(&self.agent_snapshots)
                 .into_iter()
                 .filter(|candidate| command_palette_agent_matches(candidate, query))
@@ -98335,21 +101840,128 @@ impl VibexWorkbench {
 
         // An empty query is "where was I", so it lists a few recent sessions
         // rather than every session the index holds.
-        let session_limit = if query_empty {
+        let session_limit = if query_empty && !has_host_filter {
             COMMAND_PALETTE_RECENT_SESSION_LIMIT
         } else {
             COMMAND_PALETTE_SESSION_LIMIT
         };
-        let sessions = self
-            .session_search_results
-            .iter()
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let active_label = self.runtime_display_label(&active_id);
+        let chip_filter = self.command_palette_host_filter.as_deref();
+        let host_matches = |runtime_id: &str, runtime_name: &str| -> bool {
+            if let Some(selected_id) = chip_filter
+                && selected_id != runtime_id
+            {
+                return false;
+            }
+            if let Some(host_token) = inline_host_filter.as_deref()
+                && !matches_global_search_host_filter(
+                    host_token,
+                    runtime_id,
+                    runtime_name,
+                    runtime_id == LOCAL_RUNTIME_ID,
+                )
+            {
+                return false;
+            }
+            true
+        };
+
+        let mut seen_sessions: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut merged_sessions: Vec<SessionSearchResult> = Vec::new();
+
+        if host_matches(&active_id, &active_label) {
+            let active_badge = (active_id != LOCAL_RUNTIME_ID).then(|| active_label.clone());
+            for result in self.session_search_results.iter() {
+                let mut enriched = result.clone();
+                enriched.runtime_id = Some(active_id.clone());
+                enriched.host_badge = active_badge.clone();
+                let key = (active_id.clone(), enriched.session_id.as_str().to_string());
+                // Preserve multiple excerpt hits for the focal session while still
+                // tracking `(runtime_id, session_id)` so L1 mirrors never duplicate it.
+                seen_sessions.insert(key);
+                merged_sessions.push(enriched);
+            }
+        }
+
+        if !self.runtime_registry.runtimes.is_empty() {
+            let mut other_runtime_ids = Vec::with_capacity(self.runtime_registry.runtimes.len() + 1);
+            if active_id != LOCAL_RUNTIME_ID {
+                other_runtime_ids.push(LOCAL_RUNTIME_ID.to_string());
+            }
+            for rt in &self.runtime_registry.runtimes {
+                if rt.id != active_id {
+                    other_runtime_ids.push(rt.id.clone());
+                }
+            }
+            for rt_id in other_runtime_ids {
+                let rt_label = self.runtime_display_label(&rt_id);
+                if !host_matches(&rt_id, &rt_label) {
+                    continue;
+                }
+                let Some(mirror) = self.sidebar_mirrors.get(&rt_id) else {
+                    continue;
+                };
+                let project_names: HashMap<ProjectId, &str> = mirror
+                    .projects
+                    .iter()
+                    .map(|project| (project.id.clone(), project.name.as_str()))
+                    .collect();
+                let badge = (rt_id != LOCAL_RUNTIME_ID).then(|| rt_label.clone());
+                for session in &mirror.sessions {
+                    if !session.is_visible_on_sidebar() {
+                        continue;
+                    }
+                    let key = (rt_id.clone(), session.id.as_str().to_string());
+                    if !seen_sessions.insert(key) {
+                        continue;
+                    }
+                    let project_name = project_names
+                        .get(&session.project_id)
+                        .copied()
+                        .unwrap_or_default()
+                        .to_string();
+                    let matches = query_empty
+                        || !session_search_match_ranges(&session.title, query).is_empty()
+                        || !session_search_match_ranges(&project_name, query).is_empty();
+                    if !matches {
+                        continue;
+                    }
+                    let Ok(agent_id) = AgentId::parse(session.agent_id.clone()) else {
+                        continue;
+                    };
+                    merged_sessions.push(SessionSearchResult {
+                        session_id: session.id.clone(),
+                        runtime_id: Some(rt_id.clone()),
+                        host_badge: badge.clone(),
+                        agent_id,
+                        session_title: session.title.clone(),
+                        project_name,
+                        last_message_at_ms: session.updated_at_ms,
+                        excerpt: None,
+                        target: None,
+                    });
+                }
+            }
+        }
+
+        if !self.runtime_registry.runtimes.is_empty() {
+            merged_sessions.sort_by(|a, b| {
+                b.last_message_at_ms
+                    .cmp(&a.last_message_at_ms)
+                    .then_with(|| b.excerpt.is_some().cmp(&a.excerpt.is_some()))
+            });
+        }
+
+        let sessions = merged_sessions
+            .into_iter()
             .take(session_limit)
-            .cloned()
             .map(CommandPaletteEntry::Session)
             .collect::<Vec<_>>();
         if !sessions.is_empty() {
             sections.push(CommandPaletteSection {
-                heading: if query_empty {
+                heading: if query_empty && !has_host_filter {
                     strings.command_palette_recent
                 } else {
                     strings.command_palette_sessions
@@ -98361,7 +101973,7 @@ impl VibexWorkbench {
 
         // Settings entries are only meaningful once something has been asked
         // for; there is no "recent settings" to fall back to.
-        if !query_empty {
+        if !query_empty && !has_host_filter {
             let settings = settings_candidates_without_disabled_betas(
                 settings_search_candidates_for_query(query, strings),
                 self.ui_state.developer.im_channels_beta,
@@ -98377,19 +101989,21 @@ impl VibexWorkbench {
             }
         }
 
-        let actions = COMMAND_PALETTE_ACTIONS
-            .iter()
-            .copied()
-            .filter(|action| command_palette_action_matches(action, query, strings))
-            .map(|action| {
-                CommandPaletteEntry::Action(action, command_palette_action_enabled(action, self))
-            })
-            .collect::<Vec<_>>();
-        if !actions.is_empty() {
-            sections.push(CommandPaletteSection {
-                heading: strings.command_palette_actions.into(),
-                entries: actions,
-            });
+        if !has_host_filter {
+            let actions = COMMAND_PALETTE_ACTIONS
+                .iter()
+                .copied()
+                .filter(|action| command_palette_action_matches(action, query, strings))
+                .map(|action| {
+                    CommandPaletteEntry::Action(action, command_palette_action_enabled(action, self))
+                })
+                .collect::<Vec<_>>();
+            if !actions.is_empty() {
+                sections.push(CommandPaletteSection {
+                    heading: strings.command_palette_actions.into(),
+                    entries: actions,
+                });
+            }
         }
 
         sections
@@ -98401,25 +102015,55 @@ impl VibexWorkbench {
         cx: &Context<Self>,
     ) -> vibex_topbar_ui::GlobalSearchSnapshot {
         use vibex_topbar_ui::{
-            GlobalSearchEntry, GlobalSearchLabels, GlobalSearchScope, GlobalSearchSection,
-            GlobalSearchSnapshot,
+            GlobalSearchEntry, GlobalSearchHostFilter, GlobalSearchLabels, GlobalSearchScope,
+            GlobalSearchSection, GlobalSearchSnapshot,
         };
 
         let strings = self.strings();
         let locale = self.resolved_locale();
         let topbar_locale = crate::topbar_nsh::current_topbar_locale();
-        let query = normalized_session_search_query(self.command_palette_query.as_str());
+        let query = self.command_palette_query.clone();
+        let (_, stripped_query) = parse_global_search_host_filter(&query);
+        let highlight_query = normalized_session_search_query(&stripped_query);
         let raw_sections = self.command_palette_sections(&query, strings);
 
         let highlight_spans = |text: &str| -> Vec<(usize, usize)> {
-            if query.is_empty() {
+            if highlight_query.is_empty() {
                 Vec::new()
             } else {
-                session_search_match_ranges(text, &query)
+                session_search_match_ranges(text, &highlight_query)
                     .into_iter()
                     .map(|r| (r.start, r.end))
                     .collect()
             }
+        };
+
+        let host_filters: Vec<GlobalSearchHostFilter> = if self.runtime_registry.runtimes.is_empty()
+        {
+            Vec::new()
+        } else {
+            let mut chips = Vec::with_capacity(self.runtime_registry.runtimes.len() + 2);
+            chips.push(GlobalSearchHostFilter {
+                id: None,
+                label: locale::text("All hosts", "全部主机", "全部主機").to_string(),
+                is_local: false,
+                is_online: true,
+            });
+            chips.push(GlobalSearchHostFilter {
+                id: Some(LOCAL_RUNTIME_ID.to_string()),
+                label: self.local_runtime_label(),
+                is_local: true,
+                is_online: true,
+            });
+            for rt in &self.runtime_registry.runtimes {
+                chips.push(GlobalSearchHostFilter {
+                    id: Some(rt.id.clone()),
+                    label: self.runtime_display_label(&rt.id),
+                    is_local: false,
+                    is_online: self.is_runtime_online(&rt.id),
+                });
+            }
+            chips
         };
 
         let sections: Vec<GlobalSearchSection> = raw_sections
@@ -98462,6 +102106,8 @@ impl VibexWorkbench {
                                 section_index,
                                 row_index,
                                 session_id: result.session_id.as_str().to_string(),
+                                runtime_id: result.runtime_id,
+                                host_badge: result.host_badge,
                                 agent_id,
                                 agent_label,
                                 title: result.session_title,
@@ -98531,6 +102177,8 @@ impl VibexWorkbench {
             query: self.command_palette_query.clone(),
             index_loading: self.session_search_index_loading,
             scanning: self.session_search_scan_task.is_some(),
+            host_filters: Arc::from(host_filters),
+            active_host_filter: self.command_palette_host_filter.clone(),
             sections: Arc::from(sections),
             labels: GlobalSearchLabels {
                 placeholder: strings.command_palette_placeholder.to_string(),
@@ -98559,14 +102207,17 @@ impl VibexWorkbench {
         if self.global_search_nsh.is_none() {
             let initial = self.build_global_search_snapshot(1, cx);
             let (bridge, mut cmd_rx) = vibex_topbar_ui::GlobalSearchBridge::new(initial.clone());
-            let (view, env) =
-                crate::topbar_nsh::mount_topbar_nsh_view::<vibex_topbar_ui::GlobalSearchRoot, _, _>(
-                    "vibex-global-search",
-                    bridge.clone(),
-                    reduced_motion,
-                    window,
-                    cx,
-                );
+            let (view, env) = crate::topbar_nsh::mount_topbar_nsh_view::<
+                vibex_topbar_ui::GlobalSearchRoot,
+                _,
+                _,
+            >(
+                "vibex-global-search",
+                bridge.clone(),
+                reduced_motion,
+                window,
+                cx,
+            );
             let command_task = cx.spawn_in(window, async move |entity, cx| {
                 use futures_util::StreamExt as _;
                 while let Some(cmd) = cmd_rx.next().await {
@@ -98608,6 +102259,12 @@ impl VibexWorkbench {
         match cmd {
             GlobalSearchCommand::QueryChanged(query) => {
                 self.on_command_palette_query_changed(query, cx);
+            }
+            GlobalSearchCommand::SelectHostFilter(host_id) => {
+                if self.command_palette_host_filter != host_id {
+                    self.command_palette_host_filter = host_id;
+                    cx.notify();
+                }
             }
             GlobalSearchCommand::Activate { section, row } => {
                 self.on_command_palette_confirm(section, row, window, cx);
@@ -99159,6 +102816,8 @@ impl VibexWorkbench {
         let center_content: AnyElement = if bot_mode {
             self.render_bot_nsh_main(window, cx)
         } else if management_open {
+            let picker = self.build_instance_scope_picker_snapshot();
+            let target_offline = picker.visible && !picker.target_is_local && !picker.target_is_online;
             v_flex()
                 .id("management-shell")
                 .size_full()
@@ -99207,37 +102866,87 @@ impl VibexWorkbench {
                             ),
                     )
                 })
+                .when(picker.visible, |this| {
+                    this.child(self.render_instance_scope_picker_bar(
+                        "management-instance-scope-picker",
+                        &picker,
+                        cx,
+                    ))
+                })
+                .child(if target_offline {
+                    self.render_instance_offline_card(
+                        "management-instance-offline",
+                        &picker.target_runtime_id,
+                        &picker.target_label,
+                        cx,
+                    )
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            self.management_view
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .into_any_element()
+                })
+                .into_any_element()
+        } else if usage_open {
+            let show_usage_filter = !self.runtime_registry.runtimes.is_empty();
+            v_flex()
+                .id("usage-shell")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .when(show_usage_filter, |this| {
+                    this.child(self.render_usage_runtime_filter_bar(cx))
+                })
                 .child(
                     div().flex_1().min_w_0().min_h_0().w_full().child(
-                        self.management_view
+                        self.usage_view
                             .clone()
                             .cached(StyleRefinement::default().size_full()),
                     ),
                 )
                 .into_any_element()
-        } else if usage_open {
-            div()
-                .id("usage-shell")
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(
-                    self.usage_view
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                )
-                .into_any_element()
         } else if forge_open {
-            div()
+            let picker = self.build_instance_scope_picker_snapshot();
+            let target_offline = picker.visible && !picker.target_is_local && !picker.target_is_online;
+            v_flex()
                 .id("forge-hub-shell")
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .child(
-                    self.forge_hub_view
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                )
+                .when(picker.visible, |this| {
+                    this.child(self.render_instance_scope_picker_bar(
+                        "forge-instance-scope-picker",
+                        &picker,
+                        cx,
+                    ))
+                })
+                .child(if target_offline {
+                    self.render_instance_offline_card(
+                        "forge-instance-offline",
+                        &picker.target_runtime_id,
+                        &picker.target_label,
+                        cx,
+                    )
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            self.forge_hub_view
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element()
         } else if new_session_open {
             self.render_new_session_panel(strings, window, cx)
@@ -109701,6 +113410,97 @@ enum SettingsSection {
     About,
 }
 
+impl SettingsSection {
+    /// Exhaustive three-tier scope classification for every Settings section.
+    ///
+    /// - 7 Client-Local sections govern desktop-shell preferences and never
+    ///   display an in-page instance picker.
+    /// - 10 Instance-Scoped sections govern runtime authority state and show
+    ///   the in-page `InstanceScopePicker` whenever remote instances exist.
+    fn scope_tier(self) -> ConfigScopeTier {
+        match self {
+            Self::General
+            | Self::Appearance
+            | Self::Workbench
+            | Self::Connections
+            | Self::Shortcuts
+            | Self::Developer
+            | Self::About => ConfigScopeTier::ClientLocal,
+            Self::OperatorAccess
+            | Self::Channels
+            | Self::Session
+            | Self::Archived
+            | Self::HelperAi
+            | Self::Terminal
+            | Self::Browser
+            | Self::Computer
+            | Self::Phone
+            | Self::Data => ConfigScopeTier::InstanceScoped,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstanceScopeOption {
+    runtime_id: String,
+    label: String,
+    is_local: bool,
+    is_online: bool,
+    os_kind: vibex_topbar_ui::RuntimeOsKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstanceScopePickerSnapshot {
+    visible: bool,
+    target_runtime_id: String,
+    target_label: String,
+    target_is_local: bool,
+    target_is_online: bool,
+    target_os_kind: vibex_topbar_ui::RuntimeOsKind,
+    options: Vec<InstanceScopeOption>,
+}
+
+impl Default for InstanceScopePickerSnapshot {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            target_runtime_id: LOCAL_RUNTIME_ID.to_string(),
+            target_label: String::new(),
+            target_is_local: true,
+            target_is_online: true,
+            target_os_kind: vibex_topbar_ui::RuntimeOsKind::Unknown,
+            options: Vec::new(),
+        }
+    }
+}
+
+fn render_runtime_scope_icon(
+    os_kind: vibex_topbar_ui::RuntimeOsKind,
+    is_local: bool,
+    is_online: bool,
+    color: gpui::Hsla,
+) -> AnyElement {
+    let resolved_color = if is_online || is_local {
+        color
+    } else {
+        color.opacity(0.6)
+    };
+    let icon = match os_kind {
+        vibex_topbar_ui::RuntimeOsKind::Wsl => Icon::new(IconName::SquareTerminal)
+            .size(px(12.5))
+            .text_color(resolved_color),
+        _ if is_local => Icon::default()
+            .path(RUNTIME_MANAGER_ICON)
+            .size(px(12.5))
+            .text_color(resolved_color),
+        _ => Icon::default()
+            .path("icons/vibex/server.svg")
+            .size(px(12.5))
+            .text_color(resolved_color),
+    };
+    icon.into_any_element()
+}
+
 #[derive(Clone, Copy)]
 struct SettingsSearchCandidate {
     section: SettingsSection,
@@ -112763,6 +116563,8 @@ struct FoundationSettings {
     /// the runtime registry or the live client; the workbench pushes what it
     /// knows whenever a runtime is installed, parked, refused or removed.
     connections_live_status: BTreeMap<String, ConnectionRowStatus>,
+    /// Mirrored in-page instance target picker state for InstanceScoped Settings pages.
+    instance_scope_picker: InstanceScopePickerSnapshot,
     /// Active SSH runtime upgrade or uninstall status `(profile_id, label)`
     /// mirrored from the workbench so the row shows live progress and guards
     /// maintenance actions while running.
@@ -113450,6 +117252,7 @@ impl FoundationSettings {
                 connections_snapshot: None,
                 connections_error: None,
                 connections_live_status: BTreeMap::new(),
+                instance_scope_picker: InstanceScopePickerSnapshot::default(),
                 connections_ssh_operation: None,
                 connections_uninstall_remove_home: false,
                 connections_progress_target: None,
@@ -116114,7 +119917,96 @@ impl FoundationSettings {
                 h_flex()
                     .flex_none()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .when(
+                        self.active_section.scope_tier() == ConfigScopeTier::InstanceScoped
+                            && self.instance_scope_picker.visible,
+                        |this| {
+                            let picker = self.instance_scope_picker.clone();
+                            let workbench = self.workbench.clone();
+                            let pill_bg = if !picker.target_is_local {
+                                cx.theme().primary.opacity(if is_dark { 0.18 } else { 0.12 })
+                            } else {
+                                cx.theme().secondary.opacity(if is_dark { 0.55 } else { 0.72 })
+                            };
+                            let pill_fg = if !picker.target_is_local {
+                                cx.theme().primary
+                            } else {
+                                foreground
+                            };
+                            let target_id = picker.target_runtime_id.clone();
+                            let options = picker.options.clone();
+                            this.child(
+                                Button::new("settings-instance-scope-picker")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .bg(pill_bg)
+                                    .text_color(pill_fg)
+                                    .rounded(px(7.0))
+                                    .px_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(render_runtime_scope_icon(
+                                                picker.target_os_kind,
+                                                picker.target_is_local,
+                                                picker.target_is_online,
+                                                pill_fg,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .max_w(px(140.0))
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(pill_fg)
+                                                    .child(picker.target_label.clone()),
+                                            )
+                                            .child(
+                                                Icon::new(IconName::ChevronDown)
+                                                    .size(px(11.0))
+                                                    .text_color(pill_fg.opacity(0.75)),
+                                            ),
+                                    )
+                                    .tooltip(locale::text(
+                                        "Configuration target",
+                                        "配置目标",
+                                        "設定目標",
+                                    ))
+                                    .dropdown_menu(move |mut menu, _window, _cx| {
+                                        for opt in &options {
+                                            let opt_id = opt.runtime_id.clone();
+                                            let checked = opt_id == target_id;
+                                            let wb = workbench.clone();
+                                            let label = if opt.is_online || opt.is_local {
+                                                opt.label.clone()
+                                            } else {
+                                                format!(
+                                                    "{} · {}",
+                                                    opt.label,
+                                                    locale::text("Offline", "离线", "離線")
+                                                )
+                                            };
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(checked)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = wb.update(cx, |workbench, cx| {
+                                                            workbench.select_config_target_runtime(
+                                                                opt_id.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
+                        },
+                    )
                     .when(has_changes, |this| {
                         this.child(
                             Button::new("undo-settings-changes")
@@ -128203,6 +132095,56 @@ impl Render for VibexWorkbench {
                 {
                     this.open_conversation_find(window, cx);
                     cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && !modifiers.control
+                    && !modifiers.platform
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && this.runtime_switch_pending.is_some()
+                    && !this.runtime_manager_open
+                    && !this.settings_open
+                    && !this.command_palette_open
+                    && !window.has_active_dialog(cx)
+                    && !window.has_active_sheet(cx)
+                {
+                    this.cancel_pending_runtime_switch(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let primary_only = if cfg!(target_os = "macos") {
+                    modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift
+                } else {
+                    modifiers.control && !modifiers.platform && !modifiers.alt && !modifiers.shift
+                };
+                if primary_only
+                    && !this.settings_open
+                    && !this.command_palette_open
+                    && !window.has_active_dialog(cx)
+                    && !window.has_active_sheet(cx)
+                    && !this.runtime_registry.runtimes.is_empty()
+                    && let Some(digit) = event
+                        .keystroke
+                        .key
+                        .as_bytes()
+                        .first()
+                        .filter(|_| event.keystroke.key.len() == 1)
+                        .and_then(|b| (b'1'..=b'9').contains(b).then_some((b - b'0') as usize))
+                    && let Some(action) = this.runtime_shortcut_action(digit)
+                {
+                    match action {
+                        RuntimeShortcutAction::Single(target_id) => {
+                            this.select_single_runtime_scope(target_id, cx);
+                        }
+                        RuntimeShortcutAction::Online => {
+                            this.set_sidebar_runtime_scope(SidebarRuntimeScope::Online, cx);
+                        }
+                        RuntimeShortcutAction::All => {
+                            this.set_sidebar_runtime_scope(SidebarRuntimeScope::All, cx);
+                        }
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -130701,7 +134643,9 @@ enum RuntimeStatePresentation {
     Connecting,
     Degraded,
     Reconnecting,
+    NeedsAttention,
     Offline,
+    Paused,
     Revoked,
     Incompatible,
     Failed,
@@ -130738,7 +134682,11 @@ fn runtime_state_label(state: RuntimeStatePresentation) -> &'static str {
         RuntimeStatePresentation::Reconnecting => {
             locale::text("Reconnecting", "正在重连", "正在重新連線")
         }
+        RuntimeStatePresentation::NeedsAttention => {
+            locale::text("Needs attention", "需要处理", "需要處理")
+        }
         RuntimeStatePresentation::Offline => locale::text("Offline", "离线", "離線"),
+        RuntimeStatePresentation::Paused => locale::text("Paused", "已暂停", "已暫停"),
         RuntimeStatePresentation::Revoked => {
             locale::text("Access revoked", "授权已失效", "授權已失效")
         }
@@ -130757,17 +134705,22 @@ fn runtime_state_color(state: RuntimeStatePresentation, cx: &App) -> Hsla {
         RuntimeStatePresentation::Connecting
         | RuntimeStatePresentation::Degraded
         | RuntimeStatePresentation::Reconnecting
+        | RuntimeStatePresentation::NeedsAttention
         | RuntimeStatePresentation::Incompatible => theme.warning,
         RuntimeStatePresentation::Offline
         | RuntimeStatePresentation::Revoked
         | RuntimeStatePresentation::Failed => theme.danger,
-        RuntimeStatePresentation::Stopped => theme.muted_foreground.opacity(0.5),
+        RuntimeStatePresentation::Stopped | RuntimeStatePresentation::Paused => {
+            theme.muted_foreground.opacity(0.5)
+        }
     }
 }
 
 fn runtime_state_text_color(state: RuntimeStatePresentation, cx: &App) -> Hsla {
     match state {
-        RuntimeStatePresentation::Stopped => cx.theme().muted_foreground,
+        RuntimeStatePresentation::Stopped | RuntimeStatePresentation::Paused => {
+            cx.theme().muted_foreground
+        }
         other => runtime_state_color(other, cx),
     }
 }
@@ -135737,12 +139690,16 @@ mod tests {
         let search = title_bar
             .find("Button::new(\"open-command-palette\")")
             .expect("the palette trigger should be in the title bar");
-        let runtime = title_bar
-            .find(".id(\"runtime-manager-hover\")")
-            .expect("the runtime control should be in the title bar");
+        let pair_mobile = title_bar
+            .find(".id(\"pair-mobile-hover\")")
+            .expect("the pair-mobile control should be in the title bar");
         assert!(
-            search < runtime,
-            "the palette trigger belongs immediately before the runtime control"
+            search < pair_mobile,
+            "the palette trigger belongs before the pair-mobile control"
+        );
+        assert!(
+            !title_bar.contains(".id(\"runtime-manager-hover\")"),
+            "the instance switcher moved from the title bar to the top of the sidebar"
         );
         assert!(title_bar.contains("this.toggle_command_palette(window, cx)"));
 
@@ -159607,8 +163564,7 @@ mod tests {
             .expect("the runtime manager command handler should remain inspectable");
         assert!(handler.contains("RuntimeManagerCommand::OpenUpdateVibex"));
         assert!(handler.contains("open_settings_section(SettingsSection::About"));
-        let topbar_runtime =
-            include_str!("../../../crates/vibex-topbar-ui/src/runtime_manager.rs");
+        let topbar_runtime = include_str!("../../../crates/vibex-topbar-ui/src/runtime_manager.rs");
         assert!(topbar_runtime.contains("caffeinate -i"));
     }
 
@@ -163886,6 +167842,234 @@ Intro paragraph.
         assert!(!source.contains(concat!("claim_remote_", "pairing_")));
         assert!(!source.contains(concat!("runtime_add_", "tab")));
         assert!(!source.contains(concat!("runtime-add-", "submit")));
+    }
+
+    /// The instance switcher lives at the top of the left sidebar and opens a
+    /// compact NSH popover anchored `TopLeft`, leaving the top title bar free
+    /// of duplicate runtime buttons. Opening via keyboard shortcut reveals a
+    /// collapsed sidebar so the anchored popover is always visible.
+    #[test]
+    fn instance_switcher_lives_in_sidebar_and_leaves_title_bar_clear() {
+        let source = include_str!("app.rs");
+        let title_bar = source
+            .split_once("    fn render_title_bar(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_title_session_menu("))
+            .map(|(body, _)| body)
+            .expect("title bar should remain inspectable");
+        assert!(
+            !title_bar.contains("runtime-manager-hover"),
+            "the title bar must not keep a duplicate runtime manager button"
+        );
+        assert!(
+            !title_bar.contains("render_runtime_manager_trigger"),
+            "the title bar must not render the runtime manager trigger"
+        );
+
+        let sidebar = source
+            .split_once("    fn render_agent_sidebar(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_project("))
+            .map(|(body, _)| body)
+            .expect("sidebar renderer should remain inspectable");
+        let switcher_pos = sidebar
+            .find("self.render_sidebar_instance_switcher(window, cx)")
+            .expect("the sidebar must mount the instance switcher at top_nav");
+        let new_session_pos = sidebar
+            .find("Button::new(\"sidebar-new-session\")")
+            .expect("the sidebar must still render the new-session button");
+        assert!(
+            switcher_pos < new_session_pos,
+            "the instance switcher belongs above New Session at the top of the sidebar"
+        );
+
+        let trigger = source
+            .split_once("    fn render_runtime_manager_trigger(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("the runtime manager trigger should remain inspectable");
+        assert!(
+            trigger.contains(".anchor(Anchor::TopLeft)"),
+            "the sidebar instance switcher popover must anchor TopLeft"
+        );
+
+        let open = source
+            .split_once("    fn open_runtime_manager(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Opens the capability panel"))
+            .map(|(body, _)| body)
+            .expect("open_runtime_manager should remain inspectable");
+        assert!(
+            open.contains("self.ui_state.workbench.sidebar_visible = true;"),
+            "opening the switcher via shortcut must reveal a collapsed sidebar"
+        );
+    }
+
+    #[test]
+    fn runtime_shortcut_digit_maps_local_and_remotes_cleanly() {
+        let remotes = ["ssh-prod", "ssh-gpu", "wsl-ubuntu"];
+        assert_eq!(
+            runtime_shortcut_target_id_for_ids(1, remotes.iter().copied()),
+            Some(LOCAL_RUNTIME_ID.to_string())
+        );
+        assert_eq!(
+            runtime_shortcut_target_id_for_ids(2, remotes.iter().copied()),
+            Some("ssh-prod".to_string())
+        );
+        assert_eq!(
+            runtime_shortcut_target_id_for_ids(3, remotes.iter().copied()),
+            Some("ssh-gpu".to_string())
+        );
+        assert_eq!(
+            runtime_shortcut_target_id_for_ids(4, remotes.iter().copied()),
+            Some("wsl-ubuntu".to_string())
+        );
+        assert_eq!(
+            runtime_shortcut_target_id_for_ids(5, remotes.iter().copied()),
+            None
+        );
+        assert_eq!(
+            runtime_shortcut_target_id_for_ids(0, remotes.iter().copied()),
+            None
+        );
+    }
+
+    #[test]
+    fn phase2_runtime_pool_enables_instant_swap_silent_bg_conflict_and_esc_cancel() {
+        let source = include_str!("app.rs");
+
+        let switch_fn = source
+            .split_once("    fn switch_to_runtime(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Records which runtime"))
+            .map(|(body, _)| body)
+            .expect("switch_to_runtime should remain inspectable");
+        assert!(
+            switch_fn.contains("self.runtime_pool.online_client(&id)"),
+            "switching to an online pooled remote must swap immediately without reconnecting"
+        );
+        assert!(
+            switch_fn.contains("self.runtime_pool.pending_home_conflict(&id)"),
+            "clicking a NeedsAttention remote must open the SSH home-conflict dialog on demand"
+        );
+
+        let disconnect_fn = source
+            .split_once("    fn disconnect_remote_client(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Makes the embedded runtime"))
+            .map(|(body, _)| body)
+            .expect("disconnect_remote_client should remain inspectable");
+        assert!(
+            disconnect_fn.contains("!self.runtime_pool.has_online_client(&client.runtime_id)"),
+            "detaching focal remote_client must keep pooled background connections alive"
+        );
+
+        let bg_connect_fn = source
+            .split_once("    fn connect_pooled_runtime_in_background(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn finish_pooled_connect_success("))
+            .map(|(body, _)| body)
+            .expect("connect_pooled_runtime_in_background should remain inspectable");
+        assert!(
+            bg_connect_fn.contains("mark_needs_attention")
+                && !bg_connect_fn.contains("open_ssh_home_conflict_dialog"),
+            "background startup auto-connect must mark SSH home conflicts silently without popping modals"
+        );
+
+        let cmd_fn = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
+            .map(|(body, _)| body)
+            .expect("handle_runtime_manager_command should remain inspectable");
+        assert!(cmd_fn.contains("RuntimeManagerCommand::ReconnectRuntime"));
+        assert!(cmd_fn.contains("RuntimeManagerCommand::DisconnectRuntime"));
+        assert!(cmd_fn.contains("RuntimeManagerCommand::SetAutoConnect"));
+
+        assert!(
+            source.contains("this.cancel_pending_runtime_switch(cx);"),
+            "pressing Esc during an in-flight switch must cancel the pending switch cleanly"
+        );
+    }
+
+    #[test]
+    fn phase3_aggregated_sidebar_wires_scopes_cross_machine_attention_and_scoped_sections() {
+        let source = include_str!("app.rs");
+
+        let cmd_fn = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
+            .map(|(body, _)| body)
+            .expect("handle_runtime_manager_command should remain inspectable");
+        assert!(cmd_fn.contains("RuntimeManagerCommand::SetScopeAll"));
+        assert!(cmd_fn.contains("RuntimeManagerCommand::SetScopeOnline"));
+        assert!(cmd_fn.contains("self.select_single_runtime_scope(id, cx);"));
+
+        let scope_fn = source
+            .split_once("    fn set_sidebar_runtime_scope(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Selects a single runtime scope"))
+            .map(|(body, _)| body)
+            .expect("set_sidebar_runtime_scope should remain inspectable");
+        assert!(
+            !scope_fn.contains("switch_to_runtime"),
+            "switching sidebar scope to All/Online must not disturb the active focal authority"
+        );
+
+        assert!(source.contains("fn render_aggregated_sidebar_content("));
+        assert!(source.contains("struct SidebarRuntimeSectionDrag"));
+        assert!(source.contains("fn select_scoped_session("));
+        assert!(source.contains("fn open_new_session_on_runtime("));
+        assert!(source.contains("pending_scoped_session_focus"));
+        assert!(source.contains("pending_scoped_new_session_runtime"));
+        assert!(source.contains("local_sidebar_pump_task"));
+        assert!(source.contains("resolve_runtime_shortcut("));
+        assert!(source.contains("item.show_host_pill()"));
+    }
+
+    #[test]
+    fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
+        // Exhaustive check of all 17 SettingsSection variants: 7 ClientLocal + 10 InstanceScoped.
+        let client_local = [
+            SettingsSection::General,
+            SettingsSection::Appearance,
+            SettingsSection::Workbench,
+            SettingsSection::Connections,
+            SettingsSection::Shortcuts,
+            SettingsSection::Developer,
+            SettingsSection::About,
+        ];
+        let instance_scoped = [
+            SettingsSection::OperatorAccess,
+            SettingsSection::Channels,
+            SettingsSection::Session,
+            SettingsSection::Archived,
+            SettingsSection::HelperAi,
+            SettingsSection::Terminal,
+            SettingsSection::Browser,
+            SettingsSection::Computer,
+            SettingsSection::Phone,
+            SettingsSection::Data,
+        ];
+        for section in client_local {
+            assert_eq!(section.scope_tier(), ConfigScopeTier::ClientLocal);
+        }
+        for section in instance_scoped {
+            assert_eq!(section.scope_tier(), ConfigScopeTier::InstanceScoped);
+        }
+
+        let source = include_str!("app.rs");
+        assert!(source.contains("fn select_config_target_runtime("));
+        assert!(source.contains("fn sync_config_target_views("));
+        assert!(source.contains("fn sync_usage_view_backends("));
+        assert!(source.contains("fn render_instance_scope_picker_bar("));
+        assert!(source.contains("fn render_instance_offline_card("));
+        assert!(source.contains("fn render_usage_runtime_filter_bar("));
+        assert!(source.contains("GlobalSearchCommand::SelectHostFilter"));
+        assert!(source.contains("parse_global_search_host_filter("));
+
+        // Selecting a config target must NEVER steal focal authority via switch_to_runtime.
+        let select_fn = source
+            .split_once("    fn select_config_target_runtime(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn connect_config_target_runtime("))
+            .map(|(body, _)| body)
+            .expect("select_config_target_runtime should remain inspectable");
+        assert!(
+            !select_fn.contains("switch_to_runtime"),
+            "switching in-page configuration target must not disturb active_authority_id"
+        );
     }
 
     /// The SSH remote home-in-use dialog rides borderless NSH, remembers the

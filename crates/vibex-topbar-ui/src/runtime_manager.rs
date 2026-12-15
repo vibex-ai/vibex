@@ -20,8 +20,8 @@ use nsh_core::prelude::*;
 use crate::{
     controls::{
         SegmentOption, danger_btn, empty_state, ghost_btn, icon_badge, icon_btn, neutral_badge,
-        primary_btn, secondary_btn, section_heading, segmented_control, status_pill, tonal_banner,
-        tonal_card, tonal_switch, tonal_tile, tonal_tooltip,
+        primary_btn, secondary_btn, segmented_control, status_pill, tonal_banner, tonal_card,
+        tonal_switch, tonal_tile, tonal_tooltip,
     },
     icons,
     theme::{
@@ -136,17 +136,63 @@ impl RuntimeHomeConflictPolicyKind {
     }
 }
 
-/// One row in the Runtime Manager list stage.
+/// Host platform hint used to render crisp device/OS icons in the switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeOsKind {
+    Linux,
+    MacOs,
+    Windows,
+    Wsl,
+    #[default]
+    Unknown,
+}
+
+impl RuntimeOsKind {
+    pub fn from_os_hint(hint: Option<&str>) -> Self {
+        let Some(raw) = hint.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Unknown;
+        };
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("wsl") {
+            Self::Wsl
+        } else if lower.contains("darwin") || lower.contains("mac") {
+            Self::MacOs
+        } else if lower.contains("win") {
+            Self::Windows
+        } else if lower.contains("linux") {
+            Self::Linux
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Active sidebar multi-instance filter mirrored into the switcher popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeScopeKind {
+    #[default]
+    Single,
+    All,
+    Online,
+}
+
+/// One row in the Runtime Manager / Instance Switcher list stage.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeListItem {
     pub id: String,
     pub name: String,
     pub meta: String,
+    pub is_local: bool,
+    pub os_kind: RuntimeOsKind,
+    pub session_count: Option<usize>,
+    pub offline_since_label: Option<String>,
+    pub shortcut_hint: Option<String>,
     pub transport_tag: Option<String>,
     pub state_label: String,
     pub state_tone: RuntimeTone,
     pub active: bool,
     pub switching: bool,
+    pub can_reconnect: bool,
     pub detail_available: bool,
     pub issue_note: Option<String>,
 }
@@ -169,6 +215,9 @@ pub struct RuntimeDetailSnapshot {
     pub is_active: bool,
     pub is_ssh: bool,
     pub is_wsl: bool,
+    pub auto_connect: bool,
+    pub can_reconnect: bool,
+    pub can_disconnect: bool,
     pub state_label: String,
     pub state_tone: RuntimeTone,
     pub type_label: String,
@@ -203,6 +252,11 @@ pub struct RuntimeManagerSnapshot {
     pub theme_palette: Option<TopbarThemePalette>,
     pub appearance: TopbarAppearance,
     pub stage: RuntimeManagerStageKind,
+    pub scope: RuntimeScopeKind,
+    pub online_count: usize,
+    pub total_count: usize,
+    pub all_shortcut_hint: Option<String>,
+    pub online_shortcut_hint: Option<String>,
     pub switch_pending: bool,
     pub runtime_note: Option<String>,
     pub local_runtime: RuntimeListItem,
@@ -216,6 +270,14 @@ pub struct RuntimeManagerSnapshot {
 pub enum RuntimeManagerCommand {
     OpenDocs,
     SwitchRuntime(String),
+    SetScopeAll,
+    SetScopeOnline,
+    ReconnectRuntime(String),
+    DisconnectRuntime(String),
+    SetAutoConnect {
+        runtime_id: String,
+        enabled: bool,
+    },
     OpenDetail(String),
     BackToList,
     TakeOverLocalHome,
@@ -419,6 +481,38 @@ pub fn RuntimeManagerRoot() -> impl IntoElement {
     })
 }
 
+fn runtime_icon_src(os_kind: RuntimeOsKind, is_local: bool) -> nsh_core::element::ImageSrc {
+    match os_kind {
+        RuntimeOsKind::Wsl => icons::terminal(),
+        RuntimeOsKind::Windows => icons::os_windows(),
+        RuntimeOsKind::MacOs => icons::laptop(),
+        RuntimeOsKind::Linux => {
+            if is_local {
+                icons::monitor()
+            } else {
+                icons::server()
+            }
+        }
+        RuntimeOsKind::Unknown => {
+            if is_local {
+                icons::monitor()
+            } else {
+                icons::server()
+            }
+        }
+    }
+}
+
+fn format_session_count(locale: TopbarLocale, count: usize) -> String {
+    if count == 1 {
+        locale.tr("1 session", "1 个会话", "1 個會話").to_string()
+    } else {
+        locale
+            .tr("{} sessions", "{} 个会话", "{} 個會話")
+            .replace("{}", &count.to_string())
+    }
+}
+
 fn render_list_stage(
     snap: &RuntimeManagerSnapshot,
     theme: TopbarTheme,
@@ -426,6 +520,7 @@ fn render_list_stage(
     bridge: Arc<RuntimeManagerBridge>,
 ) -> View {
     let locale = snap.locale;
+    let total_instances = snap.remotes.len() + 1;
 
     // Header
     let b_docs = bridge.clone();
@@ -434,37 +529,30 @@ fn render_list_stage(
         "自托管服务端文档",
         "自託管伺服器文件",
     );
+    let mut header_left = view().flex_row().items_center().gap(px(6.0)).child(
+        text(locale.tr("Instances", "实例", "執行個體"))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg_muted),
+    );
+    if total_instances > 1 {
+        header_left = header_left.child(neutral_badge(total_instances.to_string(), false, theme));
+    }
     let header = view()
         .flex_row()
         .items_center()
         .justify_between()
         .w_full()
         .flex_shrink_0()
-        .px(px(14.0))
-        .pt(px(12.0))
-        .pb(px(8.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(locale.tr("Remote instances", "远程实例", "遠端執行個體"))
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(neutral_badge(
-                    (snap.remotes.len() + 1).to_string(),
-                    false,
-                    theme,
-                )),
-        )
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(6.0))
+        .child(header_left)
         .child(
             icon_btn(
                 icons::help_circle(),
-                26.0,
-                14.5,
+                24.0,
+                14.0,
                 theme.fg_muted,
                 None,
                 false,
@@ -478,9 +566,9 @@ fn render_list_stage(
     let mut body = view()
         .flex_col()
         .w_full()
-        .px(px(12.0))
-        .pb(px(10.0))
-        .gap(px(8.0));
+        .px(px(8.0))
+        .pb(px(8.0))
+        .gap(px(6.0));
 
     // In-flight progress strip (non-error progress only; errors live in hint_layer)
     if let Some(note) = snap
@@ -498,15 +586,19 @@ fn render_list_stage(
         ));
     }
 
-    // Local runtime card
-    let mut local_block = tonal_card(theme).p(px(4.0)).gap(px(4.0));
-    local_block = local_block.child(render_runtime_row(
-        &snap.local_runtime,
-        snap.switch_pending,
-        true,
-        theme,
-        bridge.clone(),
-    ));
+    // Local runtime row + optional local-attached takeover banner
+    let mut local_block = view()
+        .flex_col()
+        .w_full()
+        .gap(px(4.0))
+        .child(render_runtime_row(
+            &snap.local_runtime,
+            locale,
+            snap.switch_pending,
+            false,
+            theme,
+            bridge.clone(),
+        ));
 
     if let Some(owner) = snap.local_attached_owner.as_deref() {
         let b_takeover = bridge.clone();
@@ -551,13 +643,13 @@ fn render_list_stage(
             .items_center()
             .gap(px(8.0))
             .w_full()
-            .h(px(32.0))
+            .h(px(30.0))
             .px(px(10.0))
-            .rounded(px(9.0))
+            .rounded(px(8.0))
             .bg(theme.recessed_input_bg(false))
             .child(
                 svg(icons::search())
-                    .size(px(13.5))
+                    .size(px(13.0))
                     .flex_shrink_0()
                     .text_color(theme.fg_muted),
             )
@@ -621,15 +713,7 @@ fn render_list_stage(
                 })
                 .collect();
 
-            let mut section = view()
-                .flex_col()
-                .w_full()
-                .gap(px(8.0))
-                .child(section_heading(
-                    locale.tr("Remote", "远程", "遠端"),
-                    Some(filtered_remotes.len()),
-                    theme,
-                ));
+            let mut section = view().flex_col().w_full().gap(px(4.0));
             if filtered_remotes.is_empty() {
                 section = section.child(empty_state(
                     icons::search(),
@@ -642,27 +726,95 @@ fn render_list_stage(
                     theme,
                 ));
             } else {
-                let mut remote_card = tonal_card(theme).p(px(4.0)).gap(px(3.0));
                 for item in filtered_remotes {
-                    remote_card = remote_card.child(render_runtime_row(
+                    section = section.child(render_runtime_row(
                         item,
+                        locale,
                         switch_pending,
-                        true,
+                        false,
                         theme,
                         b_remotes.clone(),
                     ));
                 }
-                section = section.child(remote_card);
             }
             section.into_element()
         }));
+
+        // Aggregated scope rows (All instances / Online instances) separated by a
+        // quiet borderless tonal hairline.
+        let total = snap.total_count.max(total_instances);
+        let online = snap.online_count.max(1);
+        let all_title = locale
+            .tr("All instances", "全部实例", "全部執行個體")
+            .to_string();
+        let all_subtitle = locale
+            .tr(
+                "Show all {} instances",
+                "同时显示 {} 台实例",
+                "同時顯示 {} 台執行個體",
+            )
+            .replace("{}", &total.to_string());
+        let online_title = locale
+            .tr(
+                "Online instances ({})",
+                "在线实例 ({})",
+                "線上執行個體 ({})",
+            )
+            .replace("{}", &online.to_string());
+        let online_subtitle = locale
+            .tr(
+                "Hide offline instances automatically",
+                "自动过滤离线实例",
+                "自動過濾離線執行個體",
+            )
+            .to_string();
+
+        let b_all = bridge.clone();
+        let b_online = bridge.clone();
+        body = body
+            .child(
+                view()
+                    .w_full()
+                    .h(px(1.0))
+                    .my(px(2.0))
+                    .bg(with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.07 })),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(render_scope_row(
+                        all_title,
+                        all_subtitle,
+                        false,
+                        snap.scope == RuntimeScopeKind::All,
+                        snap.all_shortcut_hint.as_deref(),
+                        snap.switch_pending,
+                        theme,
+                        move || b_all.send(RuntimeManagerCommand::SetScopeAll),
+                    ))
+                    .child(render_scope_row(
+                        online_title,
+                        online_subtitle,
+                        true,
+                        snap.scope == RuntimeScopeKind::Online,
+                        snap.online_shortcut_hint.as_deref(),
+                        snap.switch_pending,
+                        theme,
+                        move || b_online.send(RuntimeManagerCommand::SetScopeOnline),
+                    )),
+            );
     } else {
         body = body.child(
-            tonal_card(theme).p(px(16.0)).items_center().gap(px(6.0))
+            tonal_card(theme)
+                .p(px(14.0))
+                .items_center()
+                .gap(px(5.0))
                 .child(icon_badge(
                     icons::server(),
-                    34.0,
-                    16.0,
+                    32.0,
+                    15.0,
                     theme.tile_bg(),
                     theme.fg_muted,
                 ))
@@ -672,7 +824,7 @@ fn render_list_stage(
                         "暂无远程实例",
                         "尚無遠端執行個體",
                     ))
-                    .text_size(px(12.5))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg),
                 )
@@ -682,27 +834,27 @@ fn render_list_stage(
                         "通过 SSH、WSL 或配对链接添加远程实例，一键切换工作台。",
                         "透過 SSH、WSL 或配對連結新增遠端執行個體，一鍵切換工作台。",
                     ))
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .text_color(theme.fg_muted)
                     .text_center(),
                 ),
         );
     }
 
-    // Footer CTA
+    // Footer CTA (no trailing ellipsis per Vibex desktop copy convention)
     let b_add = bridge.clone();
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(10.0))
+        .px(px(8.0))
+        .py(px(8.0))
         .bg(theme.footer_bg())
         .child(view().w_full().child(secondary_btn(
-            locale.tr("Add remote instance", "添加远程实例", "新增遠端執行個體"),
+            locale.tr("Add instance", "添加实例", "新增執行個體"),
             Some(icons::plus()),
             snap.switch_pending,
             false,
-            34.0,
+            32.0,
             theme,
             move || b_add.send(RuntimeManagerCommand::OpenAddSettings),
         )));
@@ -716,20 +868,142 @@ fn render_list_stage(
         .child(footer)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_scope_row(
+    title: String,
+    subtitle: String,
+    show_online_dot: bool,
+    active: bool,
+    shortcut_hint: Option<&str>,
+    disabled: bool,
+    theme: TopbarTheme,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let base_bg = if active {
+        theme.tinted_plate(theme.primary)
+    } else {
+        rgba(0x00000000).into()
+    };
+    let hover_bg = if active {
+        theme.tinted_plate(theme.primary)
+    } else {
+        theme.hover_row_bg()
+    };
+    let tile_bg = if active {
+        with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
+    } else {
+        theme.tile_bg()
+    };
+    let icon_color = if active {
+        theme.primary
+    } else {
+        theme.fg_secondary
+    };
+
+    let mut leading = view()
+        .relative()
+        .size(px(30.0))
+        .rounded(px(8.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .bg(tile_bg)
+        .child(svg(icons::layers()).size(px(15.0)).text_color(icon_color));
+    if show_online_dot {
+        let dot_halo = if active {
+            theme.tinted_plate(theme.primary)
+        } else {
+            theme.surface_elevated
+        };
+        leading = leading.child(
+            view()
+                .absolute()
+                .right(px(-2.0))
+                .bottom(px(-2.0))
+                .size(px(10.0))
+                .rounded_full()
+                .bg(dot_halo)
+                .items_center()
+                .justify_center()
+                .child(view().size(px(6.5)).rounded_full().bg(theme.success)),
+        );
+    }
+
+    let content = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            text(title)
+                .min_w(px(0.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .child(
+            text(subtitle)
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    let mut row_btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(8.0))
+        .py(px(7.0))
+        .rounded(px(9.0))
+        .bg(base_bg)
+        .transition_all()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg))
+        .child(leading)
+        .child(content);
+
+    if let Some(shortcut) = shortcut_hint.filter(|s| !s.is_empty()) {
+        row_btn = row_btn.child(
+            text(shortcut.to_string())
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(theme.fg_muted),
+        );
+    }
+    if active {
+        row_btn = row_btn.child(
+            svg(icons::check())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.primary),
+        );
+    }
+
+    view().w_full().child(row_btn)
+}
+
 fn render_runtime_row(
     item: &RuntimeListItem,
+    locale: TopbarLocale,
     switch_pending: bool,
     on_card: bool,
     theme: TopbarTheme,
     bridge: Arc<RuntimeManagerBridge>,
 ) -> View {
     let tone_color = item.state_tone.color(theme);
+    let is_away = !item.is_local
+        && matches!(item.state_tone, RuntimeTone::Muted | RuntimeTone::Danger)
+        && !item.switching;
     let base_bg = if item.active {
         theme.tinted_plate(theme.primary)
-    } else if on_card {
-        rgba(0x00000000).into()
     } else {
-        theme.card_bg()
+        rgba(0x00000000).into()
     };
     let hover_bg = if item.active {
         theme.tinted_plate(theme.primary)
@@ -746,9 +1020,9 @@ fn render_runtime_row(
         .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .gap(px(9.0))
+        .gap(px(10.0))
         .px(px(8.0))
-        .py(px(8.0))
+        .py(px(7.0))
         .rounded(px(9.0))
         .bg(base_bg)
         .opacity(if switch_pending && !item.switching {
@@ -761,27 +1035,53 @@ fn render_runtime_row(
         .ease_out()
         .hover(move |s| s.bg(hover_bg));
 
-    // Leading active check or status dot
-    let leading = if item.active {
-        view()
-            .size(px(22.0))
-            .rounded_full()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .bg(with_alpha(
-                theme.primary,
-                if theme.dark { 0.24 } else { 0.14 },
-            ))
-            .child(svg(icons::check()).size(px(12.5)).text_color(theme.primary))
+    // Leading rounded OS/device icon tile with tucked status dot (borderless)
+    let tile_bg = if item.active {
+        with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
     } else {
-        view()
-            .size(px(22.0))
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .child(view().size(px(8.0)).rounded_full().bg(tone_color))
+        theme.tile_bg()
     };
+    let icon_color = if item.active {
+        theme.primary
+    } else if item.state_tone == RuntimeTone::Muted || is_away {
+        theme.fg_muted
+    } else {
+        theme.fg_secondary
+    };
+    let show_dot = !item.is_local || item.state_tone != RuntimeTone::Success;
+    let mut leading = view()
+        .relative()
+        .size(px(30.0))
+        .rounded(px(8.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .bg(tile_bg)
+        .opacity(if is_away && !item.active { 0.65 } else { 1.0 })
+        .child(
+            svg(runtime_icon_src(item.os_kind, item.is_local))
+                .size(px(15.0))
+                .text_color(icon_color),
+        );
+    if show_dot {
+        let dot_halo = if item.active {
+            theme.tinted_plate(theme.primary)
+        } else {
+            theme.surface_elevated
+        };
+        leading = leading.child(
+            view()
+                .absolute()
+                .right(px(-2.0))
+                .bottom(px(-2.0))
+                .size(px(10.0))
+                .rounded_full()
+                .bg(dot_halo)
+                .items_center()
+                .justify_center()
+                .child(view().size(px(6.5)).rounded_full().bg(tone_color)),
+        );
+    }
 
     let mut title_line = view()
         .flex_row()
@@ -794,43 +1094,101 @@ fn render_runtime_row(
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg)
+                .text_color(if is_away && !item.active {
+                    theme.fg_secondary
+                } else {
+                    theme.fg
+                })
                 .truncate(),
         );
 
-    if let Some(tag) = item.transport_tag.as_deref() {
+    if let Some(tag) = item.transport_tag.as_deref()
+        && item.session_count.is_none()
+        && item.offline_since_label.is_none()
+    {
         title_line = title_line.child(neutral_badge(tag.to_string(), on_card, theme));
     }
 
+    // Concise Kettu-style subtitle:
+    // - Local:  "This device · N sessions" (or "This device · <meta>")
+    // - Remote online:  "<SSH|WSL|state> · N sessions"
+    // - Remote offline: "Offline · 28m ago" (when offline_since_label is present)
+    // - Otherwise:      "<state> · <meta>"
     let mut sub_line = view()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .w_full()
-        .min_w(px(0.0))
-        .child(
+        .min_w(px(0.0));
+
+    if item.is_local {
+        let local_tag = locale.tr("This device", "本机", "本機");
+        let suffix = if let Some(count) = item.session_count {
+            format!("{local_tag} · {}", format_session_count(locale, count))
+        } else if !item.meta.is_empty() {
+            format!("{local_tag} · {}", item.meta)
+        } else {
+            local_tag.to_string()
+        };
+        sub_line = sub_line.child(
+            text(suffix)
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    } else if let Some(offline_since) = item
+        .offline_since_label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        && is_away
+    {
+        sub_line = sub_line.child(
+            text(offline_since.to_string())
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    } else if let Some(count) = item.session_count
+        && item.state_tone == RuntimeTone::Success
+    {
+        let lead = item
+            .transport_tag
+            .as_deref()
+            .unwrap_or(item.state_label.as_str());
+        let summary = format!("{lead} · {}", format_session_count(locale, count));
+        sub_line = sub_line.child(
+            text(summary)
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    } else {
+        sub_line = sub_line.child(
             text(item.state_label.clone())
                 .flex_shrink_0()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(tone_color),
         );
-
-    if !item.meta.is_empty() {
-        sub_line = sub_line.child(
-            text(format!("· {}", item.meta))
-                .min_w(px(0.0))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        );
+        if !item.meta.is_empty() {
+            sub_line = sub_line.child(
+                text(format!("· {}", item.meta))
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+        }
     }
 
     let mut content = view()
         .flex_1()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(2.5))
+        .gap(px(2.0))
         .child(title_line)
         .child(sub_line);
 
@@ -845,26 +1203,71 @@ fn render_runtime_row(
 
     main_btn = main_btn.child(leading).child(content);
 
+    if let Some(shortcut) = item
+        .shortcut_hint
+        .as_deref()
+        .filter(|s| !s.is_empty() && !item.switching)
+    {
+        main_btn = main_btn.child(
+            text(shortcut.to_string())
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(theme.fg_muted),
+        );
+    }
+
+    if item.active {
+        main_btn = main_btn.child(
+            svg(icons::check())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.primary),
+        );
+    }
+
     let mut container = view()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(3.0))
         .w_full()
         .child(main_btn);
+
+    if item.can_reconnect && !item.switching {
+        let id_re = item.id.clone();
+        let b_re = bridge.clone();
+        let reconnect_tip = locale.tr("Reconnect", "重新连接", "重新連線");
+        container = container.child(
+            icon_btn(
+                icons::refresh(),
+                26.0,
+                13.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || b_re.send(RuntimeManagerCommand::ReconnectRuntime(id_re.clone())),
+            )
+            .tooltip(tonal_tooltip(reconnect_tip, theme)),
+        );
+    }
 
     if item.detail_available {
         let id_detail = item.id.clone();
         let b_detail = bridge;
-        container = container.child(icon_btn(
-            icons::chevron_right(),
-            28.0,
-            14.5,
-            theme.fg_muted,
-            None,
-            false,
-            theme,
-            move || b_detail.send(RuntimeManagerCommand::OpenDetail(id_detail.clone())),
-        ));
+        let detail_tip = locale.tr("Instance details", "实例详情", "執行個體詳情");
+        container = container.child(
+            icon_btn(
+                icons::settings(),
+                26.0,
+                13.5,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || b_detail.send(RuntimeManagerCommand::OpenDetail(id_detail.clone())),
+            )
+            .tooltip(tonal_tooltip(detail_tip, theme)),
+        );
     }
 
     container
@@ -1041,12 +1444,101 @@ fn render_detail_stage(
         ));
     }
 
-    // SSH policy & macOS lifecycle card
-    if detail.home_conflict_policy.is_some()
+    // Connection & SSH policy card
+    if !detail.is_local
+        || detail.home_conflict_policy.is_some()
         || detail.ssh_upgrade_policy.is_some()
         || detail.macos_lifecycle.is_some()
     {
         let mut policy_card = tonal_card(theme).p(px(12.0)).gap(px(12.0));
+        if !detail.is_local {
+            let rid = detail.runtime_id.clone();
+            let b_auto = bridge.clone();
+            let mut conn_block = view()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .w_full()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(locale.tr(
+                                        "Auto-connect on startup",
+                                        "启动时自动连接",
+                                        "啟動時自動連線",
+                                    ))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                                )
+                                .child(
+                                    text(locale.tr(
+                                        "Keep connected in background so switching instances is instant.",
+                                        "后台保持轻连接，切换实例时无需重新建立隧道。",
+                                        "背景保持輕連線，切換執行個體時無需重新建立通道。",
+                                    ))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.fg_muted),
+                                ),
+                        )
+                        .child(tonal_switch(
+                            detail.auto_connect,
+                            false,
+                            theme,
+                            move |enabled| {
+                                b_auto.send(RuntimeManagerCommand::SetAutoConnect {
+                                    runtime_id: rid.clone(),
+                                    enabled,
+                                });
+                            },
+                        )),
+                );
+            if detail.can_reconnect || detail.can_disconnect {
+                let mut row = view().flex_row().items_center().gap(px(8.0)).w_full();
+                if detail.can_reconnect {
+                    let rid_re = detail.runtime_id.clone();
+                    let b_re = bridge.clone();
+                    row = row.child(secondary_btn(
+                        locale.tr("Reconnect", "重新连接", "重新連線"),
+                        Some(icons::refresh()),
+                        false,
+                        true,
+                        28.0,
+                        theme,
+                        move || {
+                            b_re.send(RuntimeManagerCommand::ReconnectRuntime(rid_re.clone()));
+                        },
+                    ));
+                }
+                if detail.can_disconnect {
+                    let rid_disc = detail.runtime_id.clone();
+                    let b_disc = bridge.clone();
+                    row = row.child(secondary_btn(
+                        locale.tr("Disconnect", "断开连接", "中斷連線"),
+                        Some(icons::power()),
+                        false,
+                        true,
+                        28.0,
+                        theme,
+                        move || {
+                            b_disc.send(RuntimeManagerCommand::DisconnectRuntime(rid_disc.clone()));
+                        },
+                    ));
+                }
+                conn_block = conn_block.child(row);
+            }
+            policy_card = policy_card.child(conn_block);
+        }
         if let Some(conflict_policy) = detail.home_conflict_policy {
             let rid = detail.runtime_id.clone();
             let b_conflict = bridge.clone();
@@ -1804,6 +2296,114 @@ fn render_detail_footer(
 
             util_row = util_row.child(left_utils).child(right_utils);
             wrap.child(primary_row).child(util_row)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_kind_parses_common_host_hints() {
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("linux")),
+            RuntimeOsKind::Linux
+        );
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("Ubuntu Linux")),
+            RuntimeOsKind::Linux
+        );
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("darwin")),
+            RuntimeOsKind::MacOs
+        );
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("macOS")),
+            RuntimeOsKind::MacOs
+        );
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("windows")),
+            RuntimeOsKind::Windows
+        );
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("WSL2")),
+            RuntimeOsKind::Wsl
+        );
+        assert_eq!(RuntimeOsKind::from_os_hint(None), RuntimeOsKind::Unknown);
+        assert_eq!(
+            RuntimeOsKind::from_os_hint(Some("  ")),
+            RuntimeOsKind::Unknown
+        );
+    }
+
+    #[test]
+    fn session_count_and_switcher_copy_localize_across_all_ten_locales() {
+        for loc in [
+            TopbarLocale::En,
+            TopbarLocale::ZhCn,
+            TopbarLocale::ZhTw,
+            TopbarLocale::Ja,
+            TopbarLocale::Ko,
+            TopbarLocale::De,
+            TopbarLocale::Fr,
+            TopbarLocale::Es,
+            TopbarLocale::PtBr,
+            TopbarLocale::Ru,
+        ] {
+            let one = format_session_count(loc, 1);
+            let many = format_session_count(loc, 6);
+            assert!(one.contains('1'), "{loc:?} singular: {one}");
+            assert!(many.contains('6'), "{loc:?} plural: {many}");
+            assert!(
+                !many.contains("{}"),
+                "{loc:?} placeholder unreplaced: {many}"
+            );
+
+            for (en, zh_cn, zh_tw) in [
+                ("Instances", "实例", "執行個體"),
+                ("Instance details", "实例详情", "執行個體詳情"),
+                ("Add instance", "添加实例", "新增執行個體"),
+                ("Switch instance", "切换实例", "切換執行個體"),
+                (
+                    "Auto-connect on startup",
+                    "启动时自动连接",
+                    "啟動時自動連線",
+                ),
+                ("Reconnect", "重新连接", "重新連線"),
+                ("Disconnect", "断开连接", "中斷連線"),
+                (
+                    "Remote home in use · click to choose",
+                    "远端目录使用中 · 点击选择",
+                    "遠端目錄使用中 · 點擊選擇",
+                ),
+                ("All instances", "全部实例", "全部執行個體"),
+                (
+                    "Show all {} instances",
+                    "同时显示 {} 台实例",
+                    "同時顯示 {} 台執行個體",
+                ),
+                (
+                    "Online instances ({})",
+                    "在线实例 ({})",
+                    "線上執行個體 ({})",
+                ),
+                (
+                    "Hide offline instances automatically",
+                    "自动过滤离线实例",
+                    "自動過濾離線執行個體",
+                ),
+            ] {
+                let text = loc.tr(en, zh_cn, zh_tw);
+                assert!(!text.is_empty());
+                assert!(
+                    !text.ends_with("...") && !text.ends_with('…'),
+                    "Vibex desktop commands must not end with ellipsis: {loc:?} -> {text}"
+                );
+                if loc != TopbarLocale::En && !(loc == TopbarLocale::Fr && en == "Instances") {
+                    assert_ne!(text, en, "expected localized copy for `{en}` in {loc:?}");
+                }
+            }
         }
     }
 }

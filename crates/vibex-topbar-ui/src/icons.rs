@@ -267,6 +267,24 @@ pub fn arrow_right() -> ImageSrc {
     make(r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#)
 }
 
+pub fn laptop() -> ImageSrc {
+    make(
+        r#"<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>"#,
+    )
+}
+
+pub fn os_windows() -> ImageSrc {
+    make(
+        r#"<rect x="3" y="3" width="7.5" height="7.5" rx="1"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1"/>"#,
+    )
+}
+
+pub fn cpu() -> ImageSrc {
+    make(
+        r#"<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>"#,
+    )
+}
+
 /// Map a quick-action icon identifier from the desktop host to a crisp SVG icon.
 pub fn action_icon(kind: &str) -> ImageSrc {
     match kind {

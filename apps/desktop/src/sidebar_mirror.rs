@@ -1,0 +1,596 @@
+//! L1 lightweight sidebar mirror registry and debounced offline cache.
+//!
+//! Each online remote runtime in `RuntimeConnectionPool` maintains a compact
+//! [`RuntimeSidebarMirror`] populated solely from L1 summary calls
+//! (`list_workspaces`, `list_sessions(false)`, `sidebar_organization`), never
+//! fetching message timelines, diffs, PTY streams, or heavy approval payloads.
+//!
+//! Before persisting to `<home_dir>/desktop/remote-sidebar-cache.json`, all
+//! rapidly-churning transient fields (`running`, `needs_attention`, `is_live`)
+//! are stripped so streaming output never causes disk write storms.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::Task;
+use serde::{Deserialize, Serialize};
+use vibex_backend::{BackendFacade, BackendResult};
+use vibex_core::{
+    AgentSession, AgentSessionState, ProjectId, RemoteSidebarOrganizationSnapshot, VibexSessionId,
+    WorkspaceId, WorkspaceMode,
+};
+
+pub const SIDEBAR_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const SIDEBAR_CACHE_SUBDIR: &str = "desktop";
+pub const SIDEBAR_CACHE_FILE_NAME: &str = "remote-sidebar-cache.json";
+pub const MAX_CACHED_SESSIONS_PER_RUNTIME: usize = 200;
+pub const MAX_CACHE_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const CACHE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(2000);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarProjectMirror {
+    pub id: ProjectId,
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarWorkspaceMirror {
+    pub id: WorkspaceId,
+    pub project_id: ProjectId,
+    pub root_path: String,
+    pub branch: Option<String>,
+    pub is_worktree: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSessionMirror {
+    pub id: VibexSessionId,
+    pub workspace_id: WorkspaceId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub agent_id: String,
+    pub state: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<i64>,
+    #[serde(default)]
+    pub needs_attention: bool,
+    #[serde(default)]
+    pub is_running: bool,
+}
+
+impl SidebarSessionMirror {
+    pub fn from_session(session: &AgentSession) -> Self {
+        let is_running = matches!(
+            session.state,
+            AgentSessionState::Initializing | AgentSessionState::Running
+        );
+        let needs_attention = matches!(
+            session.state,
+            AgentSessionState::NeedsInput | AgentSessionState::Error
+        );
+        let state = match session.state {
+            AgentSessionState::Initializing => "initializing",
+            AgentSessionState::Idle => "idle",
+            AgentSessionState::Running => "running",
+            AgentSessionState::NeedsInput => "needs_input",
+            AgentSessionState::Error => "error",
+            AgentSessionState::Closed => "closed",
+            AgentSessionState::Archived => "archived",
+        }
+        .to_string();
+        Self {
+            id: session.id.clone(),
+            workspace_id: session.workspace_id.clone(),
+            project_id: session.project_id.clone(),
+            title: session.title.clone(),
+            agent_id: session.agent_id.as_str().to_string(),
+            state,
+            created_at_ms: session.created_at_ms,
+            updated_at_ms: session.updated_at_ms,
+            archived_at_ms: session.archived_at_ms,
+            deleted_at_ms: session.deleted_at_ms,
+            needs_attention,
+            is_running,
+        }
+    }
+
+    pub fn is_visible_on_sidebar(&self) -> bool {
+        self.deleted_at_ms.is_none() && self.archived_at_ms.is_none()
+    }
+
+    fn stripped_for_cache(&self) -> Self {
+        let stable_state = match self.state.as_str() {
+            "closed" | "archived" => self.state.clone(),
+            _ => "idle".to_string(),
+        };
+        Self {
+            id: self.id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            project_id: self.project_id.clone(),
+            title: self.title.clone(),
+            agent_id: self.agent_id.clone(),
+            state: stable_state,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            archived_at_ms: self.archived_at_ms,
+            deleted_at_ms: self.deleted_at_ms,
+            needs_attention: false,
+            is_running: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSessionGroupMirror {
+    pub id: String,
+    pub name: String,
+    pub session_ids: Vec<VibexSessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSidebarMirror {
+    pub runtime_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at_ms: Option<i64>,
+    #[serde(default)]
+    pub projects: Vec<SidebarProjectMirror>,
+    #[serde(default)]
+    pub workspaces: Vec<SidebarWorkspaceMirror>,
+    #[serde(default)]
+    pub sessions: Vec<SidebarSessionMirror>,
+    #[serde(default)]
+    pub session_groups: Vec<SidebarSessionGroupMirror>,
+    #[serde(default)]
+    pub attention_session_ids: BTreeSet<VibexSessionId>,
+    #[serde(default)]
+    pub running_session_count: usize,
+}
+
+impl RuntimeSidebarMirror {
+    pub fn visible_session_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| session.is_visible_on_sidebar())
+            .count()
+    }
+
+    /// Produces a disk-safe mirror with transient streaming/running flags
+    /// removed and sessions bounded to [`MAX_CACHED_SESSIONS_PER_RUNTIME`].
+    pub fn strip_transient_for_cache(&self) -> Self {
+        let mut sessions: Vec<SidebarSessionMirror> = self
+            .sessions
+            .iter()
+            .filter(|s| s.is_visible_on_sidebar())
+            .map(SidebarSessionMirror::stripped_for_cache)
+            .collect();
+        sessions.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        sessions.truncate(MAX_CACHED_SESSIONS_PER_RUNTIME);
+
+        Self {
+            runtime_id: self.runtime_id.clone(),
+            display_name: self.display_name.clone(),
+            is_live: false,
+            synced_at_ms: self.synced_at_ms,
+            projects: self.projects.clone(),
+            workspaces: self.workspaces.clone(),
+            sessions,
+            session_groups: self.session_groups.clone(),
+            attention_session_ids: BTreeSet::new(),
+            running_session_count: 0,
+        }
+    }
+
+    /// Compares only durable cached fields so transient running-state churn
+    /// does not trigger redundant disk writes.
+    pub fn cache_equivalent_to(&self, other: &Self) -> bool {
+        let mut a = self.strip_transient_for_cache();
+        let mut b = other.strip_transient_for_cache();
+        a.synced_at_ms = None;
+        b.synced_at_ms = None;
+        a == b
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SidebarCacheFile {
+    schema_version: u32,
+    mirrors: BTreeMap<String, RuntimeSidebarMirror>,
+}
+
+/// Fetches an L1 sidebar summary snapshot for a remote runtime without loading
+/// message bodies, git diffs, or PTY streams.
+pub async fn fetch_runtime_sidebar_mirror(
+    runtime_id: String,
+    display_name: String,
+    facade: &BackendFacade,
+    now_ms: i64,
+) -> BackendResult<RuntimeSidebarMirror> {
+    let workspace_summaries = facade.workspace().list_workspaces().await?;
+    let raw_sessions = facade.agent().list_sessions(false).await?;
+    let org_snapshot: Option<RemoteSidebarOrganizationSnapshot> =
+        facade.sidebar().sidebar_organization().await.ok();
+
+    let mut project_map: BTreeMap<String, SidebarProjectMirror> = BTreeMap::new();
+    let mut workspaces = Vec::with_capacity(workspace_summaries.len());
+    for summary in workspace_summaries {
+        project_map
+            .entry(summary.project.id.as_str().to_string())
+            .or_insert_with(|| SidebarProjectMirror {
+                id: summary.project.id.clone(),
+                name: summary.project.name.clone(),
+                root_path: summary.project.root_path.clone(),
+            });
+        workspaces.push(SidebarWorkspaceMirror {
+            id: summary.workspace.id,
+            project_id: summary.workspace.project_id,
+            root_path: summary.workspace.root_path,
+            branch: summary.git_branch,
+            is_worktree: summary.workspace.mode == WorkspaceMode::VibexWorktree,
+        });
+    }
+
+    let mut sessions = Vec::with_capacity(raw_sessions.len());
+    let mut attention_session_ids = BTreeSet::new();
+    let mut running_session_count = 0usize;
+    for session in &raw_sessions {
+        let mirror = SidebarSessionMirror::from_session(session);
+        if mirror.is_visible_on_sidebar() {
+            if mirror.needs_attention {
+                attention_session_ids.insert(mirror.id.clone());
+            }
+            if mirror.is_running {
+                running_session_count += 1;
+            }
+        }
+        sessions.push(mirror);
+    }
+
+    let session_groups = org_snapshot
+        .map(|snapshot| {
+            snapshot
+                .groups
+                .into_iter()
+                .map(|group| SidebarSessionGroupMirror {
+                    id: group.id,
+                    name: group.name,
+                    session_ids: group
+                        .member_session_ids
+                        .into_iter()
+                        .filter_map(|id| VibexSessionId::parse(id).ok())
+                        .collect(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(RuntimeSidebarMirror {
+        runtime_id,
+        display_name,
+        is_live: true,
+        synced_at_ms: Some(now_ms),
+        projects: project_map.into_values().collect(),
+        workspaces,
+        sessions,
+        session_groups,
+        attention_session_ids,
+        running_session_count,
+    })
+}
+
+/// Client-side registry of L1 sidebar mirrors across all paired remote
+/// runtimes, backed by a debounced, atomic offline cache file.
+#[derive(Default)]
+pub struct SidebarMirrorRegistry {
+    mirrors: BTreeMap<String, RuntimeSidebarMirror>,
+    cache_path: Option<PathBuf>,
+    dirty: bool,
+    flush_task: Option<Task<()>>,
+    revision: u64,
+}
+
+impl SidebarMirrorRegistry {
+    pub fn new(home_dir: Option<&Path>) -> Self {
+        let cache_path =
+            home_dir.map(|dir| dir.join(SIDEBAR_CACHE_SUBDIR).join(SIDEBAR_CACHE_FILE_NAME));
+        let mut registry = Self {
+            mirrors: BTreeMap::new(),
+            cache_path,
+            dirty: false,
+            flush_task: None,
+            revision: 0,
+        };
+        registry.load_from_disk();
+        registry
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn get(&self, runtime_id: &str) -> Option<&RuntimeSidebarMirror> {
+        self.mirrors.get(runtime_id)
+    }
+
+    pub fn visible_session_count(&self, runtime_id: &str) -> Option<usize> {
+        self.mirrors
+            .get(runtime_id)
+            .map(RuntimeSidebarMirror::visible_session_count)
+    }
+
+    /// Updates the in-memory mirror and returns `true` when durable cached
+    /// fields changed (meaning the caller should schedule a debounced flush).
+    pub fn upsert(&mut self, mirror: RuntimeSidebarMirror) -> bool {
+        let cache_changed = self
+            .mirrors
+            .get(&mirror.runtime_id)
+            .is_none_or(|prev| !prev.cache_equivalent_to(&mirror));
+        self.mirrors.insert(mirror.runtime_id.clone(), mirror);
+        self.revision = self.revision.wrapping_add(1);
+        if cache_changed {
+            self.dirty = true;
+        }
+        cache_changed
+    }
+
+    pub fn mark_offline(&mut self, runtime_id: &str) {
+        if let Some(mirror) = self.mirrors.get_mut(runtime_id) {
+            mirror.is_live = false;
+            mirror.running_session_count = 0;
+            mirror.attention_session_ids.clear();
+            for session in &mut mirror.sessions {
+                session.is_running = false;
+                session.needs_attention = false;
+            }
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn remove(&mut self, runtime_id: &str) -> bool {
+        if self.mirrors.remove(runtime_id).is_some() {
+            self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_flush_task(&mut self, task: Option<Task<()>>) {
+        self.flush_task = task;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn cache_path(&self) -> Option<&Path> {
+        self.cache_path.as_deref()
+    }
+
+    /// Produces a serialized cache payload with transient fields stripped,
+    /// clearing the dirty flag.
+    pub fn take_cache_payload_for_flush(&mut self) -> Option<(PathBuf, Vec<u8>)> {
+        if !self.dirty {
+            return None;
+        }
+        let path = self.cache_path.clone()?;
+        let stripped: BTreeMap<String, RuntimeSidebarMirror> = self
+            .mirrors
+            .iter()
+            .map(|(id, mirror)| (id.clone(), mirror.strip_transient_for_cache()))
+            .collect();
+        let file = SidebarCacheFile {
+            schema_version: SIDEBAR_CACHE_SCHEMA_VERSION,
+            mirrors: stripped,
+        };
+        let bytes = serde_json::to_vec(&file).ok()?;
+        if bytes.len() > MAX_CACHE_FILE_BYTES {
+            return None;
+        }
+        self.dirty = false;
+        Some((path, bytes))
+    }
+
+    pub fn flush_now(&mut self) {
+        if let Some((path, bytes)) = self.take_cache_payload_for_flush() {
+            let _ = write_cache_atomic(&path, &bytes);
+        }
+    }
+
+    fn load_from_disk(&mut self) {
+        let Some(path) = self.cache_path.as_deref() else {
+            return;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        if bytes.len() > MAX_CACHE_FILE_BYTES {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_slice::<SidebarCacheFile>(&bytes) else {
+            return;
+        };
+        if parsed.schema_version != SIDEBAR_CACHE_SCHEMA_VERSION {
+            return;
+        }
+        self.mirrors = parsed
+            .mirrors
+            .into_iter()
+            .map(|(id, mirror)| (id, mirror.strip_transient_for_cache()))
+            .collect();
+    }
+}
+
+/// Atomically writes `bytes` to `path` using a sibling `.tmp` file + rename.
+pub fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() > MAX_CACHE_FILE_BYTES {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_session(
+        id: &str,
+        updated_at_ms: i64,
+        running: bool,
+        attention: bool,
+    ) -> SidebarSessionMirror {
+        SidebarSessionMirror {
+            id: VibexSessionId::parse(format!("session_{id}")).expect("session id"),
+            workspace_id: WorkspaceId::parse("workspace_1").expect("workspace id"),
+            project_id: ProjectId::parse("project_1").expect("project id"),
+            title: format!("Session {id}"),
+            agent_id: "codex".to_string(),
+            state: if running {
+                "running"
+            } else if attention {
+                "needs_input"
+            } else {
+                "idle"
+            }
+            .to_string(),
+            created_at_ms: 100,
+            updated_at_ms,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            needs_attention: attention,
+            is_running: running,
+        }
+    }
+
+    fn sample_mirror(
+        runtime_id: &str,
+        sessions: Vec<SidebarSessionMirror>,
+    ) -> RuntimeSidebarMirror {
+        let mut attention_session_ids = BTreeSet::new();
+        let mut running_session_count = 0;
+        for s in &sessions {
+            if s.needs_attention {
+                attention_session_ids.insert(s.id.clone());
+            }
+            if s.is_running {
+                running_session_count += 1;
+            }
+        }
+        RuntimeSidebarMirror {
+            runtime_id: runtime_id.to_string(),
+            display_name: "gpu-box".to_string(),
+            is_live: true,
+            synced_at_ms: Some(1_700_000_000_000),
+            projects: vec![SidebarProjectMirror {
+                id: ProjectId::parse("project_1").expect("project id"),
+                name: "vibex".to_string(),
+                root_path: "/home/dev/vibex".to_string(),
+            }],
+            workspaces: vec![SidebarWorkspaceMirror {
+                id: WorkspaceId::parse("workspace_1").expect("workspace id"),
+                project_id: ProjectId::parse("project_1").expect("project id"),
+                root_path: "/home/dev/vibex".to_string(),
+                branch: Some("main".to_string()),
+                is_worktree: false,
+            }],
+            sessions,
+            session_groups: Vec::new(),
+            attention_session_ids,
+            running_session_count,
+        }
+    }
+
+    #[test]
+    fn transient_fields_are_stripped_and_streaming_churn_is_cache_equivalent() {
+        let live_running = sample_mirror("ssh-1", vec![sample_session("s1", 500, true, true)]);
+        let live_idle = sample_mirror("ssh-1", vec![sample_session("s1", 500, false, false)]);
+        assert!(
+            live_running.cache_equivalent_to(&live_idle),
+            "transient running/attention flickers must not trigger cache writes"
+        );
+
+        let stripped = live_running.strip_transient_for_cache();
+        assert!(!stripped.is_live);
+        assert_eq!(stripped.running_session_count, 0);
+        assert!(stripped.attention_session_ids.is_empty());
+        assert!(!stripped.sessions[0].is_running);
+        assert!(!stripped.sessions[0].needs_attention);
+        assert_eq!(stripped.sessions[0].state, "idle");
+    }
+
+    #[test]
+    fn cache_truncates_to_most_recent_sessions_and_round_trips_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut sessions = Vec::new();
+        for i in 0..(MAX_CACHED_SESSIONS_PER_RUNTIME + 25) {
+            sessions.push(sample_session(
+                &format!("s-{i:03}"),
+                i as i64 * 10,
+                false,
+                false,
+            ));
+        }
+
+        let mut registry = SidebarMirrorRegistry::new(Some(temp.path()));
+        let dirty = registry.upsert(sample_mirror("ssh-big", sessions));
+        assert!(dirty);
+        registry.flush_now();
+        assert!(!registry.is_dirty());
+
+        let reloaded = SidebarMirrorRegistry::new(Some(temp.path()));
+        let mirror = reloaded.get("ssh-big").expect("cached mirror reloaded");
+        assert!(!mirror.is_live);
+        assert_eq!(mirror.sessions.len(), MAX_CACHED_SESSIONS_PER_RUNTIME);
+        assert_eq!(
+            mirror.sessions[0].id.as_str(),
+            format!("session_s-{:03}", MAX_CACHED_SESSIONS_PER_RUNTIME + 24),
+            "newest session must be kept first"
+        );
+    }
+
+    #[test]
+    fn corrupt_or_unknown_schema_cache_is_silently_ignored() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp
+            .path()
+            .join(SIDEBAR_CACHE_SUBDIR)
+            .join(SIDEBAR_CACHE_FILE_NAME);
+        write_cache_atomic(&path, b"{not-valid-json").expect("write corrupt");
+        let reg = SidebarMirrorRegistry::new(Some(temp.path()));
+        assert!(reg.get("any").is_none());
+
+        write_cache_atomic(&path, br#"{"schemaVersion":999,"mirrors":{}}"#)
+            .expect("write future version");
+        let reg2 = SidebarMirrorRegistry::new(Some(temp.path()));
+        assert!(reg2.get("any").is_none());
+    }
+}

@@ -545,6 +545,10 @@ fn invalid_relay_offer() -> BackendError {
     )
 }
 
+fn default_auto_connect() -> bool {
+    true
+}
+
 /// One paired remote runtime: the persisted grant plus the client-side
 /// metadata the runtime manager renders. `id` is the server id the credential
 /// already pins, so a runtime keeps its identity across renames.
@@ -561,6 +565,11 @@ pub struct RegisteredRuntime {
     pub added_at_ms: i64,
     #[serde(default)]
     pub last_connected_at_ms: Option<i64>,
+    /// Whether desktop startup should connect this remote in the background
+    /// pool so switching instances is instant. Defaults to `true` for legacy
+    /// entries.
+    #[serde(default = "default_auto_connect")]
+    pub auto_connect: bool,
 }
 
 impl std::fmt::Debug for RegisteredRuntime {
@@ -708,6 +717,7 @@ impl DesktopRuntimeRegistry {
                 credential,
                 added_at_ms: now_ms,
                 last_connected_at_ms: None,
+                auto_connect: true,
             }),
         }
         id
@@ -741,6 +751,17 @@ impl DesktopRuntimeRegistry {
             return false;
         }
         runtime.display_name = next;
+        true
+    }
+
+    pub fn set_auto_connect(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(runtime) = self.remote_mut(id) else {
+            return false;
+        };
+        if runtime.auto_connect == enabled {
+            return false;
+        }
+        runtime.auto_connect = enabled;
         true
     }
 
@@ -870,6 +891,7 @@ impl DesktopRuntimeRegistryStore {
             credential,
             added_at_ms: 0,
             last_connected_at_ms: None,
+            auto_connect: true,
         });
         registry.active_runtime_id = id;
         if self.save(&registry).is_err() {
@@ -1569,6 +1591,7 @@ mod tests {
             credential,
             added_at_ms: 0,
             last_connected_at_ms: None,
+            auto_connect: true,
         };
         assert_eq!(runtime.display_label(), "server-test");
 
@@ -1580,6 +1603,33 @@ mod tests {
             Some("https://relay.example.test"),
             "a self-hosted Relay is the user's own server and stays visible"
         );
+    }
+
+    #[test]
+    fn auto_connect_defaults_to_true_for_legacy_json_and_persists_override() {
+        let (credential, _) = sample_record();
+        let mut registry = DesktopRuntimeRegistry::default();
+        let id = registry.upsert(credential, 100);
+        assert!(registry.remote(&id).expect("inserted").auto_connect);
+
+        let mut value = serde_json::to_value(&registry).expect("serialize registry");
+        value["runtimes"][0]
+            .as_object_mut()
+            .expect("runtime object")
+            .remove("autoConnect");
+        let parsed: DesktopRuntimeRegistry =
+            serde_json::from_value(value).expect("legacy json without autoConnect parses");
+        assert!(
+            parsed.remote(&id).expect("parsed").auto_connect,
+            "legacy entries without autoConnect must default to true"
+        );
+
+        assert!(registry.set_auto_connect(&id, false));
+        assert!(!registry.set_auto_connect(&id, false));
+        let roundtrip: DesktopRuntimeRegistry =
+            serde_json::from_slice(&serde_json::to_vec(&registry).expect("encode"))
+                .expect("decode");
+        assert!(!roundtrip.remote(&id).expect("roundtrip").auto_connect);
     }
 
     /// The link's transport has to name a candidate the host actually offered;

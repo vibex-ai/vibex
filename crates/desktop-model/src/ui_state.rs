@@ -937,6 +937,74 @@ const fn default_show_git_change_count() -> bool {
     true
 }
 
+/// Which runtime instances the left sidebar displays.
+///
+/// Decoupled from the focal workbench authority (`active_authority`): switching
+/// between `All` and `Online` never disturbs the active conversation or editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SidebarRuntimeScope {
+    /// Display one specific runtime (`"local"` or a registered remote id).
+    /// Suppresses per-instance section headers for zero visual overhead.
+    Single {
+        #[serde(rename = "runtimeId", alias = "runtime_id")]
+        runtime_id: String,
+    },
+    /// Display every registered runtime (online live mirrors + offline caches).
+    All,
+    /// Display local plus all currently online remote runtimes.
+    Online,
+}
+
+impl Default for SidebarRuntimeScope {
+    fn default() -> Self {
+        Self::Single {
+            runtime_id: SidebarUiState::LOCAL_AUTHORITY.to_string(),
+        }
+    }
+}
+
+impl SidebarRuntimeScope {
+    pub fn single(runtime_id: impl Into<String>) -> Self {
+        let id = runtime_id.into();
+        let trimmed = id.trim();
+        Self::Single {
+            runtime_id: if trimmed.is_empty() {
+                SidebarUiState::LOCAL_AUTHORITY.to_string()
+            } else {
+                trimmed.to_string()
+            },
+        }
+    }
+
+    pub fn is_default_local(&self) -> bool {
+        matches!(self, Self::Single { runtime_id } if runtime_id == SidebarUiState::LOCAL_AUTHORITY)
+    }
+
+    pub fn is_single(&self) -> bool {
+        matches!(self, Self::Single { .. })
+    }
+
+    pub fn is_aggregated(&self) -> bool {
+        matches!(self, Self::All | Self::Online)
+    }
+
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub fn is_online(&self) -> bool {
+        matches!(self, Self::Online)
+    }
+
+    pub fn single_runtime_id(&self) -> Option<&str> {
+        match self {
+            Self::Single { runtime_id } => Some(runtime_id.as_str()),
+            Self::All | Self::Online => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
@@ -989,6 +1057,18 @@ pub struct SidebarUiState {
     /// when the client returns to that authority.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub authority_arrangements: BTreeMap<String, SidebarAuthorityArrangement>,
+    /// Active multi-instance filter for the left sidebar. Legacy state without
+    /// this field opens in `Single { runtime_id: "local" }`.
+    #[serde(default, skip_serializing_if = "SidebarRuntimeScope::is_default_local")]
+    pub runtime_scope: SidebarRuntimeScope,
+    /// User-customized display order of instances in aggregated sidebar mode.
+    /// Unlisted runtimes append in registration order (with `"local"` first if
+    /// not yet explicitly placed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_order: Vec<String>,
+    /// Runtime ids collapsed in aggregated sidebar mode.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed_runtime_ids: BTreeSet<String>,
 }
 
 /// The sidebar arrangement owned by one runtime authority.
@@ -1051,7 +1131,122 @@ impl SidebarUiState {
     /// Authority key for the runtime embedded in this client.
     pub const LOCAL_AUTHORITY: &'static str = "local";
     /// How many other authorities a client remembers arrangements for.
-    const AUTHORITY_ARRANGEMENT_LIMIT: usize = 8;
+    pub const AUTHORITY_ARRANGEMENT_LIMIT: usize = 64;
+
+    /// Returns `available_ids` sorted according to `runtime_order`.
+    ///
+    /// When `runtime_order` does not mention `"local"`, `"local"` defaults to
+    /// the first slot so the user's machine leads until explicitly dragged.
+    pub fn ordered_runtime_ids(&self, available_ids: &[String]) -> Vec<String> {
+        let mut available_set = BTreeSet::new();
+        for id in available_ids {
+            available_set.insert(id.as_str());
+        }
+        let mut ordered = Vec::with_capacity(available_ids.len());
+        let mut placed = BTreeSet::new();
+
+        let local_explicitly_ordered = self
+            .runtime_order
+            .iter()
+            .any(|id| id == Self::LOCAL_AUTHORITY);
+        if !local_explicitly_ordered && available_set.contains(Self::LOCAL_AUTHORITY) {
+            ordered.push(Self::LOCAL_AUTHORITY.to_string());
+            placed.insert(Self::LOCAL_AUTHORITY);
+        }
+
+        for id in &self.runtime_order {
+            if available_set.contains(id.as_str()) && placed.insert(id.as_str()) {
+                ordered.push(id.clone());
+            }
+        }
+        for id in available_ids {
+            if placed.insert(id.as_str()) {
+                ordered.push(id.clone());
+            }
+        }
+        ordered
+    }
+
+    /// Reorders `dragged_id` relative to `target_id` in `runtime_order`.
+    pub fn reorder_runtime(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        available_ids: &[String],
+    ) -> bool {
+        if dragged_id == target_id {
+            return false;
+        }
+        let mut ordered = self.ordered_runtime_ids(available_ids);
+        let Some(from_idx) = ordered.iter().position(|id| id == dragged_id) else {
+            return false;
+        };
+        let Some(to_idx) = ordered.iter().position(|id| id == target_id) else {
+            return false;
+        };
+        let moved = ordered.remove(from_idx);
+        ordered.insert(to_idx, moved);
+        if self.runtime_order == ordered {
+            return false;
+        }
+        self.runtime_order = ordered;
+        true
+    }
+
+    /// Moves `runtime_id` to the first slot in `runtime_order`.
+    pub fn move_runtime_to_front(&mut self, runtime_id: &str, available_ids: &[String]) -> bool {
+        let mut ordered = self.ordered_runtime_ids(available_ids);
+        let Some(from_idx) = ordered.iter().position(|id| id == runtime_id) else {
+            return false;
+        };
+        if from_idx == 0 {
+            return false;
+        }
+        let moved = ordered.remove(from_idx);
+        ordered.insert(0, moved);
+        self.runtime_order = ordered;
+        true
+    }
+
+    pub fn is_runtime_collapsed(&self, runtime_id: &str) -> bool {
+        self.collapsed_runtime_ids.contains(runtime_id)
+    }
+
+    pub fn toggle_runtime_collapsed(&mut self, runtime_id: &str) -> bool {
+        let trimmed = runtime_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.collapsed_runtime_ids.contains(trimmed) {
+            self.collapsed_runtime_ids.remove(trimmed);
+            false
+        } else {
+            self.collapsed_runtime_ids.insert(trimmed.to_string());
+            true
+        }
+    }
+
+    pub fn normalize_multi_instance_fields(&mut self) {
+        if let SidebarRuntimeScope::Single { runtime_id } = &mut self.runtime_scope {
+            let trimmed = runtime_id.trim();
+            if trimmed.is_empty() {
+                *runtime_id = Self::LOCAL_AUTHORITY.to_string();
+            } else if trimmed.len() > 128 {
+                *runtime_id = trimmed.chars().take(128).collect();
+            } else if trimmed.len() != runtime_id.len() {
+                *runtime_id = trimmed.to_string();
+            }
+        }
+        normalize_bounded_ids(
+            &mut self.runtime_order,
+            128,
+            Self::AUTHORITY_ARRANGEMENT_LIMIT,
+        );
+        normalize_set(
+            &mut self.collapsed_runtime_ids,
+            Self::AUTHORITY_ARRANGEMENT_LIMIT,
+        );
+    }
 
     /// Authority whose arrangement is currently loaded into the live fields.
     pub fn active_authority(&self) -> &str {
@@ -2415,6 +2610,7 @@ impl DesktopUiStateV1 {
             bounded_optional(self.sidebar.arrangement_authority.take(), 128)
                 .filter(|authority| !authority.trim().is_empty());
         self.sidebar.normalize_authority_arrangements();
+        self.sidebar.normalize_multi_instance_fields();
         normalize_ids(&mut self.preview.pinned_tab_ids, 500);
         self.preview.focused_pane_id = bounded_optional(self.preview.focused_pane_id.take(), 256);
         self.preview.split_sizes =
@@ -4269,6 +4465,84 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.session_sort, SidebarSessionSort::Created);
+    }
+
+    #[test]
+    fn sidebar_multi_instance_scope_ordering_collapse_and_capacity_round_trip() {
+        let legacy: SidebarUiState = serde_json::from_value(serde_json::json!({
+            "projectOrder": [],
+            "sessionOrder": [],
+            "pinnedSessionIds": [],
+            "collapsedProjectIds": [],
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.runtime_scope,
+            SidebarRuntimeScope::Single {
+                runtime_id: SidebarUiState::LOCAL_AUTHORITY.to_string(),
+            }
+        );
+        assert!(legacy.runtime_order.is_empty());
+        assert!(legacy.collapsed_runtime_ids.is_empty());
+        let encoded_default = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded_default.get("runtimeScope").is_none());
+
+        let available = vec![
+            "local".to_string(),
+            "ssh-gpu".to_string(),
+            "wsl-ubuntu".to_string(),
+        ];
+        let mut state = SidebarUiState {
+            runtime_scope: SidebarRuntimeScope::Online,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["local", "ssh-gpu", "wsl-ubuntu"]
+        );
+        // Dragging local below ssh-gpu is allowed and persisted.
+        assert!(state.reorder_runtime("local", "ssh-gpu", &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["ssh-gpu", "local", "wsl-ubuntu"]
+        );
+        // Moving wsl-ubuntu to front works cleanly.
+        assert!(state.move_runtime_to_front("wsl-ubuntu", &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["wsl-ubuntu", "ssh-gpu", "local"]
+        );
+        // Collapsing toggles idempotently.
+        assert!(state.toggle_runtime_collapsed("ssh-gpu"));
+        assert!(state.is_runtime_collapsed("ssh-gpu"));
+        assert!(!state.toggle_runtime_collapsed("ssh-gpu"));
+        assert!(!state.is_runtime_collapsed("ssh-gpu"));
+        assert!(state.toggle_runtime_collapsed("wsl-ubuntu"));
+
+        // Serialization round-trip preserves Online / All / Single scopes.
+        let encoded = serde_json::to_value(&state).unwrap();
+        let restored: SidebarUiState = serde_json::from_value(encoded).unwrap();
+        assert_eq!(restored.runtime_scope, SidebarRuntimeScope::Online);
+        assert_eq!(restored.runtime_order, state.runtime_order);
+        assert!(restored.is_runtime_collapsed("wsl-ubuntu"));
+
+        let all_state = SidebarUiState {
+            runtime_scope: SidebarRuntimeScope::All,
+            ..Default::default()
+        };
+        let all_restored: SidebarUiState =
+            serde_json::from_value(serde_json::to_value(&all_state).unwrap()).unwrap();
+        assert_eq!(all_restored.runtime_scope, SidebarRuntimeScope::All);
+
+        // Authority arrangement capacity accommodates up to 64 authorities.
+        assert_eq!(SidebarUiState::AUTHORITY_ARRANGEMENT_LIMIT, 64);
+        let mut fleet = SidebarUiState::default();
+        for i in 0..20 {
+            fleet.mutate_arrangement_for(&format!("remote-{i:02}"), |arr| {
+                arr.project_order.push(format!("project_{i:02}"));
+            });
+        }
+        assert_eq!(fleet.authority_arrangements.len(), 20);
     }
 
     #[test]

@@ -76,6 +76,10 @@ pub enum GlobalSearchEntry {
         section_index: usize,
         row_index: usize,
         session_id: String,
+        /// Owning runtime id (`"local"` or remote runtime id).
+        runtime_id: Option<String>,
+        /// Non-local remote host pill label; `None` for local sessions (remote denoising).
+        host_badge: Option<String>,
         agent_id: String,
         agent_label: String,
         title: String,
@@ -145,6 +149,16 @@ impl GlobalSearchEntry {
     }
 }
 
+/// Host filter chip for cross-instance Global Search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalSearchHostFilter {
+    /// `None` represents "All hosts"; `Some(runtime_id)` narrows to one host.
+    pub id: Option<String>,
+    pub label: String,
+    pub is_local: bool,
+    pub is_online: bool,
+}
+
 /// Grouped search results section projected from the desktop workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalSearchSection {
@@ -196,6 +210,8 @@ pub struct GlobalSearchSnapshot {
     pub query: String,
     pub index_loading: bool,
     pub scanning: bool,
+    pub host_filters: Arc<[GlobalSearchHostFilter]>,
+    pub active_host_filter: Option<String>,
     pub sections: Arc<[GlobalSearchSection]>,
     pub labels: GlobalSearchLabels,
 }
@@ -204,6 +220,7 @@ pub struct GlobalSearchSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalSearchCommand {
     QueryChanged(String),
+    SelectHostFilter(Option<String>),
     Activate { section: usize, row: usize },
     Close,
 }
@@ -418,6 +435,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
     let move_up_down = move_selection;
     let search_header = {
         let b_clear = bridge.clone();
+        let b_host_filter = bridge.clone();
         view()
             .flex_col()
             .w_full()
@@ -576,6 +594,78 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                     },
                 )
                 .into_element()
+            }))
+            // Optional cross-instance host filter strip (hidden in single-host mode)
+            .child(dynamic(move || {
+                let snap = snapshot.get();
+                if snap.host_filters.len() <= 1 {
+                    return view().h(px(0.0)).into_element();
+                }
+                let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
+                let mut strip = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .w_full();
+                for filter in snap.host_filters.iter() {
+                    let active = snap.active_host_filter == filter.id;
+                    let target_id = filter.id.clone();
+                    let b_click = b_host_filter.clone();
+                    let bg = if active {
+                        with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
+                    } else {
+                        theme.card_bg()
+                    };
+                    let hover_bg = if active {
+                        with_alpha(theme.primary, if theme.dark { 0.28 } else { 0.19 })
+                    } else {
+                        theme.tile_bg()
+                    };
+                    let fg = if active {
+                        theme.primary
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let mut chip = button()
+                        .on_press(move || {
+                            b_click.send(GlobalSearchCommand::SelectHostFilter(target_id.clone()));
+                        })
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(bg)
+                        .hover(move |s| s.bg(hover_bg));
+                    if filter.id.is_some() && !filter.is_local {
+                        let dot_color = if filter.is_online {
+                            theme.success
+                        } else {
+                            theme.fg_muted
+                        };
+                        chip = chip.child(
+                            view()
+                                .size(px(5.5))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_color),
+                        );
+                    }
+                    chip = chip.child(
+                        text(filter.label.clone())
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(fg),
+                    );
+                    strip = strip.child(chip);
+                }
+                strip.into_element()
             }))
     };
 
@@ -826,6 +916,7 @@ fn render_search_row(
             agent_label,
             title,
             title_highlights,
+            host_badge,
             project_name,
             excerpt,
             excerpt_highlights,
@@ -846,6 +937,9 @@ fn render_search_row(
                 .w_full()
                 .min_w(px(0.0));
 
+            if let Some(host) = host_badge.as_deref().filter(|h| !h.is_empty()) {
+                meta_row = meta_row.child(remote_host_pill(host.to_string(), theme));
+            }
             if let Some(project) = project_name.as_deref().filter(|p| !p.is_empty()) {
                 meta_row = meta_row.child(neutral_badge(project.to_string(), false, theme));
             }
@@ -1000,6 +1094,27 @@ fn render_search_row(
     }
 
     row
+}
+
+fn remote_host_pill(label: String, theme: TopbarTheme) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(5.0))
+        .flex_shrink_0()
+        .bg(with_alpha(
+            theme.primary,
+            if theme.dark { 0.16 } else { 0.11 },
+        ))
+        .child(
+            text(label)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary),
+        )
 }
 
 fn render_search_skeleton(theme: TopbarTheme) -> View {

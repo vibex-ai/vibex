@@ -8,9 +8,10 @@
 //! All legacy GPUI Kit Usage Statistics views, tables, dropdowns, and plot
 //! renderers have been removed.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, future::join_all};
 use gpui::{
     AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Task, Window, div,
@@ -18,8 +19,13 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
 use vibex_core::{
-    AgentId, AgentSubscriptionQuota, AgentUsageDimension, AgentUsageRange, AgentUsageSortDirection,
-    AgentUsageSortMetric, AgentUsageStatistics, AgentUsageStatisticsRequest, ProjectId,
+    AgentId, AgentSubscriptionQuota, AgentUsageAggregate, AgentUsageAnnualDay,
+    AgentUsageAnnualProjection, AgentUsageBreakdowns, AgentUsageCacheHitRate,
+    AgentUsageCoverageSummary, AgentUsageDailyModelUsage, AgentUsageDimension,
+    AgentUsageDimensionRow, AgentUsageEffectiveRange, AgentUsageFilterOption,
+    AgentUsageFilterOptions, AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRange,
+    AgentUsageRankedEntry, AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
+    AgentUsageStatisticsRequest, AgentUsageTrendBucket, AgentUsageWeekdayHourCell, ProjectId,
     VibexSessionId, unix_timestamp_ms,
 };
 use vibex_usage_ui::{
@@ -47,7 +53,7 @@ struct UsageNshHostState {
 }
 
 pub struct UsageView {
-    backend: Option<BackendFacade>,
+    backends: Vec<BackendFacade>,
     request: AgentUsageStatisticsRequest,
     statistics: Option<Arc<AgentUsageStatistics>>,
     loading: bool,
@@ -75,7 +81,7 @@ impl Default for UsageView {
 impl UsageView {
     pub fn new() -> Self {
         Self {
-            backend: None,
+            backends: Vec::new(),
             request: AgentUsageStatisticsRequest::default(),
             statistics: None,
             loading: false,
@@ -96,7 +102,15 @@ impl UsageView {
     }
 
     pub fn set_backend(&mut self, backend: BackendFacade, cx: &mut Context<Self>) {
-        self.backend = Some(backend);
+        self.set_backends(vec![backend], cx);
+    }
+
+    pub fn set_backends(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
+        if backends.is_empty() {
+            self.clear_backend(cx);
+            return;
+        }
+        self.backends = backends;
         self.subscription_quotas = Arc::from([]);
         self.quotas_loaded = false;
         self.quotas_error = None;
@@ -106,7 +120,7 @@ impl UsageView {
     }
 
     pub fn clear_backend(&mut self, cx: &mut Context<Self>) {
-        self.backend = None;
+        self.backends.clear();
         self.statistics = None;
         self.loading = false;
         self.stale = false;
@@ -155,7 +169,7 @@ impl UsageView {
     }
 
     pub fn refresh_quotas(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
+        let Some(backend) = self.backends.first().cloned() else {
             return;
         };
         self.quota_generation = self.quota_generation.saturating_add(1);
@@ -214,9 +228,10 @@ impl UsageView {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.mark_dirty();
         cx.notify();
-        let Some(backend) = self.backend.clone() else {
+        if self.backends.is_empty() {
             return;
-        };
+        }
+        let backends = self.backends.clone();
         self.generation = self.generation.saturating_add(1);
         let generation = self.generation;
         self.loading = true;
@@ -225,7 +240,39 @@ impl UsageView {
         let request = self.request.clone();
         let entity = cx.weak_entity();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend.agent().usage_statistics(request).await
+            if backends.len() == 1 {
+                return backends[0].agent().usage_statistics(request).await;
+            }
+            let futures = backends
+                .into_iter()
+                .map(|backend| {
+                    let req = request.clone();
+                    async move { backend.agent().usage_statistics(req).await }
+                })
+                .collect::<Vec<_>>();
+            let results = join_all(futures).await;
+            let mut merged_inputs = Vec::new();
+            let mut first_error = None;
+            for result in results {
+                match result {
+                    Ok(stats) => merged_inputs.push(stats),
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(merged) = merge_usage_statistics(merged_inputs) {
+                Ok(merged)
+            } else if let Some(err) = first_error {
+                Err(err)
+            } else {
+                Err(vibex_backend::BackendError::offline(
+                    "usage_no_online_backend",
+                    "no online backend available for usage statistics",
+                ))
+            }
         });
         self.refresh_task = Some(cx.spawn(async move |_, cx| {
             let outcome = runner.await;
@@ -434,7 +481,7 @@ impl UsageView {
             theme_palette: Some(build_usage_theme_palette(cx)),
             appearance,
             now_ms: self.snapshot_now_ms,
-            has_backend: self.backend.is_some(),
+            has_backend: !self.backends.is_empty(),
             request: self.request.clone(),
             statistics: self.statistics.clone(),
             loading: self.loading,
@@ -842,15 +889,347 @@ fn build_usage_nsh_theme_overrides_json<T>(
     .to_string()
 }
 
+/// Losslessly merges per-instance [`AgentUsageStatistics`] payloads into one
+/// combined cross-instance view when the Usage dashboard is in `All instances`
+/// mode.
+pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentUsageStatistics> {
+    let mut iter = items.into_iter();
+    let first = iter.next()?;
+    let mut generated_at_ms = first.generated_at_ms;
+    let mut effective_range = first.effective_range;
+    let mut totals = first.totals;
+
+    let mut trend_by_id: BTreeMap<String, AgentUsageTrendBucket> = BTreeMap::new();
+    for bucket in first.trend_buckets {
+        trend_by_id.insert(bucket.id.clone(), bucket);
+    }
+
+    let mut rows_by_id: BTreeMap<String, AgentUsageDimensionRow> = BTreeMap::new();
+    for row in first.dimension_rows {
+        rows_by_id.insert(row.id.clone(), row);
+    }
+
+    let mut filter_options = first.filter_options;
+    let mut annual = first.annual;
+    let mut breakdowns = first.breakdowns;
+
+    for stats in iter {
+        generated_at_ms = generated_at_ms.max(stats.generated_at_ms);
+        effective_range.start_at_ms = effective_range
+            .start_at_ms
+            .min(stats.effective_range.start_at_ms);
+        effective_range.end_at_ms = effective_range
+            .end_at_ms
+            .max(stats.effective_range.end_at_ms);
+        totals = merge_aggregate(&totals, &stats.totals);
+
+        for bucket in stats.trend_buckets {
+            if let Some(existing) = trend_by_id.get_mut(&bucket.id) {
+                existing.start_at_ms = existing.start_at_ms.min(bucket.start_at_ms);
+                existing.end_at_ms = existing.end_at_ms.max(bucket.end_at_ms);
+                existing.aggregate = merge_aggregate(&existing.aggregate, &bucket.aggregate);
+            } else {
+                trend_by_id.insert(bucket.id.clone(), bucket);
+            }
+        }
+
+        for row in stats.dimension_rows {
+            if let Some(existing) = rows_by_id.get_mut(&row.id) {
+                existing.aggregate = merge_aggregate(&existing.aggregate, &row.aggregate);
+            } else {
+                rows_by_id.insert(row.id.clone(), row);
+            }
+        }
+
+        merge_filter_options(&mut filter_options, stats.filter_options);
+        if let Some(next_annual) = stats.annual {
+            annual = Some(match annual {
+                Some(current) => merge_annual(current, next_annual),
+                None => next_annual,
+            });
+        }
+        if let Some(next_breakdowns) = stats.breakdowns {
+            breakdowns = Some(match breakdowns {
+                Some(current) => merge_breakdowns(current, next_breakdowns),
+                None => next_breakdowns,
+            });
+        }
+    }
+
+    let mut trend_buckets = trend_by_id.into_values().collect::<Vec<_>>();
+    trend_buckets.sort_by_key(|bucket| (bucket.start_at_ms, bucket.id.clone()));
+
+    let mut dimension_rows = rows_by_id.into_values().collect::<Vec<_>>();
+    dimension_rows.sort_by(|left, right| {
+        right
+            .aggregate
+            .total_tokens
+            .value
+            .unwrap_or(0)
+            .cmp(&left.aggregate.total_tokens.value.unwrap_or(0))
+            .then_with(|| right.aggregate.requests.cmp(&left.aggregate.requests))
+            .then_with(|| left.label.cmp(&right.label))
+    });
+
+    Some(AgentUsageStatistics {
+        generated_at_ms,
+        effective_range,
+        totals,
+        trend_buckets,
+        dimension_rows,
+        filter_options,
+        annual,
+        breakdowns,
+    })
+}
+
+fn merge_metric(
+    left: &AgentUsageMetricValue,
+    right: &AgentUsageMetricValue,
+) -> AgentUsageMetricValue {
+    let known_requests = left.known_requests.saturating_add(right.known_requests);
+    let derived_requests = left.derived_requests.saturating_add(right.derived_requests);
+    let total_requests = left.total_requests.saturating_add(right.total_requests);
+    let value = match (left.value, right.value) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let coverage = if value.is_none() || known_requests == 0 {
+        AgentUsageMetricCoverage::Unknown
+    } else if total_requests > 0 && known_requests >= total_requests {
+        if derived_requests == 0 {
+            AgentUsageMetricCoverage::Complete
+        } else {
+            AgentUsageMetricCoverage::Derived
+        }
+    } else {
+        AgentUsageMetricCoverage::Partial
+    };
+    AgentUsageMetricValue {
+        value,
+        coverage,
+        known_requests,
+        derived_requests,
+        total_requests,
+    }
+}
+
+fn merge_cache_hit_rate(
+    left: &AgentUsageCacheHitRate,
+    right: &AgentUsageCacheHitRate,
+) -> AgentUsageCacheHitRate {
+    let cached_read_tokens = left
+        .cached_read_tokens
+        .saturating_add(right.cached_read_tokens);
+    let denominator_tokens = left
+        .denominator_tokens
+        .saturating_add(right.denominator_tokens);
+    let eligible_requests = left
+        .eligible_requests
+        .saturating_add(right.eligible_requests);
+    let total_requests = left.total_requests.saturating_add(right.total_requests);
+    let basis_points = if denominator_tokens > 0 && eligible_requests > 0 {
+        Some(
+            ((u128::from(cached_read_tokens) * 10_000) / u128::from(denominator_tokens)).min(10_000)
+                as u32,
+        )
+    } else {
+        None
+    };
+    let coverage = if eligible_requests == 0 {
+        AgentUsageMetricCoverage::Unknown
+    } else if total_requests > 0 && eligible_requests >= total_requests {
+        AgentUsageMetricCoverage::Complete
+    } else {
+        AgentUsageMetricCoverage::Partial
+    };
+    AgentUsageCacheHitRate {
+        basis_points,
+        cached_read_tokens,
+        denominator_tokens,
+        eligible_requests,
+        total_requests,
+        coverage,
+    }
+}
+
+fn merge_coverage(
+    left: &AgentUsageCoverageSummary,
+    right: &AgentUsageCoverageSummary,
+) -> AgentUsageCoverageSummary {
+    AgentUsageCoverageSummary {
+        complete_requests: left
+            .complete_requests
+            .saturating_add(right.complete_requests),
+        partial_requests: left.partial_requests.saturating_add(right.partial_requests),
+        baseline_only_requests: left
+            .baseline_only_requests
+            .saturating_add(right.baseline_only_requests),
+        unreported_requests: left
+            .unreported_requests
+            .saturating_add(right.unreported_requests),
+        unsupported_requests: left
+            .unsupported_requests
+            .saturating_add(right.unsupported_requests),
+        total_requests: left.total_requests.saturating_add(right.total_requests),
+    }
+}
+
+fn merge_aggregate(left: &AgentUsageAggregate, right: &AgentUsageAggregate) -> AgentUsageAggregate {
+    let api_requests = match (left.api_requests, right.api_requests) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let last_activity_at_ms = match (left.last_activity_at_ms, right.last_activity_at_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    AgentUsageAggregate {
+        requests: left.requests.saturating_add(right.requests),
+        api_requests,
+        api_requests_reported_turns: left
+            .api_requests_reported_turns
+            .saturating_add(right.api_requests_reported_turns),
+        total_tokens: merge_metric(&left.total_tokens, &right.total_tokens),
+        input_tokens: merge_metric(&left.input_tokens, &right.input_tokens),
+        output_tokens: merge_metric(&left.output_tokens, &right.output_tokens),
+        cached_tokens: merge_metric(&left.cached_tokens, &right.cached_tokens),
+        thought_tokens: merge_metric(&left.thought_tokens, &right.thought_tokens),
+        cached_write_tokens: merge_metric(&left.cached_write_tokens, &right.cached_write_tokens),
+        cache_hit_rate: merge_cache_hit_rate(&left.cache_hit_rate, &right.cache_hit_rate),
+        coverage: merge_coverage(&left.coverage, &right.coverage),
+        last_activity_at_ms,
+    }
+}
+
+fn append_unique_filter_options(
+    target: &mut Vec<AgentUsageFilterOption>,
+    incoming: Vec<AgentUsageFilterOption>,
+) {
+    let mut seen = target
+        .iter()
+        .map(|opt| opt.id.clone())
+        .collect::<HashSet<_>>();
+    for opt in incoming {
+        if seen.insert(opt.id.clone()) {
+            target.push(opt);
+        }
+    }
+}
+
+fn merge_filter_options(target: &mut AgentUsageFilterOptions, incoming: AgentUsageFilterOptions) {
+    append_unique_filter_options(&mut target.agents, incoming.agents);
+    append_unique_filter_options(&mut target.projects, incoming.projects);
+    append_unique_filter_options(&mut target.auth_sources, incoming.auth_sources);
+    append_unique_filter_options(&mut target.models, incoming.models);
+    append_unique_filter_options(&mut target.sessions, incoming.sessions);
+}
+
+fn merge_annual(
+    left: AgentUsageAnnualProjection,
+    right: AgentUsageAnnualProjection,
+) -> AgentUsageAnnualProjection {
+    let effective_range = AgentUsageEffectiveRange {
+        start_at_ms: left
+            .effective_range
+            .start_at_ms
+            .min(right.effective_range.start_at_ms),
+        end_at_ms: left
+            .effective_range
+            .end_at_ms
+            .max(right.effective_range.end_at_ms),
+        bucket_kind: left.effective_range.bucket_kind,
+    };
+    let mut by_id: BTreeMap<String, AgentUsageAnnualDay> = BTreeMap::new();
+    for day in left.days.into_iter().chain(right.days) {
+        if let Some(existing) = by_id.get_mut(&day.id) {
+            existing.start_at_ms = existing.start_at_ms.min(day.start_at_ms);
+            existing.end_at_ms = existing.end_at_ms.max(day.end_at_ms);
+            existing.requests = existing.requests.saturating_add(day.requests);
+            existing.total_tokens = merge_metric(&existing.total_tokens, &day.total_tokens);
+            let mut models_by_key: BTreeMap<(Option<String>, String), AgentUsageDailyModelUsage> =
+                BTreeMap::new();
+            for model in existing.models.drain(..).chain(day.models) {
+                let key = (model.model_id.clone(), model.label.clone());
+                if let Some(slot) = models_by_key.get_mut(&key) {
+                    slot.requests = slot.requests.saturating_add(model.requests);
+                    slot.total_tokens = merge_metric(&slot.total_tokens, &model.total_tokens);
+                } else {
+                    models_by_key.insert(key, model);
+                }
+            }
+            existing.models = models_by_key.into_values().collect();
+        } else {
+            by_id.insert(day.id.clone(), day);
+        }
+    }
+    let mut days = by_id.into_values().collect::<Vec<_>>();
+    days.sort_by_key(|day| (day.start_at_ms, day.id.clone()));
+    AgentUsageAnnualProjection {
+        effective_range,
+        days,
+    }
+}
+
+fn merge_ranked_entries(
+    left: Vec<AgentUsageRankedEntry>,
+    right: Vec<AgentUsageRankedEntry>,
+) -> Vec<AgentUsageRankedEntry> {
+    let mut by_id: BTreeMap<String, AgentUsageRankedEntry> = BTreeMap::new();
+    for entry in left.into_iter().chain(right) {
+        if let Some(existing) = by_id.get_mut(&entry.id) {
+            existing.requests = existing.requests.saturating_add(entry.requests);
+            existing.total_tokens = existing.total_tokens.saturating_add(entry.total_tokens);
+            existing.input_tokens = existing.input_tokens.saturating_add(entry.input_tokens);
+            existing.output_tokens = existing.output_tokens.saturating_add(entry.output_tokens);
+            existing.cached_tokens = existing.cached_tokens.saturating_add(entry.cached_tokens);
+        } else {
+            by_id.insert(entry.id.clone(), entry);
+        }
+    }
+    let mut merged = by_id.into_values().collect::<Vec<_>>();
+    merged.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    merged
+}
+
+fn merge_breakdowns(
+    left: AgentUsageBreakdowns,
+    right: AgentUsageBreakdowns,
+) -> AgentUsageBreakdowns {
+    let mut cells: BTreeMap<(u8, u8), AgentUsageWeekdayHourCell> = BTreeMap::new();
+    for cell in left.weekday_hours.into_iter().chain(right.weekday_hours) {
+        let key = (cell.weekday, cell.hour);
+        if let Some(existing) = cells.get_mut(&key) {
+            existing.requests = existing.requests.saturating_add(cell.requests);
+            existing.total_tokens = existing.total_tokens.saturating_add(cell.total_tokens);
+        } else {
+            cells.insert(key, cell);
+        }
+    }
+    AgentUsageBreakdowns {
+        agents: merge_ranked_entries(left.agents, right.agents),
+        models: merge_ranked_entries(left.models, right.models),
+        projects: merge_ranked_entries(left.projects, right.projects),
+        sessions: merge_ranked_entries(left.sessions, right.sessions),
+        weekday_hours: cells.into_values().collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use vibex_core::{
-        AgentUsageAggregate, AgentUsageCacheHitRate, AgentUsageCoverageSummary,
-        AgentUsageEffectiveRange, AgentUsageFilterOptions, AgentUsageMetricCoverage,
-        AgentUsageMetricValue, AgentUsageStatistics,
-    };
 
     fn zero_metric() -> AgentUsageMetricValue {
         AgentUsageMetricValue::unknown(0)
@@ -1042,5 +1421,130 @@ mod tests {
                 "apps/desktop/src/usage.rs must not reference legacy GPUI Kit symbol `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn merge_usage_statistics_combines_totals_buckets_rows_and_breakdowns() {
+        let make_metric = |value: u64, requests: u64| AgentUsageMetricValue {
+            value: Some(value),
+            coverage: AgentUsageMetricCoverage::Complete,
+            known_requests: requests,
+            derived_requests: 0,
+            total_requests: requests,
+        };
+        let make_agg = |requests: u64, total: u64, cached: u64, denom: u64, last_ms: i64| {
+            AgentUsageAggregate {
+                requests,
+                api_requests: Some(requests),
+                api_requests_reported_turns: requests,
+                total_tokens: make_metric(total, requests),
+                input_tokens: make_metric(denom, requests),
+                output_tokens: make_metric(total.saturating_sub(denom), requests),
+                cached_tokens: make_metric(cached, requests),
+                thought_tokens: make_metric(0, requests),
+                cached_write_tokens: make_metric(0, requests),
+                cache_hit_rate: AgentUsageCacheHitRate {
+                    basis_points: Some(((cached * 10_000) / denom.max(1)) as u32),
+                    cached_read_tokens: cached,
+                    denominator_tokens: denom,
+                    eligible_requests: requests,
+                    total_requests: requests,
+                    coverage: AgentUsageMetricCoverage::Complete,
+                },
+                coverage: AgentUsageCoverageSummary {
+                    complete_requests: requests,
+                    total_requests: requests,
+                    ..AgentUsageCoverageSummary::default()
+                },
+                last_activity_at_ms: Some(last_ms),
+            }
+        };
+
+        let mut local = empty_statistics();
+        local.generated_at_ms = 1_000;
+        local.totals = make_agg(2, 1_000, 200, 800, 900);
+        local.trend_buckets = vec![AgentUsageTrendBucket {
+            id: "2026-04-01".to_string(),
+            label: "Apr 1".to_string(),
+            start_at_ms: 100,
+            end_at_ms: 200,
+            aggregate: local.totals.clone(),
+        }];
+        local.dimension_rows = vec![AgentUsageDimensionRow {
+            id: "codex".to_string(),
+            label: "Codex".to_string(),
+            aggregate: local.totals.clone(),
+        }];
+        local.breakdowns = Some(AgentUsageBreakdowns {
+            agents: vec![AgentUsageRankedEntry {
+                id: "codex".to_string(),
+                label: "Codex".to_string(),
+                secondary_label: None,
+                requests: 2,
+                total_tokens: 1_000,
+                input_tokens: 800,
+                output_tokens: 200,
+                cached_tokens: 200,
+            }],
+            weekday_hours: vec![AgentUsageWeekdayHourCell {
+                weekday: 1,
+                hour: 10,
+                requests: 2,
+                total_tokens: 1_000,
+            }],
+            ..AgentUsageBreakdowns::default()
+        });
+
+        let mut remote = empty_statistics();
+        remote.generated_at_ms = 2_000;
+        remote.totals = make_agg(3, 2_000, 600, 1_200, 1_900);
+        remote.trend_buckets = vec![AgentUsageTrendBucket {
+            id: "2026-04-01".to_string(),
+            label: "Apr 1".to_string(),
+            start_at_ms: 100,
+            end_at_ms: 200,
+            aggregate: remote.totals.clone(),
+        }];
+        remote.dimension_rows = vec![AgentUsageDimensionRow {
+            id: "codex".to_string(),
+            label: "Codex".to_string(),
+            aggregate: remote.totals.clone(),
+        }];
+        remote.breakdowns = Some(AgentUsageBreakdowns {
+            agents: vec![AgentUsageRankedEntry {
+                id: "codex".to_string(),
+                label: "Codex".to_string(),
+                secondary_label: None,
+                requests: 3,
+                total_tokens: 2_000,
+                input_tokens: 1_200,
+                output_tokens: 800,
+                cached_tokens: 600,
+            }],
+            weekday_hours: vec![AgentUsageWeekdayHourCell {
+                weekday: 1,
+                hour: 10,
+                requests: 3,
+                total_tokens: 2_000,
+            }],
+            ..AgentUsageBreakdowns::default()
+        });
+
+        let merged = merge_usage_statistics(vec![local, remote]).expect("merged stats");
+        assert_eq!(merged.generated_at_ms, 2_000);
+        assert_eq!(merged.totals.requests, 5);
+        assert_eq!(merged.totals.total_tokens.value, Some(3_000));
+        assert_eq!(merged.totals.cache_hit_rate.basis_points, Some(4_000));
+        assert_eq!(merged.totals.last_activity_at_ms, Some(1_900));
+        assert_eq!(merged.trend_buckets.len(), 1);
+        assert_eq!(
+            merged.trend_buckets[0].aggregate.total_tokens.value,
+            Some(3_000)
+        );
+        assert_eq!(merged.dimension_rows.len(), 1);
+        assert_eq!(merged.dimension_rows[0].aggregate.requests, 5);
+        let bd = merged.breakdowns.expect("breakdowns");
+        assert_eq!(bd.agents[0].total_tokens, 3_000);
+        assert_eq!(bd.weekday_hours[0].requests, 5);
     }
 }

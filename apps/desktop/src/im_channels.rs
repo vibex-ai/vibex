@@ -184,7 +184,7 @@ impl ImChannelsView {
 
     fn backend(&self, cx: &App) -> Option<vibex_backend::BackendFacade> {
         self.workbench
-            .read_with(cx, |workbench, _| workbench.backend_facade())
+            .read_with(cx, |workbench, _| workbench.config_target_backend_facade())
             .ok()
             .flatten()
     }

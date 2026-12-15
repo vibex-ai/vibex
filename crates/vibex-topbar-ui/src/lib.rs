@@ -29,12 +29,13 @@ pub use crate::{
     runtime_manager::{
         RuntimeDetailSnapshot, RuntimeHomeConflictPolicyKind, RuntimeListItem,
         RuntimeMacosLifecycleKind, RuntimeManagerBridge, RuntimeManagerCommand, RuntimeManagerRoot,
-        RuntimeManagerSnapshot, RuntimeManagerStageKind, RuntimeTechDetailItem, RuntimeTone,
-        RuntimeUpgradePolicyKind,
+        RuntimeManagerSnapshot, RuntimeManagerStageKind, RuntimeOsKind, RuntimeScopeKind,
+        RuntimeTechDetailItem, RuntimeTone, RuntimeUpgradePolicyKind,
     },
     search::{
-        GlobalSearchBridge, GlobalSearchCommand, GlobalSearchEntry, GlobalSearchLabels,
-        GlobalSearchRoot, GlobalSearchScope, GlobalSearchSection, GlobalSearchSnapshot,
+        GlobalSearchBridge, GlobalSearchCommand, GlobalSearchEntry, GlobalSearchHostFilter,
+        GlobalSearchLabels, GlobalSearchRoot, GlobalSearchScope, GlobalSearchSection,
+        GlobalSearchSnapshot,
     },
     theme::{ThemeRgba, TopbarAppearance, TopbarLocale, TopbarTheme, TopbarThemePalette},
 };
@@ -97,5 +98,48 @@ mod tests {
         }
         assert_eq!(s, GlobalSearchScope::All);
         assert_eq!(s.prev(), GlobalSearchScope::Actions);
+    }
+
+    #[test]
+    fn global_search_host_filter_and_session_badge_round_trip() {
+        let snap = GlobalSearchSnapshot {
+            host_filters: std::sync::Arc::from([
+                GlobalSearchHostFilter {
+                    id: None,
+                    label: "All hosts".to_string(),
+                    is_local: false,
+                    is_online: true,
+                },
+                GlobalSearchHostFilter {
+                    id: Some("rt-gpu".to_string()),
+                    label: "GPU".to_string(),
+                    is_local: false,
+                    is_online: true,
+                },
+            ]),
+            active_host_filter: Some("rt-gpu".to_string()),
+            sections: std::sync::Arc::from([GlobalSearchSection {
+                scope: GlobalSearchScope::Sessions,
+                heading: "Sessions".to_string(),
+                entries: vec![GlobalSearchEntry::Session {
+                    section_index: 0,
+                    row_index: 0,
+                    session_id: "sess-1".to_string(),
+                    runtime_id: Some("rt-gpu".to_string()),
+                    host_badge: Some("GPU".to_string()),
+                    agent_id: "codex".to_string(),
+                    agent_label: "Codex".to_string(),
+                    title: "Train model".to_string(),
+                    title_highlights: Vec::new(),
+                    project_name: Some("ml".to_string()),
+                    excerpt: None,
+                    excerpt_highlights: Vec::new(),
+                    relative_time: "2m".to_string(),
+                }],
+            }]),
+            ..GlobalSearchSnapshot::default()
+        };
+        let (bridge, _rx) = GlobalSearchBridge::new(snap.clone());
+        assert_eq!(bridge.latest_snapshot(), snap);
     }
 }
