@@ -640,17 +640,27 @@ pub fn settings_search_candidates(
                 "连接",
             ],
         },
-        // Operator Access
+        // External control (Operator Access)
         SettingsSearchCandidate {
             section: SettingsSection::OperatorAccess,
-            title: t("Operator access", "运维接入", "維運存取"),
+            title: t("External control", "外部控制", "外部控制"),
             description: t(
                 "External MCP/HTTP listener, access tokens, scopes, audit",
                 "外部 MCP/HTTP 监听、访问令牌、权限矩阵与审计日志",
                 "外部 MCP/HTTP 監聽、存取權杖、權限矩陣與稽核日誌",
             ),
             keywords: &[
-                "operator", "token", "mcp", "listener", "api", "audit", "令牌", "运维",
+                "external",
+                "control",
+                "operator",
+                "token",
+                "mcp",
+                "listener",
+                "api",
+                "audit",
+                "外部控制",
+                "令牌",
+                "运维",
             ],
         },
         // Data

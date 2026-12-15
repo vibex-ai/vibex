@@ -191,6 +191,7 @@ pub struct SettingsUiSignals {
     pub search_input_ref: ElementRef,
     pub search_selected_index: Signal<usize>,
     pub highlighted_title: Signal<Option<String>>,
+    pub highlight_reveal_seq: Signal<u64>,
     pub open_dropdown: Signal<Option<String>>,
     pub dropdown_search: Signal<String>,
     pub active_modal: Signal<Option<ActiveSettingsModal>>,
@@ -261,6 +262,7 @@ impl SettingsUiSignals {
             search_input_ref: element_ref(),
             search_selected_index: signal(0),
             highlighted_title: signal(None),
+            highlight_reveal_seq: signal(0),
             open_dropdown: signal(None),
             dropdown_search: signal(String::new()),
             active_modal: signal(None),
@@ -302,6 +304,11 @@ impl SettingsUiSignals {
             im_topic_mode_draft: signal(false),
             nightly_confirm_open: signal(false),
         }
+    }
+
+    pub fn bump_highlight_reveal(&self) {
+        let next = self.highlight_reveal_seq.get_untracked().wrapping_add(1);
+        self.highlight_reveal_seq.set(next);
     }
 
     pub fn close_popovers(&self) {

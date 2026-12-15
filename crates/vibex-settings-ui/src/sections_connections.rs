@@ -1106,9 +1106,9 @@ pub fn render_operator_access_section(
                 callout_banner(
                     icons::key_round(),
                     loc.tr(
-                        "Connect a Vibex runtime to configure Operator Access tokens and MCP/HTTP endpoints.",
-                        "连接 Vibex 运行时后即可配置外部接入令牌和 MCP/HTTP 接口。",
-                        "連線 Vibex 執行階段後即可設定外部接入權杖與 MCP/HTTP 端點。",
+                        "Connect a Vibex runtime to configure External control tokens and MCP/HTTP endpoints.",
+                        "连接 Vibex 运行时后即可配置外部控制令牌和 MCP/HTTP 接口。",
+                        "連線 Vibex 執行階段後即可設定外部控制權杖與 MCP/HTTP 端點。",
                     ),
                     theme.primary,
                     None,

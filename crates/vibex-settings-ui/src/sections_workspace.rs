@@ -24,7 +24,7 @@ use crate::{
     },
     icons,
     state::{ActiveSettingsModal, SettingsUiSignals},
-    theme::{SettingsTheme, mix_hsla},
+    theme::{SettingsTheme, mix_hsla, with_alpha},
 };
 
 fn is_highlighted(signals: SettingsUiSignals, title: &str) -> bool {
@@ -830,7 +830,14 @@ fn render_archived_session_row(
     let id_restore_open = item.id.clone();
     let id_restore = item.id.clone();
     let id_del = item.id.clone();
-    let title_del = item.title.clone();
+    let display_title = if item.title.trim().is_empty() {
+        locale
+            .tr("Untitled session", "未命名会话", "未命名會話")
+            .to_string()
+    } else {
+        item.title.clone()
+    };
+    let title_del = display_title.clone();
 
     let b_preview = bridge.clone();
     let b_ro = bridge.clone();
@@ -841,7 +848,37 @@ fn render_archived_session_row(
     } else {
         theme.nested_tile_bg()
     };
-    let hover_bg = mix_hsla(row_bg, theme.fg, if theme.dark { 0.05 } else { 0.03 });
+    let hover_bg = mix_hsla(row_bg, theme.fg, if theme.dark { 0.055 } else { 0.035 });
+    let logo_badge_bg = if selected {
+        with_alpha(theme.surface_card, if theme.dark { 0.72 } else { 0.92 })
+    } else {
+        theme.surface_card
+    };
+
+    let brand_id = if item.agent_brand_identity.is_empty() {
+        item.agent_id.as_str()
+    } else {
+        item.agent_brand_identity.as_str()
+    };
+
+    let agent_meta = if item.is_terminal {
+        format!(
+            "{} · {}",
+            item.agent_label,
+            locale.tr("Terminal", "终端", "終端機")
+        )
+    } else {
+        item.agent_label.clone()
+    };
+    let meta_line = format!(
+        "{} · {} · {} {} · {} {}",
+        item.project_name,
+        agent_meta,
+        locale.tr("Archived", "归档于", "封存於"),
+        item.archived_at_label,
+        locale.tr("Active", "活跃于", "活躍於"),
+        item.active_at_label,
+    );
 
     view()
         .w_full()
@@ -852,17 +889,20 @@ fn render_archived_session_row(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(9.0))
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(10.0))
                 .bg(row_bg)
+                .transition_colors()
+                .duration(130.0)
+                .ease_out()
                 .hover(move |s| s.bg(hover_bg))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .min_w(px(0.0))
                         .flex_1()
                         .child(
@@ -882,6 +922,10 @@ fn render_archived_session_row(
                                 } else {
                                     theme.segmented_track(true)
                                 })
+                                .transition_all()
+                                .duration(120.0)
+                                .ease_out()
+                                .active(|s| s.scale(0.92))
                                 .flex_row()
                                 .items_center()
                                 .justify_center()
@@ -893,42 +937,55 @@ fn render_archived_session_row(
                                 })),
                         )
                         .child(
-                            svg(if item.is_terminal {
-                                icons::square_terminal()
-                            } else {
-                                icons::bot()
-                            })
-                            .size(px(14.0))
-                            .flex_shrink_0()
-                            .text_color(theme.fg_muted),
-                        )
-                        .child(
                             button()
                                 .on_press(move || {
                                     b_preview.send(SettingsCommand::OpenArchivedSessionPreview(
                                         id_preview.clone(),
                                     ));
                                 })
-                                .flex_col()
-                                .items_start()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
                                 .min_w(px(0.0))
                                 .flex_1()
-                                .gap(px(2.0))
+                                .cursor_pointer()
                                 .child(
-                                    text(item.title.clone())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg)
-                                        .truncate(),
+                                    view()
+                                        .size(px(28.0))
+                                        .rounded(px(7.5))
+                                        .flex_shrink_0()
+                                        .bg(logo_badge_bg)
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icons::agent_brand_logo(
+                                            brand_id,
+                                            item.is_terminal,
+                                            16.0,
+                                            theme.fg,
+                                            theme.fg_muted,
+                                        )),
                                 )
                                 .child(
-                                    text(format!(
-                                        "{} · {} · {}",
-                                        item.project_name, item.agent_label, item.archived_at_label
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
+                                    view()
+                                        .flex_col()
+                                        .items_start()
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .gap(px(2.5))
+                                        .child(
+                                            text(display_title)
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(meta_line)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.fg_muted)
+                                                .truncate(),
+                                        ),
                                 ),
                         ),
                 )
@@ -1005,6 +1062,13 @@ fn render_archived_group_tree(
     let gcount = group.sessions.len();
     let b_restore = bridge.clone();
 
+    let row_bg = if selected {
+        theme.tinted_surface(theme.primary)
+    } else {
+        theme.surface_subtle
+    };
+    let hover_bg = mix_hsla(row_bg, theme.fg, if theme.dark { 0.05 } else { 0.03 });
+
     let mut container = view()
         .flex_col()
         .w_full()
@@ -1017,14 +1081,14 @@ fn render_archived_group_tree(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(9.0))
-                .bg(if selected {
-                    theme.tinted_surface(theme.primary)
-                } else {
-                    theme.surface_subtle
-                })
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(10.0))
+                .bg(row_bg)
+                .transition_colors()
+                .duration(130.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
                 .child(
                     view()
                         .flex_row()
@@ -1049,6 +1113,10 @@ fn render_archived_group_tree(
                                 } else {
                                     theme.segmented_track(true)
                                 })
+                                .transition_all()
+                                .duration(120.0)
+                                .ease_out()
+                                .active(|s| s.scale(0.92))
                                 .flex_row()
                                 .items_center()
                                 .justify_center()
@@ -1079,16 +1147,27 @@ fn render_archived_group_tree(
                             },
                         ))
                         .child(
-                            svg(icons::layers())
-                                .size(px(14.0))
+                            view()
+                                .size(px(26.0))
+                                .rounded(px(7.0))
                                 .flex_shrink_0()
-                                .text_color(theme.info),
+                                .bg(theme.tinted_surface(theme.info))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg(icons::layers())
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.info),
+                                ),
                         )
                         .child(
                             view()
                                 .flex_col()
                                 .min_w(px(0.0))
                                 .flex_1()
+                                .gap(px(2.0))
                                 .child(
                                     text(group.name.clone())
                                         .text_size(px(12.5))
@@ -1098,7 +1177,7 @@ fn render_archived_group_tree(
                                 )
                                 .child(
                                     text(format!(
-                                        "{} · {} · {}",
+                                        "{} · {} · {} {}",
                                         group.project_name,
                                         locale.tr_fmt(
                                             "{n} session(s)",
@@ -1106,6 +1185,7 @@ fn render_archived_group_tree(
                                             "{n} 個工作階段",
                                             &[("n", gcount.to_string())]
                                         ),
+                                        locale.tr("Archived", "归档于", "封存於"),
                                         group.archived_at_label
                                     ))
                                     .text_size(px(11.0))
@@ -1157,7 +1237,7 @@ fn render_archived_group_tree(
         for s in &group.sessions {
             container = container.child(render_archived_session_row(
                 s,
-                16.0,
+                20.0,
                 locale,
                 signals,
                 theme,
@@ -1189,6 +1269,13 @@ fn render_archived_folder_tree(
     let scount = folder_session_count(folder);
     let b_restore = bridge.clone();
 
+    let row_bg = if selected {
+        theme.tinted_surface(theme.primary)
+    } else {
+        theme.surface_subtle
+    };
+    let hover_bg = mix_hsla(row_bg, theme.fg, if theme.dark { 0.05 } else { 0.03 });
+
     let mut container = view()
         .flex_col()
         .w_full()
@@ -1201,14 +1288,14 @@ fn render_archived_folder_tree(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(9.0))
-                .bg(if selected {
-                    theme.tinted_surface(theme.primary)
-                } else {
-                    theme.surface_subtle
-                })
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(10.0))
+                .bg(row_bg)
+                .transition_colors()
+                .duration(130.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
                 .child(
                     view()
                         .flex_row()
@@ -1233,6 +1320,10 @@ fn render_archived_folder_tree(
                                 } else {
                                     theme.segmented_track(true)
                                 })
+                                .transition_all()
+                                .duration(120.0)
+                                .ease_out()
+                                .active(|s| s.scale(0.92))
                                 .flex_row()
                                 .items_center()
                                 .justify_center()
@@ -1263,16 +1354,27 @@ fn render_archived_folder_tree(
                             },
                         ))
                         .child(
-                            svg(icons::folder())
-                                .size(px(14.0))
+                            view()
+                                .size(px(26.0))
+                                .rounded(px(7.0))
                                 .flex_shrink_0()
-                                .text_color(theme.warning),
+                                .bg(theme.tinted_surface(theme.warning))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg(icons::folder())
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.warning),
+                                ),
                         )
                         .child(
                             view()
                                 .flex_col()
                                 .min_w(px(0.0))
                                 .flex_1()
+                                .gap(px(2.0))
                                 .child(
                                     text(folder.name.clone())
                                         .text_size(px(12.5))
@@ -1282,7 +1384,7 @@ fn render_archived_folder_tree(
                                 )
                                 .child(
                                     text(format!(
-                                        "{} · {} · {}",
+                                        "{} · {} · {} {}",
                                         folder.project_name,
                                         locale.tr_fmt(
                                             "{n} session(s)",
@@ -1290,6 +1392,7 @@ fn render_archived_folder_tree(
                                             "{n} 個工作階段",
                                             &[("n", scount.to_string())]
                                         ),
+                                        locale.tr("Archived", "归档于", "封存於"),
                                         folder.archived_at_label
                                     ))
                                     .text_size(px(11.0))
@@ -1341,7 +1444,7 @@ fn render_archived_folder_tree(
         for sub in &folder.folders {
             container = container.child(render_archived_folder_tree(
                 sub,
-                16.0,
+                20.0,
                 locale,
                 signals,
                 theme,
@@ -1351,7 +1454,7 @@ fn render_archived_folder_tree(
         for grp in &folder.groups {
             container = container.child(render_archived_group_tree(
                 grp,
-                16.0,
+                20.0,
                 locale,
                 signals,
                 theme,
@@ -1361,7 +1464,7 @@ fn render_archived_folder_tree(
         for s in &folder.sessions {
             container = container.child(render_archived_session_row(
                 s,
-                16.0,
+                20.0,
                 locale,
                 signals,
                 theme,

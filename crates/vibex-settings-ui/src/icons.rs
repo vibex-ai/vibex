@@ -280,3 +280,44 @@ pub fn vibex_mark() -> ImageSrc {
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="21 24 68 66"><path fill="currentColor" d="M24.8 27.5H39.7Q41.2 27.5 42.2 29.2L63.6 67.2Q64.6 68.9 63.6 70.6L54.8 86.1Q53.8 87.8 52.8 85.8L24 29.5Q23 27.5 24.8 27.5Z"/><path fill="currentColor" d="M70.1 27.5H85.1Q86.9 27.5 86.1 29.2L77 45.9Q75 47.2 73.4 46L66.5 33.8L68.4 29.2Q68.8 27.5 70.1 27.5Z"/></svg>"#,
     )
 }
+
+/// Resolves an Agent's brand SVG from `vibex-brands` (rendering multicolor marks
+/// via `image()` and `currentColor` marks via `svg()` tinted with `mono_color`),
+/// falling back cleanly to a monochrome terminal or bot icon.
+pub fn agent_brand_logo(
+    identity: &str,
+    is_terminal: bool,
+    size_px: f32,
+    mono_color: nsh_core::prelude::Hsla,
+    fallback_color: nsh_core::prelude::Hsla,
+) -> nsh_core::prelude::AnyElement {
+    use nsh_core::prelude::*;
+
+    let mut slot = view()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center();
+
+    if let Some(mark) = vibex_brands::agent_mark(identity)
+        && let Some(bytes) = vibex_brands::mark_bytes(mark.path)
+        && let Ok(markup) = std::str::from_utf8(bytes)
+    {
+        let src = ImageSrc::svg_markup(markup);
+        if mark.uses_current_color {
+            slot = slot.child(svg(src).size(px(size_px)).text_color(mono_color));
+        } else {
+            slot = slot.child(image(src).size(px(size_px)));
+        }
+    } else {
+        let fallback = if is_terminal {
+            square_terminal()
+        } else {
+            bot()
+        };
+        slot = slot.child(svg(fallback).size(px(size_px)).text_color(fallback_color));
+    }
+
+    slot.into_element()
+}

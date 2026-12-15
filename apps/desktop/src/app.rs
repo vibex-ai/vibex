@@ -117999,10 +117999,15 @@ impl FoundationSettings {
                 let archived_sessions = wb.archived_sessions.clone().unwrap_or_default();
                 let sidebar_org = wb.ui_state.sidebar.organization.clone();
                 let workspaces = wb.workspaces.clone();
-                let agent_labels: BTreeMap<String, String> = wb
+                let agent_brands: BTreeMap<String, (String, String)> = wb
                     .agent_snapshots
                     .iter()
-                    .map(|agent| (agent.id.as_str().to_string(), agent.label.clone()))
+                    .map(|agent| {
+                        (
+                            agent.id.as_str().to_string(),
+                            (agent.label.clone(), agent_brand_identity(agent)),
+                        )
+                    })
                     .collect();
                 let installation = wb
                     .runtime
@@ -118043,7 +118048,7 @@ impl FoundationSettings {
                     archived_sessions,
                     sidebar_org,
                     workspaces,
-                    agent_labels,
+                    agent_brands,
                     installation,
                     update_snapshot,
                 )
@@ -118084,7 +118089,7 @@ impl FoundationSettings {
             archived_sessions,
             sidebar_org,
             workspaces,
-            agent_labels,
+            agent_brands,
             installation,
             update_snapshot,
         )) = wb_data
@@ -118312,7 +118317,7 @@ impl FoundationSettings {
             &archived_sessions,
             &sidebar_org,
             &project_names,
-            &agent_labels,
+            &agent_brands,
             relative_time_label,
             archived_preview_snap,
         ));

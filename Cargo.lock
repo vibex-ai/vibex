@@ -11650,6 +11650,7 @@ dependencies = [
  "nsh-core",
  "serde",
  "serde_json",
+ "vibex-brands",
  "vibex-core",
  "vibex-desktop-model",
  "vibex-ui",

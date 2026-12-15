@@ -5,10 +5,13 @@
 //! expressed purely through opaque tonal surface steps, spacing rhythm,
 //! generous radii, and soft elevation shadows on floating popovers/modals.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use nsh_base::{button, input, text_view};
 use nsh_core::{
+    LayoutTransition, RevealOptions, ScrollAlignment,
+    animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
     element::{ImageSrc, overlay},
     geometry::{Point, Points},
     overlay::{Align, Placement},
@@ -20,6 +23,58 @@ use crate::{
     icons,
     theme::{SettingsTheme, contrast_fg, mix_hsla, with_alpha},
 };
+
+// ---------------------------------------------------------------------------
+// Per-page deterministic animation keys & search-target reveal
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static CONTROL_KEY_SCOPE: Cell<u32> = const { Cell::new(0) };
+    static CONTROL_KEY_SEQ: Cell<u32> = const { Cell::new(0) };
+    static PENDING_HIGHLIGHT_REVEAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Resets deterministic shared-element key generation for a Settings page render
+/// and optionally arms one-shot auto-scroll for the highlighted setting row.
+pub fn begin_page_render(section_scope: u32, reveal_highlighted: bool) {
+    CONTROL_KEY_SCOPE.with(|s| s.set(section_scope));
+    CONTROL_KEY_SEQ.with(|n| n.set(0));
+    PENDING_HIGHLIGHT_REVEAL.with(|r| r.set(reveal_highlighted));
+}
+
+fn next_control_key(prefix: &str, salt: &str) -> Arc<str> {
+    let scope = CONTROL_KEY_SCOPE.with(Cell::get);
+    let seq = CONTROL_KEY_SEQ.with(|n| {
+        let cur = n.get();
+        n.set(cur.wrapping_add(1));
+        cur
+    });
+    if salt.is_empty() {
+        Arc::from(format!("settings:s{scope}:{prefix}:{seq}"))
+    } else {
+        Arc::from(format!("settings:s{scope}:{prefix}:{seq}:{salt}"))
+    }
+}
+
+fn take_pending_reveal() -> bool {
+    PENDING_HIGHLIGHT_REVEAL.with(|r| r.replace(false))
+}
+
+fn attach_one_shot_reveal(el: View) -> View {
+    let row_ref = element_ref();
+    let revealed = Cell::new(false);
+    let r_cb = row_ref;
+    el.element_ref(&row_ref)
+        .on_layout(move |_: &Bounds<Points>| {
+            if !revealed.replace(true) {
+                r_cb.reveal(
+                    RevealOptions::default()
+                        .vertical(ScrollAlignment::Center)
+                        .animated(!reduce_motion()),
+                );
+            }
+        })
+}
 
 // ---------------------------------------------------------------------------
 // Section Cards & Setting Rows
@@ -134,6 +189,10 @@ pub fn setting_row(
         .duration(180.0)
         .ease_out();
 
+    if highlighted && take_pending_reveal() {
+        row = attach_one_shot_reveal(row);
+    }
+
     if stacked {
         row = row
             .flex_col()
@@ -176,7 +235,7 @@ pub fn card_block(child: AnyElement, highlighted: bool, theme: SettingsTheme) ->
     } else {
         rgba(0x00000000).into()
     };
-    view()
+    let mut block = view()
         .w_full()
         .px(px(12.0))
         .py(px(10.0))
@@ -184,9 +243,11 @@ pub fn card_block(child: AnyElement, highlighted: bool, theme: SettingsTheme) ->
         .bg(bg)
         .transition_colors()
         .duration(180.0)
-        .ease_out()
-        .child(child)
-        .into_element()
+        .ease_out();
+    if highlighted && take_pending_reveal() {
+        block = attach_one_shot_reveal(block);
+    }
+    block.child(child).into_element()
 }
 
 /// Soft tonal callout plate (info / warning / danger / success) with zero borders.
@@ -515,6 +576,7 @@ pub fn toggle_switch(
     theme: SettingsTheme,
     on_toggle: impl Fn() + 'static,
 ) -> AnyElement {
+    let sw_key = next_control_key("sw", "");
     let track_bg = if checked {
         theme.primary
     } else {
@@ -532,35 +594,45 @@ pub fn toggle_switch(
     } else {
         theme.surface_tile
     };
-    let thumb_x = if checked { 14.0 } else { 0.0 };
+    let thumb_left = if checked { 14.0 } else { 0.0 };
 
     button()
         .disabled(disabled)
         .on_press(on_toggle)
+        .relative()
         .w(px(34.0))
         .h(px(20.0))
         .p(px(2.0))
         .rounded_full()
         .flex_shrink_0()
-        .flex_row()
-        .items_center()
         .bg(track_bg)
         .opacity(if disabled { 0.45 } else { 1.0 })
         .transition_all()
         .duration(160.0)
-        .ease_bezier(0.2, 0.0, 0.0, 1.0)
+        .ease_bezier(0.22, 1.0, 0.36, 1.0)
         .hover(move |s| s.bg(track_hover))
-        .active(|s| s.scale(0.96))
+        .active(|s| s.scale(0.95))
         .child(
             view()
-                .size(px(16.0))
-                .rounded_full()
-                .bg(thumb_bg)
-                .shadow_xs()
-                .translate_x(px(thumb_x))
-                .transition_all()
-                .duration(200.0)
-                .ease_spring(Spring::default()),
+                .absolute()
+                .inset(px(2.0))
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(thumb_left))
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(thumb_bg)
+                        .shadow_xs()
+                        .shared_element(Some(sw_key))
+                        .shared_transition(move || {
+                            (!reduce_motion()).then_some(LayoutTransition::spring(
+                                Spring::new(210.0).damping_ratio(0.84),
+                            ))
+                        }),
+                ),
         )
         .into_element()
 }
@@ -591,31 +663,74 @@ pub fn segmented_control(
 ) -> AnyElement {
     let on_select = Arc::new(on_select);
     let inner_h = (height_px - 4.0).max(18.0);
+    let count = items.len();
+    let active_idx = active_index.min(count.saturating_sub(1));
 
-    let mut track = view()
+    let salt = items
+        .iter()
+        .map(|it| it.label.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    let thumb_key = next_control_key("seg", &salt);
+    let active_slot = element_ref();
+
+    let inactive_hover = with_alpha(theme.fg, if theme.dark { 0.055 } else { 0.04 });
+
+    let mut thumb_layer = view()
+        .absolute()
+        .inset(px(2.0))
+        .pointer_events(PointerEvents::None)
         .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .h(px(height_px))
-        .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(theme.segmented_track(on_card))
-        .opacity(if disabled { 0.48 } else { 1.0 });
+        .items_center();
+
+    if count > 0 {
+        thumb_layer = thumb_layer.child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .h(px(inner_h))
+                .rounded(px(6.0))
+                .bg(theme.surface_tile)
+                .shadow_sm()
+                .follow(Some(active_slot))
+                .shared_element(Some(thumb_key))
+                .shared_transition(move || {
+                    (!reduce_motion()).then_some(LayoutTransition::spring(
+                        Spring::new(240.0).damping_ratio(0.86),
+                    ))
+                }),
+        );
+    }
+
+    let mut labels_layer = view().flex_row().items_center().h(px(inner_h));
 
     for (idx, item) in items.into_iter().enumerate() {
-        let selected = idx == active_index;
+        let selected = idx == active_idx;
         let on_select = on_select.clone();
-        let bg = if selected {
-            theme.surface_tile
-        } else {
-            rgba(0x00000000).into()
-        };
-        let hover_bg = if selected {
-            theme.surface_tile
-        } else {
-            theme.surface_hover
-        };
         let fg = if selected { theme.fg } else { theme.fg_muted };
+
+        let mut mirror = view()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .h(px(inner_h))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .opacity(0.0);
+        if selected {
+            mirror = mirror.element_ref(&active_slot);
+        }
+        if item.icon.is_some() {
+            mirror = mirror.child(view().size(px(14.0)).flex_shrink_0());
+        }
+        mirror = mirror.child(
+            text(item.label.clone())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .truncate(),
+        );
+        thumb_layer = thumb_layer.child(mirror);
 
         let mut seg = button()
             .disabled(disabled)
@@ -628,15 +743,14 @@ pub fn segmented_control(
             .px(px(10.0))
             .rounded(px(6.0))
             .flex_shrink_0()
-            .bg(bg)
+            .bg(rgba(0x00000000))
             .transition_all()
             .duration(140.0)
-            .ease_bezier(0.2, 0.0, 0.0, 1.0)
-            .hover(move |s| s.bg(hover_bg))
-            .active(|s| s.scale(0.97).opacity(0.88));
+            .ease_bezier(0.22, 1.0, 0.36, 1.0)
+            .active(|s| s.scale(0.97));
 
-        if selected {
-            seg = seg.shadow_sm();
+        if !selected {
+            seg = seg.hover(move |s| s.bg(inactive_hover));
         }
         if let Some(ic) = item.icon {
             seg = seg.child(svg(ic).size(px(14.0)).flex_shrink_0().text_color(fg));
@@ -644,18 +758,26 @@ pub fn segmented_control(
         seg = seg.child(
             text(item.label)
                 .text_size(px(11.5))
-                .font_weight(if selected {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .truncate(),
         );
-        track = track.child(seg);
+        labels_layer = labels_layer.child(seg);
     }
 
-    track.into_element()
+    view()
+        .relative()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .h(px(height_px))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(theme.segmented_track(on_card))
+        .opacity(if disabled { 0.48 } else { 1.0 })
+        .child(thumb_layer)
+        .child(labels_layer)
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +1029,14 @@ pub fn anchored_menu_overlay(
     let close_out = on_close.clone();
     let close_esc = on_close;
 
+    let enter_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(150.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.97, 1.0])
+            .values(MotionChannel::ScaleY, [0.97, 1.0])
+            .values(MotionChannel::TranslateY, [-4.0, 0.0]),
+    );
+
     let panel = view()
         .min_w(px(min_width_px))
         .rounded(px(10.0))
@@ -915,6 +1045,7 @@ pub fn anchored_menu_overlay(
         .p(px(6.0))
         .flex_col()
         .gap(px(4.0))
+        .bind_motion(&enter_motion)
         .on_press(|_: &PressEvent| {})
         .child(content);
 
@@ -1002,7 +1133,7 @@ pub fn select_dropdown(
         .flex_shrink_0()
         .transition_all()
         .duration(120.0)
-        .ease_bezier(0.2, 0.0, 0.0, 1.0)
+        .ease_bezier(0.22, 1.0, 0.36, 1.0)
         .hover(move |s| s.bg(trigger_hover))
         .active(|s| s.scale(0.98).opacity(0.90))
         .child(
@@ -1027,16 +1158,14 @@ pub fn select_dropdown(
 
     if is_open {
         let on_select = Arc::new(on_select);
-        let query = if searchable {
-            dropdown_search.get().trim().to_lowercase()
-        } else {
-            String::new()
-        };
+        let selected_value = selected_value.to_string();
 
         let mut body = view().w(px(width_px.max(220.0))).flex_col().gap(px(4.0));
 
         if searchable {
-            let search_val = dropdown_search.get();
+            let filter_ref = element_ref();
+            let f_focus = filter_ref;
+            let focused_once = Cell::new(false);
             body = body.child(
                 view()
                     .w_full()
@@ -1055,103 +1184,119 @@ pub fn select_dropdown(
                     )
                     .child(
                         input()
-                            .value(search_val)
+                            .element_ref(&filter_ref)
+                            .value(move || dropdown_search.get())
                             .placeholder(locale.tr("Filter", "筛选", "篩選"))
                             .placeholder_color(theme.fg_muted)
                             .caret_color(theme.primary)
                             .text_size(px(12.0))
                             .text_color(theme.fg)
                             .flex_1()
+                            .on_layout(move |_: &Bounds<Points>| {
+                                if !focused_once.replace(true) {
+                                    f_focus.focus();
+                                }
+                            })
                             .on_change(move |v: &str| dropdown_search.set(v.to_string())),
                     ),
             );
         }
 
-        let mut list = view().flex_col().w_full().gap(px(2.0));
-        let mut matched = 0usize;
-        for opt in options {
-            if !query.is_empty()
-                && !opt.label.to_lowercase().contains(&query)
-                && !opt.value.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            matched += 1;
-            let active = opt.value == selected_value;
-            let val = opt.value.clone();
-            let cb = on_select.clone();
-            let bg = if active {
-                theme.surface_active
+        let options_view = dynamic(move || {
+            let query = if searchable {
+                dropdown_search.get().trim().to_lowercase()
             } else {
-                rgba(0x00000000).into()
+                String::new()
             };
-            let hov = theme.surface_hover;
 
-            let mut item_btn = button()
-                .on_press(move || {
-                    open_dropdown.set(None);
-                    dropdown_search.set(String::new());
-                    cb(val.clone());
-                })
-                .w_full()
-                .min_h(px(30.0))
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(bg)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .transition_colors()
-                .duration(100.0)
-                .ease_out()
-                .hover(move |s| s.bg(hov))
-                .child(
-                    view()
-                        .flex_col()
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .child(
-                            text(opt.label)
-                                .text_size(px(12.0))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .children(opt.detail.map(|d| {
-                            text(d)
-                                .text_size(px(10.5))
-                                .text_color(theme.fg_muted)
-                                .truncate()
-                        })),
-                );
-            if active {
-                item_btn = item_btn.child(
-                    svg(icons::check())
-                        .size(px(12.0))
-                        .flex_shrink_0()
-                        .text_color(theme.primary),
+            let mut list = view().flex_col().w_full().gap(px(2.0));
+            let mut matched = 0usize;
+            for opt in &options {
+                if !query.is_empty()
+                    && !opt.label.to_lowercase().contains(&query)
+                    && !opt.value.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                matched += 1;
+                let active = opt.value == selected_value;
+                let val = opt.value.clone();
+                let cb = on_select.clone();
+                let bg = if active {
+                    theme.surface_active
+                } else {
+                    rgba(0x00000000).into()
+                };
+                let hov = theme.surface_hover;
+
+                let mut item_btn = button()
+                    .on_press(move || {
+                        open_dropdown.set(None);
+                        dropdown_search.set(String::new());
+                        cb(val.clone());
+                    })
+                    .w_full()
+                    .min_h(px(30.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(bg)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .transition_colors()
+                    .duration(100.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(hov))
+                    .child(
+                        view()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .child(
+                                text(opt.label.clone())
+                                    .text_size(px(12.0))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .children(opt.detail.clone().map(|d| {
+                                text(d)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate()
+                            })),
+                    );
+                if active {
+                    item_btn = item_btn.child(
+                        svg(icons::check())
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme.primary),
+                    );
+                }
+                list = list.child(item_btn);
+            }
+
+            if matched == 0 {
+                list = list.child(
+                    view().px(px(8.0)).py(px(10.0)).child(
+                        text(locale.tr("No matches", "无匹配项", "無符合項目"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    ),
                 );
             }
-            list = list.child(item_btn);
-        }
 
-        if matched == 0 {
-            list = list.child(
-                view().px(px(8.0)).py(px(10.0)).child(
-                    text(locale.tr("No matches", "无匹配项", "無符合項目"))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
-                ),
-            );
-        }
+            list.into_element()
+        });
 
-        body = body.child(scroll().w_full().max_h(px(240.0)).child(list));
+        body = body.child(scroll().w_full().max_h(px(240.0)).child(options_view));
 
         wrapper = wrapper.child(anchored_menu_overlay(
             &trigger_ref,
@@ -1200,6 +1345,18 @@ pub fn modal_dialog(
         footer_row = footer_row.child(btn);
     }
 
+    let scrim_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(150.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0]),
+    );
+    let card_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.97, 1.0])
+            .values(MotionChannel::ScaleY, [0.97, 1.0])
+            .values(MotionChannel::TranslateY, [6.0, 0.0]),
+    );
+
     let card = view()
         .w(px(width_px))
         .max_w(px(780.0))
@@ -1208,6 +1365,7 @@ pub fn modal_dialog(
         .shadow_lg()
         .flex_col()
         .overflow_hidden()
+        .bind_motion(&card_motion)
         .on_press(|_: &PressEvent| {})
         .child(
             view()
@@ -1250,6 +1408,7 @@ pub fn modal_dialog(
         .inset_0()
         .on_cancel(move || close_esc())
         .bg(theme.modal_scrim())
+        .bind_motion(&scrim_motion)
         .flex_col()
         .items_center()
         .justify_center()

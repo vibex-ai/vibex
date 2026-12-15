@@ -18,12 +18,18 @@ mod sections_workspace;
 mod state;
 pub mod theme;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
 use nsh_base::{button, input};
-use nsh_core::element::ImageSrc;
-use nsh_core::prelude::*;
+use nsh_core::{
+    LayoutCurve, LayoutTransition, RevealOptions, ScrollAlignment,
+    animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
+    element::ImageSrc,
+    geometry::{Point, Points},
+    prelude::*,
+};
 
 pub use bridge::{
     AboutSettingsSnapshot, AboutUpdatePhase, ArchivedFolderItem, ArchivedGroupItem,
@@ -50,7 +56,7 @@ pub use search::{
 };
 pub use theme::{SettingsTheme, SettingsThemePalette, ThemeRgba};
 
-use crate::controls::{ghost_btn, icon_btn};
+use crate::controls::{begin_page_render, ghost_btn, icon_btn};
 use crate::state::{ActiveSettingsModal, OperatorListenerDraft, SettingsUiSignals};
 use crate::theme::{mix_hsla, with_alpha};
 
@@ -61,6 +67,19 @@ const SETTINGS_NAVIGATION_SEARCH_HEIGHT: f32 = 32.0;
 const SETTINGS_NAVIGATION_ROW_HEIGHT: f32 = 30.0;
 const SETTINGS_NAVIGATION_SECTION_GAP: f32 = 2.0;
 const SETTINGS_NAVIGATION_GROUP_GAP: f32 = 14.0;
+
+fn section_index(section: SettingsSection) -> usize {
+    SettingsSection::ALL
+        .iter()
+        .position(|s| *s == section)
+        .unwrap_or(0)
+}
+
+fn page_enter_motion_spec() -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(210.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+        .values(MotionChannel::Opacity, [0.0, 1.0])
+        .values(MotionChannel::TranslateY, [6.0, 0.0])
+}
 
 fn section_icon(section: SettingsSection) -> ImageSrc {
     match section {
@@ -104,6 +123,50 @@ fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<SettingsSnapshot>) {
     (bridge, snapshot)
 }
 
+fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {
+    if snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta {
+        SettingsSection::General
+    } else {
+        snap.active_section
+    }
+}
+
+fn preview_search_selection(
+    query: &str,
+    index: usize,
+    loc: SettingsLocale,
+    im_visible: bool,
+    signals: SettingsUiSignals,
+    bridge: &Arc<SettingsBridge>,
+) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        signals.search_selected_index.set(0);
+        signals.highlighted_title.set(None);
+        return;
+    }
+
+    let candidates = search_candidates_for_query(trimmed, loc, im_visible);
+    if let Some(chosen) = candidates
+        .get(index.min(candidates.len().saturating_sub(1)))
+        .copied()
+    {
+        let clamped = index.min(candidates.len().saturating_sub(1));
+        signals.search_selected_index.set(clamped);
+        signals
+            .highlighted_title
+            .set(Some(chosen.title.to_string()));
+        signals.bump_highlight_reveal();
+        bridge.send(SettingsCommand::SelectSection(chosen.section));
+    } else {
+        signals.search_selected_index.set(0);
+        signals.highlighted_title.set(None);
+        if let Some(section) = section_for_query(trimmed, loc, im_visible) {
+            bridge.send(SettingsCommand::SelectSection(section));
+        }
+    }
+}
+
 /// Root NSH component mounted inside the desktop Settings dialog via
 /// `nsh_platform_gpui::AppView`.
 #[component]
@@ -125,6 +188,33 @@ pub fn SettingsRoot() -> impl IntoElement {
         .set(initial.browser.search_engine_url.clone());
 
     let root_width = signal(960.0_f32);
+    let wide_layout_sig = signal(true);
+
+    let initial_theme_key = (initial.dark_mode, initial.theme_palette);
+    let theme_key_sig = signal(initial_theme_key);
+    let theme_sig = signal(SettingsTheme::from_snapshot(
+        initial.dark_mode,
+        initial.theme_palette,
+    ));
+    let locale_sig = signal(initial.locale);
+    let im_visible_sig = signal(initial.developer.im_channels_beta);
+    let active_section_sig = signal(effective_section_for(&initial));
+    let can_undo_sig = signal(initial.can_undo);
+    let ui_font_sig = signal(
+        initial
+            .ui_appearance
+            .ui_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string),
+    );
+
+    let page_motion = motion();
+    let page_scroll_ref = element_ref();
+    let last_animated_section = signal(effective_section_for(&initial));
+    let last_consumed_reveal_seq = signal(0_u64);
+
     let last_open_seq = signal(initial.open_seq);
     let last_focus_search_seq = signal(initial.focus_search_seq);
     let last_scroll_seq = signal(0_u64);
@@ -137,259 +227,196 @@ pub fn SettingsRoot() -> impl IntoElement {
     let last_browser_start = signal(initial.browser.start_page_url.clone());
     let last_browser_search = signal(initial.browser.search_engine_url.clone());
 
-    let b_body = bridge.clone();
-    let body = dynamic(move || {
-        let snap = snap_sig.get();
+    // Keep lightweight shell signals, sequences, drafts, and page-switch motion
+    // synchronized without tearing down the persistent sidebar or search input.
+    {
+        effect(move || {
+            let snap = snap_sig.get();
 
-        // Sync snapshot-driven sequences into local UI signals cleanly
-        if snap.open_seq != last_open_seq.get_untracked() {
-            last_open_seq.set(snap.open_seq);
-            signals.search_query.set(String::new());
-            signals.search_selected_index.set(0);
-            signals.search_focused.set(false);
-            signals.highlighted_title.set(None);
-            signals.close_popovers();
-            signals.active_modal.set(None);
-            signals.op_create_open.set(false);
-            signals.op_confirm.set(None);
-            signals
-                .op_listener_draft
-                .set(OperatorListenerDraft::default());
-            signals.im_create_open.set(false);
-            signals.nightly_confirm_open.set(false);
-        }
-
-        if snap.focus_search_seq != last_focus_search_seq.get_untracked() {
-            last_focus_search_seq.set(snap.focus_search_seq);
-            signals.search_input_ref.focus();
-            signals.search_focused.set(true);
-        }
-
-        if let Some((seq, target)) = &snap.scroll_to_target
-            && *seq != last_scroll_seq.get_untracked()
-        {
-            last_scroll_seq.set(*seq);
-            signals.highlighted_title.set(Some(target.clone()));
-        }
-
-        if snap.browser_meta.import_close_seq != last_import_close_seq.get_untracked() {
-            last_import_close_seq.set(snap.browser_meta.import_close_seq);
-            if matches!(
-                signals.active_modal.get_untracked(),
-                Some(ActiveSettingsModal::BrowserProfileImport)
-            ) {
+            if snap.open_seq != last_open_seq.get_untracked() {
+                last_open_seq.set(snap.open_seq);
+                signals.search_query.set(String::new());
+                signals.search_selected_index.set(0);
+                signals.search_focused.set(false);
+                signals.highlighted_title.set(None);
+                signals.close_popovers();
                 signals.active_modal.set(None);
+                signals.op_create_open.set(false);
+                signals.op_confirm.set(None);
+                signals
+                    .op_listener_draft
+                    .set(OperatorListenerDraft::default());
+                signals.im_create_open.set(false);
+                signals.nightly_confirm_open.set(false);
             }
-        }
 
-        if snap.shortcuts.modal_close_seq != last_shortcut_close_seq.get_untracked() {
-            last_shortcut_close_seq.set(snap.shortcuts.modal_close_seq);
-            if matches!(
-                signals.active_modal.get_untracked(),
-                Some(ActiveSettingsModal::EditShortcut { .. })
-            ) {
-                signals.active_modal.set(None);
+            if snap.focus_search_seq != last_focus_search_seq.get_untracked() {
+                last_focus_search_seq.set(snap.focus_search_seq);
+                signals.search_input_ref.focus();
+                signals.search_focused.set(true);
             }
-        }
 
-        if snap.connections.wsl_dialog_close_seq != last_wsl_close_seq.get_untracked() {
-            last_wsl_close_seq.set(snap.connections.wsl_dialog_close_seq);
-            if matches!(
-                signals.active_modal.get_untracked(),
-                Some(ActiveSettingsModal::ConnectionsAddWsl)
-            ) {
-                signals.active_modal.set(None);
+            if let Some((seq, target)) = &snap.scroll_to_target
+                && *seq != last_scroll_seq.get_untracked()
+            {
+                last_scroll_seq.set(*seq);
+                signals.highlighted_title.set(Some(target.clone()));
+                signals.bump_highlight_reveal();
             }
-        }
 
-        if snap.connections.pairing_dialog_close_seq != last_pair_close_seq.get_untracked() {
-            last_pair_close_seq.set(snap.connections.pairing_dialog_close_seq);
-            if matches!(
-                signals.active_modal.get_untracked(),
-                Some(ActiveSettingsModal::ConnectionsPairLink)
-            ) {
-                signals.active_modal.set(None);
+            if snap.browser_meta.import_close_seq != last_import_close_seq.get_untracked() {
+                last_import_close_seq.set(snap.browser_meta.import_close_seq);
+                if matches!(
+                    signals.active_modal.get_untracked(),
+                    Some(ActiveSettingsModal::BrowserProfileImport)
+                ) {
+                    signals.active_modal.set(None);
+                }
             }
-        }
 
-        let snap_proxy_url = snap.network_proxy.proxy_url.clone().unwrap_or_default();
-        if snap_proxy_url != last_proxy_url.get_untracked() {
-            last_proxy_url.set(snap_proxy_url.clone());
-            signals.proxy_url_draft.set(snap_proxy_url);
-        }
-        if snap.network_proxy.bypass != last_proxy_bypass.get_untracked() {
-            last_proxy_bypass.set(snap.network_proxy.bypass.clone());
-            signals
-                .proxy_bypass_draft
-                .set(snap.network_proxy.bypass.clone());
-        }
-        if snap.browser.start_page_url != last_browser_start.get_untracked() {
-            last_browser_start.set(snap.browser.start_page_url.clone());
-            signals
-                .browser_start_url_draft
-                .set(snap.browser.start_page_url.clone());
-        }
-        if snap.browser.search_engine_url != last_browser_search.get_untracked() {
-            last_browser_search.set(snap.browser.search_engine_url.clone());
-            signals
-                .browser_search_url_draft
-                .set(snap.browser.search_engine_url.clone());
-        }
+            if snap.shortcuts.modal_close_seq != last_shortcut_close_seq.get_untracked() {
+                last_shortcut_close_seq.set(snap.shortcuts.modal_close_seq);
+                if matches!(
+                    signals.active_modal.get_untracked(),
+                    Some(ActiveSettingsModal::EditShortcut { .. })
+                ) {
+                    signals.active_modal.set(None);
+                }
+            }
 
-        let theme = SettingsTheme::from_snapshot(snap.dark_mode, snap.theme_palette);
-        let loc = snap.locale;
-        let width = root_width.get();
-        let wide_layout = width >= 768.0;
-        let stacked_rows = width < 640.0;
-        let page_width = (width
-            - if wide_layout {
-                SETTINGS_NAVIGATION_WIDTH
-            } else {
-                0.0
-            })
-        .max(320.0);
-        let im_visible = snap.developer.im_channels_beta;
+            if snap.connections.wsl_dialog_close_seq != last_wsl_close_seq.get_untracked() {
+                last_wsl_close_seq.set(snap.connections.wsl_dialog_close_seq);
+                if matches!(
+                    signals.active_modal.get_untracked(),
+                    Some(ActiveSettingsModal::ConnectionsAddWsl)
+                ) {
+                    signals.active_modal.set(None);
+                }
+            }
 
-        let active_section = if snap.active_section == SettingsSection::Channels && !im_visible {
-            SettingsSection::General
-        } else {
-            snap.active_section
-        };
+            if snap.connections.pairing_dialog_close_seq != last_pair_close_seq.get_untracked() {
+                last_pair_close_seq.set(snap.connections.pairing_dialog_close_seq);
+                if matches!(
+                    signals.active_modal.get_untracked(),
+                    Some(ActiveSettingsModal::ConnectionsPairLink)
+                ) {
+                    signals.active_modal.set(None);
+                }
+            }
 
-        let search_box = render_search_bar(&snap, signals, &b_body, theme);
-        let inline_search_results = render_inline_search_results(&snap, signals, &b_body, theme);
+            let snap_proxy_url = snap.network_proxy.proxy_url.clone().unwrap_or_default();
+            if snap_proxy_url != last_proxy_url.get_untracked() {
+                last_proxy_url.set(snap_proxy_url.clone());
+                signals.proxy_url_draft.set(snap_proxy_url);
+            }
+            if snap.network_proxy.bypass != last_proxy_bypass.get_untracked() {
+                last_proxy_bypass.set(snap.network_proxy.bypass.clone());
+                signals
+                    .proxy_bypass_draft
+                    .set(snap.network_proxy.bypass.clone());
+            }
+            if snap.browser.start_page_url != last_browser_start.get_untracked() {
+                last_browser_start.set(snap.browser.start_page_url.clone());
+                signals
+                    .browser_start_url_draft
+                    .set(snap.browser.start_page_url.clone());
+            }
+            if snap.browser.search_engine_url != last_browser_search.get_untracked() {
+                last_browser_search.set(snap.browser.search_engine_url.clone());
+                signals
+                    .browser_search_url_draft
+                    .set(snap.browser.search_engine_url.clone());
+            }
 
-        let content_inner = match active_section {
-            SettingsSection::General => sections_general::render_general_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Appearance => sections_general::render_appearance_page(
-                &snap,
-                page_width,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Shortcuts => sections_general::render_shortcuts_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Workbench => sections_general::render_workbench_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Session => sections_workspace::render_session_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Archived => sections_workspace::render_archived_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::HelperAi => sections_workspace::render_helper_ai_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Terminal => sections_tools::render_terminal_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Browser => sections_tools::render_browser_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Computer => sections_tools::render_computer_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Phone => sections_tools::render_phone_page(
-                &snap,
-                stacked_rows,
-                signals,
-                theme,
-                b_body.clone(),
-            ),
-            SettingsSection::Connections => {
-                sections_connections::render_connections_section(&snap, signals, &b_body, theme)
+            let next_theme_key = (snap.dark_mode, snap.theme_palette);
+            if next_theme_key != theme_key_sig.get_untracked() {
+                theme_key_sig.set(next_theme_key);
+                theme_sig.set(SettingsTheme::from_snapshot(
+                    snap.dark_mode,
+                    snap.theme_palette,
+                ));
             }
-            SettingsSection::OperatorAccess => {
-                sections_connections::render_operator_access_section(&snap, signals, &b_body, theme)
+            if snap.locale != locale_sig.get_untracked() {
+                locale_sig.set(snap.locale);
             }
-            SettingsSection::Channels => sections_connections::render_channels_section(
-                &snap,
-                signals,
-                &b_body,
-                theme,
-                page_width >= 560.0,
-            ),
-            SettingsSection::Data => {
-                sections_system::render_data_section(&snap, signals, &b_body, theme)
+            if snap.developer.im_channels_beta != im_visible_sig.get_untracked() {
+                im_visible_sig.set(snap.developer.im_channels_beta);
             }
-            SettingsSection::Developer => {
-                sections_system::render_developer_section(&snap, signals, &b_body, theme)
+            if snap.can_undo != can_undo_sig.get_untracked() {
+                can_undo_sig.set(snap.can_undo);
             }
-            SettingsSection::About => {
-                sections_system::render_about_section(&snap, signals, &b_body, theme)
+            let next_font = snap
+                .ui_appearance
+                .ui_font_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string);
+            if next_font != ui_font_sig.get_untracked() {
+                ui_font_sig.set(next_font);
             }
-        };
+
+            let next_section = effective_section_for(&snap);
+            if next_section != active_section_sig.get_untracked() {
+                active_section_sig.set(next_section);
+            }
+            if next_section != last_animated_section.get_untracked() {
+                last_animated_section.set(next_section);
+                let reveal_pending = signals.highlight_reveal_seq.get_untracked()
+                    != last_consumed_reveal_seq.get_untracked();
+                if !reveal_pending {
+                    page_scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
+                }
+                page_motion.play(page_enter_motion_spec());
+            }
+        });
+    }
+
+    let b_shell = bridge.clone();
+    let page_motion_shell = page_motion;
+    let page_scroll_shell = page_scroll_ref;
+    let shell_view = dynamic(move || {
+        let wide_layout = wide_layout_sig.get();
+        let theme = theme_sig.get();
+        let loc = locale_sig.get();
+        let im_visible = im_visible_sig.get();
+        let ui_font = ui_font_sig.get();
+
+        let search_box = render_search_bar(loc, im_visible, signals, &b_shell, theme);
 
         // Top content header bar (46px, breadcrumb: Settings > <Section>, borderless tonal)
-        let b_undo = b_body.clone();
-        let b_close = b_body.clone();
-        let mut header_right = view()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0();
-        if snap.can_undo {
-            header_right = header_right.child(icon_btn(
-                icons::rotate_ccw(),
+        let b_header = b_shell.clone();
+        let header_right = dynamic(move || {
+            let can_undo = can_undo_sig.get();
+            let b_undo = b_header.clone();
+            let b_close = b_header.clone();
+            let mut row = view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0();
+            if can_undo {
+                row = row.child(icon_btn(
+                    icons::rotate_ccw(),
+                    28.0,
+                    14.0,
+                    theme.fg_muted,
+                    false,
+                    theme,
+                    move || b_undo.send(SettingsCommand::UndoChanges),
+                ));
+            }
+            row = row.child(icon_btn(
+                icons::x_mark(),
                 28.0,
                 14.0,
                 theme.fg_muted,
                 false,
                 theme,
-                move || b_undo.send(SettingsCommand::UndoChanges),
+                move || b_close.send(SettingsCommand::CloseDialog),
             ));
-        }
-        header_right = header_right.child(icon_btn(
-            icons::x_mark(),
-            28.0,
-            14.0,
-            theme.fg_muted,
-            false,
-            theme,
-            move || b_close.send(SettingsCommand::CloseDialog),
-        ));
+            row.into_element()
+        });
 
         let mut content_header = view()
             .w_full()
@@ -420,7 +447,7 @@ pub fn SettingsRoot() -> impl IntoElement {
                             .text_color(with_alpha(theme.fg_muted, 0.65)),
                     )
                     .child(
-                        text(active_section.label(loc))
+                        text(move || active_section_sig.get().label(loc))
                             .text_size(px(13.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.fg)
@@ -437,7 +464,139 @@ pub fn SettingsRoot() -> impl IntoElement {
                 .rounded_tr(px(SETTINGS_DIALOG_RADIUS));
         }
 
-        // Main pane body (Channels manages its own master-detail split scroll)
+        // Main page body with smooth section-switch entrance transition
+        let b_page = b_shell.clone();
+        let make_page_content = move || {
+            let b_page = b_page.clone();
+            dynamic(move || {
+                let snap = snap_sig.get();
+                let width = root_width.get();
+                let stacked_rows = width < 640.0;
+                let page_width = (width
+                    - if wide_layout {
+                        SETTINGS_NAVIGATION_WIDTH
+                    } else {
+                        0.0
+                    })
+                .max(320.0);
+                let active_section = effective_section_for(&snap);
+
+                let reveal_seq = signals.highlight_reveal_seq.get();
+                let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                if should_reveal {
+                    last_consumed_reveal_seq.set(reveal_seq);
+                }
+                begin_page_render(section_index(active_section) as u32, should_reveal);
+
+                match active_section {
+                    SettingsSection::General => sections_general::render_general_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Appearance => sections_general::render_appearance_page(
+                        &snap,
+                        page_width,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Shortcuts => sections_general::render_shortcuts_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Workbench => sections_general::render_workbench_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Session => sections_workspace::render_session_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Archived => sections_workspace::render_archived_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::HelperAi => sections_workspace::render_helper_ai_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Terminal => sections_tools::render_terminal_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Browser => sections_tools::render_browser_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Computer => sections_tools::render_computer_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Phone => sections_tools::render_phone_page(
+                        &snap,
+                        stacked_rows,
+                        signals,
+                        theme,
+                        b_page.clone(),
+                    ),
+                    SettingsSection::Connections => {
+                        sections_connections::render_connections_section(
+                            &snap, signals, &b_page, theme,
+                        )
+                    }
+                    SettingsSection::OperatorAccess => {
+                        sections_connections::render_operator_access_section(
+                            &snap, signals, &b_page, theme,
+                        )
+                    }
+                    SettingsSection::Channels => sections_connections::render_channels_section(
+                        &snap,
+                        signals,
+                        &b_page,
+                        theme,
+                        page_width >= 560.0,
+                    ),
+                    SettingsSection::Data => {
+                        sections_system::render_data_section(&snap, signals, &b_page, theme)
+                    }
+                    SettingsSection::Developer => {
+                        sections_system::render_developer_section(&snap, signals, &b_page, theme)
+                    }
+                    SettingsSection::About => {
+                        sections_system::render_about_section(&snap, signals, &b_page, theme)
+                    }
+                }
+            })
+        };
+
         let mut viewport = view()
             .w_full()
             .flex_1()
@@ -452,34 +611,47 @@ pub fn SettingsRoot() -> impl IntoElement {
                 .rounded_br(px(SETTINGS_DIALOG_RADIUS));
         }
 
-        let main_body: AnyElement = if active_section == SettingsSection::Channels {
-            viewport.child(content_inner).into_element()
-        } else {
-            viewport
-                .child(
-                    scroll().size_full().child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .items_center()
-                            .px(px(if wide_layout { 26.0 } else { 16.0 }))
-                            .pt(px(8.0))
-                            .pb(px(36.0))
-                            .child(view().w_full().max_w(px(820.0)).child(content_inner)),
-                    ),
-                )
-                .into_element()
-        };
+        let is_channels_sig =
+            signal(active_section_sig.get_untracked() == SettingsSection::Channels);
+        effect(move || {
+            let next = active_section_sig.get() == SettingsSection::Channels;
+            if next != is_channels_sig.get_untracked() {
+                is_channels_sig.set(next);
+            }
+        });
+
+        let pm_body = page_motion_shell;
+        let ps_ref = page_scroll_shell;
+        let main_body = viewport.child(dynamic(move || {
+            if is_channels_sig.get() {
+                view()
+                    .size_full()
+                    .bind_motion(&pm_body)
+                    .child(make_page_content())
+                    .into_element()
+            } else {
+                let inner = view()
+                    .w_full()
+                    .flex_col()
+                    .items_center()
+                    .px(px(if wide_layout { 26.0 } else { 16.0 }))
+                    .pt(px(8.0))
+                    .pb(px(36.0))
+                    .bind_motion(&pm_body)
+                    .child(view().w_full().max_w(px(820.0)).child(make_page_content()));
+                let scroller = scroll().size_full().child(inner);
+                scroller.element_ref(&ps_ref).into_element()
+            }
+        }));
 
         let mut shell = if wide_layout {
             let sidebar = render_wide_sidebar(
-                active_section,
+                active_section_sig,
                 im_visible,
                 loc,
                 search_box,
-                inline_search_results,
                 signals,
-                &b_body,
+                &b_shell,
                 theme,
             );
             view()
@@ -504,13 +676,12 @@ pub fn SettingsRoot() -> impl IntoElement {
                 )
         } else {
             let compact_nav = render_compact_nav(
-                active_section,
+                active_section_sig,
                 im_visible,
                 loc,
                 search_box,
-                inline_search_results,
                 signals,
-                &b_body,
+                &b_shell,
                 theme,
             );
             view()
@@ -524,32 +695,22 @@ pub fn SettingsRoot() -> impl IntoElement {
                 .child(main_body)
         };
 
-        if let Some(family) = snap
-            .ui_appearance
-            .ui_font_family
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-        {
-            shell = shell.font_family(SharedString::from(family.to_string()));
+        if let Some(family) = ui_font {
+            shell = shell.font_family(SharedString::from(family));
         }
 
-        let mut root = view()
-            .relative()
-            .size_full()
-            .rounded(px(SETTINGS_DIALOG_RADIUS))
-            .overflow_hidden()
-            .bg(rgba(0x00000000))
-            .on_press(move |_: &PressEvent| {
-                signals.close_popovers();
-            })
-            .child(shell);
+        shell.into_element()
+    });
 
-        if let Some(modal_el) = modals::render_active_modal(&snap, signals, &b_body, theme) {
-            root = root.child(modal_el);
+    let b_modal = bridge.clone();
+    let modal_layer = dynamic(move || {
+        if signals.active_modal.get().is_none() {
+            return view().size(px(0.0)).into_element();
         }
-
-        root.into_element()
+        let snap = snap_sig.get();
+        let theme = theme_sig.get();
+        modals::render_active_modal(&snap, signals, &b_modal, theme)
+            .unwrap_or_else(|| view().size(px(0.0)).into_element())
     });
 
     view()
@@ -564,36 +725,115 @@ pub fn SettingsRoot() -> impl IntoElement {
             let w = b.size.width.0;
             if w > 0.0 && (root_width.get_untracked() - w).abs() > 2.0 {
                 root_width.set(w);
+                let next_wide = w >= 768.0;
+                if next_wide != wide_layout_sig.get_untracked() {
+                    wide_layout_sig.set(next_wide);
+                }
             }
         })
-        .child(body)
+        .on_press(move |_: &PressEvent| {
+            signals.close_popovers();
+        })
+        .child(shell_view)
+        .child(modal_layer)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_wide_sidebar(
-    active_section: SettingsSection,
+    active_section_sig: Signal<SettingsSection>,
     im_visible: bool,
     loc: SettingsLocale,
     search_box: AnyElement,
-    inline_search_results: Option<AnyElement>,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let body: AnyElement = if let Some(results_el) = inline_search_results {
-        scroll()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(view().w_full().px(px(12.0)).pb(px(12.0)).child(results_el))
-            .into_element()
-    } else {
+    let b_body = bridge.clone();
+    let search_active = signal(!signals.search_query.get_untracked().trim().is_empty());
+    effect(move || {
+        let active = !signals.search_query.get().trim().is_empty();
+        if active != search_active.get_untracked() {
+            search_active.set(active);
+        }
+    });
+
+    let body = dynamic(move || {
+        if search_active.get() {
+            let b_res = b_body.clone();
+            return scroll()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .pb(px(12.0))
+                        .child(dynamic(move || {
+                            render_inline_search_results(loc, im_visible, signals, &b_res, theme)
+                        })),
+                )
+                .into_element();
+        }
+
+        let nav_refs: Arc<[ElementRef; 17]> = Arc::new(std::array::from_fn(|_| element_ref()));
+        let hovered_section: Signal<Option<SettingsSection>> = signal(None);
+
+        let hover_refs = nav_refs.clone();
+        let active_refs = nav_refs.clone();
+
+        // Smooth hover glide fill that tracks hovered nav rows and steps aside
+        // cleanly over the active row or when leaving the sidebar.
+        let hover_pill = view()
+            .absolute()
+            .left(px(12.0))
+            .right(px(12.0))
+            .rounded(px(7.0))
+            .pointer_events(PointerEvents::None)
+            .bg(theme.surface_hover)
+            .follow(move || hovered_section.get().map(|s| hover_refs[section_index(s)]))
+            .follow_transition(move || {
+                (!reduce_motion()).then_some(LayoutTransition::new(LayoutCurve::EaseOut, 150.0))
+            })
+            .style_when(
+                move || {
+                    hovered_section
+                        .get()
+                        .is_none_or(|h| h == active_section_sig.get())
+                },
+                |s| s.opacity(0.0),
+            )
+            .transition_opacity()
+            .duration(110.0)
+            .ease_out();
+
+        // Spring-animated active section pill gliding smoothly across groups.
+        let active_pill = view()
+            .absolute()
+            .left(px(12.0))
+            .right(px(12.0))
+            .rounded(px(7.0))
+            .pointer_events(PointerEvents::None)
+            .bg(theme.surface_active)
+            .follow(move || Some(active_refs[section_index(active_section_sig.get())]))
+            .follow_transition(move || {
+                (!reduce_motion()).then_some(LayoutTransition::spring(
+                    Spring::new(250.0).damping_ratio(0.88),
+                ))
+            });
+
         let mut nav_groups = view()
+            .relative()
             .w_full()
             .flex_col()
             .gap(px(SETTINGS_NAVIGATION_GROUP_GAP))
             .px(px(12.0))
-            .pb(px(14.0));
+            .pb(px(14.0))
+            .on_mouse_leave(move |_: &MouseEvent| {
+                hovered_section.set(None);
+            })
+            .child(hover_pill)
+            .child(active_pill);
 
         for group in NAV_GROUPS {
             let visible_sections: Vec<SettingsSection> = group
@@ -622,42 +862,30 @@ fn render_wide_sidebar(
             }
 
             for section in visible_sections {
-                let active = section == active_section;
-                let b = bridge.clone();
-                let bg = if active {
-                    theme.surface_active
-                } else {
-                    rgba(0x00000000).into()
-                };
-                let hover = if active {
-                    theme.surface_active
-                } else {
-                    theme.surface_hover
-                };
-                let fg = if active { theme.fg } else { theme.fg_muted };
-                let icon_color = if active {
-                    theme.fg
-                } else {
-                    with_alpha(theme.fg_muted, 0.85)
-                };
+                let b = b_body.clone();
+                let row_ref = &nav_refs[section_index(section)];
+                let icon_muted = with_alpha(theme.fg_muted, 0.85);
 
                 group_col = group_col.child(
                     button()
+                        .element_ref(row_ref)
                         .on_press(move || {
                             signals.close_popovers();
                             signals.highlighted_title.set(None);
                             b.send(SettingsCommand::SelectSection(section));
                         })
+                        .on_mouse_enter(move |_: &MouseEvent| {
+                            hovered_section.set(Some(section));
+                        })
                         .w_full()
                         .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
                         .px(px(10.0))
                         .rounded(px(7.0))
-                        .bg(bg)
+                        .bg(rgba(0x00000000))
                         .transition_all()
                         .duration(120.0)
-                        .ease_bezier(0.2, 0.0, 0.0, 1.0)
-                        .hover(move |s| s.bg(hover))
-                        .active(|s| s.scale(0.985).opacity(0.90))
+                        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+                        .active(|s| s.scale(0.985))
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
@@ -665,17 +893,25 @@ fn render_wide_sidebar(
                             svg(section_icon(section))
                                 .size(px(14.0))
                                 .flex_shrink_0()
-                                .text_color(icon_color),
+                                .text_color(move || {
+                                    if active_section_sig.get() == section {
+                                        theme.fg
+                                    } else {
+                                        icon_muted
+                                    }
+                                }),
                         )
                         .child(
                             text(section.label(loc))
                                 .text_size(px(12.5))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if active_section_sig.get() == section {
+                                        theme.fg
+                                    } else {
+                                        theme.fg_muted
+                                    }
                                 })
-                                .text_color(fg)
                                 .truncate(),
                         ),
                 );
@@ -690,7 +926,7 @@ fn render_wide_sidebar(
             .min_h(px(0.0))
             .child(nav_groups)
             .into_element()
-    };
+    });
 
     view()
         .w(px(SETTINGS_NAVIGATION_WIDTH))
@@ -716,22 +952,27 @@ fn render_wide_sidebar(
 
 #[allow(clippy::too_many_arguments)]
 fn render_compact_nav(
-    active_section: SettingsSection,
+    active_section_sig: Signal<SettingsSection>,
     im_visible: bool,
     loc: SettingsLocale,
     search_box: AnyElement,
-    inline_search_results: Option<AnyElement>,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let body: AnyElement = if let Some(results_el) = inline_search_results {
-        scroll()
-            .w_full()
-            .max_h(px(220.0))
-            .child(results_el)
-            .into_element()
-    } else {
+    let b_body = bridge.clone();
+    let body = dynamic(move || {
+        if !signals.search_query.get().trim().is_empty() {
+            return scroll()
+                .w_full()
+                .max_h(px(220.0))
+                .child(render_inline_search_results(
+                    loc, im_visible, signals, &b_body, theme,
+                ))
+                .into_element();
+        }
+
+        let active_section = active_section_sig.get();
         let mut pills = view()
             .w_full()
             .flex_row()
@@ -744,7 +985,7 @@ fn render_compact_nav(
                 continue;
             }
             let active = section == active_section;
-            let b = bridge.clone();
+            let b = b_body.clone();
             pills = pills.child(ghost_btn(
                 section.label(loc),
                 Some(section_icon(section)),
@@ -761,7 +1002,7 @@ fn render_compact_nav(
         }
 
         pills.into_element()
-    };
+    });
 
     view()
         .w_full()
@@ -777,16 +1018,12 @@ fn render_compact_nav(
 }
 
 fn render_search_bar(
-    snap: &SettingsSnapshot,
+    loc: SettingsLocale,
+    im_visible: bool,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let query = signals.search_query.get();
-    let focused = signals.search_focused.get();
-    let im_visible = snap.developer.im_channels_beta;
-
     let search_hover = mix_hsla(
         theme.sidebar_bg,
         theme.fg,
@@ -797,22 +1034,14 @@ fn render_search_bar(
         theme.fg,
         if theme.dark { 0.10 } else { 0.075 },
     );
-    let bar_bg = if focused {
-        search_active
-    } else {
-        theme.sidebar_bg
-    };
-    let bar_hover = if focused { search_active } else { search_hover };
-    let icon_color = if focused {
-        with_alpha(theme.fg, 0.85)
-    } else {
-        with_alpha(theme.fg_muted, 0.78)
-    };
+    let icon_focused = with_alpha(theme.fg, 0.85);
+    let icon_idle = with_alpha(theme.fg_muted, 0.78);
 
+    let b_change = bridge.clone();
     let b_key = bridge.clone();
     let inp = input()
         .element_ref(&signals.search_input_ref)
-        .value(query.clone())
+        .value(move || signals.search_query.get())
         .placeholder(loc.tr("Search settings", "搜索设置", "搜尋設定"))
         .placeholder_color(with_alpha(theme.fg_muted, 0.75))
         .caret_color(theme.primary)
@@ -827,7 +1056,7 @@ fn render_search_bar(
         })
         .on_change(move |v: &str| {
             signals.search_query.set(v.to_string());
-            signals.search_selected_index.set(0);
+            preview_search_selection(v, 0, loc, im_visible, signals, &b_change);
         })
         .on_key_down(move |ev: &KeyEvent| {
             let cur_query = signals.search_query.get_untracked();
@@ -836,21 +1065,21 @@ fn render_search_bar(
                 "ArrowDown" => {
                     if !results.is_empty() {
                         let cur = signals.search_selected_index.get_untracked();
-                        signals.search_selected_index.set(wrap_search_selection(
-                            cur,
-                            1,
-                            results.len(),
-                        ));
+                        let next = wrap_search_selection(cur, 1, results.len());
+                        preview_search_selection(
+                            &cur_query, next, loc, im_visible, signals, &b_key,
+                        );
+                        signals.search_input_ref.focus();
                     }
                 }
                 "ArrowUp" => {
                     if !results.is_empty() {
                         let cur = signals.search_selected_index.get_untracked();
-                        signals.search_selected_index.set(wrap_search_selection(
-                            cur,
-                            -1,
-                            results.len(),
-                        ));
+                        let next = wrap_search_selection(cur, -1, results.len());
+                        preview_search_selection(
+                            &cur_query, next, loc, im_visible, signals, &b_key,
+                        );
+                        signals.search_input_ref.focus();
                     }
                 }
                 "Enter" => {
@@ -859,19 +1088,14 @@ fn render_search_bar(
                             .search_selected_index
                             .get_untracked()
                             .min(results.len() - 1);
-                        let chosen = &results[idx];
-                        let target_section = chosen.section;
-                        let target_title = chosen.title.to_string();
-                        signals.search_query.set(String::new());
-                        signals.search_selected_index.set(0);
-                        signals.highlighted_title.set(Some(target_title));
-                        b_key.send(SettingsCommand::SelectSection(target_section));
+                        preview_search_selection(&cur_query, idx, loc, im_visible, signals, &b_key);
                     }
                 }
                 "Escape" => {
                     if !cur_query.is_empty() {
                         signals.search_query.set(String::new());
                         signals.search_selected_index.set(0);
+                        signals.highlighted_title.set(None);
                     } else {
                         signals.search_input_ref.blur();
                     }
@@ -880,17 +1104,41 @@ fn render_search_bar(
             }
         });
 
-    let mut bar = view()
+    let clear_slot = dynamic(move || {
+        if signals.search_query.get().is_empty() {
+            return view().size(px(0.0)).into_element();
+        }
+        icon_btn(
+            icons::x_mark(),
+            20.0,
+            12.0,
+            theme.fg_muted,
+            false,
+            theme,
+            move || {
+                signals.search_query.set(String::new());
+                signals.search_selected_index.set(0);
+                signals.highlighted_title.set(None);
+                signals.search_input_ref.focus();
+            },
+        )
+    });
+
+    view()
         .w_full()
         .h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))
         .px(px(10.0))
         .rounded(px(7.0))
-        .bg(bar_bg)
+        .bg(theme.sidebar_bg)
         .cursor(Cursor::Text)
         .transition_colors()
         .duration(130.0)
         .ease_out()
-        .hover(move |s| s.bg(bar_hover))
+        .hover(move |s| s.bg(search_hover))
+        .style_when(
+            move || signals.search_focused.get(),
+            move |s| s.bg(search_active),
+        )
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -902,42 +1150,27 @@ fn render_search_bar(
             svg(icons::search())
                 .size(px(14.0))
                 .flex_shrink_0()
-                .text_color(icon_color),
+                .text_color(move || {
+                    if signals.search_focused.get() {
+                        icon_focused
+                    } else {
+                        icon_idle
+                    }
+                }),
         )
-        .child(inp);
-
-    if !query.is_empty() {
-        bar = bar.child(icon_btn(
-            icons::x_mark(),
-            20.0,
-            12.0,
-            theme.fg_muted,
-            false,
-            theme,
-            move || {
-                signals.search_query.set(String::new());
-                signals.search_selected_index.set(0);
-                signals.search_input_ref.focus();
-            },
-        ));
-    }
-
-    bar.into_element()
+        .child(inp)
+        .child(clear_slot)
+        .into_element()
 }
 
 fn render_inline_search_results(
-    snap: &SettingsSnapshot,
+    loc: SettingsLocale,
+    im_visible: bool,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
-) -> Option<AnyElement> {
+) -> AnyElement {
     let query = signals.search_query.get();
-    if query.trim().is_empty() {
-        return None;
-    }
-
-    let loc = snap.locale;
-    let im_visible = snap.developer.im_channels_beta;
     let results = search_candidates_for_query(&query, loc, im_visible);
     let selected_idx = signals
         .search_selected_index
@@ -945,22 +1178,20 @@ fn render_inline_search_results(
         .min(results.len().saturating_sub(1));
 
     if results.is_empty() {
-        return Some(
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(12.0))
-                .child(
-                    text(loc.tr(
-                        "No matching settings",
-                        "未找到匹配的设置项",
-                        "找不到相符的設定項目",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_muted),
-                )
-                .into_element(),
-        );
+        return view()
+            .w_full()
+            .px(px(10.0))
+            .py(px(12.0))
+            .child(
+                text(loc.tr(
+                    "No matching settings",
+                    "未找到匹配的设置项",
+                    "找不到相符的設定項目",
+                ))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+            )
+            .into_element();
     }
 
     let mut list = view().w_full().flex_col().gap(px(2.0));
@@ -976,20 +1207,11 @@ fn render_inline_search_results(
                     .px(px(10.0))
                     .pt(px(top_pad))
                     .pb(px(3.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        svg(section_icon(cand.section))
-                            .size(px(11.5))
-                            .flex_shrink_0()
-                            .text_color(with_alpha(theme.fg_muted, 0.75)),
-                    )
                     .child(
                         text(cand.section.label(loc))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(with_alpha(theme.fg_muted, 0.78))
+                            .text_color(with_alpha(theme.fg_muted, 0.72))
                             .truncate(),
                     ),
             );
@@ -1006,51 +1228,96 @@ fn render_inline_search_results(
         } else {
             theme.surface_hover
         };
+        let icon_color = if is_sel {
+            theme.fg
+        } else {
+            with_alpha(theme.fg_muted, 0.82)
+        };
+        let title_color = if is_sel {
+            theme.fg
+        } else {
+            with_alpha(theme.fg, 0.90)
+        };
         let target_section = cand.section;
         let target_title = cand.title.to_string();
         let b = bridge.clone();
 
-        list = list.child(
-            button()
-                .on_press(move || {
-                    signals.search_query.set(String::new());
-                    signals.search_selected_index.set(0);
-                    signals.highlighted_title.set(Some(target_title.clone()));
-                    b.send(SettingsCommand::SelectSection(target_section));
-                })
-                .w_full()
-                .px(px(10.0))
-                .py(px(6.5))
-                .rounded(px(7.0))
-                .bg(bg)
-                .transition_colors()
-                .duration(110.0)
-                .ease_out()
-                .hover(move |s| s.bg(hover))
-                .flex_col()
-                .items_start()
-                .gap(px(2.0))
-                .child(
-                    text(cand.title)
-                        .text_size(px(12.0))
-                        .font_weight(if is_sel {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
-                .child(
-                    text(cand.description)
-                        .text_size(px(10.5))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                ),
-        );
+        let mut text_col = view()
+            .flex_col()
+            .items_start()
+            .min_w(px(0.0))
+            .flex_1()
+            .gap(px(1.5))
+            .child(
+                text(cand.title)
+                    .text_size(px(12.0))
+                    .font_weight(if is_sel {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(title_color)
+                    .truncate(),
+            );
+        if is_sel {
+            text_col = text_col.child(
+                text(cand.description)
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+        }
+
+        let mut row_btn = button()
+            .on_press(move || {
+                signals.search_selected_index.set(idx);
+                signals.highlighted_title.set(Some(target_title.clone()));
+                signals.bump_highlight_reveal();
+                b.send(SettingsCommand::SelectSection(target_section));
+                signals.search_input_ref.focus();
+            })
+            .w_full()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(bg)
+            .transition_colors()
+            .duration(110.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover))
+            .active(|s| s.scale(0.985))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                svg(section_icon(cand.section))
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .child(text_col);
+
+        if is_sel {
+            let sel_ref = element_ref();
+            let sel_cb = sel_ref;
+            let revealed = Cell::new(false);
+            row_btn = row_btn
+                .element_ref(&sel_ref)
+                .on_layout(move |_: &Bounds<Points>| {
+                    if !revealed.replace(true) {
+                        sel_cb.reveal(
+                            RevealOptions::default()
+                                .vertical(ScrollAlignment::Nearest)
+                                .animated(!reduce_motion()),
+                        );
+                    }
+                });
+        }
+
+        list = list.child(row_btn);
     }
 
-    Some(list.into_element())
+    list.into_element()
 }
 
 // ===========================================================================
@@ -1080,6 +1347,37 @@ mod tests {
         bridge.send(SettingsCommand::SelectSection(SettingsSection::About));
         let cmd = cmd_rx.try_recv().expect("command delivered");
         assert_eq!(cmd, SettingsCommand::SelectSection(SettingsSection::About));
+    }
+
+    #[test]
+    fn external_control_label_and_search_align_with_original() {
+        assert_eq!(
+            SettingsSection::OperatorAccess.label(SettingsLocale::En),
+            "External control"
+        );
+        assert_eq!(
+            SettingsSection::OperatorAccess.label(SettingsLocale::ZhCn),
+            "外部控制"
+        );
+        assert_eq!(
+            SettingsSection::OperatorAccess.label(SettingsLocale::ZhTw),
+            "外部控制"
+        );
+
+        let zh_hits = search_candidates_for_query("外部控制", SettingsLocale::ZhCn, false);
+        assert!(
+            zh_hits
+                .iter()
+                .any(|c| c.section == SettingsSection::OperatorAccess && c.title == "外部控制"),
+            "External control must be searchable by 外部控制"
+        );
+        let en_hits = search_candidates_for_query("external control", SettingsLocale::En, false);
+        assert!(
+            en_hits
+                .iter()
+                .any(|c| c.section == SettingsSection::OperatorAccess),
+            "External control must be searchable by external control"
+        );
     }
 
     #[test]

@@ -1994,7 +1994,7 @@ pub(crate) fn build_archived_snapshot(
     archived_sessions: &[AgentSession],
     org: &SidebarOrganizationState,
     project_names: &BTreeMap<String, String>,
-    agent_labels: &BTreeMap<String, String>,
+    agent_brands: &BTreeMap<String, (String, String)>,
     relative_time: impl Fn(i64) -> String,
     preview: Option<ArchivedSessionPreviewSnapshot>,
 ) -> ArchivedSnapshot {
@@ -2040,15 +2040,16 @@ pub(crate) fn build_archived_snapshot(
         let archived_at_ms = session.archived_at_ms.unwrap_or(session.updated_at_ms);
         let active_at_ms = session.last_message_at_ms.max(session.created_at_ms);
         let agent_id = session.agent_id.as_str().to_string();
-        let agent_label = agent_labels
+        let (agent_label, agent_brand_identity) = agent_brands
             .get(&agent_id)
             .cloned()
-            .unwrap_or_else(|| agent_id.clone());
+            .unwrap_or_else(|| (agent_id.clone(), agent_id.clone()));
         ArchivedSessionItem {
             id: session.id.as_str().to_string(),
             title: session.title.clone(),
             agent_id,
             agent_label,
+            agent_brand_identity,
             is_terminal: session.is_terminal(),
             project_id: Some(pid),
             project_name,
