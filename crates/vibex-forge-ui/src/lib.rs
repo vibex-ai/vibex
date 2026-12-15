@@ -332,15 +332,31 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let toast_layer = dynamic(move || {
         let snap = snapshot.get();
         let theme = ForgeTheme::from_snapshot(&snap);
-        let (msg, is_err) = if let Some(err) = snap.error_message.as_ref() {
-            (err.clone(), true)
+        let (raw_msg, is_err) = if let Some(err) = snap.error_message.as_ref() {
+            // Suppress redundant floating toast when the Projects V2 scope card
+            // is already explaining the missing `read:project` permission inline.
+            if snap.active_tab == RepoHubTab::Projects
+                && snap.project_boards.is_empty()
+                && ci_release::is_missing_project_scope_error(err)
+            {
+                return view().into_element();
+            }
+            (err.as_str(), true)
         } else if let Some(notice) = snap.notice_message.as_ref() {
-            (notice.clone(), false)
+            (notice.as_str(), false)
         } else {
             return view().into_element();
         };
 
+        let msg = compact_toast_message(raw_msg, 220);
         let b_dismiss = b_toast.clone();
+        let border_color = if is_err {
+            theme::with_alpha(theme.danger, if theme.dark { 0.45 } else { 0.35 })
+        } else {
+            theme.border
+        };
+        let indicator_color = if is_err { theme.danger } else { theme.success };
+
         view()
             .absolute()
             .bottom(px(18.0))
@@ -350,33 +366,34 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             .px(px(14.0))
             .py(px(10.0))
             .rounded(px(11.0))
-            .bg(if is_err {
-                theme.danger
-            } else {
-                theme.surface_elevated
-            })
+            .bg(theme.surface_elevated)
             .border(px(1.0))
-            .border_color(if is_err { theme.danger } else { theme.border })
+            .border_color(border_color)
             .shadow_lg()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap(px(10.0))
+            .child(
+                view()
+                    .mt(px(5.0))
+                    .size(px(7.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(indicator_color),
+            )
             .child(
                 text(msg)
                     .flex_1()
                     .text_size(px(12.5))
+                    .line_height(px(18.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_err { theme.danger_fg } else { theme.fg }),
+                    .text_color(theme.fg),
             )
             .child(icon_btn(
                 icons::x_mark(),
                 22.0,
                 12.0,
-                if is_err {
-                    theme.danger_fg
-                } else {
-                    theme.fg_muted
-                },
+                theme.fg_muted,
                 None,
                 false,
                 theme,
@@ -483,6 +500,40 @@ fn render_split_handle(
         }))
 }
 
+/// Collapses multi-line / repeated CLI stderr messages into a single bounded
+/// toast string so floating error pills stay compact and readable.
+fn compact_toast_message(raw: &str, max_chars: usize) -> String {
+    let mut unique_lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !unique_lines.contains(&trimmed) {
+            unique_lines.push(trimmed);
+        }
+        if unique_lines.len() >= 2 {
+            break;
+        }
+    }
+    let joined = if unique_lines.is_empty() {
+        raw.trim().to_string()
+    } else {
+        unique_lines.join(" ")
+    };
+    let count = joined.chars().count();
+    if count <= max_chars {
+        return joined;
+    }
+    let cut: String = joined.chars().take(max_chars).collect();
+    if let Some(pos) = cut.rfind(|c: char| c.is_whitespace() || matches!(c, '.' | '。' | ';' | ','))
+        && pos > max_chars / 2
+    {
+        return cut[..pos].trim_end().to_string();
+    }
+    cut.trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +569,23 @@ mod tests {
 
         bridge.send(ForgeHubCommand::Refresh);
         assert!(matches!(rx.try_recv().ok(), Some(ForgeHubCommand::Refresh)));
+    }
+
+    #[test]
+    fn projects_scope_error_detection_and_toast_clamping() {
+        assert!(ci_release::is_missing_project_scope_error(
+            "GitHub token is missing required scope (read:project)."
+        ));
+        assert!(ci_release::is_missing_project_scope_error(
+            "Your token has not been granted the required scopes to execute this query."
+        ));
+        assert!(!ci_release::is_missing_project_scope_error(
+            "network timeout connecting to api.github.com"
+        ));
+
+        let repeated = "line one error\nline one error\nline two error\nline three error";
+        let compact = compact_toast_message(repeated, 220);
+        assert_eq!(compact, "line one error line two error");
+        assert!(compact_toast_message(&"a ".repeat(200), 80).chars().count() <= 80);
     }
 }

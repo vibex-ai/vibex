@@ -782,14 +782,24 @@ pub fn render_master_list(
             }
             RepoHubTab::Projects => {
                 if snap.project_boards.is_empty() {
-                    list_col = list_col.child(list_empty_note(
+                    let msg = if snap
+                        .error_message
+                        .as_deref()
+                        .is_some_and(crate::ci_release::is_missing_project_scope_error)
+                    {
+                        locale.tr(
+                            "Grant read:project scope to load boards",
+                            "需要 read:project 权限以加载看板",
+                            "需要 read:project 權限以載入看板",
+                        )
+                    } else {
                         locale.tr(
                             "No linked Projects V2 boards",
                             "暂无关联的 Projects V2 看板",
                             "暫無關聯的 Projects V2 看板",
-                        ),
-                        theme,
-                    ));
+                        )
+                    };
+                    list_col = list_col.child(list_empty_note(msg, theme));
                 } else {
                     for board in &snap.project_boards {
                         let board_id = board.id.clone();

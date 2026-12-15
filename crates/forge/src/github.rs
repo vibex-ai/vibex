@@ -181,6 +181,19 @@ impl GhForgeProvider {
             });
         }
 
+        let raw_message = if output.stderr.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            output.stderr.trim()
+        };
+        if let Some(concise_scope_err) = summarize_gh_missing_scope_error(host, raw_message) {
+            return Err(ForgeError::CommandFailed {
+                exit_code: output.exit_code,
+                message: concise_scope_err,
+                definitely_not_executed: true,
+            });
+        }
+
         // For 4xx validation errors we know remote state did not mutate.
         let definitely_not_executed = !is_write
             || lower.contains("http 422")
@@ -191,11 +204,7 @@ impl GhForgeProvider {
 
         Err(ForgeError::CommandFailed {
             exit_code: output.exit_code,
-            message: redact_text(if output.stderr.trim().is_empty() {
-                output.stdout.trim()
-            } else {
-                output.stderr.trim()
-            }),
+            message: redact_text(raw_message),
             definitely_not_executed,
         })
     }
@@ -1955,6 +1964,49 @@ fn extract_trailing_number(url: &str) -> Option<u64> {
         .and_then(|seg| seg.parse::<u64>().ok())
 }
 
+fn summarize_gh_missing_scope_error(host: &str, raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("not been granted the required scopes")
+        && !lower.contains("requires one of the following scopes")
+    {
+        return None;
+    }
+
+    let mut required_scopes: Vec<String> = Vec::new();
+    let marker = "following scopes: [";
+    let mut search_from = 0;
+    while let Some(idx) = lower[search_from..].find(marker) {
+        let start = search_from + idx + marker.len();
+        if let Some(end_rel) = raw[start..].find(']') {
+            let list = &raw[start..start + end_rel];
+            for item in list.split(',') {
+                let scope = item.trim().trim_matches(|c| c == '\'' || c == '"');
+                if !scope.is_empty() && !required_scopes.iter().any(|s| s == scope) {
+                    required_scopes.push(scope.to_string());
+                }
+            }
+            search_from = start + end_rel + 1;
+        } else {
+            break;
+        }
+    }
+
+    let scope_arg = if required_scopes.is_empty() {
+        "read:project".to_string()
+    } else {
+        required_scopes.join(",")
+    };
+    let refresh_cmd = if host.is_empty() || host.eq_ignore_ascii_case("github.com") {
+        format!("gh auth refresh -s {scope_arg}")
+    } else {
+        format!("gh auth refresh --hostname {host} -s {scope_arg}")
+    };
+
+    Some(format!(
+        "GitHub token is missing required scope ({scope_arg}). Run `{refresh_cmd}` and retry."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2109,5 +2161,17 @@ mod tests {
             tail.failure_categories
                 .contains(&"test_failure".to_string())
         );
+    }
+
+    #[test]
+    fn summarize_missing_scope_error_deduplicates_graphql_fields() {
+        let stderr = "gh: Your token has not been granted the required scopes to execute this query. The 'projectsV2' field requires one of the following scopes: ['read:project'], but your token has only been granted the: ['gist', 'read:org', 'repo', 'workflow'] scopes.\nYour token has not been granted the required scopes to execute this query. The 'id' field requires one of the following scopes: ['read:project'], but your token has only been granted the: ['gist', 'read:org', 'repo', 'workflow'] scopes.";
+        let msg = summarize_gh_missing_scope_error("github.com", stderr).expect("summarized");
+        assert!(msg.contains("read:project"));
+        assert!(msg.contains("gh auth refresh -s read:project"));
+        assert!(!msg.contains('\n'));
+
+        let ghe = summarize_gh_missing_scope_error("git.example.com", stderr).expect("ghe");
+        assert!(ghe.contains("--hostname git.example.com -s read:project"));
     }
 }

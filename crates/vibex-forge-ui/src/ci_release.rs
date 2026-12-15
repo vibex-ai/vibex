@@ -9,11 +9,11 @@ use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
     controls::{
         check_state_color, check_state_label, empty_state, format_relative_time, ghost_btn,
-        muted_chip, primary_btn, secondary_btn, status_pill,
+        icon_btn, muted_chip, primary_btn, secondary_btn, status_pill,
     },
     icons,
     pr_detail::render_redacted_log_card,
-    theme::ForgeTheme,
+    theme::{ForgeTheme, with_alpha},
 };
 
 /// Detail stage for CI Runs — always renders full workflow metadata + actions + log tail.
@@ -442,6 +442,187 @@ fn kv_row(label: &'static str, value: String, theme: ForgeTheme) -> impl IntoEle
         )
 }
 
+/// Detects GitHub CLI / GraphQL errors caused by a missing `read:project`
+/// OAuth token scope when querying Projects V2 boards.
+pub fn is_missing_project_scope_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("read:project")
+        || lower.contains("not been granted the required scopes")
+        || (lower.contains("projectsv2") && lower.contains("scope"))
+}
+
+fn render_projects_scope_setup_card(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let host = snap
+        .repo
+        .as_ref()
+        .map(|r| r.host.as_str())
+        .or_else(|| snap.readiness.as_ref().map(|r| r.host.as_str()))
+        .filter(|h| !h.is_empty())
+        .unwrap_or("github.com");
+    let is_default_host = host.eq_ignore_ascii_case("github.com");
+    let refresh_cmd = if is_default_host {
+        "gh auth refresh -s read:project".to_string()
+    } else {
+        format!("gh auth refresh --hostname {host} -s read:project")
+    };
+    let tokens_url = format!("https://{host}/settings/tokens");
+
+    let copied_toast = locale
+        .tr(
+            "Command copied to clipboard",
+            "已复制命令到剪贴板",
+            "已複製指令到剪貼簿",
+        )
+        .to_string();
+
+    let b_refresh = bridge.clone();
+    let b_copy_inline = bridge.clone();
+    let b_copy_btn = bridge.clone();
+    let b_tokens = bridge;
+    let cmd_inline = refresh_cmd.clone();
+    let cmd_btn = refresh_cmd.clone();
+    let toast_inline = copied_toast.clone();
+
+    view()
+        .flex_1()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .p(px(28.0))
+        .bg(theme.canvas_bg)
+        .child(
+            view()
+                .w_full()
+                .max_w(px(480.0))
+                .p(px(28.0))
+                .rounded(px(16.0))
+                .bg(theme.surface_card)
+                .border(px(1.0))
+                .border_color(theme.border_subtle)
+                .shadow_sm()
+                .flex_col()
+                .gap(px(16.0))
+                .child(
+                    view()
+                        .size(px(40.0))
+                        .rounded(px(11.0))
+                        .bg(with_alpha(theme.warning, if theme.dark { 0.16 } else { 0.12 }))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg(icons::shield_alert())
+                                .size(px(20.0))
+                                .text_color(theme.warning),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr(
+                                "Projects V2 Scope Required",
+                                "需要 read:project 权限",
+                                "需要 read:project 權限",
+                            ))
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Your GitHub CLI token does not include the read:project scope needed to read Projects V2 boards. Grant the scope once in your terminal and refresh.",
+                                "当前 GitHub CLI 令牌未包含读取 Projects V2 看板所需的 read:project 权限。请在终端执行下方命令补充授权后刷新。",
+                                "目前 GitHub CLI 權杖未包含讀取 Projects V2 看板所需的 read:project 權限。請在終端執行下方指令補充授權後重新整理。",
+                            ))
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(theme.surface_subtle)
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(refresh_cmd)
+                                .flex_1()
+                                .text_size(px(12.5))
+                                .font_family("monospace")
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(icon_btn(
+                            icons::copy(),
+                            26.0,
+                            13.5,
+                            theme.fg_muted,
+                            None,
+                            false,
+                            theme,
+                            move || {
+                                b_copy_inline.send(ForgeHubCommand::CopyText {
+                                    text: cmd_inline.clone(),
+                                    toast: toast_inline.clone(),
+                                });
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(2.0))
+                        .child(primary_btn(
+                            locale.tr("Re-check", "重新检查", "重新檢查"),
+                            Some(icons::refresh()),
+                            snap.loading,
+                            theme,
+                            move || b_refresh.send(ForgeHubCommand::Refresh),
+                        ))
+                        .child(secondary_btn(
+                            locale.tr("Copy Command", "复制命令", "複製指令"),
+                            Some(icons::copy()),
+                            false,
+                            theme,
+                            move || {
+                                b_copy_btn.send(ForgeHubCommand::CopyText {
+                                    text: cmd_btn.clone(),
+                                    toast: copied_toast.clone(),
+                                });
+                            },
+                        ))
+                        .child(ghost_btn(
+                            locale.tr("Token Settings", "令牌设置", "權杖設定"),
+                            Some(icons::external_link()),
+                            false,
+                            false,
+                            theme,
+                            move || {
+                                b_tokens.send(ForgeHubCommand::OpenExternalUrl(tokens_url.clone()));
+                            },
+                        )),
+                ),
+        )
+        .into_element()
+}
+
 /// Calm Projects V2 Kanban board with borderless column wells and quiet item cards.
 pub fn render_projects_detail(
     snap: &ForgeHubSnapshot,
@@ -456,6 +637,13 @@ pub fn render_projects_detail(
         .or_else(|| snap.project_boards.first());
 
     let Some(board) = board else {
+        if snap
+            .error_message
+            .as_deref()
+            .is_some_and(is_missing_project_scope_error)
+        {
+            return render_projects_scope_setup_card(snap, theme, bridge);
+        }
         return empty_state(
             icons::kanban(),
             locale.tr("No Project Boards", "暂无项目看板", "暫無專案看板"),
