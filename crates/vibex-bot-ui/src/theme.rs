@@ -162,7 +162,7 @@ impl SpaceTheme {
                 danger_fg: rgb(0xFFFFFF).into(),
                 bot_bubble_bg: rgb(0x1E2028).into(),
                 bot_bubble_border: rgba(0xFFFFFF14).into(),
-                user_bubble_bg: rgb(0x27272A).into(),
+                user_bubble_bg: rgb(0x112C81).into(),
                 user_bubble_fg: rgb(0xF5F6F8).into(),
                 scrim: rgba(0x000000A8).into(),
             }
@@ -197,8 +197,8 @@ impl SpaceTheme {
                 danger_fg: rgb(0xFFFFFF).into(),
                 bot_bubble_bg: rgb(0xF3F4F7).into(),
                 bot_bubble_border: rgba(0x0F172A0F).into(),
-                user_bubble_bg: rgb(0xF1F2F5).into(),
-                user_bubble_fg: rgb(0x111318).into(),
+                user_bubble_bg: rgb(0x232328).into(),
+                user_bubble_fg: rgb(0xFFFFFF).into(),
                 scrim: rgba(0x0F172A66).into(),
             }
         }

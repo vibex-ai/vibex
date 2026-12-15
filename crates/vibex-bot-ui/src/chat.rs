@@ -3629,16 +3629,22 @@ pub fn render_direct_chat_stage(
                                                 .px(px(8.0))
                                                 .py(px(2.0))
                                                 .rounded_full()
-                                                .bg(theme.surface_subtle)
+                                                .bg(with_alpha(theme.user_bubble_fg, 0.14))
                                                 .child(
                                                     svg(icons::file_text())
                                                         .size(px(11.0))
-                                                        .text_color(theme.fg_secondary),
+                                                        .text_color(with_alpha(
+                                                            theme.user_bubble_fg,
+                                                            0.88,
+                                                        )),
                                                 )
                                                 .child(
                                                     text(att.label.clone())
                                                         .text_size(px(11.0))
-                                                        .text_color(theme.fg_secondary),
+                                                        .text_color(with_alpha(
+                                                            theme.user_bubble_fg,
+                                                            0.88,
+                                                        )),
                                                 ),
                                         );
                                     }

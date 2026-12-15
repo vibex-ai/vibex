@@ -3408,16 +3408,92 @@ fn hsla_to_theme_rgba(color: gpui::Hsla) -> ThemeRgba {
     ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
 }
 
+fn hsla_relative_luminance(color: gpui::Hsla) -> f32 {
+    let rgba: gpui::Rgba = color.into();
+    let linear = |c: f32| {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
+}
+
+fn hsla_contrast_ratio(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+    let la = hsla_relative_luminance(a);
+    let lb = hsla_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 fn resolve_bot_bubble_bg(is_dark: bool, card: gpui::Hsla, muted: gpui::Hsla) -> gpui::Hsla {
     if is_dark {
         // `module_surface(true)` only blends 35% from `background` toward `card`
         // so nested tiles can sit above it, which leaves borderless dark-mode
         // bot bubbles nearly indistinguishable from the canvas. Step halfway
-        // from `card` to `muted` so bot bubbles stand out cleanly against the
-        // dark canvas while staying slightly quieter than `user_bubble_bg`.
+        // from `card` to `muted` so bot bubbles lift cleanly off the dark
+        // canvas as a calm neutral surface.
         crate::motion::mix(card, muted, 0.50)
     } else {
         crate::theme::module_surface(false)
+    }
+}
+
+fn resolve_user_bubble_colors(
+    is_dark: bool,
+    page_bg: gpui::Hsla,
+    foreground: gpui::Hsla,
+    theme_accent: gpui::Hsla,
+) -> (gpui::Hsla, gpui::Hsla) {
+    let page_bg = page_bg.alpha(1.0);
+    let foreground = foreground.alpha(1.0);
+    let accent = theme_accent.alpha(1.0);
+    let pure_white = gpui::white();
+    let pure_black = gpui::black();
+
+    if is_dark {
+        // Tint the opaque page surface with the active theme's signature accent
+        // (`sidebar-primary`). Scale the mix weight down for bright pastel
+        // accents (e.g. Monokai gold, Catppuccin mauve) so the bubble stays
+        // calm and legible while deep accents (e.g. Vibex Dark blue) read with
+        // unmistakable separation from neutral bot bubbles.
+        let bubble_bg = if accent.s < 0.12 && accent.l < 0.25 {
+            crate::motion::mix(page_bg, foreground, 0.22)
+        } else {
+            let accent_lum = hsla_relative_luminance(accent);
+            let mix_t = (0.55 - (accent_lum - 0.08) * 0.65).clamp(0.24, 0.55);
+            crate::motion::mix(page_bg, accent, mix_t)
+        };
+        let fg = if hsla_contrast_ratio(bubble_bg, foreground) >= 5.0 {
+            foreground
+        } else if hsla_contrast_ratio(bubble_bg, pure_white)
+            >= hsla_contrast_ratio(bubble_bg, pure_black)
+        {
+            pure_white
+        } else {
+            pure_black
+        };
+        (bubble_bg, fg)
+    } else {
+        // In light themes, use the active theme's signature accent directly for
+        // instant separation from light neutral bot bubbles, gently deepening
+        // toward `foreground` only when needed to keep white text WCAG AA+.
+        let mut bubble_bg = accent;
+        for step in 1..=12 {
+            if hsla_contrast_ratio(bubble_bg, pure_white) >= 4.8 {
+                break;
+            }
+            bubble_bg = crate::motion::mix(accent, foreground, (step as f32) * 0.08);
+        }
+        let fg = if hsla_contrast_ratio(bubble_bg, pure_white)
+            >= hsla_contrast_ratio(bubble_bg, foreground)
+        {
+            pure_white
+        } else {
+            foreground
+        };
+        (bubble_bg, fg)
     }
 }
 
@@ -3434,6 +3510,12 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
     };
     let card_surface = crate::theme::semantic_color("card", is_dark);
     let bot_bubble_bg = resolve_bot_bubble_bg(is_dark, card_surface, t.muted);
+    let (user_bubble_bg, user_bubble_fg) = resolve_user_bubble_colors(
+        is_dark,
+        crate::theme::page_plate(is_dark),
+        t.foreground,
+        t.sidebar_primary,
+    );
     let composer_surface = crate::theme::semantic_color("composer-surface", is_dark);
     let composer_input_bg = if is_dark {
         crate::motion::mix(
@@ -3483,8 +3565,8 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
         danger_fg: hsla_to_theme_rgba(t.danger_foreground),
         bot_bubble_bg: hsla_to_theme_rgba(bot_bubble_bg),
         bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
-        user_bubble_bg: hsla_to_theme_rgba(t.muted),
-        user_bubble_fg: hsla_to_theme_rgba(t.foreground),
+        user_bubble_bg: hsla_to_theme_rgba(user_bubble_bg),
+        user_bubble_fg: hsla_to_theme_rgba(user_bubble_fg),
         scrim: hsla_to_theme_rgba(t.overlay),
     }
 }
@@ -3865,5 +3947,52 @@ mod tests {
             card.l,
             muted.l
         );
+    }
+
+    #[test]
+    fn user_bubble_colors_follow_theme_accent_and_separate_from_bot_bubble() {
+        let rgb_distance = |a: gpui::Hsla, b: gpui::Hsla| -> f32 {
+            let ra: gpui::Rgba = a.into();
+            let rb: gpui::Rgba = b.into();
+            ((ra.r - rb.r).powi(2) + (ra.g - rb.g).powi(2) + (ra.b - rb.b).powi(2)).sqrt()
+        };
+
+        for mode in vibex_ui::GpuiThemeMode::ALL {
+            let is_dark = mode.is_dark();
+            let mut distinct_user_bgs = std::collections::HashSet::new();
+            for def in vibex_ui::themes_for(mode) {
+                let bg = crate::theme::semantic_color_for(def, "background");
+                let card = crate::theme::semantic_color_for(def, "card");
+                let muted = crate::theme::semantic_color_for(def, "muted");
+                let fg = crate::theme::semantic_color_for(def, "foreground");
+                let accent = crate::theme::semantic_color_for(def, "sidebar-primary");
+
+                let bot_bg = if is_dark {
+                    resolve_bot_bubble_bg(true, card, muted)
+                } else {
+                    muted
+                };
+                let (user_bg, user_fg) = resolve_user_bubble_colors(is_dark, bg, fg, accent);
+
+                assert_eq!(user_bg.a, 1.0, "{}: user bubble should stay opaque", def.id);
+                let contrast = hsla_contrast_ratio(user_bg, user_fg);
+                assert!(
+                    contrast >= 4.8,
+                    "{}: user bubble contrast ({contrast:.2}) must meet WCAG AA+",
+                    def.id
+                );
+                let dist = rgb_distance(user_bg, bot_bg);
+                assert!(
+                    dist > 0.12,
+                    "{}: user bubble should separate visually from bot bubble (dist={dist:.3})",
+                    def.id
+                );
+                distinct_user_bgs.insert(hsla_to_theme_rgba(user_bg).0);
+            }
+            assert!(
+                distinct_user_bgs.len() > 1,
+                "{mode:?}: user bubble color should adapt across themes"
+            );
+        }
     }
 }

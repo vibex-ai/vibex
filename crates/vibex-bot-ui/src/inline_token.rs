@@ -297,17 +297,38 @@ fn resolved_token_color(
     semantic_token_color(token.kind, dark)
 }
 
+fn hsla_contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let la = hsla_relative_luminance(a);
+    let lb = hsla_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 fn render_custom_inline_token(
     node: &CustomNode,
     bots: &[BotTokenVisual],
     dark: bool,
+    surface_bg: Hsla,
+    surface_fg: Hsla,
     bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
     let Some(token) = token_from_custom_node(node) else {
         return text(node.text.clone()).into_element();
     };
     let bot_visual = resolve_bot_visual(&token, bots);
-    let color = resolved_token_color(&token, bot_visual, dark);
+    let raw_color = resolved_token_color(&token, bot_visual, dark);
+    let low_contrast = hsla_contrast_ratio(raw_color, surface_bg) < 3.5;
+    let color = if low_contrast { surface_fg } else { raw_color };
+    let pill_bg = if low_contrast {
+        with_alpha(surface_fg, 0.16)
+    } else {
+        with_alpha(color, 0.10)
+    };
+    let pill_hover_bg = if low_contrast {
+        with_alpha(surface_fg, 0.24)
+    } else {
+        with_alpha(color, 0.18)
+    };
     let label = token.label.clone();
     let actionable = token.kind.is_actionable();
 
@@ -337,8 +358,8 @@ fn render_custom_inline_token(
         .px(px(4.0))
         .py(px(1.0))
         .rounded(px(5.0))
-        .bg(with_alpha(color, 0.10))
-        .hover(move |s| s.bg(with_alpha(color, 0.18)))
+        .bg(pill_bg)
+        .hover(move |s| s.bg(pill_hover_bg))
         .child(leading_icon)
         .child(
             text(label)
@@ -640,7 +661,14 @@ pub fn render_bot_markdown_with_tokens(
         .line_height(px(20.5))
         .text_color(theme.fg)
         .render_custom(move |node: &CustomNode| {
-            render_custom_inline_token(node, &bots_owned, theme.dark, &b_custom)
+            render_custom_inline_token(
+                node,
+                &bots_owned,
+                theme.dark,
+                theme.bot_bubble_bg,
+                theme.fg,
+                &b_custom,
+            )
         })
         .on_link_press(move |ev: &TextViewLinkPressEvent| {
             b_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
@@ -672,7 +700,14 @@ pub fn render_user_message_with_tokens(
         .line_height(px(20.5))
         .text_color(theme.user_bubble_fg)
         .render_custom(move |node: &CustomNode| {
-            render_custom_inline_token(node, &bots_owned, surface_is_dark, &b_custom)
+            render_custom_inline_token(
+                node,
+                &bots_owned,
+                surface_is_dark,
+                theme.user_bubble_bg,
+                theme.user_bubble_fg,
+                &b_custom,
+            )
         })
         .on_link_press(move |ev: &TextViewLinkPressEvent| {
             b_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
