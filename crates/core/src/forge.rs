@@ -263,6 +263,10 @@ pub struct ChangeRequestSummary {
     pub review_decision: Option<String>,
     pub check_rollup: CheckRollupState,
     #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_total: u32,
+    #[serde(default)]
     pub mergeable: Option<String>,
     pub comment_count: u32,
     pub unresolved_thread_count: u32,
@@ -316,6 +320,18 @@ pub struct ForgeComment {
     pub op_marker: Option<String>,
 }
 
+/// Submitted Pull Request review verdict and optional summary comment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReview {
+    pub id: String,
+    pub author_login: String,
+    pub state: String,
+    pub body: String,
+    pub html_url: String,
+    pub submitted_at_ms: i64,
+}
+
 /// Code review thread anchored to a file and line.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -362,6 +378,8 @@ pub struct ChangeRequestDetail {
     pub commits_count: u32,
     #[serde(default)]
     pub checks: Vec<ForgeCheckRun>,
+    #[serde(default)]
+    pub reviews: Vec<ForgeReview>,
     #[serde(default)]
     pub timeline_comments: Vec<ForgeComment>,
     #[serde(default)]

@@ -7,24 +7,27 @@
 //! - Borderless `surface_subtle` Markdown plates via `nsh_base::text_view`
 //! - Clean unified diff viewer with line-anchored local review drafts
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestState, ChangeRequestSummary, CheckRollupState, ReviewEvent,
+    ChangeRequestDetail, ChangeRequestState, ChangeRequestSummary, CheckRollupState, ForgeComment,
+    ForgeReview, ReviewEvent,
 };
 use vibex_ui::{
-    build_quote_diff_snippet, build_quote_review_thread_snippet, compute_pr_stacks,
+    PrStackInfo, build_quote_diff_snippet, build_quote_review_thread_snippet, compute_pr_stacks,
     format_usage_attribution,
 };
 
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, PrSubTab},
     controls::{
-        check_state_color, check_state_label, format_relative_time, ghost_btn, icon_btn,
+        check_state_color, check_state_icon, check_state_label, format_duration_ms,
+        format_relative_time, ghost_btn, icon_btn, inspector_section_title, label_chip,
         markdown_view, menu_row, muted_chip, pr_state_color, pr_state_label, primary_btn,
-        review_decision_label, secondary_btn, status_pill,
+        review_decision_label, secondary_btn, status_pill, user_avatar,
     },
     icons,
     theme::{ForgeTheme, with_alpha},
@@ -73,6 +76,7 @@ pub fn render_pr_detail(
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     signals: PrDetailSignals,
+    show_inspector: bool,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let pr = &detail.summary;
@@ -184,17 +188,69 @@ pub fn render_pr_detail(
         },
     ));
 
-    // Structured metadata row (single calm status pill + branch flow + stats)
+    // Structured metadata row (single calm status pill + branch flow + copy + stats)
     let stacks = compute_pr_stacks(&snap.prs);
     let stack_info = stacks
         .iter()
-        .find(|s| s.pr_number == pr.number && s.stack_size > 1);
+        .find(|s| s.pr_number == pr.number && s.stack_size > 1)
+        .cloned();
     let rel_time = format_relative_time(pr.updated_at_ms, snap.now_ms, locale);
     let usage_badge = detail
         .usage_attribution
         .as_ref()
         .filter(|u| u.linked_session_count > 0)
         .map(format_usage_attribution);
+
+    let head_ref_copy = pr.head_ref.clone();
+    let branch_copied_toast = locale
+        .tr("Branch name copied", "已复制分支名", "已複製分支名稱")
+        .to_string();
+    let b_copy_branch = bridge.clone();
+
+    let mut branch_pill = view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .pl(px(8.0))
+        .pr(px(4.0))
+        .h(px(22.0))
+        .rounded(px(6.0))
+        .bg(theme.surface_subtle)
+        .child(
+            text(pr.head_ref.clone())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_secondary),
+        )
+        .child(
+            svg(icons::arrow_right())
+                .size(px(11.0))
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            text(pr.base_ref.clone())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_secondary),
+        );
+
+    if !pr.head_ref.is_empty() {
+        branch_pill = branch_pill.child(icon_btn(
+            icons::copy(),
+            18.0,
+            10.5,
+            theme.fg_muted,
+            None,
+            false,
+            theme,
+            move || {
+                b_copy_branch.send(ForgeHubCommand::CopyText {
+                    text: head_ref_copy.clone(),
+                    toast: branch_copied_toast.clone(),
+                });
+            },
+        ));
+    }
 
     let mut meta_row = view()
         .w_full()
@@ -207,33 +263,7 @@ pub fn render_pr_detail(
             pr_state_color(pr.state, theme),
             theme.dark,
         ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(8.0))
-                .h(px(22.0))
-                .rounded(px(6.0))
-                .bg(theme.surface_subtle)
-                .child(
-                    text(pr.head_ref.clone())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(
-                    svg(icons::arrow_right())
-                        .size(px(11.0))
-                        .text_color(theme.fg_muted),
-                )
-                .child(
-                    text(pr.base_ref.clone())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                ),
-        )
+        .child(branch_pill)
         .child(
             text(if rel_time.is_empty() {
                 format!("@{}", pr.author_login)
@@ -265,26 +295,29 @@ pub fn render_pr_detail(
     if let Some(decision) = pr.review_decision.as_deref().filter(|d| !d.is_empty()) {
         meta_row = meta_row.child(muted_chip(review_decision_label(decision, locale), theme));
     }
-    if let Some(st) = stack_info {
-        meta_row = meta_row.child(muted_chip(
-            locale.tr_fmt(
-                "Stack {d}/{s}",
-                "堆叠 {d}/{s}",
-                "堆疊 {d}/{s}",
-                &[
-                    ("d", st.stack_position.to_string()),
-                    ("s", st.stack_size.to_string()),
-                ],
-            ),
-            theme,
-        ));
-    }
-    if let Some(usage) = usage_badge {
-        meta_row = meta_row.child(muted_chip(usage, theme));
+    if !show_inspector {
+        if let Some(st) = stack_info.as_ref() {
+            meta_row = meta_row.child(muted_chip(
+                locale.tr_fmt(
+                    "Stack {d}/{s}",
+                    "堆叠 {d}/{s}",
+                    "堆疊 {d}/{s}",
+                    &[
+                        ("d", st.stack_position.to_string()),
+                        ("s", st.stack_size.to_string()),
+                    ],
+                ),
+                theme,
+            ));
+        }
+        if let Some(usage) = usage_badge.as_ref() {
+            meta_row = meta_row.child(muted_chip(usage.clone(), theme));
+        }
     }
 
     // Flush underline sub-tab bar
-    let overview_count = detail.timeline_comments.len() + detail.review_threads.len();
+    let overview_count =
+        detail.reviews.len() + detail.timeline_comments.len() + detail.review_threads.len();
     let checks_count = detail.checks.len();
     let files_count = snap.selected_pr_diff.len().max(pr.changed_files as usize);
 
@@ -425,14 +458,8 @@ pub fn render_pr_detail(
         )
         .child(sub_tab_bar);
 
-    // Body content
-    let mut body_col = view()
-        .w_full()
-        .max_w(px(940.0))
-        .px(px(24.0))
-        .py(px(20.0))
-        .flex_col()
-        .gap(px(18.0));
+    // Main content column
+    let mut main_col = view().flex_1().min_w(px(0.0)).flex_col().gap(px(18.0));
 
     if let Some(preview) = snap
         .active_preview
@@ -440,7 +467,7 @@ pub fn render_pr_detail(
         .filter(|p| p.pr_number == pr_num)
     {
         let b_tear = bridge.clone();
-        body_col = body_col.child(
+        main_col = main_col.child(
             view()
                 .w_full()
                 .px(px(14.0))
@@ -482,17 +509,59 @@ pub fn render_pr_detail(
         );
     }
 
-    match snap.pr_sub_tab {
+    let scroll_content = match snap.pr_sub_tab {
         PrSubTab::Overview => {
-            body_col = render_pr_overview(body_col, detail, snap, theme, bridge.clone(), signals);
+            main_col = render_pr_overview(main_col, detail, snap, theme, bridge.clone(), signals);
+            if show_inspector {
+                view()
+                    .w_full()
+                    .max_w(px(1240.0))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(24.0))
+                    .child(main_col)
+                    .child(render_pr_inspector(
+                        detail,
+                        snap,
+                        stack_info.as_ref(),
+                        usage_badge.as_deref(),
+                        is_open,
+                        theme,
+                        bridge.clone(),
+                    ))
+            } else {
+                view()
+                    .w_full()
+                    .max_w(px(940.0))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .flex_col()
+                    .child(main_col)
+            }
         }
         PrSubTab::Checks => {
-            body_col = render_pr_checks(body_col, detail, snap, theme, bridge.clone());
+            main_col = render_pr_checks(main_col, detail, snap, theme, bridge.clone());
+            view()
+                .w_full()
+                .max_w(px(980.0))
+                .px(px(24.0))
+                .py(px(20.0))
+                .flex_col()
+                .child(main_col)
         }
         PrSubTab::Files => {
-            body_col = render_pr_files(body_col, detail, snap, theme, bridge.clone(), signals);
+            main_col = render_pr_files(main_col, detail, snap, theme, bridge.clone(), signals);
+            view()
+                .w_full()
+                .max_w(px(1140.0))
+                .px(px(24.0))
+                .py(px(20.0))
+                .flex_col()
+                .child(main_col)
         }
-    }
+    };
 
     let show_sticky_review_bar =
         snap.pr_sub_tab == PrSubTab::Files && !snap.selected_pr_drafts.is_empty();
@@ -506,7 +575,13 @@ pub fn render_pr_detail(
         .flex_col()
         .bg(theme.canvas_bg)
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body_col));
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(scroll_content),
+        );
 
     if show_sticky_review_bar {
         let draft_count = snap.selected_pr_drafts.len();
@@ -693,6 +768,20 @@ pub fn render_pr_detail(
     root
 }
 
+enum PrTimelineItem<'a> {
+    Review(&'a ForgeReview),
+    Comment(&'a ForgeComment),
+}
+
+impl PrTimelineItem<'_> {
+    fn timestamp_ms(&self) -> i64 {
+        match self {
+            Self::Review(r) => r.submitted_at_ms,
+            Self::Comment(c) => c.created_at_ms,
+        }
+    }
+}
+
 fn render_pr_overview(
     mut col: View,
     detail: &ChangeRequestDetail,
@@ -702,21 +791,57 @@ fn render_pr_overview(
     signals: PrDetailSignals,
 ) -> View {
     let locale = snap.locale;
-    let pr_num = detail.summary.number;
+    let pr = &detail.summary;
+    let pr_num = pr.number;
+    let pr_rel_time = format_relative_time(pr.updated_at_ms, snap.now_ms, locale);
 
-    // Description plate (borderless module_surface style)
+    // Description plate with author header bar
     col = col.child(
         view()
             .w_full()
-            .p(px(18.0))
             .rounded(px(12.0))
             .bg(theme.surface_subtle)
-            .child(markdown_view(
+            .overflow_hidden()
+            .flex_col()
+            .child(
+                view()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .border_b(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .child(user_avatar(&pr.author_login, 22.0, theme))
+                            .child(
+                                text(format!("@{}", pr.author_login))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(muted_chip(locale.tr("Author", "作者", "作者"), theme)),
+                    )
+                    .child(
+                        text(pr_rel_time)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(view().w_full().p(px(18.0)).child(markdown_view(
                 detail.body.clone(),
                 locale.tr("No description provided", "暂无描述", "暫無描述"),
                 theme,
                 bridge.clone(),
-            )),
+            ))),
     );
 
     // Review threads
@@ -813,6 +938,7 @@ fn render_pr_overview(
                 );
 
             for comment in &thread.comments {
+                let c_rel = format_relative_time(comment.created_at_ms, snap.now_ms, locale);
                 card = card.child(
                     view()
                         .w_full()
@@ -820,12 +946,30 @@ fn render_pr_overview(
                         .border_t(px(1.0))
                         .border_color(theme.border_subtle)
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .child(
-                            text(format!("@{}", comment.author_login))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg_secondary),
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w(px(0.0))
+                                        .child(user_avatar(&comment.author_login, 18.0, theme))
+                                        .child(
+                                            text(format!("@{}", comment.author_login))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg_secondary)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(text(c_rel).text_size(px(11.0)).text_color(theme.fg_muted)),
                         )
                         .child(markdown_view(
                             comment.body.clone(),
@@ -841,44 +985,181 @@ fn render_pr_overview(
         col = col.child(threads_col);
     }
 
-    // Timeline comments
-    if !detail.timeline_comments.is_empty() {
-        let mut comments_col = view().w_full().flex_col().gap(px(10.0)).child(
+    // Unified chronological reviews & timeline comments feed
+    let mut timeline_items: Vec<PrTimelineItem<'_>> =
+        Vec::with_capacity(detail.reviews.len() + detail.timeline_comments.len());
+    for review in &detail.reviews {
+        timeline_items.push(PrTimelineItem::Review(review));
+    }
+    for comment in &detail.timeline_comments {
+        timeline_items.push(PrTimelineItem::Comment(comment));
+    }
+    timeline_items.sort_by_key(PrTimelineItem::timestamp_ms);
+
+    if !timeline_items.is_empty() {
+        let mut activity_col = view().w_full().flex_col().gap(px(10.0)).child(
             text(locale.tr_fmt(
-                "Conversation ({n})",
-                "讨论记录 ({n})",
-                "討論紀錄 ({n})",
-                &[("n", detail.timeline_comments.len().to_string())],
+                "Activity ({n})",
+                "评审与讨论 ({n})",
+                "評審與討論 ({n})",
+                &[("n", timeline_items.len().to_string())],
             ))
             .text_size(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.fg_muted),
         );
 
-        for comment in &detail.timeline_comments {
-            comments_col = comments_col.child(
-                view()
-                    .w_full()
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(theme.surface_subtle)
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        text(format!("@{}", comment.author_login))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg_secondary),
-                    )
-                    .child(markdown_view(
-                        comment.body.clone(),
-                        "",
-                        theme,
-                        bridge.clone(),
-                    )),
-            );
+        for item in timeline_items {
+            match item {
+                PrTimelineItem::Review(review) => {
+                    let upper = review.state.to_ascii_uppercase();
+                    let (verdict_icon, verdict_color, verdict_text) = match upper.as_str() {
+                        "APPROVED" => (
+                            icons::check_circle(),
+                            theme.success,
+                            locale.tr("approved these changes", "批准了此变更", "核准了此變更"),
+                        ),
+                        "CHANGES_REQUESTED" => (
+                            icons::alert_circle(),
+                            theme.danger,
+                            locale.tr("requested changes", "请求修改", "請求修改"),
+                        ),
+                        "DISMISSED" => (
+                            icons::x_circle(),
+                            theme.fg_muted,
+                            locale.tr("review dismissed", "评审已忽略", "評審已忽略"),
+                        ),
+                        _ => (
+                            icons::message_square(),
+                            theme.info,
+                            locale.tr("reviewed", "提交了评审意见", "提交了評審意見"),
+                        ),
+                    };
+                    let r_rel = format_relative_time(review.submitted_at_ms, snap.now_ms, locale);
+                    let has_body = !review.body.trim().is_empty();
+                    let badge_bg = with_alpha(verdict_color, if theme.dark { 0.18 } else { 0.12 });
+
+                    let mut card = view()
+                        .w_full()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_subtle)
+                        .overflow_hidden()
+                        .flex_col()
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .child(
+                                            view()
+                                                .size(px(22.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(badge_bg)
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg(verdict_icon)
+                                                        .size(px(13.0))
+                                                        .text_color(verdict_color),
+                                                ),
+                                        )
+                                        .child(user_avatar(&review.author_login, 20.0, theme))
+                                        .child(
+                                            text(format!("@{}", review.author_login))
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(verdict_text)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(verdict_color)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(text(r_rel).text_size(px(11.0)).text_color(theme.fg_muted)),
+                        );
+
+                    if has_body {
+                        card = card.child(
+                            view()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .border_t(px(1.0))
+                                .border_color(theme.border_subtle)
+                                .child(markdown_view(
+                                    review.body.clone(),
+                                    "",
+                                    theme,
+                                    bridge.clone(),
+                                )),
+                        );
+                    }
+
+                    activity_col = activity_col.child(card);
+                }
+                PrTimelineItem::Comment(comment) => {
+                    let c_rel = format_relative_time(comment.created_at_ms, snap.now_ms, locale);
+                    activity_col = activity_col.child(
+                        view()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(12.0))
+                            .bg(theme.surface_subtle)
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .min_w(px(0.0))
+                                            .child(user_avatar(&comment.author_login, 20.0, theme))
+                                            .child(
+                                                text(format!("@{}", comment.author_login))
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.fg_secondary)
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .child(
+                                        text(c_rel).text_size(px(11.0)).text_color(theme.fg_muted),
+                                    ),
+                            )
+                            .child(markdown_view(
+                                comment.body.clone(),
+                                "",
+                                theme,
+                                bridge.clone(),
+                            )),
+                    );
+                }
+            }
         }
-        col = col.child(comments_col);
+        col = col.child(activity_col);
     }
 
     // Queued local review drafts
@@ -939,6 +1220,8 @@ fn render_pr_overview(
     }
 
     // Clean review composer
+    let has_drafts = !snap.selected_pr_drafts.is_empty();
+    let can_submit_comment = !signals.review_comment.get().trim().is_empty() || has_drafts;
     let b_comment = bridge.clone();
     let b_changes = bridge.clone();
     let b_approve = bridge.clone();
@@ -986,29 +1269,33 @@ fn render_pr_overview(
                     .child(secondary_btn(
                         locale.tr("Comment", "评论", "評論"),
                         None,
-                        snap.busy_action,
+                        snap.busy_action || !can_submit_comment,
                         theme,
                         move || {
                             let body = signals.review_comment.get_untracked();
-                            signals.review_comment.set(String::new());
-                            b_comment.send(ForgeHubCommand::SubmitPrReview {
-                                event: ReviewEvent::Comment,
-                                body,
-                            });
+                            if !body.trim().is_empty() || has_drafts {
+                                signals.review_comment.set(String::new());
+                                b_comment.send(ForgeHubCommand::SubmitPrReview {
+                                    event: ReviewEvent::Comment,
+                                    body,
+                                });
+                            }
                         },
                     ))
                     .child(secondary_btn(
                         locale.tr("Request Changes", "请求修改", "請求修改"),
                         None,
-                        snap.busy_action,
+                        snap.busy_action || !can_submit_comment,
                         theme,
                         move || {
                             let body = signals.review_comment.get_untracked();
-                            signals.review_comment.set(String::new());
-                            b_changes.send(ForgeHubCommand::SubmitPrReview {
-                                event: ReviewEvent::RequestChanges,
-                                body,
-                            });
+                            if !body.trim().is_empty() || has_drafts {
+                                signals.review_comment.set(String::new());
+                                b_changes.send(ForgeHubCommand::SubmitPrReview {
+                                    event: ReviewEvent::RequestChanges,
+                                    body,
+                                });
+                            }
                         },
                     ))
                     .child(primary_btn(
@@ -1027,6 +1314,537 @@ fn render_pr_overview(
                     )),
             ),
     )
+}
+
+fn render_pr_inspector(
+    detail: &ChangeRequestDetail,
+    snap: &ForgeHubSnapshot,
+    stack_info: Option<&PrStackInfo>,
+    usage_badge: Option<&str>,
+    is_open: bool,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let pr = &detail.summary;
+
+    let mut rail = view().w(px(272.0)).flex_shrink_0().flex_col().gap(px(14.0));
+
+    // 1. Merge Readiness summary card (for open / draft PRs)
+    if is_open {
+        let (merge_icon, merge_color, merge_label) = match pr
+            .mergeable
+            .as_deref()
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("MERGEABLE") => (
+                icons::check_circle(),
+                theme.success,
+                locale.tr("No merge conflicts", "无合并冲突", "無合併衝突"),
+            ),
+            Some("CONFLICTING") => (
+                icons::alert_circle(),
+                theme.danger,
+                locale.tr("Has merge conflicts", "存在合并冲突", "存在合併衝突"),
+            ),
+            _ => (
+                icons::clock(),
+                theme.fg_muted,
+                locale.tr(
+                    "Checking merge status",
+                    "正在检测合并状态",
+                    "正在偵測合併狀態",
+                ),
+            ),
+        };
+
+        let checks_total = if !detail.checks.is_empty() {
+            detail.checks.len() as u32
+        } else {
+            pr.checks_total
+        };
+        let checks_passed = if !detail.checks.is_empty() {
+            detail
+                .checks
+                .iter()
+                .filter(|c| c.status == CheckRollupState::Passing)
+                .count() as u32
+        } else {
+            pr.checks_passed
+        };
+        let checks_summary = if checks_total > 0 {
+            locale.tr_fmt(
+                "{p}/{t} checks passed",
+                "检查 {p}/{t} 项通过",
+                "檢查 {p}/{t} 項通過",
+                &[
+                    ("p", checks_passed.to_string()),
+                    ("t", checks_total.to_string()),
+                ],
+            )
+        } else {
+            check_state_label(pr.check_rollup, locale).to_string()
+        };
+
+        let mut readiness = view()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_subtle)
+            .flex_col()
+            .gap(px(10.0))
+            .child(inspector_section_title(
+                locale.tr("Merge Readiness", "合并就绪状态", "合併就緒狀態"),
+                theme,
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg(merge_icon).size(px(14.0)).text_color(merge_color))
+                    .child(
+                        text(merge_label)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        svg(check_state_icon(pr.check_rollup))
+                            .size(px(14.0))
+                            .text_color(check_state_color(pr.check_rollup, theme)),
+                    )
+                    .child(
+                        text(checks_summary)
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+
+        if let Some(decision) = pr.review_decision.as_deref().filter(|d| !d.is_empty()) {
+            let (rev_icon, rev_color) = match decision.to_ascii_uppercase().as_str() {
+                "APPROVED" => (icons::check_circle(), theme.success),
+                "CHANGES_REQUESTED" => (icons::alert_circle(), theme.danger),
+                _ => (icons::clock(), theme.fg_muted),
+            };
+            readiness = readiness.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg(rev_icon).size(px(14.0)).text_color(rev_color))
+                    .child(
+                        text(review_decision_label(decision, locale))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+
+        if pr.unresolved_thread_count > 0 {
+            readiness = readiness.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        svg(icons::message_square())
+                            .size(px(13.5))
+                            .text_color(theme.warning),
+                    )
+                    .child(
+                        text(locale.tr_fmt(
+                            "{n} unresolved threads",
+                            "{n} 条待处理评审讨论",
+                            "{n} 條待處理評審討論",
+                            &[("n", pr.unresolved_thread_count.to_string())],
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+
+        if pr.state != ChangeRequestState::Draft {
+            let b_merge = bridge.clone();
+            readiness = readiness.child(view().w_full().pt(px(4.0)).child(secondary_btn(
+                locale.tr("Merge Pull Request", "合并拉取请求", "合併拉取請求"),
+                Some(icons::git_merge()),
+                snap.busy_action,
+                theme,
+                move || b_merge.send(ForgeHubCommand::OpenMergeModal),
+            )));
+        }
+
+        rail = rail.child(readiness);
+    }
+
+    // 2. Reviewers (submitted latest verdict + requested reviewers)
+    let mut reviewer_states: BTreeMap<String, String> = BTreeMap::new();
+    for rev in &detail.reviews {
+        if !rev.author_login.is_empty() {
+            reviewer_states.insert(rev.author_login.clone(), rev.state.to_ascii_uppercase());
+        }
+    }
+    for req in &detail.requested_reviewers {
+        if !req.is_empty() {
+            reviewer_states
+                .entry(req.clone())
+                .or_insert_with(|| "PENDING".to_string());
+        }
+    }
+
+    let mut reviewers_sec = view()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_subtle)
+        .flex_col()
+        .gap(px(12.0));
+
+    // Reviewers block
+    let mut rev_block = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Reviewers", "评审人", "評審人"),
+            theme,
+        ));
+    if reviewer_states.is_empty() {
+        rev_block = rev_block.child(
+            text(locale.tr("No reviewers", "暂无评审人", "暫無評審人"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        for (login, state) in &reviewer_states {
+            let (st_icon, st_color) = match state.as_str() {
+                "APPROVED" => (icons::check_circle(), theme.success),
+                "CHANGES_REQUESTED" => (icons::alert_circle(), theme.danger),
+                "COMMENTED" => (icons::message_square(), theme.info),
+                "DISMISSED" => (icons::x_circle(), theme.fg_muted),
+                _ => (icons::clock(), theme.fg_muted),
+            };
+            rev_block = rev_block.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .child(user_avatar(login, 20.0, theme))
+                            .child(
+                                text(format!("@{login}"))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(svg(st_icon).size(px(13.5)).text_color(st_color)),
+            );
+        }
+    }
+    reviewers_sec = reviewers_sec.child(rev_block);
+
+    // Assignees block
+    let mut assign_block = view()
+        .w_full()
+        .pt(px(10.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Assignees", "指派给", "指派給"),
+            theme,
+        ));
+    if detail.assignees.is_empty() {
+        assign_block = assign_block.child(
+            text(locale.tr("No assignees", "未指派", "未指派"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        for login in &detail.assignees {
+            assign_block = assign_block.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(user_avatar(login, 20.0, theme))
+                    .child(
+                        text(format!("@{login}"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    reviewers_sec = reviewers_sec.child(assign_block);
+
+    // Labels block
+    let mut labels_block = view()
+        .w_full()
+        .pt(px(10.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Labels", "标签", "標籤"),
+            theme,
+        ));
+    if detail.labels.is_empty() {
+        labels_block = labels_block.child(
+            text(locale.tr("No labels", "无标签", "無標籤"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        let mut wrap = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        for lbl in &detail.labels {
+            wrap = wrap.child(label_chip(lbl, theme));
+        }
+        labels_block = labels_block.child(wrap);
+    }
+    reviewers_sec = reviewers_sec.child(labels_block);
+
+    rail = rail.child(reviewers_sec);
+
+    // 3. Branch, Commit & Diff Statistics
+    let short_sha: String = pr.head_sha.chars().take(7).collect();
+    let full_sha = pr.head_sha.clone();
+    let sha_toast = locale
+        .tr("Commit SHA copied", "已复制提交 SHA", "已複製提交 SHA")
+        .to_string();
+    let b_copy_sha = bridge.clone();
+
+    let mut stats_card = view()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Details", "变更概览", "變更概覽"),
+            theme,
+        ))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr("Commits", "提交数", "提交數"))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(detail.commits_count.to_string())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr("Changed files", "变更文件", "變更檔案"))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            text(pr.changed_files.to_string())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(format!("+{}", pr.additions))
+                                .text_size(px(11.5))
+                                .text_color(theme.success),
+                        )
+                        .child(
+                            text(format!("-{}", pr.deletions))
+                                .text_size(px(11.5))
+                                .text_color(theme.danger),
+                        ),
+                ),
+        );
+
+    if !short_sha.is_empty() {
+        stats_card = stats_card.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr("Head commit", "最新提交", "最新提交"))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            svg(icons::git_commit())
+                                .size(px(12.5))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(short_sha)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(icon_btn(
+                            icons::copy(),
+                            20.0,
+                            11.0,
+                            theme.fg_muted,
+                            None,
+                            false,
+                            theme,
+                            move || {
+                                b_copy_sha.send(ForgeHubCommand::CopyText {
+                                    text: full_sha.clone(),
+                                    toast: sha_toast.clone(),
+                                });
+                            },
+                        )),
+                ),
+        );
+    }
+
+    if let Some(st) = stack_info {
+        stats_card = stats_card.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr("PR Stack", "堆叠顺序", "堆疊順序"))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(muted_chip(
+                    format!("{}/{}", st.stack_position, st.stack_size),
+                    theme,
+                )),
+        );
+    }
+
+    rail = rail.child(stats_card);
+
+    // 4. Linked Issues & Vibex Attribution
+    let has_linked = !pr.linked_issue_numbers.is_empty() || usage_badge.is_some();
+    if has_linked {
+        let mut ctx_card = view()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_subtle)
+            .flex_col()
+            .gap(px(10.0));
+
+        if !pr.linked_issue_numbers.is_empty() {
+            let mut issue_chips = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+            for &num in &pr.linked_issue_numbers {
+                let b_link = bridge.clone();
+                let hover = theme.surface_hover;
+                issue_chips = issue_chips.child(
+                    button()
+                        .on_press(move || b_link.send(ForgeHubCommand::OpenLinkedIssue(num)))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_card)
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .hover(move |s| s.bg(hover))
+                        .child(
+                            svg(icons::circle_dot())
+                                .size(px(11.5))
+                                .text_color(theme.success),
+                        )
+                        .child(
+                            text(format!("#{num}"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        ),
+                );
+            }
+            ctx_card = ctx_card
+                .child(inspector_section_title(
+                    locale.tr("Linked Issues", "关联议题", "關聯議題"),
+                    theme,
+                ))
+                .child(issue_chips);
+        }
+
+        if let Some(usage) = usage_badge {
+            let mut u_block = view().w_full().flex_col().gap(px(6.0));
+            if !pr.linked_issue_numbers.is_empty() {
+                u_block = u_block
+                    .pt(px(10.0))
+                    .border_t(px(1.0))
+                    .border_color(theme.border_subtle);
+            }
+            u_block = u_block
+                .child(inspector_section_title(
+                    locale.tr("Vibex Context", "Vibex 关联会话", "Vibex 關聯會話"),
+                    theme,
+                ))
+                .child(
+                    text(usage.to_string())
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_secondary),
+                );
+            ctx_card = ctx_card.child(u_block);
+        }
+
+        rail = rail.child(ctx_card);
+    }
+
+    rail
 }
 
 fn render_pr_checks(
@@ -1109,20 +1927,9 @@ fn render_pr_checks(
     for (idx, chk) in detail.checks.iter().enumerate() {
         let is_fail = chk.status == CheckRollupState::Failing;
         let color = check_state_color(chk.status, theme);
-        let icon = match chk.status {
-            CheckRollupState::Passing => icons::check_circle(),
-            CheckRollupState::Failing | CheckRollupState::Cancelled => icons::x_circle(),
-            _ => icons::clock(),
-        };
+        let icon = check_state_icon(chk.status);
         let duration_label = match (chk.started_at_ms, chk.completed_at_ms) {
-            (Some(start), Some(end)) if end >= start => {
-                let secs = (end - start) / 1000;
-                if secs >= 60 {
-                    Some(format!("{}m {}s", secs / 60, secs % 60))
-                } else {
-                    Some(format!("{secs}s"))
-                }
-            }
+            (Some(start), Some(end)) => format_duration_ms(start, end),
             _ => None,
         };
         let sub_meta = match (chk.workflow_name.as_deref(), duration_label.as_deref()) {
@@ -1176,6 +1983,13 @@ fn render_pr_checks(
         left = left.child(title_col);
         row = row.child(left);
 
+        let mut right_actions = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
+        let mut has_right_actions = false;
+
         if is_fail && let Some(rid) = chk.run_id {
             let repo_log = detail.summary.repo.clone();
             let repo_rerun = detail.summary.repo.clone();
@@ -1184,53 +1998,68 @@ fn render_pr_checks(
             let b_rerun = bridge.clone();
             let b_fix = bridge.clone();
 
-            row = row.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .child(ghost_btn(
-                        locale.tr("Inspect Log", "查看日志", "檢視日誌"),
-                        None,
-                        false,
-                        snap.busy_action,
-                        theme,
-                        move || {
-                            b_log.send(ForgeHubCommand::LoadFailedCiLog {
-                                run_id: rid,
-                                repo: Some(repo_log.clone()),
-                                send_to_agent: false,
-                            });
-                        },
-                    ))
-                    .child(ghost_btn(
-                        locale.tr("Rerun", "重跑", "重跑"),
-                        None,
-                        false,
-                        snap.busy_action,
-                        theme,
-                        move || {
-                            b_rerun.send(ForgeHubCommand::RerunCiRun {
-                                run_id: rid,
-                                repo: Some(repo_rerun.clone()),
-                            });
-                        },
-                    ))
-                    .child(secondary_btn(
-                        locale.tr("Fix with Agent", "Agent 修复", "Agent 修復"),
-                        Some(icons::sparkles()),
-                        snap.busy_action,
-                        theme,
-                        move || {
-                            b_fix.send(ForgeHubCommand::LoadFailedCiLog {
-                                run_id: rid,
-                                repo: Some(repo_fix.clone()),
-                                send_to_agent: true,
-                            });
-                        },
-                    )),
-            );
+            right_actions = right_actions
+                .child(ghost_btn(
+                    locale.tr("Inspect Log", "查看日志", "檢視日誌"),
+                    None,
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        b_log.send(ForgeHubCommand::LoadFailedCiLog {
+                            run_id: rid,
+                            repo: Some(repo_log.clone()),
+                            send_to_agent: false,
+                        });
+                    },
+                ))
+                .child(ghost_btn(
+                    locale.tr("Rerun", "重跑", "重跑"),
+                    None,
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        b_rerun.send(ForgeHubCommand::RerunCiRun {
+                            run_id: rid,
+                            repo: Some(repo_rerun.clone()),
+                        });
+                    },
+                ))
+                .child(secondary_btn(
+                    locale.tr("Fix with Agent", "Agent 修复", "Agent 修復"),
+                    Some(icons::sparkles()),
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        b_fix.send(ForgeHubCommand::LoadFailedCiLog {
+                            run_id: rid,
+                            repo: Some(repo_fix.clone()),
+                            send_to_agent: true,
+                        });
+                    },
+                ));
+            has_right_actions = true;
+        }
+
+        if let Some(details_url) = chk.details_url.as_ref().filter(|u| !u.is_empty()) {
+            let url = details_url.clone();
+            let b_ext = bridge.clone();
+            right_actions = right_actions.child(icon_btn(
+                icons::external_link(),
+                26.0,
+                13.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || b_ext.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
+            ));
+            has_right_actions = true;
+        }
+
+        if has_right_actions {
+            row = row.child(right_actions);
         }
 
         list_plate = list_plate.child(row);

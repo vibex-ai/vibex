@@ -168,3 +168,27 @@ pub fn quote() -> ImageSrc {
 pub fn arrow_right() -> ImageSrc {
     make(r#"<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>"#)
 }
+
+pub fn git_pull_request_draft() -> ImageSrc {
+    make(
+        r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M18 6V5"/><path d="M18 11v-1"/><line x1="6" x2="6" y1="9" y2="21"/>"#,
+    )
+}
+
+pub fn git_pull_request_closed() -> ImageSrc {
+    make(
+        r#"<circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><line x1="6" x2="6" y1="9" y2="21"/><path d="m21 3-6 6"/><path d="m15 3 6 6"/>"#,
+    )
+}
+
+pub fn git_commit() -> ImageSrc {
+    make(
+        r#"<circle cx="12" cy="12" r="3.5"/><line x1="3" x2="8.5" y1="12" y2="12"/><line x1="15.5" x2="21" y1="12" y2="12"/>"#,
+    )
+}
+
+pub fn alert_circle() -> ImageSrc {
+    make(
+        r#"<circle cx="12" cy="12" r="9.5"/><line x1="12" x2="12" y1="8" y2="12.5"/><line x1="12" x2="12.01" y1="16" y2="16"/>"#,
+    )
+}

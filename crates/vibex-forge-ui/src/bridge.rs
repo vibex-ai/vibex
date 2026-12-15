@@ -252,6 +252,7 @@ pub struct ForgeHubSnapshot {
     pub notice_message: Option<String>,
 
     pub prs: Vec<ChangeRequestSummary>,
+    pub open_pr_count: Option<usize>,
     pub pr_next_cursor: Option<String>,
     pub selected_pr_number: Option<u64>,
     pub selected_pr_detail: Option<ChangeRequestDetail>,
@@ -261,6 +262,7 @@ pub struct ForgeHubSnapshot {
     pub active_preview: Option<PreviewPrOutcome>,
 
     pub issues: Vec<ForgeIssueSummary>,
+    pub open_issue_count: Option<usize>,
     pub issue_next_cursor: Option<String>,
     pub selected_issue_number: Option<u64>,
     pub selected_issue_detail: Option<ForgeIssueDetail>,
@@ -310,6 +312,7 @@ impl Default for ForgeHubSnapshot {
             error_message: None,
             notice_message: None,
             prs: Vec::new(),
+            open_pr_count: None,
             pr_next_cursor: None,
             selected_pr_number: None,
             selected_pr_detail: None,
@@ -318,6 +321,7 @@ impl Default for ForgeHubSnapshot {
             pr_sub_tab: PrSubTab::Overview,
             active_preview: None,
             issues: Vec::new(),
+            open_issue_count: None,
             issue_next_cursor: None,
             selected_issue_number: None,
             selected_issue_detail: None,
@@ -348,6 +352,7 @@ pub enum ForgeHubCommand {
     LoadMore,
 
     SelectPr(u64),
+    OpenLinkedPr(u64),
     SelectPrSubTab(PrSubTab),
     ToggleFileViewed {
         file_path: String,
@@ -377,6 +382,7 @@ pub enum ForgeHubCommand {
     TeardownPrPreview,
 
     SelectIssue(u64),
+    OpenLinkedIssue(u64),
     SubmitIssueComment {
         body: String,
     },

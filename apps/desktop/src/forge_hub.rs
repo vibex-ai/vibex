@@ -366,12 +366,12 @@ impl ForgeHubView {
         self.active_list_key = None;
     }
 
-    fn clear_displayed_tab_state(&mut self, tab: RepoHubTab, preserve_pr: Option<u64>) {
+    fn clear_displayed_tab_state(&mut self, tab: RepoHubTab, preserve_number: Option<u64>) {
         match tab {
             RepoHubTab::ChangeRequests => {
                 self.prs.clear();
                 self.pr_next_cursor = None;
-                self.selected_pr_number = preserve_pr;
+                self.selected_pr_number = preserve_number;
                 self.selected_pr_detail = None;
                 self.selected_pr_diff.clear();
                 self.selected_pr_drafts.clear();
@@ -382,7 +382,7 @@ impl ForgeHubView {
             RepoHubTab::Issues => {
                 self.issues.clear();
                 self.issue_next_cursor = None;
-                self.selected_issue_number = None;
+                self.selected_issue_number = preserve_number;
                 self.selected_issue_detail = None;
                 self.detail_loading = false;
                 self.detail_refreshing = false;
@@ -476,7 +476,7 @@ impl ForgeHubView {
     fn apply_list_payload(
         &mut self,
         payload: CachedListPayload,
-        focus_pr_number: Option<u64>,
+        focus_number: Option<u64>,
         force_detail_refresh: bool,
         cx: &mut Context<Self>,
     ) {
@@ -484,9 +484,11 @@ impl ForgeHubView {
             CachedListPayload::ChangeRequests { items, next_cursor } => {
                 self.prs = items;
                 self.pr_next_cursor = next_cursor;
-                let target_num = focus_pr_number
-                    .or(self.selected_pr_number)
-                    .filter(|n| self.prs.iter().any(|p| p.number == *n))
+                let target_num = focus_number
+                    .or_else(|| {
+                        self.selected_pr_number
+                            .filter(|n| self.prs.iter().any(|p| p.number == *n))
+                    })
                     .or_else(|| self.prs.first().map(|p| p.number));
                 if let Some(num) = target_num {
                     self.select_pr_inner(num, force_detail_refresh, cx);
@@ -503,9 +505,11 @@ impl ForgeHubView {
             CachedListPayload::Issues { items, next_cursor } => {
                 self.issues = items;
                 self.issue_next_cursor = next_cursor;
-                let target_num = self
-                    .selected_issue_number
-                    .filter(|n| self.issues.iter().any(|i| i.number == *n))
+                let target_num = focus_number
+                    .or_else(|| {
+                        self.selected_issue_number
+                            .filter(|n| self.issues.iter().any(|i| i.number == *n))
+                    })
                     .or_else(|| self.issues.first().map(|i| i.number));
                 if let Some(num) = target_num {
                     self.select_issue_inner(num, force_detail_refresh, cx);
@@ -1318,6 +1322,53 @@ impl ForgeHubView {
             }
         };
 
+        let open_pr_count = if self.active_tab == RepoHubTab::ChangeRequests
+            && self.state_filter == "open"
+            && self.quick_filter.is_none()
+            && self.search_query.trim().is_empty()
+            && !self.loading
+        {
+            Some(self.prs.len())
+        } else {
+            self.workspace_id.as_ref().and_then(|ws_id| {
+                let key = ListCacheKey {
+                    workspace_id: ws_id.clone(),
+                    all_projects_scope: self.all_projects_scope,
+                    tab: RepoHubTab::ChangeRequests,
+                    state_filter: "open".to_string(),
+                    quick_filter: None,
+                    search_query: String::new(),
+                };
+                match self.list_cache.get(&key).map(|e| &e.payload) {
+                    Some(CachedListPayload::ChangeRequests { items, .. }) => Some(items.len()),
+                    _ => None,
+                }
+            })
+        };
+
+        let open_issue_count = if self.active_tab == RepoHubTab::Issues
+            && self.state_filter == "open"
+            && self.search_query.trim().is_empty()
+            && !self.loading
+        {
+            Some(self.issues.len())
+        } else {
+            self.workspace_id.as_ref().and_then(|ws_id| {
+                let key = ListCacheKey {
+                    workspace_id: ws_id.clone(),
+                    all_projects_scope: self.all_projects_scope,
+                    tab: RepoHubTab::Issues,
+                    state_filter: "open".to_string(),
+                    quick_filter: None,
+                    search_query: String::new(),
+                };
+                match self.list_cache.get(&key).map(|e| &e.payload) {
+                    Some(CachedListPayload::Issues { items, .. }) => Some(items.len()),
+                    _ => None,
+                }
+            })
+        };
+
         ForgeHubSnapshot {
             revision: 0,
             locale: ForgeHubLocale::from_shared(locale::shared_locale()),
@@ -1351,6 +1402,8 @@ impl ForgeHubView {
             busy_action: self.busy_action,
             error_message: self.error_message.clone(),
             notice_message: self.notice_message.clone(),
+            open_pr_count,
+            open_issue_count,
             prs: self.prs.clone(),
             pr_next_cursor: self.pr_next_cursor.clone(),
             selected_pr_number: self.selected_pr_number,
@@ -1396,6 +1449,14 @@ impl ForgeHubView {
             ForgeHubCommand::LoadMore => self.load_more_items(cx),
 
             ForgeHubCommand::SelectPr(num) => self.select_pr(num, cx),
+            ForgeHubCommand::OpenLinkedPr(num) => {
+                self.active_tab = RepoHubTab::ChangeRequests;
+                self.pr_sub_tab = PrSubTab::Overview;
+                self.create_mode = CreateComposerMode::None;
+                self.pending_merge = None;
+                self.pending_fork_preview = None;
+                self.load_active_tab(Some(num), false, cx);
+            }
             ForgeHubCommand::SelectPrSubTab(tab) => {
                 self.pr_sub_tab = tab;
                 cx.notify();
@@ -1457,6 +1518,13 @@ impl ForgeHubView {
             ForgeHubCommand::TeardownPrPreview => self.teardown_pr_preview(cx),
 
             ForgeHubCommand::SelectIssue(num) => self.select_issue(num, cx),
+            ForgeHubCommand::OpenLinkedIssue(num) => {
+                self.active_tab = RepoHubTab::Issues;
+                self.create_mode = CreateComposerMode::None;
+                self.pending_merge = None;
+                self.pending_fork_preview = None;
+                self.load_active_tab(Some(num), false, cx);
+            }
             ForgeHubCommand::SubmitIssueComment { body } => self.submit_issue_comment(body, cx),
             ForgeHubCommand::WorkOnSelectedIssue => self.work_on_selected_issue(cx),
             ForgeHubCommand::DispatchSelectedIssueToBot => self.dispatch_selected_issue_to_bot(cx),

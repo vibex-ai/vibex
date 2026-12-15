@@ -552,3 +552,113 @@ pub fn format_relative_time(timestamp_ms: i64, now_ms: i64, locale: ForgeHubLoca
         )
     }
 }
+
+pub fn format_duration_ms(start_ms: i64, end_ms: i64) -> Option<String> {
+    if start_ms <= 0 || end_ms <= start_ms {
+        return None;
+    }
+    let secs = (end_ms - start_ms) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m {}s", secs / 60, secs % 60))
+    } else {
+        Some(format!("{}h {}m", secs / 3600, (secs % 3600) / 60))
+    }
+}
+
+pub fn pr_state_icon(state: ChangeRequestState) -> ImageSrc {
+    match state {
+        ChangeRequestState::Open => icons::git_pull_request(),
+        ChangeRequestState::Draft => icons::git_pull_request_draft(),
+        ChangeRequestState::Merged => icons::git_merge(),
+        ChangeRequestState::Closed => icons::git_pull_request_closed(),
+    }
+}
+
+pub fn issue_state_icon(raw: &str) -> ImageSrc {
+    if raw.eq_ignore_ascii_case("closed") {
+        icons::check_circle()
+    } else {
+        icons::circle_dot()
+    }
+}
+
+pub fn check_state_icon(state: CheckRollupState) -> ImageSrc {
+    match state {
+        CheckRollupState::Passing => icons::check_circle(),
+        CheckRollupState::Failing | CheckRollupState::Cancelled => icons::x_circle(),
+        CheckRollupState::Pending => icons::clock(),
+        CheckRollupState::None => icons::circle_dot(),
+    }
+}
+
+fn deterministic_tint(seed: &str, theme: ForgeTheme) -> Hsla {
+    let mut hash: u32 = 2166136261;
+    for b in seed.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let palette = [
+        theme.info,
+        theme.success,
+        theme.merged,
+        theme.warning,
+        theme.danger,
+    ];
+    palette[(hash as usize) % palette.len()]
+}
+
+/// Crisp deterministic monogram avatar circle for GitHub authors, reviewers, and assignees.
+pub fn user_avatar(login: &str, size_px: f32, theme: ForgeTheme) -> impl IntoElement {
+    let initial = login
+        .trim_start_matches('@')
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let tint = deterministic_tint(login, theme);
+    let bg = with_alpha(tint, if theme.dark { 0.22 } else { 0.14 });
+    let font_px = (size_px * 0.5).clamp(9.0, 12.5);
+    view()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(bg)
+        .items_center()
+        .justify_center()
+        .child(
+            text(initial)
+                .text_size(px(font_px))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tint),
+        )
+}
+
+/// Calm deterministic tonal pill for GitHub labels (no harsh borders).
+pub fn label_chip(label: &str, theme: ForgeTheme) -> impl IntoElement {
+    let tint = deterministic_tint(label, theme);
+    let bg = with_alpha(tint, if theme.dark { 0.16 } else { 0.11 });
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(20.0))
+        .px(px(7.5))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(bg)
+        .child(
+            text(label.to_string())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tint),
+        )
+}
+
+/// Quiet section heading inside the right-side Inspector rail.
+pub fn inspector_section_title(label: impl Into<String>, theme: ForgeTheme) -> impl IntoElement {
+    text(label.into())
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.fg_muted)
+}

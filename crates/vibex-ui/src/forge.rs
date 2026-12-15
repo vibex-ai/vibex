@@ -794,6 +794,8 @@ mod tests {
             is_cross_repository: false,
             review_decision: None,
             check_rollup: CheckRollupState::Passing,
+            checks_passed: 0,
+            checks_total: 0,
             mergeable: None,
             comment_count: 0,
             unresolved_thread_count: 0,

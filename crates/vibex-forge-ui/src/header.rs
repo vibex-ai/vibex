@@ -74,6 +74,12 @@ pub fn render_header(
             theme.surface_hover
         };
 
+        let badge_count = match tab {
+            vibex_ui::RepoHubTab::ChangeRequests => snap.open_pr_count,
+            vibex_ui::RepoHubTab::Issues => snap.open_issue_count,
+            _ => None,
+        };
+
         let mut item = button()
             .on_press(move || {
                 header_popover.set(HeaderPopover::None);
@@ -102,6 +108,28 @@ pub fn render_header(
                     .text_color(fg)
                     .truncate(),
             );
+
+        if let Some(count) = badge_count.filter(|c| *c > 0) {
+            item = item.child(
+                view()
+                    .px(px(5.5))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .bg(if active {
+                        theme.surface_active
+                    } else {
+                        theme.surface_subtle
+                    })
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(count.to_string())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if active { theme.fg } else { theme.fg_muted }),
+                    ),
+            );
+        }
 
         if active {
             item = item.shadow_xs();

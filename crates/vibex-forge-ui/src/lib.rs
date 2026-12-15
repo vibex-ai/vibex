@@ -119,6 +119,11 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_create_mode = stored(CreateComposerMode::None);
 
     let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
+    let show_inspector_memo = computed(move || {
+        let stage_w = stage_size.get().0;
+        let clamped_list_w = clamp_list_pane_width(list_width.get(), stage_w);
+        (stage_w - clamped_list_w) >= 820.0
+    });
 
     // Reset transient per-PR state when the selected PR changes, and prefill
     // PR template when Create PR modal opens.
@@ -153,6 +158,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let snap = snapshot.get();
         let theme = ForgeTheme::from_snapshot(&snap);
         let locale = snap.locale;
+        let show_inspector = show_inspector_memo.get();
 
         let header_el = render_header(&snap, theme, b_main.clone(), header_popover);
 
@@ -186,6 +192,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                             theme,
                             b_main.clone(),
                             pr_signals,
+                            show_inspector,
                         )
                         .into_element(),
                         None if snap.detail_loading || (snap.loading && snap.prs.is_empty()) => {
@@ -225,6 +232,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                             b_main.clone(),
                             issue_comment_draft,
                             issue_overflow_open,
+                            show_inspector,
                         )
                         .into_element(),
                         None if snap.detail_loading || (snap.loading && snap.issues.is_empty()) => {

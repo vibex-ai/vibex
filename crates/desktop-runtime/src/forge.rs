@@ -3068,6 +3068,8 @@ Also ignore inline `#777` token.
             is_cross_repository: true,
             mergeable: Some("MERGEABLE".to_string()),
             check_rollup: CheckRollupState::Passing,
+            checks_passed: 0,
+            checks_total: 0,
             review_decision: Some("REVIEW_REQUIRED".to_string()),
             comment_count: 0,
             unresolved_thread_count: 0,

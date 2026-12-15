@@ -15,7 +15,10 @@ use vibex_ui::{RepoHubTab, compute_pr_stacks};
 
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, PrQuickFilter},
-    controls::{check_state_color, format_relative_time, ghost_btn, icon_btn, pr_state_color},
+    controls::{
+        check_state_color, check_state_icon, format_duration_ms, format_relative_time, ghost_btn,
+        icon_btn, issue_state_icon, label_chip, pr_state_color, pr_state_icon, user_avatar,
+    },
     icons,
     theme::{ForgeTheme, with_alpha},
 };
@@ -352,7 +355,7 @@ pub fn render_master_list(
                     for pr in &snap.prs {
                         let num = pr.number;
                         let selected = snap.selected_pr_number == Some(num);
-                        let dot_color = pr_state_color(pr.state, theme);
+                        let state_color = pr_state_color(pr.state, theme);
                         let rel_time = format_relative_time(pr.updated_at_ms, snap.now_ms, locale);
                         let stack_pos = stacks
                             .iter()
@@ -368,36 +371,100 @@ pub fn render_master_list(
                             meta_parts.push(rel_time);
                         }
 
-                        // Single calm right-side signal (CI fail / draft / stack / diff size)
-                        let right_signal: AnyElement =
-                            if pr.check_rollup == CheckRollupState::Failing {
+                        // Compact right-hand signals: review verdict + comment count + checks ratio/status
+                        let mut right_signals = view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0();
+
+                        match pr.review_decision.as_deref() {
+                            Some("APPROVED") => {
+                                right_signals = right_signals.child(
+                                    svg(icons::check()).size(px(12.0)).text_color(theme.success),
+                                );
+                            }
+                            Some("CHANGES_REQUESTED") => {
+                                right_signals = right_signals.child(
+                                    svg(icons::alert_circle())
+                                        .size(px(12.0))
+                                        .text_color(theme.danger),
+                                );
+                            }
+                            _ => {}
+                        }
+
+                        if pr.comment_count > 0 {
+                            right_signals = right_signals.child(
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .child(view().size(px(6.0)).rounded_full().bg(theme.danger))
+                                    .gap(px(3.0))
+                                    .child(
+                                        svg(icons::message_square())
+                                            .size(px(11.0))
+                                            .text_color(theme.fg_muted),
+                                    )
+                                    .child(
+                                        text(pr.comment_count.to_string())
+                                            .text_size(px(11.0))
+                                            .text_color(theme.fg_muted),
+                                    ),
+                            );
+                        }
+
+                        if pr.checks_total > 0 {
+                            let chk_color = check_state_color(pr.check_rollup, theme);
+                            let chk_icon = check_state_icon(pr.check_rollup);
+                            right_signals = right_signals.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(svg(chk_icon).size(px(11.5)).text_color(chk_color))
+                                    .child(
+                                        text(format!("{}/{}", pr.checks_passed, pr.checks_total))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(chk_color),
+                                    ),
+                            );
+                        } else if pr.check_rollup == CheckRollupState::Failing {
+                            right_signals = right_signals.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .child(
+                                        svg(icons::x_circle())
+                                            .size(px(11.5))
+                                            .text_color(theme.danger),
+                                    )
                                     .child(
                                         text(locale.tr("CI", "CI 失败", "CI 失敗"))
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.danger),
-                                    )
-                                    .into_element()
-                            } else if pr.state == ChangeRequestState::Draft {
+                                    ),
+                            );
+                        } else if pr.state == ChangeRequestState::Draft {
+                            right_signals = right_signals.child(
                                 text(locale.tr("Draft", "草稿", "草稿"))
                                     .text_size(px(11.0))
-                                    .text_color(theme.fg_muted)
-                                    .into_element()
-                            } else if let Some(st) = stack_pos {
+                                    .text_color(theme.fg_muted),
+                            );
+                        } else if let Some(st) = stack_pos {
+                            right_signals = right_signals.child(
                                 text(format!("{}/{}", st.stack_position, st.stack_size))
                                     .text_size(px(11.0))
-                                    .text_color(theme.info)
-                                    .into_element()
-                            } else if pr.additions > 0 || pr.deletions > 0 {
+                                    .text_color(theme.info),
+                            );
+                        } else if pr.additions > 0 || pr.deletions > 0 {
+                            right_signals = right_signals.child(
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(3.5))
                                     .child(
                                         text(format!("+{}", pr.additions))
                                             .text_size(px(11.0))
@@ -407,11 +474,9 @@ pub fn render_master_list(
                                         text(format!("-{}", pr.deletions))
                                             .text_size(px(11.0))
                                             .text_color(theme.danger),
-                                    )
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            };
+                                    ),
+                            );
+                        }
 
                         list_col = list_col.child(
                             button()
@@ -444,31 +509,35 @@ pub fn render_master_list(
                                         .items_start()
                                         .gap(px(8.0))
                                         .child(
-                                            view()
-                                                .mt(px(5.0))
-                                                .size(px(7.5))
+                                            svg(pr_state_icon(pr.state))
+                                                .mt(px(2.0))
+                                                .size(px(14.0))
                                                 .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(dot_color),
+                                                .text_color(state_color),
                                         )
                                         .child(
-                                            text(pr.title.clone())
+                                            view()
                                                 .flex_1()
-                                                .text_size(px(13.0))
-                                                .line_height(px(18.0))
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(theme.fg)
-                                                .truncate(),
+                                                .min_w(px(0.0))
+                                                .max_h(px(36.0))
+                                                .overflow_hidden()
+                                                .child(
+                                                    text(pr.title.clone())
+                                                        .text_size(px(13.0))
+                                                        .line_height(px(18.0))
+                                                        .font_weight(if selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(theme.fg),
+                                                ),
                                         ),
                                 )
                                 .child(
                                     view()
                                         .w_full()
-                                        .pl(px(15.5))
+                                        .pl(px(22.0))
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
@@ -480,7 +549,7 @@ pub fn render_master_list(
                                                 .text_color(theme.fg_muted)
                                                 .truncate(),
                                         )
-                                        .child(right_signal),
+                                        .child(right_signals),
                                 ),
                         );
                     }
@@ -504,7 +573,7 @@ pub fn render_master_list(
                         let num = issue.number;
                         let selected = snap.selected_issue_number == Some(num);
                         let is_closed = issue.state.eq_ignore_ascii_case("closed");
-                        let dot_color = if is_closed {
+                        let state_color = if is_closed {
                             theme.merged
                         } else {
                             theme.success
@@ -521,7 +590,41 @@ pub fn render_master_list(
                             meta.push(rel_time);
                         }
 
-                        let first_label = issue.labels.first().cloned();
+                        let mut right_signals = view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0();
+
+                        if let Some(lbl) = issue.labels.first() {
+                            right_signals = right_signals.child(
+                                view()
+                                    .max_w(px(92.0))
+                                    .overflow_hidden()
+                                    .child(label_chip(lbl, theme)),
+                            );
+                        }
+                        if issue.comment_count > 0 {
+                            right_signals = right_signals.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        svg(icons::message_square())
+                                            .size(px(11.0))
+                                            .text_color(theme.fg_muted),
+                                    )
+                                    .child(
+                                        text(issue.comment_count.to_string())
+                                            .text_size(px(11.0))
+                                            .text_color(theme.fg_muted),
+                                    ),
+                            );
+                        }
+                        if let Some(assignee) = issue.assignees.first() {
+                            right_signals = right_signals.child(user_avatar(assignee, 16.0, theme));
+                        }
 
                         list_col = list_col.child(
                             button()
@@ -554,31 +657,35 @@ pub fn render_master_list(
                                         .items_start()
                                         .gap(px(8.0))
                                         .child(
-                                            view()
-                                                .mt(px(5.0))
-                                                .size(px(7.5))
+                                            svg(issue_state_icon(&issue.state))
+                                                .mt(px(2.0))
+                                                .size(px(14.0))
                                                 .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(dot_color),
+                                                .text_color(state_color),
                                         )
                                         .child(
-                                            text(issue.title.clone())
+                                            view()
                                                 .flex_1()
-                                                .text_size(px(13.0))
-                                                .line_height(px(18.0))
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(theme.fg)
-                                                .truncate(),
+                                                .min_w(px(0.0))
+                                                .max_h(px(36.0))
+                                                .overflow_hidden()
+                                                .child(
+                                                    text(issue.title.clone())
+                                                        .text_size(px(13.0))
+                                                        .line_height(px(18.0))
+                                                        .font_weight(if selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(theme.fg),
+                                                ),
                                         ),
                                 )
                                 .child(
                                     view()
                                         .w_full()
-                                        .pl(px(15.5))
+                                        .pl(px(22.0))
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
@@ -590,16 +697,7 @@ pub fn render_master_list(
                                                 .text_color(theme.fg_muted)
                                                 .truncate(),
                                         )
-                                        .child(if let Some(lbl) = first_label {
-                                            text(lbl)
-                                                .text_size(px(11.0))
-                                                .text_color(theme.fg_muted)
-                                                .max_w(px(86.0))
-                                                .truncate()
-                                                .into_element()
-                                        } else {
-                                            view().into_element()
-                                        }),
+                                        .child(right_signals),
                                 ),
                         );
                     }
@@ -622,8 +720,18 @@ pub fn render_master_list(
                     for run in &snap.ci_runs {
                         let rid = run.run_id;
                         let selected = snap.selected_ci_run_id == Some(rid);
-                        let dot_color = check_state_color(run.status, theme);
+                        let state_color = check_state_color(run.status, theme);
                         let rel_time = format_relative_time(run.updated_at_ms, snap.now_ms, locale);
+                        let duration = if run.status != CheckRollupState::Pending {
+                            format_duration_ms(run.created_at_ms, run.updated_at_ms)
+                        } else {
+                            None
+                        };
+                        let right_time = match (duration, rel_time.is_empty()) {
+                            (Some(dur), false) => format!("{dur} · {rel_time}"),
+                            (Some(dur), true) => dur,
+                            (None, _) => rel_time,
+                        };
                         let b_sel = bridge.clone();
                         let title = if run.display_title.trim().is_empty() {
                             run.workflow_name.clone()
@@ -659,32 +767,38 @@ pub fn render_master_list(
                                     view()
                                         .w_full()
                                         .flex_row()
-                                        .items_center()
+                                        .items_start()
                                         .gap(px(8.0))
                                         .child(
-                                            view()
-                                                .size(px(7.5))
+                                            svg(check_state_icon(run.status))
+                                                .mt(px(2.0))
+                                                .size(px(14.0))
                                                 .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(dot_color),
+                                                .text_color(state_color),
                                         )
                                         .child(
-                                            text(title)
+                                            view()
                                                 .flex_1()
-                                                .text_size(px(13.0))
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(theme.fg)
-                                                .truncate(),
+                                                .min_w(px(0.0))
+                                                .max_h(px(36.0))
+                                                .overflow_hidden()
+                                                .child(
+                                                    text(title)
+                                                        .text_size(px(13.0))
+                                                        .line_height(px(18.0))
+                                                        .font_weight(if selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(theme.fg),
+                                                ),
                                         ),
                                 )
                                 .child(
                                     view()
                                         .w_full()
-                                        .pl(px(15.5))
+                                        .pl(px(22.0))
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
@@ -700,7 +814,8 @@ pub fn render_master_list(
                                             .truncate(),
                                         )
                                         .child(
-                                            text(rel_time)
+                                            text(right_time)
+                                                .flex_shrink_0()
                                                 .text_size(px(11.0))
                                                 .text_color(theme.fg_muted),
                                         ),

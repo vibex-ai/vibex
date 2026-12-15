@@ -1,8 +1,9 @@
 //! Calm, readable Issue detail pane for the NSH Repo Hub.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nsh_base::input;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{ForgeIssueDetail, ForgeIssueSummary};
 use vibex_ui::format_usage_attribution;
@@ -10,8 +11,8 @@ use vibex_ui::format_usage_attribution;
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
     controls::{
-        format_relative_time, icon_btn, issue_state_label, markdown_view, menu_row, muted_chip,
-        primary_btn, secondary_btn, status_pill,
+        format_relative_time, icon_btn, inspector_section_title, issue_state_label, label_chip,
+        markdown_view, menu_row, muted_chip, primary_btn, secondary_btn, status_pill, user_avatar,
     },
     icons,
     theme::{ForgeTheme, with_alpha},
@@ -24,6 +25,7 @@ pub fn render_issue_detail(
     bridge: Arc<ForgeHubBridge>,
     comment_draft: Signal<String>,
     overflow_open: Signal<bool>,
+    show_inspector: bool,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let issue = &detail.summary;
@@ -65,11 +67,13 @@ pub fn render_issue_detail(
             .text_color(theme.fg_muted),
         );
 
-    for lbl in issue.labels.iter().take(5) {
-        meta_row = meta_row.child(muted_chip(lbl.clone(), theme));
-    }
-    if let Some(usage) = usage_badge {
-        meta_row = meta_row.child(muted_chip(usage, theme));
+    if !show_inspector {
+        for lbl in issue.labels.iter().take(5) {
+            meta_row = meta_row.child(label_chip(lbl, theme));
+        }
+        if let Some(usage) = usage_badge.as_ref() {
+            meta_row = meta_row.child(muted_chip(usage.clone(), theme));
+        }
     }
 
     let header = view()
@@ -149,25 +153,58 @@ pub fn render_issue_detail(
         )
         .child(meta_row);
 
-    let mut body_col = view()
-        .w_full()
-        .max_w(px(900.0))
-        .px(px(24.0))
-        .py(px(20.0))
+    // Main reading column: description card with author header + comments + composer
+    let mut main_col = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(18.0))
         .child(
             view()
                 .w_full()
-                .p(px(18.0))
                 .rounded(px(12.0))
                 .bg(theme.surface_subtle)
-                .child(markdown_view(
+                .overflow_hidden()
+                .flex_col()
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_b(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .child(user_avatar(&issue.author_login, 22.0, theme))
+                                .child(
+                                    text(format!("@{}", issue.author_login))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(muted_chip(locale.tr("Author", "作者", "作者"), theme)),
+                        )
+                        .child(
+                            text(rel_time)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(view().w_full().p(px(18.0)).child(markdown_view(
                     detail.body.clone(),
                     locale.tr("No description provided", "暂无描述", "暫無描述"),
                     theme,
                     bridge.clone(),
-                )),
+                ))),
         );
 
     if !detail.comments.is_empty() {
@@ -184,6 +221,7 @@ pub fn render_issue_detail(
         );
 
         for c in &detail.comments {
+            let c_rel = format_relative_time(c.created_at_ms, snap.now_ms, locale);
             comments = comments.child(
                 view()
                     .w_full()
@@ -191,20 +229,39 @@ pub fn render_issue_detail(
                     .rounded(px(12.0))
                     .bg(theme.surface_subtle)
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
-                        text(format!("@{}", c.author_login))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg_secondary),
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .min_w(px(0.0))
+                                    .child(user_avatar(&c.author_login, 20.0, theme))
+                                    .child(
+                                        text(format!("@{}", c.author_login))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(text(c_rel).text_size(px(11.0)).text_color(theme.fg_muted)),
                     )
                     .child(markdown_view(c.body.clone(), "", theme, bridge.clone())),
             );
         }
-        body_col = body_col.child(comments);
+        main_col = main_col.child(comments);
     }
 
-    body_col = body_col.child(
+    let can_submit = !comment_draft.get().trim().is_empty();
+    main_col = main_col.child(
         view()
             .w_full()
             .rounded(px(12.0))
@@ -246,7 +303,7 @@ pub fn render_issue_detail(
                     .child(primary_btn(
                         locale.tr("Post Comment", "发布评论", "發佈評論"),
                         None,
-                        snap.busy_action,
+                        snap.busy_action || !can_submit,
                         theme,
                         move || {
                             let body = comment_draft.get_untracked();
@@ -259,6 +316,33 @@ pub fn render_issue_detail(
             ),
     );
 
+    let scroll_content = if show_inspector {
+        view()
+            .w_full()
+            .max_w(px(1240.0))
+            .px(px(24.0))
+            .py(px(20.0))
+            .flex_row()
+            .items_start()
+            .gap(px(24.0))
+            .child(main_col)
+            .child(render_issue_inspector(
+                detail,
+                snap,
+                usage_badge.as_deref(),
+                theme,
+                bridge.clone(),
+            ))
+    } else {
+        view()
+            .w_full()
+            .max_w(px(900.0))
+            .px(px(24.0))
+            .py(px(20.0))
+            .flex_col()
+            .child(main_col)
+    };
+
     let mut root = view()
         .relative()
         .flex_1()
@@ -268,7 +352,13 @@ pub fn render_issue_detail(
         .flex_col()
         .bg(theme.canvas_bg)
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body_col));
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(scroll_content),
+        );
 
     if overflow_open.get() {
         let url_copy = issue.html_url.clone();
@@ -332,6 +422,246 @@ pub fn render_issue_detail(
     }
 
     root
+}
+
+fn render_issue_inspector(
+    detail: &ForgeIssueDetail,
+    snap: &ForgeHubSnapshot,
+    usage_badge: Option<&str>,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let issue = &detail.summary;
+
+    let mut rail = view().w(px(272.0)).flex_shrink_0().flex_col().gap(px(14.0));
+
+    // 1. Metadata card: Assignees, Labels, Development / Linked PRs
+    let mut meta_card = view()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_subtle)
+        .flex_col()
+        .gap(px(12.0));
+
+    // Assignees
+    let mut assign_block = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Assignees", "指派给", "指派給"),
+            theme,
+        ));
+    if issue.assignees.is_empty() {
+        assign_block = assign_block.child(
+            text(locale.tr("No assignees", "未指派", "未指派"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        for login in &issue.assignees {
+            assign_block = assign_block.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(user_avatar(login, 20.0, theme))
+                    .child(
+                        text(format!("@{login}"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    meta_card = meta_card.child(assign_block);
+
+    // Labels
+    let mut labels_block = view()
+        .w_full()
+        .pt(px(10.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Labels", "标签", "標籤"),
+            theme,
+        ));
+    if issue.labels.is_empty() {
+        labels_block = labels_block.child(
+            text(locale.tr("No labels", "无标签", "無標籤"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        let mut wrap = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        for lbl in &issue.labels {
+            wrap = wrap.child(label_chip(lbl, theme));
+        }
+        labels_block = labels_block.child(wrap);
+    }
+    meta_card = meta_card.child(labels_block);
+
+    // Development / Linked Pull Requests
+    let mut dev_block = view()
+        .w_full()
+        .pt(px(10.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(inspector_section_title(
+            locale.tr("Linked Pull Requests", "关联拉取请求", "關聯拉取請求"),
+            theme,
+        ));
+    if issue.linked_pr_numbers.is_empty() {
+        dev_block = dev_block.child(
+            text(locale.tr(
+                "No linked pull requests",
+                "暂无关联拉取请求",
+                "暫無關聯拉取請求",
+            ))
+            .text_size(px(12.0))
+            .text_color(theme.fg_muted),
+        );
+    } else {
+        let mut pr_chips = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        for &num in &issue.linked_pr_numbers {
+            let b_link = bridge.clone();
+            let hover = theme.surface_hover;
+            pr_chips = pr_chips.child(
+                button()
+                    .on_press(move || b_link.send(ForgeHubCommand::OpenLinkedPr(num)))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.surface_card)
+                    .border(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        svg(icons::git_pull_request())
+                            .size(px(11.5))
+                            .text_color(theme.success),
+                    )
+                    .child(
+                        text(format!("#{num}"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    ),
+            );
+        }
+        dev_block = dev_block.child(pr_chips);
+    }
+    meta_card = meta_card.child(dev_block);
+
+    rail = rail.child(meta_card);
+
+    // 2. Vibex Context card (when linked sessions / bots / usage attribution exist)
+    let has_vibex_ctx = usage_badge.is_some()
+        || !issue.linked_session_ids.is_empty()
+        || !issue.linked_bot_item_ids.is_empty();
+    if has_vibex_ctx {
+        let mut ctx_card = view()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_subtle)
+            .flex_col()
+            .gap(px(8.0))
+            .child(inspector_section_title(
+                locale.tr("Vibex Context", "Vibex 关联上下文", "Vibex 關聯上下文"),
+                theme,
+            ));
+
+        if let Some(usage) = usage_badge {
+            ctx_card = ctx_card.child(
+                text(usage.to_string())
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_secondary),
+            );
+        }
+        if !issue.linked_session_ids.is_empty() {
+            ctx_card = ctx_card.child(
+                text(locale.tr_fmt(
+                    "{n} linked sessions",
+                    "{n} 个关联会话",
+                    "{n} 個關聯會話",
+                    &[("n", issue.linked_session_ids.len().to_string())],
+                ))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+            );
+        }
+        if !issue.linked_bot_item_ids.is_empty() {
+            ctx_card = ctx_card.child(
+                text(locale.tr_fmt(
+                    "{n} bot tasks",
+                    "{n} 个 Bot 任务",
+                    "{n} 個 Bot 任務",
+                    &[("n", issue.linked_bot_item_ids.len().to_string())],
+                ))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+            );
+        }
+
+        rail = rail.child(ctx_card);
+    }
+
+    // 3. Participants (author + commenters + assignees)
+    let mut participants = BTreeSet::new();
+    if !issue.author_login.is_empty() {
+        participants.insert(issue.author_login.clone());
+    }
+    for c in &detail.comments {
+        if !c.author_login.is_empty() {
+            participants.insert(c.author_login.clone());
+        }
+    }
+    for a in &issue.assignees {
+        if !a.is_empty() {
+            participants.insert(a.clone());
+        }
+    }
+
+    if !participants.is_empty() {
+        let mut avatars = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        for login in &participants {
+            avatars = avatars.child(user_avatar(login, 24.0, theme));
+        }
+        rail = rail.child(
+            view()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(8.0))
+                .child(inspector_section_title(
+                    locale.tr_fmt(
+                        "Participants ({n})",
+                        "参与者 ({n})",
+                        "參與者 ({n})",
+                        &[("n", participants.len().to_string())],
+                    ),
+                    theme,
+                ))
+                .child(avatars),
+        );
+    }
+
+    rail
 }
 
 /// Progressive Issue detail placeholder shown while full body & comments load.

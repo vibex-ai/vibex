@@ -15,7 +15,7 @@ use vibex_core::{
     CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeComment,
     ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind,
     ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness, ForgeReleaseSummary,
-    ForgeRepoRef, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
+    ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
     MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail, RerunCiInput,
     ReviewEvent, SubmitReviewInput,
 };
@@ -452,7 +452,16 @@ query($q: String!, $first: Int!, $after: String) {
         commits(last: 1) {
           nodes {
             commit {
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts(first: 25) {
+                  totalCount
+                  nodes {
+                    ... on CheckRun { conclusion }
+                    ... on StatusContext { state }
+                  }
+                }
+              }
             }
           }
         }
@@ -546,6 +555,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             statusCheckRollup {
               state
               contexts(first: 50) {
+                totalCount
                 nodes {
                   ... on CheckRun {
                     id
@@ -568,6 +578,16 @@ query($owner: String!, $name: String!, $number: Int!) {
               }
             }
           }
+        }
+      }
+      reviews(first: 50) {
+        nodes {
+          id
+          state
+          body
+          url
+          submittedAt
+          author { login }
         }
       }
       comments(last: 50) {
@@ -647,6 +667,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 
         let commits_count = pr["commits"]["totalCount"].as_u64().unwrap_or(0) as u32;
         let checks = parse_check_runs(&pr["commits"]["nodes"]);
+        let reviews = parse_reviews(&pr["reviews"]["nodes"]);
         let timeline_comments = parse_comments(&pr["comments"]["nodes"]);
         let review_threads = parse_review_threads(&pr["reviewThreads"]["nodes"]);
 
@@ -658,6 +679,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             requested_reviewers,
             commits_count,
             checks,
+            reviews,
             timeline_comments,
             review_threads,
             usage_attribution: None,
@@ -1746,16 +1768,43 @@ fn parse_pr_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ChangeRequestSu
                 .count() as u32
         })
         .unwrap_or(0);
-    let rollup_str = node["commits"]["nodes"]
+    let rollup = node["commits"]["nodes"]
         .as_array()
         .and_then(|arr| arr.last())
-        .and_then(|n| n["commit"]["statusCheckRollup"]["state"].as_str());
+        .map(|n| &n["commit"]["statusCheckRollup"]);
+    let rollup_str = rollup.and_then(|r| r["state"].as_str());
     let check_rollup = match rollup_str {
         Some("SUCCESS") => CheckRollupState::Passing,
         Some("FAILURE") | Some("ERROR") => CheckRollupState::Failing,
         Some("PENDING") | Some("EXPECTED") => CheckRollupState::Pending,
         _ => CheckRollupState::None,
     };
+    let (checks_passed, checks_total) = rollup
+        .map(|r| {
+            let ctx = &r["contexts"];
+            let nodes = ctx["nodes"].as_array();
+            let total = ctx["totalCount"]
+                .as_u64()
+                .or_else(|| nodes.map(|n| n.len() as u64))
+                .unwrap_or(0) as u32;
+            let passed = nodes
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|c| {
+                            if let Some(conc) = c["conclusion"].as_str() {
+                                matches!(conc, "SUCCESS" | "NEUTRAL" | "SKIPPED")
+                            } else if let Some(st) = c["state"].as_str() {
+                                st == "SUCCESS"
+                            } else {
+                                false
+                            }
+                        })
+                        .count() as u32
+                })
+                .unwrap_or(0);
+            (passed, total)
+        })
+        .unwrap_or((0, 0));
 
     Some(ChangeRequestSummary {
         repo: repo.clone(),
@@ -1769,6 +1818,8 @@ fn parse_pr_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ChangeRequestSu
         is_cross_repository: node["isCrossRepository"].as_bool().unwrap_or(false),
         review_decision: node["reviewDecision"].as_str().map(String::from),
         check_rollup,
+        checks_passed,
+        checks_total,
         mergeable: node["mergeable"].as_str().map(String::from),
         comment_count: node["comments"]["totalCount"].as_u64().unwrap_or(0) as u32,
         unresolved_thread_count,
@@ -1813,6 +1864,37 @@ fn extract_string_nodes(val: &Value, field: &str) -> Vec<String> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| item[field].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_reviews(val: &Value) -> Vec<ForgeReview> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let state = r["state"].as_str().unwrap_or_default().to_string();
+                    if state.is_empty() || state.eq_ignore_ascii_case("PENDING") {
+                        return None;
+                    }
+                    let body = r["body"].as_str().unwrap_or_default().to_string();
+                    let is_verdict = matches!(
+                        state.as_str(),
+                        "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+                    );
+                    if !is_verdict && body.trim().is_empty() {
+                        return None;
+                    }
+                    Some(ForgeReview {
+                        id: r["id"].as_str().unwrap_or_default().to_string(),
+                        author_login: r["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+                        state,
+                        body,
+                        html_url: r["url"].as_str().unwrap_or_default().to_string(),
+                        submitted_at_ms: parse_iso_ms(r["submittedAt"].as_str()),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -2173,5 +2255,106 @@ mod tests {
 
         let ghe = summarize_gh_missing_scope_error("git.example.com", stderr).expect("ghe");
         assert!(ghe.contains("--hostname git.example.com -s read:project"));
+    }
+
+    #[test]
+    fn parse_reviews_filters_pending_and_empty_commented_reviews() {
+        let nodes = serde_json::json!([
+            {
+                "id": "r1",
+                "state": "APPROVED",
+                "body": "",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-1",
+                "submittedAt": "2026-04-15T10:00:00Z",
+                "author": { "login": "alice" }
+            },
+            {
+                "id": "r2",
+                "state": "COMMENTED",
+                "body": "   ",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-2",
+                "submittedAt": "2026-04-15T10:05:00Z",
+                "author": { "login": "bob" }
+            },
+            {
+                "id": "r3",
+                "state": "PENDING",
+                "body": "draft note",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-3",
+                "submittedAt": "2026-04-15T10:06:00Z",
+                "author": { "login": "carol" }
+            },
+            {
+                "id": "r4",
+                "state": "CHANGES_REQUESTED",
+                "body": "Please add a regression test.",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-4",
+                "submittedAt": "2026-04-15T10:10:00Z",
+                "author": { "login": "dave" }
+            },
+            {
+                "id": "r5",
+                "state": "COMMENTED",
+                "body": "Looks promising overall.",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-5",
+                "submittedAt": "2026-04-15T10:15:00Z",
+                "author": { "login": "erin" }
+            }
+        ]);
+
+        let parsed = parse_reviews(&nodes);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].author_login, "alice");
+        assert_eq!(parsed[0].state, "APPROVED");
+        assert_eq!(parsed[1].author_login, "dave");
+        assert_eq!(parsed[1].state, "CHANGES_REQUESTED");
+        assert_eq!(parsed[2].author_login, "erin");
+        assert_eq!(parsed[2].state, "COMMENTED");
+        assert!(parsed[0].submitted_at_ms > 0);
+    }
+
+    #[test]
+    fn parse_pr_summary_computes_checks_passed_and_total() {
+        let node = serde_json::json!({
+            "number": 65,
+            "title": "fix(runtime): cleanup reserved switch",
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/vibex-ai/vibex/pull/65",
+            "updatedAt": "2026-04-15T10:00:00Z",
+            "headRefName": "fix/switch",
+            "headRefOid": "abcdef1234567",
+            "baseRefName": "main",
+            "isCrossRepository": false,
+            "additions": 42,
+            "deletions": 8,
+            "changedFiles": 3,
+            "author": { "login": "stillmoon" },
+            "comments": { "totalCount": 2 },
+            "commits": {
+                "nodes": [{
+                    "commit": {
+                        "statusCheckRollup": {
+                            "state": "FAILURE",
+                            "contexts": {
+                                "totalCount": 5,
+                                "nodes": [
+                                    { "conclusion": "SUCCESS" },
+                                    { "conclusion": "NEUTRAL" },
+                                    { "conclusion": "SKIPPED" },
+                                    { "conclusion": "FAILURE" },
+                                    { "state": "SUCCESS" }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        });
+
+        let summary = parse_pr_summary(&sample_repo(), &node).expect("pr summary");
+        assert_eq!(summary.check_rollup, CheckRollupState::Failing);
+        assert_eq!(summary.checks_passed, 4);
+        assert_eq!(summary.checks_total, 5);
     }
 }
