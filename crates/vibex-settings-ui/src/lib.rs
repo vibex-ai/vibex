@@ -24,10 +24,11 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use nsh_base::{button, input};
 use nsh_core::{
-    LayoutCurve, LayoutTransition, RevealOptions, ScrollAlignment,
+    RevealOptions, ScrollAlignment,
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
     element::ImageSrc,
     geometry::{Point, Points},
+    keymap::{OverFocused, When},
     prelude::*,
 };
 
@@ -131,11 +132,13 @@ fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_search_selection(
     query: &str,
     index: usize,
     loc: SettingsLocale,
     im_visible: bool,
+    active_section_sig: Signal<SettingsSection>,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
 ) {
@@ -157,11 +160,17 @@ fn preview_search_selection(
             .highlighted_title
             .set(Some(chosen.title.to_string()));
         signals.bump_highlight_reveal();
+        if active_section_sig.get_untracked() != chosen.section {
+            active_section_sig.set(chosen.section);
+        }
         bridge.send(SettingsCommand::SelectSection(chosen.section));
     } else {
         signals.search_selected_index.set(0);
         signals.highlighted_title.set(None);
         if let Some(section) = section_for_query(trimmed, loc, im_visible) {
+            if active_section_sig.get_untracked() != section {
+                active_section_sig.set(section);
+            }
             bridge.send(SettingsCommand::SelectSection(section));
         }
     }
@@ -199,6 +208,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let locale_sig = signal(initial.locale);
     let im_visible_sig = signal(initial.developer.im_channels_beta);
     let active_section_sig = signal(effective_section_for(&initial));
+    let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
     let ui_font_sig = signal(
         initial
@@ -227,17 +237,20 @@ pub fn SettingsRoot() -> impl IntoElement {
     let last_browser_start = signal(initial.browser.start_page_url.clone());
     let last_browser_search = signal(initial.browser.search_engine_url.clone());
 
-    // Keep lightweight shell signals, sequences, drafts, and page-switch motion
-    // synchronized without tearing down the persistent sidebar or search input.
+    // Keep lightweight shell signals, sequences, and drafts synchronized
+    // without tearing down the persistent sidebar or search input.
     {
         effect(move || {
             let snap = snap_sig.get();
+            let mut reopened = false;
 
             if snap.open_seq != last_open_seq.get_untracked() {
+                reopened = true;
                 last_open_seq.set(snap.open_seq);
                 signals.search_query.set(String::new());
                 signals.search_selected_index.set(0);
                 signals.search_focused.set(false);
+                signals.search_input_ref.blur();
                 signals.highlighted_title.set(None);
                 signals.close_popovers();
                 signals.active_modal.set(None);
@@ -253,7 +266,6 @@ pub fn SettingsRoot() -> impl IntoElement {
             if snap.focus_search_seq != last_focus_search_seq.get_untracked() {
                 last_focus_search_seq.set(snap.focus_search_seq);
                 signals.search_input_ref.focus();
-                signals.search_focused.set(true);
             }
 
             if let Some((seq, target)) = &snap.scroll_to_target
@@ -357,9 +369,16 @@ pub fn SettingsRoot() -> impl IntoElement {
             }
 
             let next_section = effective_section_for(&snap);
-            if next_section != active_section_sig.get_untracked() {
-                active_section_sig.set(next_section);
+            if reopened || next_section != last_snap_section.get_untracked() {
+                last_snap_section.set(next_section);
+                if next_section != active_section_sig.get_untracked() {
+                    active_section_sig.set(next_section);
+                }
             }
+        });
+
+        effect(move || {
+            let next_section = active_section_sig.get();
             if next_section != last_animated_section.get_untracked() {
                 last_animated_section.set(next_section);
                 let reveal_pending = signals.highlight_reveal_seq.get_untracked()
@@ -382,7 +401,14 @@ pub fn SettingsRoot() -> impl IntoElement {
         let im_visible = im_visible_sig.get();
         let ui_font = ui_font_sig.get();
 
-        let search_box = render_search_bar(loc, im_visible, signals, &b_shell, theme);
+        let search_box = render_search_bar(
+            active_section_sig,
+            loc,
+            im_visible,
+            signals,
+            &b_shell,
+            theme,
+        );
 
         // Top content header bar (46px, breadcrumb: Settings > <Section>, borderless tonal)
         let b_header = b_shell.clone();
@@ -713,29 +739,39 @@ pub fn SettingsRoot() -> impl IntoElement {
             .unwrap_or_else(|| view().size(px(0.0)).into_element())
     });
 
+    // Non-pressable focusable root wrapper: any pointer-down outside a text
+    // input moves keyboard focus here and natively blurs focused fields
+    // without intercepting Space/Return (since this wrapper has no on_press).
     view()
-        .relative()
         .size_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .rounded(px(SETTINGS_DIALOG_RADIUS))
-        .overflow_hidden()
-        .bg(rgba(0x00000000))
-        .on_layout(move |b: &Bounds<Points>| {
-            let w = b.size.width.0;
-            if w > 0.0 && (root_width.get_untracked() - w).abs() > 2.0 {
-                root_width.set(w);
-                let next_wide = w >= 768.0;
-                if next_wide != wide_layout_sig.get_untracked() {
-                    wide_layout_sig.set(next_wide);
-                }
-            }
-        })
-        .on_press(move |_: &PressEvent| {
-            signals.close_popovers();
-        })
-        .child(shell_view)
-        .child(modal_layer)
+        .focusable(true)
+        .child(
+            view()
+                .relative()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .rounded(px(SETTINGS_DIALOG_RADIUS))
+                .overflow_hidden()
+                .bg(rgba(0x00000000))
+                .on_layout(move |b: &Bounds<Points>| {
+                    let w = b.size.width.0;
+                    if w > 0.0 && (root_width.get_untracked() - w).abs() > 2.0 {
+                        root_width.set(w);
+                        let next_wide = w >= 768.0;
+                        if next_wide != wide_layout_sig.get_untracked() {
+                            wide_layout_sig.set(next_wide);
+                        }
+                    }
+                })
+                .on_press(move |_: &PressEvent| {
+                    signals.close_popovers();
+                })
+                .child(shell_view)
+                .child(modal_layer),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,60 +806,22 @@ fn render_wide_sidebar(
                         .px(px(12.0))
                         .pb(px(12.0))
                         .child(dynamic(move || {
-                            render_inline_search_results(loc, im_visible, signals, &b_res, theme)
+                            render_inline_search_results(
+                                active_section_sig,
+                                loc,
+                                im_visible,
+                                signals,
+                                &b_res,
+                                theme,
+                            )
                         })),
                 )
                 .into_element();
         }
 
-        let nav_refs: Arc<[ElementRef; 17]> = Arc::new(std::array::from_fn(|_| element_ref()));
         let hovered_section: Signal<Option<SettingsSection>> = signal(None);
 
-        let hover_refs = nav_refs.clone();
-        let active_refs = nav_refs.clone();
-
-        // Smooth hover glide fill that tracks hovered nav rows and steps aside
-        // cleanly over the active row or when leaving the sidebar.
-        let hover_pill = view()
-            .absolute()
-            .left(px(12.0))
-            .right(px(12.0))
-            .rounded(px(7.0))
-            .pointer_events(PointerEvents::None)
-            .bg(theme.surface_hover)
-            .follow(move || hovered_section.get().map(|s| hover_refs[section_index(s)]))
-            .follow_transition(move || {
-                (!reduce_motion()).then_some(LayoutTransition::new(LayoutCurve::EaseOut, 150.0))
-            })
-            .style_when(
-                move || {
-                    hovered_section
-                        .get()
-                        .is_none_or(|h| h == active_section_sig.get())
-                },
-                |s| s.opacity(0.0),
-            )
-            .transition_opacity()
-            .duration(110.0)
-            .ease_out();
-
-        // Spring-animated active section pill gliding smoothly across groups.
-        let active_pill = view()
-            .absolute()
-            .left(px(12.0))
-            .right(px(12.0))
-            .rounded(px(7.0))
-            .pointer_events(PointerEvents::None)
-            .bg(theme.surface_active)
-            .follow(move || Some(active_refs[section_index(active_section_sig.get())]))
-            .follow_transition(move || {
-                (!reduce_motion()).then_some(LayoutTransition::spring(
-                    Spring::new(250.0).damping_ratio(0.88),
-                ))
-            });
-
         let mut nav_groups = view()
-            .relative()
             .w_full()
             .flex_col()
             .gap(px(SETTINGS_NAVIGATION_GROUP_GAP))
@@ -831,9 +829,7 @@ fn render_wide_sidebar(
             .pb(px(14.0))
             .on_mouse_leave(move |_: &MouseEvent| {
                 hovered_section.set(None);
-            })
-            .child(hover_pill)
-            .child(active_pill);
+            });
 
         for group in NAV_GROUPS {
             let visible_sections: Vec<SettingsSection> = group
@@ -863,29 +859,39 @@ fn render_wide_sidebar(
 
             for section in visible_sections {
                 let b = b_body.clone();
-                let row_ref = &nav_refs[section_index(section)];
                 let icon_muted = with_alpha(theme.fg_muted, 0.85);
 
                 group_col = group_col.child(
                     button()
-                        .element_ref(row_ref)
                         .on_press(move || {
                             signals.close_popovers();
                             signals.highlighted_title.set(None);
+                            if active_section_sig.get_untracked() != section {
+                                active_section_sig.set(section);
+                            }
                             b.send(SettingsCommand::SelectSection(section));
                         })
                         .on_mouse_enter(move |_: &MouseEvent| {
                             hovered_section.set(Some(section));
                         })
+                        .on_mouse_leave(move |_: &MouseEvent| {
+                            if hovered_section.get_untracked() == Some(section) {
+                                hovered_section.set(None);
+                            }
+                        })
                         .w_full()
                         .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
                         .px(px(10.0))
                         .rounded(px(7.0))
-                        .bg(rgba(0x00000000))
-                        .transition_all()
-                        .duration(120.0)
-                        .ease_bezier(0.22, 1.0, 0.36, 1.0)
-                        .active(|s| s.scale(0.985))
+                        .bg(move || {
+                            if active_section_sig.get() == section {
+                                theme.surface_active
+                            } else if hovered_section.get() == Some(section) {
+                                theme.surface_hover
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
@@ -967,7 +973,12 @@ fn render_compact_nav(
                 .w_full()
                 .max_h(px(220.0))
                 .child(render_inline_search_results(
-                    loc, im_visible, signals, &b_body, theme,
+                    active_section_sig,
+                    loc,
+                    im_visible,
+                    signals,
+                    &b_body,
+                    theme,
                 ))
                 .into_element();
         }
@@ -996,6 +1007,9 @@ fn render_compact_nav(
                 move || {
                     signals.close_popovers();
                     signals.highlighted_title.set(None);
+                    if active_section_sig.get_untracked() != section {
+                        active_section_sig.set(section);
+                    }
                     b.send(SettingsCommand::SelectSection(section));
                 },
             ));
@@ -1017,7 +1031,9 @@ fn render_compact_nav(
         .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_search_bar(
+    active_section_sig: Signal<SettingsSection>,
     loc: SettingsLocale,
     im_visible: bool,
     signals: SettingsUiSignals,
@@ -1036,9 +1052,149 @@ fn render_search_bar(
     );
     let icon_focused = with_alpha(theme.fg, 0.85);
     let icon_idle = with_alpha(theme.fg_muted, 0.78);
+    let search_hovered = signal(false);
+
+    // Scoped keymap bindings active only while the search input is focused and
+    // no modal is covering the dialog. NSH suppresses raw `on_key_down` while
+    // editing text fields, so `on_key_with(..., OverFocused::Always)` is the
+    // authoritative path for ArrowUp/ArrowDown/Enter/Escape search control.
+    let key_scope_state = signal((
+        signals.search_focused.get_untracked() && signals.active_modal.get_untracked().is_none(),
+        !signals.search_query.get_untracked().trim().is_empty(),
+    ));
+    effect(move || {
+        let next = (
+            signals.search_focused.get() && signals.active_modal.get().is_none(),
+            !signals.search_query.get().trim().is_empty(),
+        );
+        if next != key_scope_state.get_untracked() {
+            key_scope_state.set(next);
+        }
+    });
+    let b_keys = bridge.clone();
+    let search_keybindings = dynamic(move || {
+        let (focused, has_query) = key_scope_state.get();
+        if focused && has_query {
+            let b_down = b_keys.clone();
+            on_key_with(
+                "down",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: true,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let cur_query = signals.search_query.get_untracked();
+                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    if !results.is_empty() {
+                        let cur = signals.search_selected_index.get_untracked();
+                        let next = wrap_search_selection(cur, 1, results.len());
+                        preview_search_selection(
+                            &cur_query,
+                            next,
+                            loc,
+                            im_visible,
+                            active_section_sig,
+                            signals,
+                            &b_down,
+                        );
+                    }
+                },
+            );
+
+            let b_up = b_keys.clone();
+            on_key_with(
+                "up",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: true,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let cur_query = signals.search_query.get_untracked();
+                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    if !results.is_empty() {
+                        let cur = signals.search_selected_index.get_untracked();
+                        let next = wrap_search_selection(cur, -1, results.len());
+                        preview_search_selection(
+                            &cur_query,
+                            next,
+                            loc,
+                            im_visible,
+                            active_section_sig,
+                            signals,
+                            &b_up,
+                        );
+                    }
+                },
+            );
+
+            let b_enter = b_keys.clone();
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: false,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let cur_query = signals.search_query.get_untracked();
+                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    if !results.is_empty() {
+                        let idx = signals
+                            .search_selected_index
+                            .get_untracked()
+                            .min(results.len() - 1);
+                        preview_search_selection(
+                            &cur_query,
+                            idx,
+                            loc,
+                            im_visible,
+                            active_section_sig,
+                            signals,
+                            &b_enter,
+                        );
+                    }
+                },
+            );
+        }
+
+        if focused {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: false,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !signals.search_query.get_untracked().is_empty() {
+                        signals.search_query.set(String::new());
+                        signals.search_selected_index.set(0);
+                        signals.highlighted_title.set(None);
+                    } else {
+                        signals.search_input_ref.blur();
+                    }
+                },
+            );
+        }
+
+        view()
+            .absolute()
+            .size(px(0.0))
+            .pointer_events(PointerEvents::None)
+            .into_element()
+    });
 
     let b_change = bridge.clone();
-    let b_key = bridge.clone();
     let inp = input()
         .element_ref(&signals.search_input_ref)
         .value(move || signals.search_query.get())
@@ -1056,57 +1212,24 @@ fn render_search_bar(
         })
         .on_change(move |v: &str| {
             signals.search_query.set(v.to_string());
-            preview_search_selection(v, 0, loc, im_visible, signals, &b_change);
-        })
-        .on_key_down(move |ev: &KeyEvent| {
-            let cur_query = signals.search_query.get_untracked();
-            let results = search_candidates_for_query(&cur_query, loc, im_visible);
-            match ev.key.as_str() {
-                "ArrowDown" => {
-                    if !results.is_empty() {
-                        let cur = signals.search_selected_index.get_untracked();
-                        let next = wrap_search_selection(cur, 1, results.len());
-                        preview_search_selection(
-                            &cur_query, next, loc, im_visible, signals, &b_key,
-                        );
-                        signals.search_input_ref.focus();
-                    }
-                }
-                "ArrowUp" => {
-                    if !results.is_empty() {
-                        let cur = signals.search_selected_index.get_untracked();
-                        let next = wrap_search_selection(cur, -1, results.len());
-                        preview_search_selection(
-                            &cur_query, next, loc, im_visible, signals, &b_key,
-                        );
-                        signals.search_input_ref.focus();
-                    }
-                }
-                "Enter" => {
-                    if !results.is_empty() {
-                        let idx = signals
-                            .search_selected_index
-                            .get_untracked()
-                            .min(results.len() - 1);
-                        preview_search_selection(&cur_query, idx, loc, im_visible, signals, &b_key);
-                    }
-                }
-                "Escape" => {
-                    if !cur_query.is_empty() {
-                        signals.search_query.set(String::new());
-                        signals.search_selected_index.set(0);
-                        signals.highlighted_title.set(None);
-                    } else {
-                        signals.search_input_ref.blur();
-                    }
-                }
-                _ => {}
-            }
+            preview_search_selection(
+                v,
+                0,
+                loc,
+                im_visible,
+                active_section_sig,
+                signals,
+                &b_change,
+            );
         });
 
     let clear_slot = dynamic(move || {
         if signals.search_query.get().is_empty() {
-            return view().size(px(0.0)).into_element();
+            return view()
+                .absolute()
+                .size(px(0.0))
+                .pointer_events(PointerEvents::None)
+                .into_element();
         }
         icon_btn(
             icons::x_mark(),
@@ -1125,27 +1248,34 @@ fn render_search_bar(
     });
 
     view()
+        .relative()
         .w_full()
         .h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))
         .px(px(10.0))
         .rounded(px(7.0))
-        .bg(theme.sidebar_bg)
         .cursor(Cursor::Text)
-        .transition_colors()
-        .duration(130.0)
-        .ease_out()
-        .hover(move |s| s.bg(search_hover))
-        .style_when(
-            move || signals.search_focused.get(),
-            move |s| s.bg(search_active),
-        )
+        .bg(move || {
+            if signals.search_focused.get() {
+                search_active
+            } else if search_hovered.get() {
+                search_hover
+            } else {
+                theme.sidebar_bg
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            search_hovered.set(true);
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            search_hovered.set(false);
+        })
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .on_press(move |_: &PressEvent| {
             signals.search_input_ref.focus();
-            signals.search_focused.set(true);
         })
+        .child(search_keybindings)
         .child(
             svg(icons::search())
                 .size(px(14.0))
@@ -1164,6 +1294,7 @@ fn render_search_bar(
 }
 
 fn render_inline_search_results(
+    active_section_sig: Signal<SettingsSection>,
     loc: SettingsLocale,
     im_visible: bool,
     signals: SettingsUiSignals,
@@ -1273,6 +1404,9 @@ fn render_inline_search_results(
                 signals.search_selected_index.set(idx);
                 signals.highlighted_title.set(Some(target_title.clone()));
                 signals.bump_highlight_reveal();
+                if active_section_sig.get_untracked() != target_section {
+                    active_section_sig.set(target_section);
+                }
                 b.send(SettingsCommand::SelectSection(target_section));
                 signals.search_input_ref.focus();
             })
@@ -1281,11 +1415,7 @@ fn render_inline_search_results(
             .py(px(6.0))
             .rounded(px(7.0))
             .bg(bg)
-            .transition_colors()
-            .duration(110.0)
-            .ease_out()
             .hover(move |s| s.bg(hover))
-            .active(|s| s.scale(0.985))
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -1497,5 +1627,31 @@ mod tests {
             !connections.contains(".z_index(45)"),
             "Row overflow menus must use anchored_menu_overlay instead of inline absolute positioning"
         );
+    }
+
+    #[test]
+    fn search_focus_keyboard_and_sidebar_interaction_contracts() {
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+
+        // Root has a non-pressable `.focusable(true)` wrapper so outside clicks
+        // natively blur the search input without leaving a stale caret/highlight.
+        assert!(prod_src.contains(".focusable(true)"));
+
+        // Search keyboard navigation uses scoped `on_key_with` with
+        // `OverFocused::Always` because NSH suppresses raw `on_key_down` while
+        // an input is editing.
+        assert!(prod_src.contains("on_key_with("));
+        assert!(prod_src.contains("OverFocused::Always"));
+        assert!(!prod_src.contains(".on_key_down("));
+
+        // Sidebar rows render direct instant hover/active fills without
+        // delayed `follow()` pills or press-scale ghosting.
+        assert!(!prod_src.contains("hover_pill"));
+        assert!(!prod_src.contains("active_pill"));
+        assert!(!prod_src.contains(".active(|s| s.scale("));
     }
 }
