@@ -68,8 +68,8 @@ use vibex_desktop_model::{
 use vibex_mobile_pairing::MobileCredentialBundle;
 
 use crate::refresh_policy::{
-    LAG_BATCH_WINDOW, LagPlan, LiveScope, RefreshScheduler, RefreshStep, RefreshUrgency,
-    ResumeAction, ResumeGate, ScopeTransition,
+    LAG_BATCH_WINDOW, LagPlan, LiveScope, LiveScopeRetry, RefreshScheduler, RefreshStep,
+    RefreshUrgency, ResumeAction, ResumeGate, ScopeTransition,
 };
 use vibex_mobile_ui::screens::terminal::{Terminal, TerminalApi, TerminalSessionStopped};
 use vibex_mobile_ui::{
@@ -495,6 +495,10 @@ struct EditState {
     expected_end_sequence: i64,
 }
 
+/// A test double for the live-scope RPC.
+#[cfg(test)]
+type LiveScopeRpc = Box<dyn FnMut(&LiveScope) -> BackendResult<()>>;
+
 /// The session shell's state and actions.
 #[derive(Clone)]
 pub struct SessionService {
@@ -759,6 +763,13 @@ pub struct SessionService {
     /// connect, when the handshake subscribed to everything).
     live_scope_applied: Rc<RefCell<Option<LiveScope>>>,
     live_scope_sync_running: Rc<Cell<bool>>,
+    /// When a live-scope update the runtime did not accept is tried again.
+    live_scope_retry: Rc<RefCell<LiveScopeRetry>>,
+    /// Cuts a live-scope retry wait short when the wanted scope changes.
+    live_scope_wake: Rc<Notify>,
+    /// Stands in for the live-scope RPC in tests.
+    #[cfg(test)]
+    live_scope_rpc: Rc<RefCell<Option<LiveScopeRpc>>>,
     /// Single-flight + dirty flags coalescing duplicate `reload(session_id)` calls.
     reload_in_flight: Rc<RefCell<Option<String>>>,
     reload_dirty: Rc<Cell<bool>>,
@@ -1171,6 +1182,10 @@ impl SessionService {
             connect_resync_covered: Rc::new(Cell::new(false)),
             live_scope_applied: Rc::new(RefCell::new(None)),
             live_scope_sync_running: Rc::new(Cell::new(false)),
+            live_scope_retry: Rc::new(RefCell::new(LiveScopeRetry::default())),
+            live_scope_wake: Rc::new(Notify::new()),
+            #[cfg(test)]
+            live_scope_rpc: Rc::new(RefCell::new(None)),
             reload_in_flight: Rc::new(RefCell::new(None)),
             reload_dirty: Rc::new(Cell::new(false)),
             reload_full_pending: Rc::new(Cell::new(false)),
@@ -1304,7 +1319,8 @@ impl SessionService {
     /// `RESUME_DEDUP_WINDOW`. A healthy socket gets a liveness probe (a proxy
     /// or VPN handoff may have silently broken the TCP mapping); the catalog is
     /// read only when the app is visible and the socket dropped or the last
-    /// read is stale.
+    /// read is stale. A wake that only probed while the app was hidden
+    /// (screen-on) does not stop the unlock that follows from reading it.
     pub fn resume(&self) {
         if !self.alive.get() {
             return;
@@ -1329,6 +1345,9 @@ impl SessionService {
             ResumeAction::ProbeAndRefresh => {
                 self.probe_now.set(true);
                 self.connection_wake.notify_one();
+                self.request_refresh(RefreshUrgency::Prompt, false);
+            }
+            ResumeAction::RefreshOnly => {
                 self.request_refresh(RefreshUrgency::Prompt, false);
             }
         }
@@ -2482,17 +2501,25 @@ impl SessionService {
     }
 
     /// Feeds a catalog read failure into the retry backoff. Timeouts and the
-    /// gateway's concurrency limit queue a capped, jittered retry; rate limits
-    /// only hold later reads back.
+    /// gateway's concurrency limit queue a capped, jittered retry; rate limits,
+    /// Relay bans, and a spent daily allowance only hold later reads back (the
+    /// allowance until it resets at 00:00 UTC).
     fn note_catalog_read_failed(&self, error: &BackendError) -> bool {
         let Some(signal) = crate::refresh_policy::backoff_signal(error) else {
             return false;
         };
+        let now = std::time::Instant::now();
         let retry = self.refresh.borrow_mut().note_failure(
-            std::time::Instant::now(),
+            now,
             signal,
             crate::refresh_policy::clock_jitter(),
         );
+        if let Some(floor) =
+            crate::refresh_policy::refusal_floor(error, crate::refresh_policy::unix_now_ms())
+        {
+            // A spent Relay daily allowance: nothing succeeds before 00:00 UTC.
+            self.refresh.borrow_mut().hold_for(now, floor);
+        }
         let failures = self.refresh.borrow().backoff().failures();
         if retry {
             log::warn!(
@@ -2640,6 +2667,7 @@ impl SessionService {
             self.connection_generation
                 .set(self.connection_generation.get().wrapping_add(1));
             *self.live_scope_applied.borrow_mut() = None;
+            self.live_scope_retry.borrow_mut().reset();
             self.connect_resync_covered.set(false);
             let had_active = self.active.get_untracked();
             let is_reconnect = self.workspace_records.with_untracked(|w| !w.is_empty());
@@ -2860,6 +2888,9 @@ impl SessionService {
                         } else if self.has_pending_unknown_mutations() {
                             self.reconcile_unknown_mutations();
                         }
+                        // A scope update that failed earlier is tried again
+                        // on a live socket, on its retry schedule.
+                        self.redrive_live_subscription(std::time::Instant::now());
                     }
                 }
                 heartbeat = timer(HEARTBEAT_INTERVAL);
@@ -3563,17 +3594,15 @@ impl SessionService {
             .and_then(|active| VibexSessionId::parse(active).ok());
         if plan.timeline {
             self.mark_timeline_caches_stale_after_lag();
-            let target = plan
-                .timeline_session
-                .as_deref()
-                .and_then(|id| VibexSessionId::parse(id).ok())
-                .or_else(|| active.clone());
-            if let Some(session_id) = target
+            // Several sessions may have lagged in one batch (older runtimes
+            // stream all of them); only the open one is re-read now.
+            if let Some(session_id) = active.as_ref()
+                && plan.timeline_target(Some(session_id.as_str())).is_some()
                 && !self.is_terminal_session(session_id.as_str())
             {
                 // An incremental reload: the lag flag makes it re-read from the
                 // trailing turn's boundary instead of the whole window.
-                self.reload(&session_id);
+                self.reload(session_id);
             }
         }
         if plan.unscoped
@@ -3606,6 +3635,14 @@ impl SessionService {
         }
     }
 
+    /// The live-event scope the screen needs now.
+    fn desired_live_scope(&self) -> LiveScope {
+        LiveScope::for_state(
+            self.foreground.get(),
+            self.active.get_untracked().as_deref(),
+        )
+    }
+
     /// Asks the runtime for the live-event scope the screen needs now: every
     /// topic but only the open session's timeline in the foreground, and
     /// neither timelines nor panel topics in the background.
@@ -3613,11 +3650,19 @@ impl SessionService {
     /// Single-flight: a change made while an update is in flight is applied
     /// by the same task once the first is accepted. Older runtimes ignore
     /// `session_ids` and keep streaming every session, which is still correct.
+    ///
+    /// A failed update is retried a few times on a doubling schedule (sooner
+    /// when the wanted scope changes meanwhile); past that the heartbeat
+    /// re-drives it through [`Self::redrive_live_subscription`], so one
+    /// transient failure never leaves the phone on the background scope.
     fn sync_live_subscription(&self) {
-        if !self.alive.get()
-            || self.connection.get_untracked() != ConnectionState::Online
-            || self.live_scope_sync_running.replace(true)
-        {
+        if !self.alive.get() || self.connection.get_untracked() != ConnectionState::Online {
+            return;
+        }
+        if self.live_scope_sync_running.replace(true) {
+            // The running task re-reads the wanted scope; wake it if it is
+            // waiting to retry a scope that is no longer wanted.
+            self.live_scope_wake.notify_one();
             return;
         }
         let service = self.clone();
@@ -3633,34 +3678,11 @@ impl SessionService {
                 && service.connection.get_untracked() == ConnectionState::Online
             {
                 let generation = service.connection_generation.get();
-                let active = service.active.get_untracked();
-                let next = LiveScope::for_state(service.foreground.get(), active.as_deref());
+                let next = service.desired_live_scope();
                 if service.live_scope_applied.borrow().as_ref() == Some(&next) {
                     break;
                 }
-                let web = service.web.clone();
-                let topics = next.topics.clone();
-                let session_ids = next
-                    .session_ids
-                    .iter()
-                    .filter_map(|id| VibexSessionId::parse(id).ok())
-                    .collect::<Vec<_>>();
-                let result = crate::runtime::handle()
-                    .spawn(async move {
-                        // Only an established socket can be re-scoped; never
-                        // let this select a route of its own.
-                        if web.transport().state().state
-                            != vibex_remote_client::RemoteConnectionState::Online
-                        {
-                            return Err(BackendError::offline(
-                                "remote_socket_down",
-                                "remote WebSocket is not connected",
-                            ));
-                        }
-                        web.update_live_subscription(topics, Some(session_ids))
-                            .await
-                    })
-                    .await;
+                let result = service.send_live_scope(&next).await;
                 if service.connection_generation.get() != generation {
                     // The socket was replaced meanwhile and its handshake
                     // subscribed to everything again: whatever this attempt
@@ -3670,22 +3692,106 @@ impl SessionService {
                     continue;
                 }
                 match result {
-                    Ok(Ok(())) => service.apply_live_scope(next),
-                    Ok(Err(error)) => {
+                    Ok(()) => {
+                        service.live_scope_retry.borrow_mut().reset();
+                        service.apply_live_scope(next);
+                    }
+                    Err(error) => {
+                        let now = std::time::Instant::now();
+                        let mut retry_in = service
+                            .live_scope_retry
+                            .borrow_mut()
+                            .on_failure(now, crate::refresh_policy::backoff_signal(&error));
+                        if let Some(floor) = crate::refresh_policy::refusal_floor(
+                            &error,
+                            crate::refresh_policy::unix_now_ms(),
+                        ) {
+                            // Nothing succeeds before the 00:00 UTC reset.
+                            service.live_scope_retry.borrow_mut().hold_for(now, floor);
+                            retry_in = None;
+                        }
                         log::warn!(
-                            "live subscription update failed: {} ({})",
+                            "live subscription update failed: {} ({}); retry in {retry_in:?}",
                             error.code,
                             error.message
                         );
-                        break;
-                    }
-                    Err(error) => {
-                        log::warn!("live subscription update did not finish: {error}");
-                        break;
+                        let Some(retry_in) = retry_in else {
+                            // Left to the heartbeat.
+                            break;
+                        };
+                        service.wait_live_scope_retry(retry_in, &next).await;
                     }
                 }
             }
         });
+    }
+
+    /// Re-drives a live-scope update that failed, once its retry is due.
+    /// Called on every successful heartbeat.
+    fn redrive_live_subscription(&self, now: std::time::Instant) {
+        if self.live_scope_sync_running.get()
+            || self.live_scope_applied.borrow().as_ref() == Some(&self.desired_live_scope())
+            || !self.live_scope_retry.borrow().due(now)
+        {
+            return;
+        }
+        self.sync_live_subscription();
+    }
+
+    /// Sends one live-scope update over the established socket.
+    async fn send_live_scope(&self, next: &LiveScope) -> BackendResult<()> {
+        #[cfg(test)]
+        if let Some(rpc) = self.live_scope_rpc.borrow_mut().as_mut() {
+            return rpc(next);
+        }
+        let web = self.web.clone();
+        let topics = next.topics.clone();
+        let session_ids = next
+            .session_ids
+            .iter()
+            .filter_map(|id| VibexSessionId::parse(id).ok())
+            .collect::<Vec<_>>();
+        crate::runtime::handle()
+            .spawn(async move {
+                // Only an established socket can be re-scoped; never let this
+                // select a route of its own.
+                if web.transport().state().state
+                    != vibex_remote_client::RemoteConnectionState::Online
+                {
+                    return Err(BackendError::offline(
+                        "remote_socket_down",
+                        "remote WebSocket is not connected",
+                    ));
+                }
+                web.update_live_subscription(topics, Some(session_ids))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(BackendError::failed(
+                    "live_subscription_task_failed",
+                    format!("live subscription update did not finish: {error}"),
+                ))
+            })
+    }
+
+    /// Waits `delay` before retrying `failed`, or less when the wanted scope
+    /// moves away from it, the socket changes, or the service stops.
+    async fn wait_live_scope_retry(&self, delay: Duration, failed: &LiveScope) {
+        let mut sleep = timer(delay);
+        loop {
+            tokio::select! {
+                () = &mut sleep => break,
+                () = self.live_scope_wake.notified() => {
+                    if !self.alive.get()
+                        || self.connection.get_untracked() != ConnectionState::Online
+                        || self.desired_live_scope() != *failed
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Records a scope the runtime accepted and re-reads what the previous,
@@ -26516,5 +26622,213 @@ mod background_send_reconciliation_tests {
         let mut app =
             Headless::start(EngineConfig::new(Root::of::<LiveScopeTransitionsView>())).unwrap();
         app.wait_for("live-scope-ok").unwrap();
+    }
+
+    /// Screen-on wakes the service while the app is still hidden (a probe
+    /// only); the unlock 1-4 s later must still read a catalog older than
+    /// 30 s, without probing the socket a second time.
+    #[component]
+    fn ScreenOnThenUnlockRefreshesView() -> impl IntoElement {
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, _, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        *service.refresh.borrow_mut() = super::RefreshScheduler::default();
+        service.refresh.borrow_mut().simulate_running_worker();
+        // The catalog was last read 45 s ago on this socket.
+        if let Some(stale) =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(45))
+        {
+            service
+                .refresh
+                .borrow_mut()
+                .note_success(stale, service.connection_generation.get());
+        }
+        service.probe_now.set(false);
+
+        // Screen on, still locked.
+        service.set_foreground(false);
+        service.resume();
+        assert!(service.probe_now.get(), "screen-on probes the socket");
+        assert!(!service.refresh.borrow().is_queued(), "hidden: no read");
+        service.probe_now.set(false);
+
+        // Unlock moments later: the lifecycle turns active first, then wakes.
+        service.set_foreground(true);
+        service.resume();
+        assert!(
+            service.refresh.borrow().is_queued(),
+            "the unlock reads the stale catalog"
+        );
+        assert!(
+            !service.probe_now.get(),
+            "the socket was probed moments ago"
+        );
+        assert!(
+            service.refresh.borrow().due_at(true).unwrap()
+                <= std::time::Instant::now() + crate::refresh_policy::PROMPT_REFRESH_DELAY,
+            "promptly, not paced like an invalidation"
+        );
+
+        // User-present fires with the unlock: merged.
+        *service.refresh.borrow_mut() = super::RefreshScheduler::default();
+        service.refresh.borrow_mut().simulate_running_worker();
+        service.resume();
+        assert!(!service.refresh.borrow().is_queued());
+        assert!(!service.probe_now.get());
+        service.shutdown();
+        view().child(text("screen-on-unlock-ok"))
+    }
+
+    #[test]
+    fn screen_on_probe_does_not_swallow_the_unlock_refresh() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<ScreenOnThenUnlockRefreshesView>(),
+        ))
+        .unwrap();
+        app.wait_for("screen-on-unlock-ok").unwrap();
+    }
+
+    /// Coming back to the foreground, the first scope update fails: the
+    /// service retries on its own and the foreground scope lands. A
+    /// rate-limited failure is not retried inline; the heartbeat re-drives it
+    /// once its wait is over.
+    #[component]
+    fn LiveScopeRetryView() -> impl IntoElement {
+        use super::LiveScope;
+        use crate::refresh_policy::{LIVE_SCOPE_RETRY_BASE, RATE_LIMIT_RETRY_BASE};
+        use std::collections::VecDeque;
+
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        let active = session_id.as_str().to_owned();
+        service.model.borrow_mut().session_id = Some(session_id.clone());
+        *service.reload_in_flight.borrow_mut() = Some(active.clone());
+        service.connection.set(ConnectionState::Online);
+        // Backgrounded, and the runtime accepted the background scope.
+        service.foreground.set(false);
+        *service.live_scope_applied.borrow_mut() = Some(LiveScope::for_state(false, Some(&active)));
+
+        let sent = Rc::new(std::cell::RefCell::new(Vec::<LiveScope>::new()));
+        let outcomes = Rc::new(std::cell::RefCell::new(
+            VecDeque::<BackendResult<()>>::from([Err(BackendError::failed(
+                "remote_rpc_timeout",
+                "the runtime did not answer in time",
+            ))]),
+        ));
+        {
+            let sent = sent.clone();
+            let outcomes = outcomes.clone();
+            *service.live_scope_rpc.borrow_mut() = Some(Box::new(move |scope: &LiveScope| {
+                sent.borrow_mut().push(scope.clone());
+                outcomes.borrow_mut().pop_front().unwrap_or(Ok(()))
+            }));
+        }
+        let foreground = LiveScope::for_state(true, Some(&active));
+        let background = LiveScope::for_state(false, Some(&active));
+
+        let check = service.clone();
+        spawn(async move {
+            let applied = || check.live_scope_applied.borrow().clone();
+            let settle = |want: LiveScope, within: Duration| {
+                let check = check.clone();
+                async move {
+                    let deadline = std::time::Instant::now() + within;
+                    while std::time::Instant::now() < deadline {
+                        if check.live_scope_applied.borrow().as_ref() == Some(&want)
+                            && !check.live_scope_sync_running.get()
+                        {
+                            return true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    false
+                }
+            };
+            let result: Result<(), String> = async {
+                // 1. Back to the foreground; the first update times out.
+                check.set_foreground(true);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if sent.borrow().len() != 1 || applied().as_ref() != Some(&background) {
+                    return Err(format!(
+                        "first attempt: sent={} applied_foreground={}",
+                        sent.borrow().len(),
+                        applied().as_ref() == Some(&foreground)
+                    ));
+                }
+                // The retry lands the foreground scope after the first wait.
+                if !settle(foreground.clone(), LIVE_SCOPE_RETRY_BASE * 4).await {
+                    return Err(format!("not retried: sent={}", sent.borrow().len()));
+                }
+                if sent.borrow().len() != 2 || sent.borrow()[1] != foreground {
+                    return Err(format!("retry: sent={}", sent.borrow().len()));
+                }
+                if check.live_scope_retry.borrow().failures() != 0 {
+                    return Err("retry state not reset after success".to_owned());
+                }
+
+                // 2. Background again (accepted), then a rate-limited restore.
+                outcomes.borrow_mut().extend([
+                    Ok(()),
+                    Err(BackendError::failed("relay_rate_limit", "slow down")),
+                ]);
+                check.set_foreground(false);
+                if !settle(background.clone(), Duration::from_secs(2)).await {
+                    return Err("background scope not applied".to_owned());
+                }
+                check.set_foreground(true);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if check.live_scope_sync_running.get()
+                    || applied().as_ref() != Some(&background)
+                    || sent.borrow().len() != 4
+                {
+                    return Err(format!(
+                        "rate limit retried inline: sent={}",
+                        sent.borrow().len()
+                    ));
+                }
+                // A heartbeat before the wait is over sends nothing.
+                let now = std::time::Instant::now();
+                check.redrive_live_subscription(now);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if sent.borrow().len() != 4 {
+                    return Err("heartbeat ignored the rate-limit wait".to_owned());
+                }
+                // The first heartbeat after it re-drives the foreground scope.
+                check.redrive_live_subscription(now + RATE_LIMIT_RETRY_BASE * 2);
+                if !settle(foreground.clone(), Duration::from_secs(2)).await {
+                    return Err(format!(
+                        "heartbeat did not re-drive: sent={}",
+                        sent.borrow().len()
+                    ));
+                }
+                if sent.borrow().len() != 5 {
+                    return Err(format!("re-drive: sent={}", sent.borrow().len()));
+                }
+                // Once applied, heartbeats send nothing more.
+                check.redrive_live_subscription(now + RATE_LIMIT_RETRY_BASE * 4);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if sent.borrow().len() != 5 {
+                    return Err("heartbeat re-sent an applied scope".to_owned());
+                }
+                Ok(())
+            }
+            .await;
+            check.shutdown();
+            status.set(match result {
+                Ok(()) => "live-scope-retry-ok".to_owned(),
+                Err(error) => format!("live-scope-retry-failed {error}"),
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn live_scope_update_failure_is_retried_until_the_foreground_scope_lands() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<LiveScopeRetryView>())).unwrap();
+        app.wait_for_within("live-scope-retry-ok", Duration::from_secs(20))
+            .unwrap();
     }
 }

@@ -9,6 +9,7 @@
 //! Everything in this module is plain state driven by an explicit `Instant`, so
 //! the policy is tested without timers, sockets, or a UI runtime.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use vibex_backend::{BackendError, BackendEventStream, BackendProjection, BackendRefetch};
@@ -58,6 +59,20 @@ pub(crate) const RESUME_CATALOG_FRESH_FOR: Duration = Duration::from_secs(30);
 
 /// Lag notices that arrive within this window are answered by one refetch.
 pub(crate) const LAG_BATCH_WINDOW: Duration = Duration::from_millis(150);
+
+/// Distinct sessions a lag batch remembers by name. Past this the batch is
+/// treated as if a lag named no session (the open transcript is re-read).
+pub(crate) const LAG_MAX_NAMED_SESSIONS: usize = 16;
+
+/// First wait before re-sending a live-scope update that failed.
+pub(crate) const LIVE_SCOPE_RETRY_BASE: Duration = Duration::from_secs(1);
+
+/// Longest wait between live-scope update attempts.
+pub(crate) const LIVE_SCOPE_RETRY_CAP: Duration = Duration::from_secs(300);
+
+/// Retries the update task makes on its own before it leaves the scope to the
+/// next heartbeat (which keeps retrying on the same, growing schedule).
+pub(crate) const LIVE_SCOPE_MAX_INLINE_RETRIES: u32 = 4;
 
 /// Every topic the phone listens to in the foreground.
 pub(crate) const FOREGROUND_TOPICS: &[&str] = &[
@@ -116,11 +131,35 @@ pub(crate) fn backoff_signal(error: &BackendError) -> Option<BackoffSignal> {
         | "relay_queue_limit"
         | "relay_connection_limit"
         | "relay_traffic_limit_exceeded"
-        | vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE => {
-            Some(BackoffSignal::RateLimited)
-        }
+        | vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE
+        | vibex_core::RELAY_NETWORK_BLOCKED_CODE
+        | vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE => Some(BackoffSignal::RateLimited),
         _ => None,
     }
+}
+
+/// How long a refusal says nothing can succeed, past the usual backoff. A
+/// used-up Relay daily allowance resets at 00:00 UTC, and every early retry
+/// against it counts towards an address ban; `now_unix_ms` is wall-clock time.
+pub(crate) fn refusal_floor(error: &BackendError, now_unix_ms: i64) -> Option<Duration> {
+    (error.code == vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE)
+        .then(|| until_next_utc_day(now_unix_ms))
+}
+
+/// Time until the next 00:00 UTC, when the Relay resets daily allowances.
+pub(crate) fn until_next_utc_day(now_unix_ms: i64) -> Duration {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let next = (now_unix_ms.div_euclid(DAY_MS) + 1) * DAY_MS;
+    Duration::from_millis(u64::try_from(next - now_unix_ms).unwrap_or(0))
+}
+
+/// The wall clock in Unix milliseconds, for [`refusal_floor`].
+pub(crate) fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// Capped exponential backoff with jitter for catalog reads.
@@ -167,6 +206,13 @@ impl RetryBackoff {
     pub(crate) fn on_success(&mut self) {
         self.failures = 0;
         self.until = None;
+    }
+
+    /// Holds every read back for at least `floor` from `now` (see
+    /// [`refusal_floor`]). Only a success clears it.
+    pub(crate) fn hold_for(&mut self, now: Instant, floor: Duration) {
+        let floor = now + floor;
+        self.until = Some(self.until.map_or(floor, |until| until.max(floor)));
     }
 
     pub(crate) fn failures(&self) -> u32 {
@@ -346,6 +392,11 @@ impl RefreshScheduler {
         &self.backoff
     }
 
+    /// Holds the next pass back for at least `floor` (see [`refusal_floor`]).
+    pub(crate) fn hold_for(&mut self, now: Instant, floor: Duration) {
+        self.backoff.hold_for(now, floor);
+    }
+
     /// Marks a worker as running without spawning one, so tests can observe
     /// what requests queue behind it.
     #[cfg(test)]
@@ -374,12 +425,25 @@ pub(crate) enum ResumeAction {
     ProbeOnly,
     /// Ping the socket and read the catalog.
     ProbeAndRefresh,
+    /// The socket was probed moments ago by a wake that arrived while the app
+    /// was not visible (screen-on before unlock); the app is visible now and
+    /// the catalog is stale, so read it without probing again.
+    RefreshOnly,
 }
 
 /// Merges resume triggers into one per [`RESUME_DEDUP_WINDOW`].
+///
+/// The socket probe and the foreground catalog read are deduplicated
+/// separately: screen-on fires while the app is still hidden and only probes,
+/// and the unlock that follows a few seconds later must still be allowed to
+/// refresh what the user is about to look at.
 #[derive(Debug, Default)]
 pub(crate) struct ResumeGate {
-    last: Option<Instant>,
+    /// The last wake that probed or reconnected the socket.
+    last_probe: Option<Instant>,
+    /// The last wake that arrived while the app was visible (and so decided
+    /// whether the catalog needed a read).
+    last_foreground: Option<Instant>,
 }
 
 impl ResumeGate {
@@ -390,26 +454,39 @@ impl ResumeGate {
         foreground: bool,
         catalog_fresh: bool,
     ) -> ResumeAction {
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < RESUME_DEDUP_WINDOW)
-        {
-            return ResumeAction::Ignore;
+        let recent = |at: Option<Instant>| {
+            at.is_some_and(|at| now.saturating_duration_since(at) < RESUME_DEDUP_WINDOW)
+        };
+        let probe_due = !recent(self.last_probe);
+        let foreground_due = foreground && !recent(self.last_foreground);
+        if probe_due {
+            self.last_probe = Some(now);
         }
-        self.last = Some(now);
+        if foreground_due {
+            self.last_foreground = Some(now);
+        }
         if !online {
-            ResumeAction::Reconnect
-        } else if foreground && !catalog_fresh {
-            ResumeAction::ProbeAndRefresh
-        } else {
-            ResumeAction::ProbeOnly
+            // A reconnect reads the catalog itself; one already under way (or
+            // the failed probe that started it) covers a later visible wake.
+            return if probe_due {
+                ResumeAction::Reconnect
+            } else {
+                ResumeAction::Ignore
+            };
+        }
+        let refresh = foreground_due && !catalog_fresh;
+        match (probe_due, refresh) {
+            (true, true) => ResumeAction::ProbeAndRefresh,
+            (true, false) => ResumeAction::ProbeOnly,
+            (false, true) => ResumeAction::RefreshOnly,
+            (false, false) => ResumeAction::Ignore,
         }
     }
 
     /// Forgets the last wake, so the next one is handled.
     #[cfg(test)]
     pub(crate) fn reset(&mut self) {
-        self.last = None;
+        *self = Self::default();
     }
 }
 
@@ -418,10 +495,14 @@ impl ResumeGate {
 pub(crate) struct LagPlan {
     /// Re-read the session catalog.
     pub(crate) catalog: bool,
-    /// Re-read the open transcript (a delta from its boundary).
+    /// Some transcript lagged: every cached transcript is stale.
     pub(crate) timeline: bool,
-    /// A specific session the stream named, when it named one.
-    pub(crate) timeline_session: Option<String>,
+    /// A timeline lag named no session (or more than
+    /// [`LAG_MAX_NAMED_SESSIONS`] were named): the open transcript is re-read.
+    pub(crate) timeline_unnamed: bool,
+    /// The sessions timeline lags named. Older runtimes stream every session
+    /// and lag them independently, so one batch can name several.
+    pub(crate) timeline_sessions: BTreeSet<String>,
     /// Re-read the open session's runtime selection, once.
     pub(crate) runtime: bool,
     pub(crate) files: bool,
@@ -447,8 +528,20 @@ impl LagPlan {
             scoped = true;
             if !covered_by_connect {
                 self.timeline = true;
-                if let Some(session_id) = refetch.session_id.as_ref() {
-                    self.timeline_session = Some(session_id.as_str().to_owned());
+                match refetch.session_id.as_ref() {
+                    Some(session_id) if !self.timeline_unnamed => {
+                        self.timeline_sessions
+                            .insert(session_id.as_str().to_owned());
+                        if self.timeline_sessions.len() > LAG_MAX_NAMED_SESSIONS {
+                            self.timeline_sessions.clear();
+                            self.timeline_unnamed = true;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.timeline_sessions.clear();
+                        self.timeline_unnamed = true;
+                    }
                 }
             }
         }
@@ -493,6 +586,16 @@ impl LagPlan {
 
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The open session, when the batch says its transcript must be re-read:
+    /// a lag named it, or named no session at all. A batch that only named
+    /// other sessions leaves the open transcript alone (their caches are
+    /// marked stale), however the notices were ordered.
+    pub(crate) fn timeline_target<'a>(&self, active: Option<&'a str>) -> Option<&'a str> {
+        let active = active?;
+        (self.timeline && (self.timeline_unnamed || self.timeline_sessions.contains(active)))
+            .then_some(active)
     }
 }
 
@@ -564,6 +667,70 @@ impl ScopeTransition {
             reload_active,
             panels_stale,
         }
+    }
+}
+
+/// Retry schedule for a live-scope update the runtime did not accept.
+///
+/// A failed update leaves the phone on whatever scope the runtime last
+/// accepted; coming back to the foreground on the background scope would
+/// leave the open transcript without live events. The task retries a few
+/// times on a doubling schedule, then the heartbeat re-drives it whenever
+/// [`LiveScopeRetry::due`] says so, so a transport that keeps refusing costs
+/// at most one update per [`LIVE_SCOPE_RETRY_CAP`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveScopeRetry {
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl LiveScopeRetry {
+    /// Records a failed update. Returns the wait before the task retries on
+    /// its own, or `None` when the retry is left to the heartbeat (the inline
+    /// budget is spent, or the Relay is rate-limiting the phone).
+    pub(crate) fn on_failure(
+        &mut self,
+        now: Instant,
+        signal: Option<BackoffSignal>,
+    ) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        let delay = match signal {
+            Some(BackoffSignal::RateLimited) => {
+                RetryBackoff::base_delay(BackoffSignal::RateLimited, self.failures)
+            }
+            _ => {
+                let exponent = self.failures.saturating_sub(1).min(16);
+                LIVE_SCOPE_RETRY_BASE
+                    .saturating_mul(1u32 << exponent)
+                    .min(LIVE_SCOPE_RETRY_CAP)
+            }
+        };
+        self.not_before = Some(now + delay);
+        (signal != Some(BackoffSignal::RateLimited)
+            && self.failures <= LIVE_SCOPE_MAX_INLINE_RETRIES)
+            .then_some(delay)
+    }
+
+    /// Holds the next attempt back for at least `floor` (see
+    /// [`refusal_floor`]).
+    pub(crate) fn hold_for(&mut self, now: Instant, floor: Duration) {
+        let floor = now + floor;
+        self.not_before = Some(self.not_before.map_or(floor, |at| at.max(floor)));
+    }
+
+    /// The runtime accepted a scope, or a new socket started from scratch.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether another attempt may start at `now`.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.not_before.is_none_or(|at| now >= at)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
     }
 }
 
@@ -810,7 +977,80 @@ mod tests {
             signal(vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE),
             Some(BackoffSignal::RateLimited)
         );
+        assert_eq!(
+            signal(vibex_core::RELAY_NETWORK_BLOCKED_CODE),
+            Some(BackoffSignal::RateLimited)
+        );
+        assert_eq!(
+            signal(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE),
+            Some(BackoffSignal::RateLimited)
+        );
         assert_eq!(signal("remote_socket_down"), None);
+    }
+
+    #[test]
+    fn relay_bans_and_spent_allowances_never_retry_on_their_own() {
+        let now = Instant::now();
+        for code in [
+            vibex_core::RELAY_NETWORK_BLOCKED_CODE,
+            vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+        ] {
+            let error = BackendError::offline(code, "refused");
+            let signal = backoff_signal(&error).expect("a back-off signal");
+            let mut scheduler = RefreshScheduler::default();
+            assert!(!scheduler.note_failure(now, signal, 0.5), "{code}");
+            assert!(
+                scheduler
+                    .backoff()
+                    .blocked_until()
+                    .is_some_and(|until| until >= now + RATE_LIMIT_RETRY_BASE.mul_f64(0.75)),
+                "{code}"
+            );
+            let mut live = LiveScopeRetry::default();
+            assert_eq!(live.on_failure(now, Some(signal)), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_spent_daily_allowance_holds_reads_until_00_00_utc() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let spent = BackendError::offline(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE, "x");
+        let banned = BackendError::offline(vibex_core::RELAY_NETWORK_BLOCKED_CODE, "x");
+        // 18:00 UTC: six hours to the reset.
+        let evening = 3 * DAY_MS + 18 * 60 * 60 * 1000;
+        assert_eq!(
+            refusal_floor(&spent, evening),
+            Some(Duration::from_secs(6 * 60 * 60))
+        );
+        assert_eq!(
+            until_next_utc_day(3 * DAY_MS),
+            Duration::from_millis(DAY_MS as u64)
+        );
+        assert_eq!(until_next_utc_day(4 * DAY_MS - 1), ms(1));
+        // A ban lifts on the Relay's own schedule: the backoff covers it.
+        assert_eq!(refusal_floor(&banned, evening), None);
+        assert_eq!(
+            refusal_floor(&BackendError::failed("relay_rate_limit", "x"), evening),
+            None
+        );
+
+        // The floor outlasts the rate-limit cap; only a success clears it.
+        let now = Instant::now();
+        let floor = refusal_floor(&spent, evening).unwrap();
+        let mut scheduler = RefreshScheduler::default();
+        scheduler.note_failure(now, BackoffSignal::RateLimited, 0.5);
+        scheduler.hold_for(now, floor);
+        scheduler.request(now, RefreshUrgency::Prompt, false);
+        assert_eq!(scheduler.due_at(true), Some(now + floor));
+        assert!(now + floor > now + RATE_LIMIT_RETRY_CAP);
+        scheduler.note_success(now, 1);
+        assert!(scheduler.due_at(true).unwrap() <= now + PROMPT_REFRESH_DELAY);
+
+        let mut live = LiveScopeRetry::default();
+        let _ = live.on_failure(now, Some(BackoffSignal::RateLimited));
+        live.hold_for(now, floor);
+        assert!(!live.due(now + RATE_LIMIT_RETRY_CAP));
+        assert!(live.due(now + floor));
     }
 
     #[test]
@@ -879,6 +1119,115 @@ mod tests {
             gate.decide(later, true, true, false),
             ResumeAction::ProbeAndRefresh
         );
+    }
+
+    #[test]
+    fn screen_on_probe_does_not_swallow_the_unlock_refresh() {
+        // Screen-on fires while the app is hidden, the user unlocks 1-4 s
+        // later, and the catalog was last read well over 30 s ago.
+        for unlock_after in [ms(1_000), ms(2_500), ms(4_000), ms(4_999)] {
+            let now = Instant::now();
+            let mut gate = ResumeGate::default();
+            assert_eq!(
+                gate.decide(now, true, false, false),
+                ResumeAction::ProbeOnly,
+                "screen-on only probes"
+            );
+            let unlock = now + unlock_after;
+            assert_eq!(
+                gate.decide(unlock, true, true, false),
+                ResumeAction::RefreshOnly,
+                "unlock after {unlock_after:?} refreshes without a second probe"
+            );
+            // Lifecycle-active and user-present that fire with the unlock
+            // merge into it (while the screen-on probe still covers them).
+            if unlock_after + ms(900) >= RESUME_DEDUP_WINDOW {
+                continue;
+            }
+            assert_eq!(
+                gate.decide(unlock + ms(50), true, true, false),
+                ResumeAction::Ignore
+            );
+            assert_eq!(
+                gate.decide(unlock + ms(900), true, false, false),
+                ResumeAction::Ignore
+            );
+        }
+
+        // A fresh catalog still needs nothing on unlock.
+        let now = Instant::now();
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.decide(now, true, false, false),
+            ResumeAction::ProbeOnly
+        );
+        assert_eq!(
+            gate.decide(now + ms(2_000), true, true, true),
+            ResumeAction::Ignore
+        );
+
+        // Screen-on found the socket down and reconnected; the reconnect reads
+        // the catalog itself, so an unlock while it is still connecting does
+        // not start a second reconnect.
+        let now = Instant::now();
+        let mut gate = ResumeGate::default();
+        assert_eq!(
+            gate.decide(now, false, false, false),
+            ResumeAction::Reconnect
+        );
+        assert_eq!(
+            gate.decide(now + ms(2_000), false, true, false),
+            ResumeAction::Ignore
+        );
+        // Past the window the socket is probed again.
+        assert_eq!(
+            gate.decide(now + RESUME_DEDUP_WINDOW, true, true, false),
+            ResumeAction::ProbeOnly,
+            "the unlock 2 s in already decided the visible refresh"
+        );
+        assert_eq!(
+            gate.decide(now + RESUME_DEDUP_WINDOW * 2, true, true, false),
+            ResumeAction::ProbeAndRefresh
+        );
+    }
+
+    #[test]
+    fn live_scope_retries_inline_then_defers_to_the_heartbeat() {
+        let now = Instant::now();
+        let mut retry = LiveScopeRetry::default();
+        assert!(retry.due(now));
+        let mut previous = Duration::ZERO;
+        for attempt in 1..=LIVE_SCOPE_MAX_INLINE_RETRIES {
+            let wait = retry
+                .on_failure(now, Some(BackoffSignal::Transient))
+                .expect("within the inline budget");
+            assert!(wait > previous, "attempt {attempt}: {wait:?}");
+            assert!(!retry.due(now));
+            assert!(retry.due(now + wait));
+            previous = wait;
+        }
+        assert_eq!(previous, LIVE_SCOPE_RETRY_BASE * 8);
+        // Past the inline budget the heartbeat re-drives it, still spaced out.
+        assert_eq!(retry.on_failure(now, None), None);
+        assert!(!retry.due(now + LIVE_SCOPE_RETRY_BASE * 15));
+        assert!(retry.due(now + LIVE_SCOPE_RETRY_BASE * 16));
+        for _ in 0..30 {
+            let _ = retry.on_failure(now, None);
+        }
+        assert!(retry.due(now + LIVE_SCOPE_RETRY_CAP));
+        assert_eq!(retry.failures(), LIVE_SCOPE_MAX_INLINE_RETRIES + 31);
+        retry.reset();
+        assert!(retry.due(now));
+        assert_eq!(retry.failures(), 0);
+
+        // A rate limit is never retried inline, and waits it out.
+        let mut limited = LiveScopeRetry::default();
+        assert_eq!(
+            limited.on_failure(now, Some(BackoffSignal::RateLimited)),
+            None
+        );
+        assert!(!limited.due(now + RATE_LIMIT_RETRY_BASE - ms(1)));
+        assert!(limited.due(now + RATE_LIMIT_RETRY_BASE));
     }
 
     #[test]
@@ -951,6 +1300,83 @@ mod tests {
         let (stream, hint) = refetch("terminal");
         plan.absorb(stream, &hint, false);
         assert!(plan.unscoped && plan.catalog);
+    }
+
+    fn named_timeline_lag(session_id: &vibex_core::VibexSessionId) -> BackendRefetch {
+        BackendRefetch {
+            session_id: Some(session_id.clone()),
+            timeline: true,
+            runtime: false,
+            runtime_selection: false,
+            projection: None,
+        }
+    }
+
+    #[test]
+    fn lag_batch_prefers_the_open_session_over_the_last_named_one() {
+        let active = vibex_core::VibexSessionId::new();
+        let other = vibex_core::VibexSessionId::new();
+        let another = vibex_core::VibexSessionId::new();
+
+        // An older runtime lags the open session and then two background
+        // ones inside one batch window: the open one is still re-read.
+        let mut plan = LagPlan::default();
+        for session in [&active, &other, &another] {
+            plan.absorb(
+                BackendEventStream::Timeline,
+                &named_timeline_lag(session),
+                false,
+            );
+        }
+        assert_eq!(
+            plan.timeline_target(Some(active.as_str())),
+            Some(active.as_str())
+        );
+        // Order does not matter.
+        let mut reversed = LagPlan::default();
+        for session in [&another, &other, &active] {
+            reversed.absorb(
+                BackendEventStream::Timeline,
+                &named_timeline_lag(session),
+                false,
+            );
+        }
+        assert_eq!(reversed, plan);
+
+        // Only background sessions lagged: the open transcript is left alone
+        // (their caches are marked stale by the flush).
+        let mut background = LagPlan::default();
+        background.absorb(
+            BackendEventStream::Timeline,
+            &named_timeline_lag(&other),
+            false,
+        );
+        assert!(background.timeline);
+        assert_eq!(background.timeline_target(Some(active.as_str())), None);
+        assert_eq!(background.timeline_target(None), None);
+
+        // A lag that names no session covers the open one.
+        let (stream, hint) = refetch("agent_session");
+        background.absorb(stream, &hint, false);
+        assert_eq!(
+            background.timeline_target(Some(active.as_str())),
+            Some(active.as_str())
+        );
+
+        // The named set stays small: past the cap it degrades to "unnamed".
+        let mut flood = LagPlan::default();
+        for _ in 0..=LAG_MAX_NAMED_SESSIONS {
+            flood.absorb(
+                BackendEventStream::Timeline,
+                &named_timeline_lag(&vibex_core::VibexSessionId::new()),
+                false,
+            );
+        }
+        assert!(flood.timeline_unnamed && flood.timeline_sessions.is_empty());
+        assert_eq!(
+            flood.timeline_target(Some(active.as_str())),
+            Some(active.as_str())
+        );
     }
 
     #[test]
