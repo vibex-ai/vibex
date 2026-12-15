@@ -154,6 +154,36 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
 - **Errors.** Every `helper_*` code maps to its own localized line; codes are
   never shown. Configuration-related ones link to the settings page.
 
+### Composer prompt rephraser
+
+| Feature | Where | Notes |
+| --- | --- | --- |
+| Composer prompt rephraser (PR2) | `apps/desktop/src/composer_rephrase.rs` | See `docs/specs/surfaces/desktop-composer-sidebar.md` → *The Prompt Rephraser* |
+
+The rephraser resolves its target through `HelperAiUiState::target` (via
+`helper_ai_target`), so it sends nothing while the source is Off: the wand
+opens a setup hint pointing at this settings page instead. On a remote runtime
+it shows the `helper_unavailable` copy without making a call. It:
+
+- masks inline tokens and attachment markers as `⟦n⟧` placeholders before the
+  call and refuses a reply that loses, duplicates or invents one
+  (`rephrase_lost_attachment`);
+- applies `unwrap_reply` to the answer (a rewritten prompt wrapped whole in a
+  fence or quotes is wrapping, not content);
+- reads `include_project_context`: the *Improve with context* mode always sends
+  `CLAUDE.md` / `AGENTS.md` (8 KB each) as helper-only context, and the other
+  modes do so when the switch is on. The files go in the system prompt and never
+  into the Agent message;
+- maps every `helper_*` code to its own localized sentence, with a link back to
+  this page for `helper_not_configured` and `helper_gateway_unavailable`.
+
+The localized copy for the Helper AI's own failures (`helper_not_configured`,
+`helper_gateway_unavailable`, `helper_timeout`, `helper_upstream`,
+`helper_empty_reply`) lives once in `helper_ai_error_copy` next to
+`helper_ai_target` in `apps/desktop/src/app.rs`, for every helper to share;
+`helper_unavailable` is phrased by each feature, since it is the feature that
+is unavailable on a remote runtime.
+
 ## Tests
 
 - `crates/desktop-model/src/helper_ai.rs`, `ui_state.rs`: defaults, clamping,
@@ -179,3 +209,7 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
   capped, scrolling layout (gpui tests); `crates/vibex-locale/src/locale.rs`
   (`commit_message_copy_rows_cover_all_shipped_languages`): every commit-message
   line has a row for the seven added languages.
+- `apps/desktop/src/composer_rephrase.rs`: placeholder masking (lost,
+  duplicated, invented), prompts per mode with context capping, reply
+  unwrapping, the request built from preferences, the wand's placement, and a
+  gpui test for Accept → Undo restoring the exact draft.

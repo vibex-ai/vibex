@@ -16,6 +16,11 @@ pub struct ToggleRightRail;
 #[action(namespace = vibex, no_json)]
 pub struct ToggleComposerMode;
 
+/// Opens the Composer's prompt rephraser, or runs it when it is already open.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct RephraseComposerDraft;
+
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
 pub struct OpenSettings;

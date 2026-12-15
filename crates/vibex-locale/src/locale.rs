@@ -592,4 +592,64 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn composer_rephrase_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Rephrase draft with Helper AI",
+            "Choose a Helper AI model in Settings → Helper AI first.",
+            "The Model Gateway isn't running. Start it, or point the Helper AI at a Provider.",
+            "The Helper AI took too long to answer. Try again.",
+            "The model refused the request or couldn't be reached.",
+            "The model returned an empty answer. Try again.",
+            "Fix spelling",
+            "Rephrase",
+            "Improve with context",
+            "Optional: how to rewrite it (e.g. more concise)",
+            "Rephrasing runs on a local runtime only.",
+            "The rewrite dropped or changed a mention or attachment, so it wasn't applied. Try again.",
+            "This draft has mentions or attachments and also contains ⟦ ⟧ brackets, which the rephraser reserves for them.",
+            "The draft changed while the rewrite was running. Run it again.",
+            "There's no text to rewrite, only mentions and attachments.",
+            "Rephrasing failed: {message}",
+            "Rephrase prompt with Helper AI",
+            "Sends CLAUDE.md and AGENTS.md from this workspace as reference (up to 8 KB each). They are never added to your message.",
+            "The Helper AI is off. Choose where helper requests go in Settings → Helper AI.",
+            "Open Helper AI settings",
+            "Rephrasing…",
+            "No changes suggested.",
+            "Try again",
+            "Rephrase prompt",
+            "Draft rephrased",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for composer rephrase key {key:?}")
+            });
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                if key.contains("{message}") {
+                    assert!(
+                        translated.contains("{message}"),
+                        "{key:?} must preserve {{message}} placeholder for {locale:?}: {translated:?}"
+                    );
+                }
+            }
+        }
+    }
 }

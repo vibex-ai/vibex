@@ -34685,6 +34685,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-forge-ui@0.1.15:09f4cde5616a5327",
+      "name": "vibex-forge-ui",
+      "version": "0.1.15",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-forge-ui@0.1.15",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-forge-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-fs@0.1.15:9fbf48bd55955db3",
       "name": "vibex-fs",
       "version": "0.1.15",
@@ -35202,6 +35238,42 @@
         {
           "name": "vibex:cargo-source",
           "value": "path:crates/vibex-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:vibex-usage-ui@0.1.15:34cce9d969297145",
+      "name": "vibex-usage-ui",
+      "version": "0.1.15",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-usage-ui@0.1.15",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-usage-ui"
         },
         {
           "name": "vibex:selected-license",
@@ -41890,7 +41962,7 @@
     },
     {
       "type": "file",
-      "bom-ref": "asset:vibex-desktop-reviewed-icons:56a40e7d91a43b49",
+      "bom-ref": "asset:vibex-desktop-reviewed-icons:09565b64c19a9d77",
       "name": "Vibex Desktop GPUI reviewed icon bundle",
       "version": "0.1.1",
       "licenses": [
@@ -41901,7 +41973,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "56a40e7d91a43b492604e44348c444cf012c435cc82dd3d6ed9b5eb9dfe343aa"
+          "content": "09565b64c19a9d770bf9520a53340e942c553c8862e2c911cfdfe0df8afeb3fc"
         }
       ],
       "externalReferences": [
@@ -41921,7 +41993,7 @@
         },
         {
           "name": "vibex:file-count",
-          "value": "244"
+          "value": "245"
         },
         {
           "name": "vibex:selected-license",
@@ -42399,7 +42471,7 @@
       "dependsOn": []
     },
     {
-      "ref": "asset:vibex-desktop-reviewed-icons:56a40e7d91a43b49",
+      "ref": "asset:vibex-desktop-reviewed-icons:09565b64c19a9d77",
       "dependsOn": []
     },
     {
@@ -50571,7 +50643,7 @@
       "ref": "cargo:vibex-desktop@0.1.15:8be20e5fa4f9b6f0",
       "dependsOn": [
         "asset:vibex-desktop-application-icons:6d723c8f201e9676",
-        "asset:vibex-desktop-reviewed-icons:56a40e7d91a43b49",
+        "asset:vibex-desktop-reviewed-icons:09565b64c19a9d77",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:axum@0.8.9:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
@@ -50631,11 +50703,13 @@
         "cargo:vibex-core@0.1.15:a1f32ad3e304847a",
         "cargo:vibex-desktop-model@0.1.15:3eccb8226f5ee757",
         "cargo:vibex-desktop-runtime@0.1.15:7b92bf06aa544433",
+        "cargo:vibex-forge-ui@0.1.15:09f4cde5616a5327",
         "cargo:vibex-phone@0.1.15:450e50912b64b981",
         "cargo:vibex-remote-client@0.1.15:fbf177affd133cad",
         "cargo:vibex-terminal@0.1.15:73363de7836b4dd0",
         "cargo:vibex-tui@0.1.15:97b7354da06442ef",
         "cargo:vibex-ui@0.1.15:5b03b27578a01810",
+        "cargo:vibex-usage-ui@0.1.15:34cce9d969297145",
         "cargo:windows-sys@0.59.0:c19b7c6f923b580a",
         "font:vibex-desktop-ibm-plex-sans:550b0b7d6dee90b4",
         "font:vibex-desktop-lilex:8e69f85c04197d91",
@@ -50663,6 +50737,19 @@
         "cargo:vibex-git@0.1.15:b6ca7a78bc73d037",
         "cargo:vibex-remote@0.1.15:b2402acf3d0333d8",
         "cargo:vibex-terminal@0.1.15:73363de7836b4dd0"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-forge-ui@0.1.15:09f4cde5616a5327",
+      "dependsOn": [
+        "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.9.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.9.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.15:a1f32ad3e304847a",
+        "cargo:vibex-ui@0.1.15:5b03b27578a01810"
       ]
     },
     {
@@ -50941,6 +51028,20 @@
         "cargo:vibex-desktop-model@0.1.15:3eccb8226f5ee757",
         "cargo:vibex-locale@0.1.15:f543b0d548399aaa",
         "cargo:vibex-terminal-ui@0.1.15:81e25774d4aead5f"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-usage-ui@0.1.15:34cce9d969297145",
+      "dependsOn": [
+        "cargo:chrono@0.4.45:c19b7c6f923b580a",
+        "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.9.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.9.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.15:a1f32ad3e304847a",
+        "cargo:vibex-ui@0.1.15:5b03b27578a01810"
       ]
     },
     {

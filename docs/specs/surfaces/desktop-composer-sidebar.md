@@ -288,10 +288,10 @@ controls down inside a 48px surface.
 
 The surface itself carries only what edits the draft:
 
-| Density | Attach | Expand |
-| --- | --- | --- |
-| Slim | row, left of the text | row, left of the text |
-| Full | control row, bottom-left | trailing corner, top-right |
+| Density | Attach | Expand | Rephrase |
+| --- | --- | --- | --- |
+| Slim | row, left of the text | row, left of the text | row, before the run configuration |
+| Full | control row, bottom-left | trailing corner, top-right | `composer-runtime-controls-right`, before the run configuration |
 
 The schedule, the terminal, and the context-usage ring are not surface controls:
 none of them edits the draft, so they answer for the session as a whole and live
@@ -352,9 +352,10 @@ Both densities of one control share one fade key (`COMPOSER_ATTACH_HOVER_KEY`,
 pointer, and a renamed key would drop the highlight at the moment the reader is
 watching it.
 
-The slim row then reads attach -> expand -> run configuration -> send, with no
-fold-menu: four separate controls fit because the row only seats two of them
-plus the cascade and the action. The two utility controls share a 30px seat
+The slim row then reads attach -> expand -> rephrase -> run configuration ->
+send, with no fold-menu: five separate controls fit because the row only seats
+three of them plus the cascade and the action. The three utility controls share
+a 30px seat
 (`COMPOSER_SLIM_ROW_CONTROL_SIZE`) and draw 15px marks in muted ink; the send
 disc is the row's tallest control at 32px (`COMPOSER_SLIM_PRIMARY_ACTION_SIZE`)
 and its only saturated mark, so the row gains its weight from color rather than
@@ -419,6 +420,102 @@ input's line advance plus its own padding, then the row's insets, the control
 row, and the surface hairline. Do not grow a fixed base instead: the old
 `base + (rows - 2) x advance` reserved a blank band under the last line, and
 that band is what the reader sees as wasted input space.
+
+### The Prompt Rephraser
+
+The wand (`composer-rephrase`, Lucide's `wand-sparkles`, fade key
+`COMPOSER_REPHRASE_HOVER_KEY`) rewrites the draft through the shared Helper AI
+client (`docs/specs/runtime/helper-ai.md`); it is the first consumer of that
+client. It is built once per frame by `render_composer_rephrase_control` and
+seated by whichever density is drawn (`.children(rephrase_control.take())`),
+immediately before the run-configuration control, at the seat size of the row
+it lands on. Like every surface instrument it is a ghost button with a tinted
+child glyph inside `composer_instrument_hover_target`; the trigger is the
+button itself because `Popover::trigger` needs a `Selectable`. It is disabled
+while the draft is blank or an Agent action is pending.
+
+The panel is a `Popover` anchored `BottomRight` above the wand. It carries the
+three modes (**Fix spelling**, **Rephrase** with an optional one-line
+instruction, **Improve with context**), a Run button, and then one of:
+
+- **Setup hint** — the Helper AI source is Off or incomplete: a short sentence
+  and an *Open Helper AI settings* button (`open_settings_section(HelperAi)`),
+  never a failed request. A remote runtime shows the `helper_unavailable` copy.
+- **Running** — a spinner and *Cancel*. Cancel, closing the panel, or the view
+  being evicted drops the task, which aborts the helper call; a late answer for
+  an older run is ignored by its serial.
+- **Preview** — a word-level diff (`similar::TextDiff::from_words`) of the
+  draft and the rewrite, flattened into one wrapped paragraph with removed words
+  struck through in `danger` and added words in `success`, inside a
+  `220px`-max scroll area, with *Discard / Retry / Accept*. Mentions and
+  attachments show as their labels, not as placeholders.
+- **Error** — friendly copy per code (`rephrase_error_copy`), plus *Open Helper
+  AI settings* for `helper_not_configured` / `helper_gateway_unavailable` and
+  *Try again* where retrying can help.
+
+**Token safety.** Mentions are inline tokens and attachments are marker text
+(`attachment_<n>…_vbx`) whose metadata lives beside the draft. Before a call
+`mask_composer_draft` replaces each token span and each marker with `⟦n⟧`,
+numbered in reading order; a draft that contains `⟦`/`⟧` is refused only when
+it also has something to mask (with no mentions or attachments it is sent, and
+read back, verbatim).
+`unmask_composer_reply` accepts a reply only if every `⟦1⟧…⟦N⟧` appears exactly
+once and no other placeholder or stray bracket appears, then rebuilds the text
+and re-attaches each token with `InputContent::with_token` at its new range
+(attachment markers are re-padded off their neighbours, words and mentions
+alike). Anything else is
+refused as `rephrase_lost_attachment` — the rewrite is never applied with a
+mention or attachment missing. The reply is passed through `unwrap_reply` first.
+
+**Accept and Undo.** Accept first checks the draft still equals the one the run
+read (`rephrase_draft_changed` otherwise), then writes the rewrite with
+`set_value` (tokens included, caret at the end), re-syncs attachments and the
+command entry, and calls `remember_composer_draft`. The replaced draft (and its
+command entry) is kept as the Undo, shown as a pill above the surface and its
+docked trays (queue, goal, phone strip) — a
+sibling row, so it never chooses the density. Undo restores the exact previous
+`InputContent`. The composer's `InputEvent::Change` handler calls
+`composer_rephrase_draft_edited`, so the first edit after Accept retires the
+Undo instead of letting it throw that edit away, and an edit that empties the
+draft puts the rephraser back to rest. `set_value` clears the textarea's own
+undo stack, which is why the pill exists.
+
+**Reset.** `set_value` raises no change event, so every path that writes the
+composer wholesale — a send (`take_composer_message` and its remote twin), a
+queued message's in-composer edit and its submit, a delegation started from the
+composer, a history recall — calls `reset_composer_rephrase`: the panel closes,
+a run in flight is dropped, the preview or error is forgotten and the Undo is
+retired (the mode and the instruction stay). Without it a sent draft would
+leave its Undo above the empty composer, and the panel, only hidden while the
+draft is blank, would reopen on its old preview at the next keystroke.
+
+**State** lives on `SessionView::composer_rephrase`, so every pane of a group
+has its own panel, run and Undo; listeners and the async answer route through
+`with_live_composer_view`, which drops an answer for a view the cache already
+evicted rather than writing it into a fresh one. Every element id the
+rephraser draws (wand, popover, panel controls, diff, Undo pill) and the wand's
+fade key carry the pane's `composer_menu_scope`, so panes of a split never
+share element state.
+
+**Prompts.** One concise system prompt per mode, all sharing the rules: return
+only the rewritten prompt, keep every `⟦n⟧` verbatim exactly once, answer in the
+input's language, never answer or execute the prompt. The masked draft is the
+user turn. Improve with context — and any mode when the Helper AI's
+`include_project_context` is on — reads `CLAUDE.md` and `AGENTS.md` from the
+session's workspace root through the file backend, capped at 8 KB each on a
+character boundary, and sends them inside the system prompt as reference only,
+each quoted in `<file name="…">…</file>` with any closing tag inside the file
+defused (`&lt;/file`), so a file cannot end its own quote. They are never added
+to the message sent to the Agent. The *Rephrase* mode's instruction runs the
+rewrite on Enter.
+
+**Shortcut.** `RephraseComposerDraft` (`rephrase_composer_draft`, default
+`cmd-shift-e`, remappable on the shortcuts page) opens the selected session's
+panel, or runs it when it is already open and ready. It does nothing over a
+terminal (the Composer's terminal mode or a terminal session) or in the bot
+space.
+
+The new-session (home) composer does not carry the wand yet.
 
 ### The Composer's Height Glide
 
