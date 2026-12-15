@@ -177,6 +177,57 @@ CredentialStore / ClientIdentityStore
   Terminal domains. The bounded event queue reserves at most one invalidation
   slot per projection channel and preserves those slots when a business-stream
   overflow emits its explicit resync marker.
+- Native mobile paces catalog reads (`ListSessions` + `GetSidebarOrganization`,
+  plus `ListWorkspaces` only when forced or a listed session names an unknown
+  workspace) in `apps/mobile/src/refresh_policy.rs`. Payload-less `sidebar`
+  invalidations are single-flight with at most one queued pass, debounced on
+  the trailing edge (750 ms, at most 3 s while invalidations keep arriving),
+  started at most once per 3 s in the foreground and 30 s in the background,
+  and never within 1 s of the previous pass ending. A burst of N invalidations
+  costs at most two catalog reads. Reads the user is waiting on (a mutation
+  they made, a resume) are only coalesced (200 ms), not paced.
+- `remote_rpc_timeout` and `remote_rpc_concurrency_limit` on a catalog read are
+  back-off signals: retry after 2 s, 4 s, 8 s ... capped at 60 s with ±25%
+  jitter, at most five automatic retries, reset on success. Relay or gateway
+  rate limits (`remote_rate_limited`, `relay_rate_limit`,
+  `relay_bandwidth_limit`, `relay_queue_limit`, `relay_connection_limit`,
+  `relay_network_blocked`, `relay_daily_allowance_exhausted`, and
+  traffic-limit codes) hold every later catalog read back for 30 s doubling to
+  10 min and are never retried automatically; a spent daily allowance also
+  holds catalog reads, live-scope re-drives, and reconnect attempts until the
+  next 00:00 UTC (cleared on a later success or manual retry), and
+  `relay_network_blocked` backs off the reconnect loop on the same 30 s–10 min
+  ladder instead of retrying every 15 s. Every backoff also delays
+  invalidation-driven reads.
+- Mobile honours `Lagged` refetch hints: a `sidebar` lag re-reads the catalog, a
+  `file`/`git`/management lag only stales (or reloads a visible) panel, an
+  `agent_session` lag re-reads the open transcript from its trailing turn
+  (tracking up to 16 distinct lagged sessions per 150 ms batch before falling
+  back to an unnamed refetch of the open session), and a `runtime` lag re-reads
+  the open session's runtime selection once. Lags arriving within 150 ms are
+  merged into one refetch per stream. The `ResyncRequired` notices a reconnect
+  handshake queues ahead of every other event are answered by the reconnect's
+  own catalog and transcript reads, not re-read again. A lag never flips the
+  connection banner to connecting.
+- Resume, screen-on, and user-present wakes dedup the socket probe and the
+  foreground catalog read in separate 5 s windows: a background screen-on
+  `ProbeOnly` wake does not suppress an unlock 1–4 s later (`RefreshOnly` when
+  the catalog is stale, without probing the socket a second time). A healthy
+  socket is probed; the catalog is read only in the foreground and only when
+  the socket was rebuilt since the last successful read or that read is older
+  than 30 s. A network change still forces a reconnect.
+- After the reconnect listing, mobile narrows the handshake's all-sessions
+  subscription with a re-subscribe (no cursors, so no resync): in the
+  foreground every topic with `session_ids = [open session]` (`[]` on the
+  list); in the background `session_ids = []` and no `runtime`, `terminal`,
+  `file`, or `git` topics. A failed scope update is retried inline up to four
+  times (1 / 2 / 4 / 8 s, waking early on wanted-scope change or socket
+  generation change), and thereafter — or immediately for rate-limited
+  refusals — re-driven on successful heartbeats via `LiveScopeRetry` (capped
+  at 300 s, reset on success or new socket). When a scope the runtime accepted
+  brings back the open session or the panel topics, mobile re-reads the open
+  session's trailing turn and stales Files, Git, and runtime caches. Runtimes
+  that predate `session_ids` ignore it and keep streaming every session.
 - Terminal frames preserve raw bytes and validate stream id, generation,
   sequence, checksum, bounded buffering, and rebuild/reset conditions. File
   chunks validate transfer id, sequence, offset, per-chunk SHA-256, total size,
@@ -293,6 +344,10 @@ CredentialStore / ClientIdentityStore
 - `cargo test -p vibex-remote timeline_live_events_use_a_connection_scoped_domain_sequence
   --locked` must prove interleaved session payload sequences remain unchanged
   while their outer domain sequences are contiguous.
+- `cargo test -p vibex-mobile` covers the refresh policy: invalidation bursts
+  (one read, `sidebar_invalidation_burst_costs_one_catalog_read`), pacing under
+  continuous invalidations, retry backoff caps and jitter, resume merging, lag
+  storm merging, and live-scope narrowing transitions.
 - `cargo check -p vibex-mobile --locked` proves the native mobile transport,
   bounded WebSocket channel, storage traits, and shared Backend graph remain
   native-platform-safe.
@@ -427,8 +482,11 @@ NativeHost JNI = nativeTakeConnectionService, nativeConnectionServiceDesired,
   locks when active). Stop it when the user disconnects or replaces the runtime,
   or when the connection becomes revoked or incompatible.
 - Non-notification live events received while backgrounded are not queued for the
-  paused UI. Resume performs the existing authoritative refetch and installs a
-  fresh event stream before applying more presentation state.
+  paused UI; the background live scope does not request timeline, Runtime,
+  Terminal, Files, or Git events at all. Resume restores the foreground scope,
+  re-reads the open session's trailing turn, and refetches the catalog when it
+  is stale (see the pacing rules in the transport scenario) before applying
+  more presentation state.
 - Ask for OS notification permission only after a paired backend connects.
   Existing paired installs receive the same one-time Android request on upgrade;
   Android persists that the request was made rather than prompting at every
