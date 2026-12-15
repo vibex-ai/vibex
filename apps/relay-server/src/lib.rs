@@ -1879,7 +1879,7 @@ impl RelayServerState {
             return Err(RelayServerError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::BandwidthLimit,
-                "relay room daily traffic limit exceeded",
+                vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
             ));
         }
         Ok(())
@@ -2901,7 +2901,7 @@ fn ip_temporarily_banned_error() -> RelayServerError {
     RelayServerError::new(
         StatusCode::TOO_MANY_REQUESTS,
         RelayErrorCode::RateLimit,
-        "client address is temporarily banned due to repeated limit violations",
+        vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
     )
 }
 
@@ -2909,7 +2909,7 @@ fn ip_daily_traffic_limit_error() -> RelayServerError {
     RelayServerError::new(
         StatusCode::TOO_MANY_REQUESTS,
         RelayErrorCode::BandwidthLimit,
-        "relay daily traffic limit for this address is exhausted",
+        vibex_core::RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE,
     )
 }
 

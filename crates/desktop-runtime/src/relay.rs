@@ -11,9 +11,10 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use vibex_core::{
-    RelayBridgeMessage, RelayControlMessage, RelayError, RelayErrorCode, RelayFrameKind,
-    RelayHandshakeHello, RelayHandshakeReady, RelayHeartbeat, RelayPeerId, RelayPeerMessage,
-    RelayPeerRole, RelayProtocolVersion, RelayRemoteHandshakeContext, RelayRoomId, RelaySessionId,
+    RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE, RELAY_NETWORK_BLOCKED_CODE, RelayBridgeMessage,
+    RelayControlMessage, RelayError, RelayErrorCode, RelayFrameKind, RelayHandshakeHello,
+    RelayHandshakeReady, RelayHeartbeat, RelayPeerId, RelayPeerMessage, RelayPeerRole,
+    RelayProtocolVersion, RelayRefusal, RelayRemoteHandshakeContext, RelayRoomId, RelaySessionId,
     RemoteClaimPairingOfferRequest, RemoteJsonMessageV2, RemoteProtocolError,
     RemoteRequestEnvelope, RemoteRpcResponseV2, RemoteRpcResultMetadata, VibexError, VibexResult,
     unix_timestamp_ms,
@@ -29,6 +30,50 @@ use vibex_remote::{RelayAttachmentTasks, RelayRemoteOutbound, RemoteDispatcher};
 const RELAY_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MISSED_HEARTBEAT_ACKS: u32 = 3;
+/// Longest `Retry-After` the desktop honours; the Relay's longest ban is 24 h.
+const RELAY_MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the desktop stays away after the Relay refuses it at a limit.
+///
+/// Retrying a refused connection every few seconds is what turns one limit hit
+/// into an address ban: each refused room hello counts as a violation, and a
+/// ban then cuts every device on the network off the Relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RelayRefusalBackoff {
+    /// First wait after an address ban. The Relay's first ban lasts 10 min.
+    ban_initial: Duration,
+    /// Longest wait between attempts while banned. Each repeat multiplies the
+    /// wait by six, like the Relay's own escalation, but stops here: an
+    /// attempt against a banned address costs no violation, and a longer
+    /// wait would only keep the desktop offline after a short ban has lifted.
+    ban_max: Duration,
+    /// Shortest wait after any other limit refusal (instead of the 1 s
+    /// reconnect an ordinary disconnect gets).
+    limit_floor: Duration,
+}
+
+impl Default for RelayRefusalBackoff {
+    fn default() -> Self {
+        Self {
+            ban_initial: Duration::from_secs(10 * 60),
+            ban_max: Duration::from_secs(60 * 60),
+            limit_floor: Duration::from_secs(60),
+        }
+    }
+}
+
+impl RelayRefusalBackoff {
+    fn ban_delay(&self, strikes: u32) -> Duration {
+        let mut delay = self.ban_initial;
+        for _ in 1..strikes {
+            delay = delay.saturating_mul(6);
+            if delay >= self.ban_max {
+                break;
+            }
+        }
+        delay.min(self.ban_max)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +214,7 @@ struct RelayClientRuntimeInner {
     remote_gateway: Option<vibex_remote::RemoteGateway>,
     task: Mutex<Option<JoinHandle<()>>>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    refusal_backoff: RelayRefusalBackoff,
 }
 
 struct ActiveRelaySession {
@@ -252,6 +298,19 @@ impl RelayClientRuntime {
                 remote_gateway,
                 task: Mutex::new(None),
                 stop_tx: Mutex::new(None),
+                refusal_backoff: RelayRefusalBackoff::default(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_refusal_backoff(dispatcher: RemoteDispatcher, backoff: RelayRefusalBackoff) -> Self {
+        let runtime = Self::new(dispatcher);
+        let inner = Arc::try_unwrap(runtime.inner).unwrap_or_else(|_| unreachable!());
+        Self {
+            inner: Arc::new(RelayClientRuntimeInner {
+                refusal_backoff: backoff,
+                ..inner
             }),
         }
     }
@@ -391,6 +450,8 @@ impl RelayClientRuntime {
 
     async fn run_loop(&self, mut stop_rx: oneshot::Receiver<()>) {
         let mut reconnect_attempt = 0_u32;
+        // Address bans seen in a row; a connection that heartbeats clears it.
+        let mut ban_strikes = 0_u32;
         loop {
             let settings = self.get_settings().await;
             if !settings.enabled {
@@ -451,15 +512,54 @@ impl RelayClientRuntime {
                     .await;
                     return;
                 }
+                RelayLoopExit::Refused(refused) => {
+                    let RefusalRetry {
+                        delay,
+                        code,
+                        message,
+                    } = plan_refusal_retry(
+                        &settings,
+                        self.inner.refusal_backoff,
+                        &mut reconnect_attempt,
+                        &mut ban_strikes,
+                        refused,
+                    );
+                    eprintln!("vibex relay: refused by the Relay ({code}): {message}");
+                    let next_retry_at_ms = unix_timestamp_ms()
+                        .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+                    self.set_status(RelayClientStatus::with_error(
+                        &settings,
+                        RelayClientConnectionState::Retrying,
+                        reconnect_attempt,
+                        Some(next_retry_at_ms),
+                        Some(code),
+                        Some(message),
+                    ))
+                    .await;
+                    if !self
+                        .wait_or_stop(&settings, delay, reconnect_attempt, &mut stop_rx)
+                        .await
+                    {
+                        return;
+                    }
+                }
                 RelayLoopExit::Disconnected {
                     reason,
                     reset_backoff,
                 } => {
                     if reset_backoff {
                         reconnect_attempt = 0;
+                        ban_strikes = 0;
                     }
                     reconnect_attempt = reconnect_attempt.saturating_add(1);
-                    let delay_ms = reconnect_delay_ms(&settings, reconnect_attempt);
+                    let delay_ms = u64::try_from(
+                        with_jitter(Duration::from_millis(reconnect_delay_ms(
+                            &settings,
+                            reconnect_attempt,
+                        )))
+                        .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
                     // The Relay link is the only path a phone has to this
                     // desktop, and a reconnect loop here looks exactly like
                     // "the room does not exist" from the device side. Nothing
@@ -478,20 +578,41 @@ impl RelayClientRuntime {
                         Some(reason),
                     ))
                     .await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-                        _ = &mut stop_rx => {
-                            self.set_status(RelayClientStatus::with_state(
-                                &settings,
-                                RelayClientConnectionState::Disconnected,
-                                reconnect_attempt,
-                                None,
-                                None,
-                            )).await;
-                            return;
-                        }
+                    if !self
+                        .wait_or_stop(
+                            &settings,
+                            Duration::from_millis(delay_ms),
+                            reconnect_attempt,
+                            &mut stop_rx,
+                        )
+                        .await
+                    {
+                        return;
                     }
                 }
+            }
+        }
+    }
+
+    /// Sleeps before the next attempt. `false` when the client was stopped.
+    async fn wait_or_stop(
+        &self,
+        settings: &RelayClientSettings,
+        delay: Duration,
+        reconnect_attempt: u32,
+        stop_rx: &mut oneshot::Receiver<()>,
+    ) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => true,
+            _ = &mut *stop_rx => {
+                self.set_status(RelayClientStatus::with_state(
+                    settings,
+                    RelayClientConnectionState::Disconnected,
+                    reconnect_attempt,
+                    None,
+                    None,
+                )).await;
+                false
             }
         }
     }
@@ -543,13 +664,22 @@ impl RelayClientRuntime {
         let (ws_stream, _) = match connect_result {
             Ok(Ok(connected)) => connected,
             Ok(Err(err)) => {
-                if let Some(relay_error) = parse_ws_handshake_relay_error(&err)
-                    && relay_error.code == RelayErrorCode::TrafficLimitExceeded
-                {
-                    return RelayLoopExit::Fatal {
-                        code: relay_error.code.as_str().to_string(),
-                        message: redact_error(relay_error.message),
-                    };
+                if let Some(relay_error) = parse_ws_handshake_relay_error(&err) {
+                    if relay_error.code == RelayErrorCode::TrafficLimitExceeded {
+                        return RelayLoopExit::Fatal {
+                            code: relay_error.code.as_str().to_string(),
+                            message: redact_error(relay_error.message),
+                        };
+                    }
+                    let refusal = relay_error.refusal();
+                    if refusal != RelayRefusal::Other {
+                        return RelayLoopExit::Refused(RefusedExit {
+                            retry_after: ws_handshake_retry_after(&err),
+                            error: relay_error,
+                            refusal,
+                            reset_backoff: false,
+                        });
+                    }
                 }
                 return RelayLoopExit::disconnected(redact_error(err.to_string()), false);
             }
@@ -761,6 +891,21 @@ impl RelayClientRuntime {
                                 code: err.code.as_str().to_string(),
                                 message: redact_error(err.message),
                             };
+                        }
+                        // A limit refusal (a room over its daily allowance, a
+                        // ban, a rate limit) is not a dropped link: the same
+                        // hello would be refused again, and each refusal
+                        // counts towards an address ban.
+                        Ok(RelayControlMessage::Error(err))
+                            if err.refusal() != RelayRefusal::Other =>
+                        {
+                            let refusal = err.refusal();
+                            return RelayLoopExit::Refused(RefusedExit {
+                                error: err,
+                                refusal,
+                                retry_after: None,
+                                reset_backoff: received_heartbeat_ack,
+                            });
                         }
                         Ok(RelayControlMessage::Error(err)) => {
                             return RelayLoopExit::disconnected(
@@ -1548,8 +1693,16 @@ impl RelayClientRuntime {
 
 enum RelayLoopExit {
     Stopped,
-    Disconnected { reason: String, reset_backoff: bool },
-    Fatal { code: String, message: String },
+    Disconnected {
+        reason: String,
+        reset_backoff: bool,
+    },
+    /// The Relay refused the desktop at one of its limits.
+    Refused(RefusedExit),
+    Fatal {
+        code: String,
+        message: String,
+    },
 }
 
 impl RelayLoopExit {
@@ -1557,6 +1710,101 @@ impl RelayLoopExit {
         Self::Disconnected {
             reason: reason.into(),
             reset_backoff,
+        }
+    }
+}
+
+/// A refusal as `connect_once` reported it.
+struct RefusedExit {
+    error: RelayError,
+    refusal: RelayRefusal,
+    retry_after: Option<Duration>,
+    /// The connection was healthy (a heartbeat was acknowledged) before the
+    /// refusal, so earlier failures no longer escalate the backoff.
+    reset_backoff: bool,
+}
+
+/// How long to wait after a refusal, and what the status says about it.
+struct RefusalRetry {
+    delay: Duration,
+    code: String,
+    message: String,
+}
+
+/// Picks the wait after a refusal and updates the retry counters.
+///
+/// A refusal that ends a healthy connection (one whose heartbeat the Relay
+/// acknowledged) starts from a clean slate, like a healthy disconnect: a ban
+/// long after the last one is a first strike again. The jitter is applied
+/// before the message is written, so the wait it names is the wait the
+/// status's `next_retry_at_ms` shows.
+fn plan_refusal_retry(
+    settings: &RelayClientSettings,
+    backoff: RelayRefusalBackoff,
+    reconnect_attempt: &mut u32,
+    ban_strikes: &mut u32,
+    refused: RefusedExit,
+) -> RefusalRetry {
+    let RefusedExit {
+        error,
+        refusal,
+        retry_after,
+        reset_backoff,
+    } = refused;
+    if reset_backoff {
+        *reconnect_attempt = 0;
+        *ban_strikes = 0;
+    }
+    match refusal {
+        RelayRefusal::NetworkBlocked => {
+            *ban_strikes = ban_strikes.saturating_add(1);
+            let delay = with_jitter(
+                retry_after
+                    .unwrap_or_else(|| backoff.ban_delay(*ban_strikes))
+                    .max(backoff.limit_floor.min(backoff.ban_initial)),
+            );
+            RefusalRetry {
+                delay,
+                code: RELAY_NETWORK_BLOCKED_CODE.to_string(),
+                message: format!(
+                    "The Relay has temporarily blocked this network after repeated limit violations; Vibex will try again in {}",
+                    describe_delay(delay)
+                ),
+            }
+        }
+        RelayRefusal::DailyAllowanceExhausted => {
+            let delay = with_jitter(
+                retry_after
+                    .unwrap_or_else(|| until_next_utc_day(unix_timestamp_ms()))
+                    .max(backoff.limit_floor),
+            );
+            RefusalRetry {
+                delay,
+                code: RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE.to_string(),
+                message: format!(
+                    "The Relay's daily traffic allowance for this desktop is used up; Vibex will reconnect after it resets at 00:00 UTC (in {})",
+                    describe_delay(delay)
+                ),
+            }
+        }
+        RelayRefusal::Limited | RelayRefusal::Other => {
+            *reconnect_attempt = reconnect_attempt.saturating_add(1);
+            let delay = with_jitter(
+                retry_after
+                    .unwrap_or_else(|| {
+                        Duration::from_millis(reconnect_delay_ms(settings, *reconnect_attempt))
+                    })
+                    .max(backoff.limit_floor),
+            );
+            RefusalRetry {
+                delay,
+                code: error.code.as_str().to_string(),
+                message: format!(
+                    "The Relay refused the connection at one of its limits ({}); Vibex will try again in {}",
+                    redact_error(error.message),
+                    describe_delay(delay)
+                ),
+            }
         }
     }
 }
@@ -1579,6 +1827,50 @@ fn parse_ws_handshake_relay_error(
     };
     let body = response.body().as_ref()?;
     serde_json::from_slice::<RelayError>(body).ok()
+}
+
+/// `Retry-After` (in seconds) on a refused WebSocket upgrade, when present.
+fn ws_handshake_retry_after(err: &tokio_tungstenite::tungstenite::Error) -> Option<Duration> {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = err else {
+        return None;
+    };
+    let seconds = response
+        .headers()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(seconds).clamp(Duration::from_secs(1), RELAY_MAX_RETRY_AFTER))
+}
+
+/// Time until the next 00:00 UTC, when the Relay resets daily allowances.
+fn until_next_utc_day(now_ms: i64) -> Duration {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let next = (now_ms.div_euclid(DAY_MS) + 1) * DAY_MS;
+    Duration::from_millis(u64::try_from(next - now_ms).unwrap_or(0))
+}
+
+/// Adds up to 20 % so desktops refused together do not come back together.
+fn with_jitter(delay: Duration) -> Duration {
+    use std::hash::BuildHasher as _;
+    let random = std::collections::hash_map::RandomState::new().hash_one(unix_timestamp_ms());
+    let spread = delay.as_millis() / 5;
+    if spread == 0 {
+        return delay;
+    }
+    let extra = u64::try_from(u128::from(random) % spread).unwrap_or(0);
+    delay.saturating_add(Duration::from_millis(extra))
+}
+
+fn describe_delay(delay: Duration) -> String {
+    let minutes = delay.as_secs().div_ceil(60);
+    match minutes {
+        0..=1 => format!("{} s", delay.as_secs().max(1)),
+        2..=119 => format!("{minutes} min"),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+    }
 }
 
 fn normalize_optional_url(value: Option<String>) -> VibexResult<Option<String>> {
@@ -2571,6 +2863,293 @@ mod tests {
         );
         let _ = server.await;
         let _ = runtime.stop().await;
+    }
+
+    fn quick_refusal_backoff() -> RelayRefusalBackoff {
+        RelayRefusalBackoff {
+            ban_initial: Duration::from_millis(400),
+            ban_max: Duration::from_secs(2),
+            limit_floor: Duration::from_millis(400),
+        }
+    }
+
+    async fn start_test_relay_client(addr: std::net::SocketAddr) -> RelayClientRuntime {
+        let runtime = RelayClientRuntime::with_refusal_backoff(
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            quick_refusal_backoff(),
+        );
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some(format!("http://{addr}"))),
+                reconnect_initial_ms: Some(20),
+                reconnect_max_ms: Some(40),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+        runtime
+    }
+
+    async fn wait_for_relay_status(
+        runtime: &RelayClientRuntime,
+        matches: impl Fn(&RelayClientStatus) -> bool,
+    ) -> RelayClientStatus {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = runtime.get_status().await;
+                if matches(&status) {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Relay client must reach the expected status")
+    }
+
+    /// A banned address must not be retried every few seconds for the whole
+    /// ban, and once the ban lifts the loop must come back on its own.
+    #[tokio::test]
+    async fn relay_ban_backs_off_for_the_ban_window_then_reconnects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hello_tx, hello_rx) = oneshot::channel::<std::time::Instant>();
+        let server = tokio::spawn(async move {
+            // First attempt: the address is banned.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::to_string(&RelayError::new(
+                RelayErrorCode::RateLimit,
+                vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+            ))
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            drop(stream);
+            let refused_at = std::time::Instant::now();
+            // Next attempt: the ban has lifted.
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)), "PC hello expected");
+            let _ = hello_tx.send(std::time::Instant::now());
+            while let Some(Ok(_)) = socket.next().await {}
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let blocked = wait_for_relay_status(&runtime, |status| {
+            status.last_error_code.as_deref() == Some(vibex_core::RELAY_NETWORK_BLOCKED_CODE)
+        })
+        .await;
+        assert_eq!(blocked.state, RelayClientConnectionState::Retrying);
+        assert!(
+            blocked
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("temporarily blocked this network")),
+            "status must say the Relay blocked this network: {:?}",
+            blocked.last_error
+        );
+        let retry_in = blocked.next_retry_at_ms.unwrap() - unix_timestamp_ms();
+        assert!(
+            retry_in >= 300,
+            "a ban must wait for the ban window, not the 20 ms reconnect delay (got {retry_in} ms)"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), hello_rx)
+            .await
+            .expect("the client must reconnect once the ban has lifted")
+            .unwrap();
+        wait_for_relay_status(&runtime, |status| {
+            status.state == RelayClientConnectionState::Connected
+        })
+        .await;
+        let _ = runtime.stop().await;
+        let waited = server.await.unwrap();
+        assert!(
+            waited >= Duration::from_millis(380),
+            "the reconnect came after {waited:?}, inside the ban window"
+        );
+    }
+
+    /// A room over its daily allowance is refused at hello, after a
+    /// successful upgrade. Each refusal is a violation charged to this
+    /// network, so the client must wait for the 00:00 UTC reset instead of
+    /// reconnecting and talking itself into an address ban.
+    #[tokio::test]
+    async fn relay_daily_allowance_refusal_waits_for_the_reset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            let refusal = RelayControlMessage::Error(RelayError::new(
+                RelayErrorCode::BandwidthLimit,
+                vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+            ));
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&refusal).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            let _ = socket.close(None).await;
+            // No second attempt may follow soon.
+            tokio::time::timeout(Duration::from_millis(800), listener.accept())
+                .await
+                .is_err()
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let refused = wait_for_relay_status(&runtime, |status| {
+            status.last_error_code.as_deref()
+                == Some(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE)
+        })
+        .await;
+        assert_eq!(refused.state, RelayClientConnectionState::Retrying);
+        assert!(
+            refused
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("00:00 UTC"))
+        );
+        assert!(
+            server.await.unwrap(),
+            "a refused room must not be retried right away"
+        );
+        let _ = runtime.stop().await;
+    }
+
+    #[test]
+    fn refusal_backoff_escalates_like_the_relay_but_stays_bounded() {
+        let backoff = RelayRefusalBackoff::default();
+        assert_eq!(backoff.ban_delay(1), Duration::from_secs(10 * 60));
+        assert_eq!(backoff.ban_delay(2), Duration::from_secs(60 * 60));
+        assert_eq!(backoff.ban_delay(9), Duration::from_secs(60 * 60));
+
+        let day_ms = 24 * 60 * 60 * 1000_i64;
+        assert_eq!(
+            until_next_utc_day(3 * day_ms + 1_000),
+            Duration::from_millis((day_ms - 1_000) as u64)
+        );
+        assert_eq!(
+            until_next_utc_day(3 * day_ms),
+            Duration::from_millis(day_ms as u64)
+        );
+
+        for _ in 0..32 {
+            let jittered = with_jitter(Duration::from_secs(600));
+            assert!(jittered >= Duration::from_secs(600));
+            assert!(jittered < Duration::from_secs(720));
+        }
+        assert_eq!(describe_delay(Duration::from_secs(30)), "30 s");
+        assert_eq!(describe_delay(Duration::from_secs(600)), "10 min");
+        assert_eq!(
+            describe_delay(Duration::from_secs(3 * 3600 + 60)),
+            "3 h 1 min"
+        );
+    }
+
+    /// Ban escalation counts bans in a row: a ban that ends a healthy
+    /// connection starts again from the first strike.
+    #[test]
+    fn refusal_after_a_healthy_connection_resets_ban_strikes() {
+        let settings = RelayClientSettings::default();
+        let backoff = RelayRefusalBackoff::default();
+        let banned = |reset_backoff| RefusedExit {
+            error: RelayError::new(
+                RelayErrorCode::RateLimit,
+                vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+            ),
+            refusal: RelayRefusal::NetworkBlocked,
+            retry_after: None,
+            reset_backoff,
+        };
+        let (mut attempt, mut strikes) = (0, 0);
+        let first = plan_refusal_retry(
+            &settings,
+            backoff,
+            &mut attempt,
+            &mut strikes,
+            banned(false),
+        );
+        assert_eq!(strikes, 1);
+        assert!(first.delay >= backoff.ban_delay(1));
+        plan_refusal_retry(
+            &settings,
+            backoff,
+            &mut attempt,
+            &mut strikes,
+            banned(false),
+        );
+        assert_eq!(strikes, 2, "bans in a row escalate");
+
+        attempt = 3;
+        let after_healthy =
+            plan_refusal_retry(&settings, backoff, &mut attempt, &mut strikes, banned(true));
+        assert_eq!(strikes, 1, "a healthy connection clears earlier strikes");
+        assert_eq!(attempt, 0);
+        assert!(after_healthy.delay < backoff.ban_delay(2));
+    }
+
+    /// The wait the status message names is the jittered wait, the same one
+    /// `next_retry_at_ms` is computed from.
+    #[test]
+    fn refusal_message_names_the_jittered_delay() {
+        let settings = RelayClientSettings::default();
+        let backoff = RelayRefusalBackoff::default();
+        for (code, message, refusal) in [
+            (
+                RelayErrorCode::RateLimit,
+                vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+                RelayRefusal::NetworkBlocked,
+            ),
+            (
+                RelayErrorCode::BandwidthLimit,
+                vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+                RelayRefusal::DailyAllowanceExhausted,
+            ),
+            (
+                RelayErrorCode::RateLimit,
+                "too many requests",
+                RelayRefusal::Limited,
+            ),
+        ] {
+            for _ in 0..16 {
+                let (mut attempt, mut strikes) = (0, 0);
+                let retry = plan_refusal_retry(
+                    &settings,
+                    backoff,
+                    &mut attempt,
+                    &mut strikes,
+                    RefusedExit {
+                        error: RelayError::new(code, message),
+                        refusal,
+                        retry_after: Some(Duration::from_secs(3_000)),
+                        reset_backoff: false,
+                    },
+                );
+                assert!(retry.delay >= Duration::from_secs(3_000));
+                assert!(
+                    retry.message.contains(&describe_delay(retry.delay)),
+                    "{:?} must name {}: {}",
+                    refusal,
+                    describe_delay(retry.delay),
+                    retry.message
+                );
+            }
+        }
     }
 
     #[tokio::test]

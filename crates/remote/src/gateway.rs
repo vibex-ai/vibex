@@ -28,7 +28,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
@@ -83,6 +83,14 @@ const DEFAULT_WS_IDLE_TIMEOUT_MS: u64 = 45_000;
 const DEFAULT_OUTBOUND_QUEUE_CAPACITY: usize = 128;
 const DEFAULT_MAX_CONNECTIONS: usize = 16;
 const DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION: usize = 32;
+/// Slots of a connection's RPC limit that only priority RPCs (interactive
+/// requests and catalogue reads, see `RemoteRpcRequestV2::is_priority`) may
+/// take, so a burst of slow session reads cannot lock out the catalogue.
+const MAX_PRIORITY_RESERVED_RPCS_PER_CONNECTION: usize = 4;
+/// Admitted RPCs a connection may hold per execution slot, counting those
+/// still executing and those whose finished response waits for room in the
+/// outbound queue. Bounds the tasks and responses a stalled reader can pile up.
+const PENDING_RPCS_PER_SLOT: usize = 2;
 const MAX_IDEMPOTENCY_CACHE_ENTRIES: usize = 1024;
 const MAX_RELAY_ATTACHMENT_TASKS: usize = 32;
 const DOMAIN_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -1774,10 +1782,9 @@ impl RemoteGateway {
             RemoteJsonMessageV2::RpcRequest(request) => {
                 let proof = self.relay_authenticated_proof(context, authenticated_proof)?;
                 if let Some(outbound) = session_outbound {
-                    let permit = match acquire_rpc_slot(
-                        attachment_tasks.rpc_slots(state.config.max_in_flight_rpcs_per_connection),
-                        &request,
-                    ) {
+                    let rpcs =
+                        attachment_tasks.rpcs(state.config.max_in_flight_rpcs_per_connection);
+                    let permit = match rpcs.acquire(&request) {
                         Ok(permit) => permit,
                         Err(response) => {
                             return Ok(vec![RemoteJsonMessageV2::RpcResponse(response)]);
@@ -1787,9 +1794,14 @@ impl RemoteGateway {
                     let proof = proof.clone();
                     let device_role = ticket.auth.device_role;
                     let outbound = outbound.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
+                    rpcs.spawn(async move {
                         let response = run_rpc_isolated(state, proof, device_role, request).await;
+                        // The slot covers execution only: a session whose
+                        // outbound queue is full must not keep refusing new
+                        // RPCs while finished responses wait for room. The
+                        // pending permit stays until the response is queued,
+                        // which bounds how many can wait.
+                        let _pending = permit.finish_execution();
                         let _ = outbound
                             .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(
                                 response,
@@ -2582,10 +2594,13 @@ pub enum RelayRemoteOutbound {
     Binary(Vec<u8>),
 }
 
+/// Per-session state the desktop keeps for one Relay peer: live attachment
+/// streams and the RPCs in flight. Dropping it (the session ended or was
+/// replaced) aborts all of them.
 #[derive(Default)]
 pub struct RelayAttachmentTasks {
     tasks: HashMap<String, JoinHandle<()>>,
-    rpc_slots: Option<Arc<Semaphore>>,
+    rpcs: Option<ConnectionRpcs>,
 }
 
 impl std::fmt::Debug for RelayAttachmentTasks {
@@ -2593,14 +2608,18 @@ impl std::fmt::Debug for RelayAttachmentTasks {
         formatter
             .debug_struct("RelayAttachmentTasks")
             .field("active_tasks", &self.tasks.len())
+            .field(
+                "in_flight_rpcs",
+                &self.rpcs.as_ref().map_or(0, ConnectionRpcs::in_flight),
+            )
             .finish()
     }
 }
 
 impl RelayAttachmentTasks {
-    fn rpc_slots(&mut self, max_in_flight: usize) -> &Arc<Semaphore> {
-        self.rpc_slots
-            .get_or_insert_with(|| Arc::new(Semaphore::new(max_in_flight.max(1))))
+    fn rpcs(&mut self, max_in_flight: usize) -> &mut ConnectionRpcs {
+        self.rpcs
+            .get_or_insert_with(|| ConnectionRpcs::new(max_in_flight))
     }
 
     fn insert(&mut self, attachment_id: String, task: JoinHandle<()>) -> VibexResult<()> {
@@ -4373,9 +4392,7 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     );
     let mut attachment_tasks = HashMap::<String, JoinHandle<()>>::new();
     let mut binary_sequences = HashMap::<(String, u64), u64>::new();
-    let rpc_slots = Arc::new(Semaphore::new(
-        state.config.max_in_flight_rpcs_per_connection,
-    ));
+    let mut rpcs = ConnectionRpcs::new(state.config.max_in_flight_rpcs_per_connection);
 
     let keepalive_interval = Duration::from_millis(state.config.ws_keepalive_interval_ms);
     let idle_timeout = Duration::from_millis(state.config.ws_idle_timeout_ms);
@@ -4428,7 +4445,7 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                             &outbound_tx,
                             &subscriptions,
                             &mut attachment_tasks,
-                            &rpc_slots,
+                            &mut rpcs,
                         ).await {
                             break;
                         }
@@ -4466,6 +4483,10 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     for (_, task) in attachment_tasks {
         task.abort();
     }
+    // Nobody is left to read these responses. Cancelling them frees their
+    // slots and stops reads that would otherwise keep running for a client
+    // that has gone away.
+    rpcs.shutdown().await;
     state.registry.unregister(&connection_id);
     finish_writer(outbound_tx, writer_task).await;
 }
@@ -4720,7 +4741,7 @@ async fn handle_active_text(
     outbound: &mpsc::Sender<OutboundFrame>,
     subscriptions: &Arc<Mutex<GatewaySubscriptions>>,
     attachment_tasks: &mut HashMap<String, JoinHandle<()>>,
-    rpc_slots: &Arc<Semaphore>,
+    rpcs: &mut ConnectionRpcs,
 ) -> bool {
     let message = match serde_json::from_str::<RemoteJsonMessageV2>(text) {
         Ok(message) => message,
@@ -4750,7 +4771,7 @@ async fn handle_active_text(
             .await
         }
         RemoteJsonMessageV2::RpcRequest(request) => {
-            let permit = match acquire_rpc_slot(rpc_slots, &request) {
+            let permit = match rpcs.acquire(&request) {
                 Ok(permit) => permit,
                 Err(response) => {
                     let _ = send_json(outbound, RemoteJsonMessageV2::RpcResponse(response)).await;
@@ -4761,9 +4782,14 @@ async fn handle_active_text(
             let proof = ticket.proof.clone();
             let device_role = ticket.auth.device_role;
             let outbound = outbound.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
+            rpcs.spawn(async move {
                 let response = run_rpc_isolated(state, proof, device_role, request).await;
+                // The slot covers execution only. Waiting for room in a full
+                // outbound queue while holding it would let one slow reader
+                // turn every new RPC into `remote_rpc_concurrency_limit`. The
+                // pending permit stays until the response is queued, which
+                // bounds how many responses can wait.
+                let _pending = permit.finish_execution();
                 let _ = send_json(&outbound, RemoteJsonMessageV2::RpcResponse(response)).await;
             });
             true
@@ -4820,6 +4846,91 @@ async fn handle_active_text(
             .await;
             false
         }
+    }
+}
+
+/// The RPCs one connection (a Direct socket or a Relay session) has in flight.
+///
+/// Each RPC holds one of the connection's slots while it executes and runs as
+/// a task the connection owns. When the connection ends every task still
+/// running is aborted, so a client that went away leaves no work behind
+/// holding slots. A few slots are reserved for priority RPCs (interactive
+/// requests and catalogue reads).
+///
+/// A slot covers execution only, so a finished RPC never blocks new work
+/// while its response waits for room in the outbound queue. What bounds those
+/// waiting responses is a second, independent budget: every admitted RPC also
+/// holds a pending permit from admission until its response has been queued.
+/// When a peer stops reading, finished responses use up that budget and new
+/// RPCs are refused, so the tasks and buffered responses a connection holds
+/// never exceed `PENDING_RPCS_PER_SLOT` times its slot count.
+struct ConnectionRpcs {
+    slots: Arc<Semaphore>,
+    reserved: Arc<Semaphore>,
+    pending: Arc<Semaphore>,
+    tasks: JoinSet<()>,
+}
+
+/// Admission of one RPC: an execution slot and a pending-response permit.
+#[derive(Debug)]
+struct RpcAdmission {
+    slot: tokio::sync::OwnedSemaphorePermit,
+    pending: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl RpcAdmission {
+    /// Frees the execution slot once the response exists and returns the
+    /// pending permit, which the caller holds until the response is queued.
+    fn finish_execution(self) -> tokio::sync::OwnedSemaphorePermit {
+        drop(self.slot);
+        self.pending
+    }
+}
+
+impl ConnectionRpcs {
+    fn new(max_in_flight: usize) -> Self {
+        let max_in_flight = max_in_flight.max(1);
+        // One slot in eight, at most four: a tiny limit stays all general.
+        let reserved = (max_in_flight / 8).min(MAX_PRIORITY_RESERVED_RPCS_PER_CONNECTION);
+        Self {
+            slots: Arc::new(Semaphore::new(max_in_flight - reserved)),
+            reserved: Arc::new(Semaphore::new(reserved)),
+            pending: Arc::new(Semaphore::new(max_in_flight * PENDING_RPCS_PER_SLOT)),
+            tasks: JoinSet::new(),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn acquire(&self, request: &RemoteRpcRequestV2) -> Result<RpcAdmission, RemoteRpcResponseV2> {
+        // Checked first: while responses are stuck behind a peer that stopped
+        // reading, nothing new is admitted, priority or not.
+        let pending = acquire_rpc_slot(&self.pending, request)?;
+        let slot = acquire_rpc_slot(&self.slots, request).or_else(|refused| {
+            if request.is_priority() {
+                self.reserved
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| refused)
+            } else {
+                Err(refused)
+            }
+        })?;
+        Ok(RpcAdmission { slot, pending })
+    }
+
+    fn spawn(&mut self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        // Reap finished tasks so the set only holds what is still running.
+        while self.tasks.try_join_next().is_some() {}
+        self.tasks.spawn(task);
+    }
+
+    fn in_flight(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Aborts every RPC still in flight and waits until their tasks are gone.
+    async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
     }
 }
 
@@ -5926,6 +6037,17 @@ fn audit_terminal_binary_input(
 /// runtime so synchronous SQLite/filesystem/git work inside RPC handlers never
 /// starves the async worker threads servicing WebSocket reads, heartbeats, and
 /// live event streams.
+///
+/// The whole RPC is bounded by its timeout class (10/30/120 s, the same
+/// budgets the client waits), and the caller gets `remote_rpc_timeout` and
+/// frees its slot at that deadline even when the handler is stuck in
+/// synchronous work. When the deadline passes, or the caller drops this
+/// future because the connection closed, a request the server classifies as
+/// read-only (`rpc_is_cancellable`) is cancelled at its next await point.
+/// Anything else is left to finish on its worker instead: cutting a mutation
+/// short could apply half of it, and finishing lets its idempotency record
+/// answer the client's retry. On a current-thread runtime (tests) the RPC
+/// runs inline and is always cancelled.
 async fn run_rpc_isolated(
     state: GatewayState,
     proof: RemoteAuthProof,
@@ -5934,28 +6056,122 @@ async fn run_rpc_isolated(
 ) -> RemoteRpcResponseV2 {
     let request_id = request.request_id.clone();
     let correlation_id = request.correlation_id.clone();
+    let deadline = rpc_timeout(request.timeout_class);
+    let cancellable = rpc_is_cancellable(&request);
     let handle = tokio::runtime::Handle::current();
-    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+    let outcome = if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        // Dropped when this future completes or is dropped; a read watching
+        // the receiver then stops at its next await point.
+        let (_cancel, cancelled) = oneshot::channel::<()>();
         let blocking_handle = handle.clone();
-        match tokio::task::spawn_blocking(move || {
-            blocking_handle.block_on(process_rpc(&state, &proof, device_role, request))
-        })
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => rpc_error_response(
-                request_id,
-                correlation_id,
-                VibexError::new(
-                    ErrorCategory::Remote,
-                    "remote_rpc_worker_failed",
-                    format!("remote RPC worker did not finish: {error}"),
-                ),
-            ),
+        let worker = tokio::task::spawn_blocking(move || {
+            blocking_handle.block_on(async move {
+                if !cancellable {
+                    return Some(process_rpc(&state, &proof, device_role, request).await);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancelled => None,
+                    response = process_rpc(&state, &proof, device_role, request) => Some(response),
+                }
+            })
+        });
+        match tokio::time::timeout(deadline, worker).await {
+            Ok(Ok(Some(response))) => return response,
+            Ok(Ok(None)) => Err(VibexError::new(
+                ErrorCategory::Remote,
+                "remote_rpc_cancelled",
+                "remote RPC was cancelled before it finished",
+            )),
+            Ok(Err(error)) => Err(VibexError::new(
+                ErrorCategory::Remote,
+                "remote_rpc_worker_failed",
+                format!("remote RPC worker did not finish: {error}"),
+            )),
+            Err(_) => Err(rpc_timeout_error(deadline)),
         }
     } else {
-        process_rpc(&state, &proof, device_role, request).await
+        tokio::time::timeout(deadline, process_rpc(&state, &proof, device_role, request))
+            .await
+            .map_err(|_| rpc_timeout_error(deadline))
+    };
+    match outcome {
+        Ok(response) => response,
+        Err(error) => rpc_error_response(request_id, correlation_id, error),
     }
+}
+
+/// Whether `run_rpc_isolated` may cancel this RPC part-way, at its deadline
+/// or when its connection closes.
+///
+/// Decided on the server from the operation itself: only a request the
+/// authority classifies as read-only (`is_read_only`, an exhaustive match per
+/// request type) is cancellable. A mutation contract on the request can only
+/// make this stricter, so a mutating operation is never cancelled even when an
+/// older client leaves `mutation` out. A payload that does not decode, an
+/// unknown operation, and the Bot and Forge passthroughs are not cancellable.
+fn rpc_is_cancellable(request: &RemoteRpcRequestV2) -> bool {
+    fn read_only<T: serde::de::DeserializeOwned>(
+        payload: Option<&serde_json::Value>,
+        is_read_only: impl FnOnce(&T) -> bool,
+    ) -> bool {
+        // Deserializes from the borrowed tree; the payload is not cloned.
+        payload
+            .and_then(|payload| T::deserialize(payload).ok())
+            .is_some_and(|request| is_read_only(&request))
+    }
+
+    if request.mutation.is_some() {
+        return false;
+    }
+    let Some(operation) = operation_from_wire(&request.operation) else {
+        return false;
+    };
+    let payload = request.payload.as_ref();
+    match operation {
+        RemoteOperationKind::AgentSession => {
+            read_only(payload, vibex_core::RemoteAgentRequest::is_read_only)
+        }
+        RemoteOperationKind::WorkspaceFile
+        | RemoteOperationKind::Git
+        | RemoteOperationKind::Terminal => {
+            read_only(payload, vibex_core::RemoteWorkbenchRequest::is_read_only)
+        }
+        RemoteOperationKind::ProviderSettings => {
+            read_only(payload, vibex_core::RemoteProviderRequest::is_read_only)
+        }
+        RemoteOperationKind::DeviceManagement => {
+            read_only(payload, RemoteDeviceRequest::is_read_only)
+        }
+        RemoteOperationKind::ScheduledTasks => {
+            read_only(payload, vibex_core::RemoteScheduledRequest::is_read_only)
+        }
+        RemoteOperationKind::Automation => {
+            read_only(payload, vibex_core::RemoteAutomationRequest::is_read_only)
+        }
+        RemoteOperationKind::Handshake
+        | RemoteOperationKind::Health
+        | RemoteOperationKind::Info
+        | RemoteOperationKind::CatchUp
+        | RemoteOperationKind::Unsupported => false,
+    }
+}
+
+fn rpc_timeout(class: RemoteTimeoutClass) -> Duration {
+    match class {
+        RemoteTimeoutClass::Interactive => Duration::from_secs(10),
+        RemoteTimeoutClass::Standard | RemoteTimeoutClass::Unknown => Duration::from_secs(30),
+        RemoteTimeoutClass::LongRunning => Duration::from_secs(120),
+    }
+}
+
+fn rpc_timeout_error(timeout: Duration) -> VibexError {
+    VibexError::new(
+        ErrorCategory::Remote,
+        "remote_rpc_timeout",
+        "remote RPC exceeded its timeout class",
+    )
+    .with_diagnostic("timeout_ms", timeout.as_millis().to_string())
 }
 
 async fn process_rpc(
@@ -6057,20 +6273,8 @@ async fn process_rpc_inner(
         created_at_ms: request.created_at_ms,
         payload: request.payload,
     };
-    let timeout = match request.timeout_class {
-        RemoteTimeoutClass::Interactive => Duration::from_secs(10),
-        RemoteTimeoutClass::Standard | RemoteTimeoutClass::Unknown => Duration::from_secs(30),
-        RemoteTimeoutClass::LongRunning => Duration::from_secs(120),
-    };
-    let legacy_response = tokio::time::timeout(timeout, state.dispatcher.dispatch(legacy))
-        .await
-        .map_err(|_| {
-            VibexError::new(
-                ErrorCategory::Remote,
-                "remote_rpc_timeout",
-                "remote RPC exceeded its timeout class",
-            )
-        })?;
+    // `run_rpc_isolated` bounds the whole RPC by its timeout class.
+    let legacy_response = state.dispatcher.dispatch(legacy).await;
     let response = response_from_legacy(legacy_response);
     if let Some(cache_key) = cache_key {
         store_cached_rpc_response(state, cache_key, response.clone())?;
@@ -8771,7 +8975,7 @@ mod tests {
             &outbound_tx,
             &Arc::new(Mutex::new(GatewaySubscriptions::default())),
             &mut HashMap::new(),
-            &Arc::new(Semaphore::new(1)),
+            &mut ConnectionRpcs::new(1),
         )
         .await;
         assert!(!keep_open);
@@ -12402,5 +12606,634 @@ mod tests {
             }
             other => panic!("expected synchronous RpcResponse, got {other:?}"),
         }
+    }
+
+    /// A command-discovery source that parks until released and reports when
+    /// its future is dropped, so a test can see an RPC being cancelled.
+    struct ParkedComposerSource {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::RemoteAgentCommandDiscoverySource for ParkedComposerSource {
+        async fn discover_commands(
+            &self,
+            _request: vibex_core::AgentCommandDiscoverRequest,
+        ) -> VibexResult<vibex_core::AgentCommandDiscovery> {
+            let _guard = NotifyOnDrop(self.dropped.clone());
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(vibex_core::AgentCommandDiscovery {
+                response: vibex_core::AgentCommandDiscoverResponse {
+                    entries: Vec::new(),
+                    diagnostics: Vec::new(),
+                },
+                slash_commands: true,
+                skills: false,
+                quick_phrases: Vec::new(),
+                delegation_entries: Vec::new(),
+                session_entries: Vec::new(),
+            })
+        }
+    }
+
+    /// A Relay session to a gateway whose RPCs park in `ParkedComposerSource`.
+    struct ParkedRelaySession {
+        _directory: tempfile::TempDir,
+        gateway: RemoteGateway,
+        ctx: RelayRemoteHandshakeContext,
+        auth: RemoteAuthProof,
+        device_identity: StaticSecret,
+        subs: Arc<Mutex<GatewaySubscriptions>>,
+        outbound_tx: mpsc::Sender<RelayRemoteOutbound>,
+        outbound_rx: mpsc::Receiver<RelayRemoteOutbound>,
+        _event_tasks: Arc<GatewayEventTasks>,
+        attachments: RelayAttachmentTasks,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    impl ParkedRelaySession {
+        async fn open(configure: impl FnOnce(&mut RemoteGatewayConfig)) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let db_path = directory.path().join("gateway.db");
+            let mut connection = open_migrated_database(&db_path).unwrap();
+            apply_migrations(&mut connection).unwrap();
+            drop(connection);
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let dropped = Arc::new(tokio::sync::Notify::new());
+            let source = Arc::new(ParkedComposerSource {
+                entered: entered.clone(),
+                release: release.clone(),
+                dropped: dropped.clone(),
+            });
+            let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+            let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+            config.service.enabled = true;
+            configure(&mut config);
+            let dispatcher = RemoteDispatcher::with_agent_manager(config.service.clone(), manager)
+                .with_composer_command_source(source);
+            let gateway = RemoteGateway::new(
+                config,
+                dispatcher,
+                &db_path,
+                directory.path().join("identity.json"),
+            );
+
+            let device_identity = StaticSecret::random_from_rng(OsRng);
+            let device_public_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(PublicKey::from(&device_identity).as_bytes());
+            let auth = pair_test_device(
+                &db_path,
+                RemoteDevicePermissionLevel::FullControl,
+                Some(device_public_b64.clone()),
+            );
+            let subs = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+            let ctx = gateway
+                .relay_handshake_context(
+                    &auth.device_id,
+                    &device_public_b64,
+                    "https://relay.example",
+                )
+                .unwrap();
+            let (outbound_tx, outbound_rx, event_tasks) =
+                gateway.relay_outbound(&ctx, subs.clone()).unwrap();
+            let mut attachments = RelayAttachmentTasks::default();
+            let hello = signed_relay_hello(&gateway, &ctx, &auth, &device_identity, Vec::new());
+            gateway
+                .relay_process_json(
+                    &ctx,
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello)),
+                    &subs,
+                    None,
+                    Some(&outbound_tx),
+                    &mut attachments,
+                )
+                .await
+                .unwrap();
+            Self {
+                _directory: directory,
+                gateway,
+                ctx,
+                auth,
+                device_identity,
+                subs,
+                outbound_tx,
+                outbound_rx,
+                _event_tasks: event_tasks,
+                attachments,
+                entered,
+                release,
+                dropped,
+            }
+        }
+
+        fn parked_read(&self, request_id: RequestId) -> RemoteRpcRequestV2 {
+            let mut request = RemoteRpcRequestV2::new(
+                RemoteOperationKind::AgentSession,
+                Some(
+                    serde_json::to_value(vibex_core::RemoteAgentRequest::DiscoverCommands(
+                        vibex_core::RemoteAgentDiscoverCommandsRequest {
+                            auth: self.auth.clone(),
+                            request: vibex_core::AgentCommandDiscoverRequest {
+                                agent_id: None,
+                                provider_profile_id: None,
+                                session_id: None,
+                                workspace_id: None,
+                                trigger: Some(vibex_core::AgentCommandTrigger::Slash),
+                                query: Some("/".to_string()),
+                                limit: Some(5),
+                            },
+                        },
+                    ))
+                    .unwrap(),
+                ),
+            );
+            request.request_id = request_id;
+            request
+        }
+
+        /// Sends one parked read and returns what the gateway answered inline.
+        async fn send_read(&mut self, request_id: RequestId) -> Vec<RemoteJsonMessageV2> {
+            let request = self.parked_read(request_id);
+            self.send(request).await
+        }
+
+        async fn send(&mut self, request: RemoteRpcRequestV2) -> Vec<RemoteJsonMessageV2> {
+            self.gateway
+                .relay_process_json(
+                    &self.ctx,
+                    RemoteJsonMessageV2::RpcRequest(request),
+                    &self.subs,
+                    Some(&self.auth),
+                    Some(&self.outbound_tx),
+                    &mut self.attachments,
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn next_rpc_response(&mut self) -> RemoteRpcResponseV2 {
+            // Longer than the 10 s interactive deadline, which a paused-clock
+            // test reaches without waiting.
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(frame) = self.outbound_rx.recv().await {
+                    if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(response)) =
+                        frame
+                    {
+                        return response;
+                    }
+                }
+                panic!("session outbound closed before an RpcResponse arrived");
+            })
+            .await
+            .expect("an RpcResponse must arrive")
+        }
+
+        fn available_slots(&self) -> usize {
+            self.attachments.rpcs.as_ref().map_or(0, |rpcs| {
+                rpcs.slots.available_permits() + rpcs.reserved.available_permits()
+            })
+        }
+    }
+
+    fn assert_spawned(answered: &[RemoteJsonMessageV2]) {
+        assert!(
+            answered.is_empty(),
+            "the RPC must be admitted and run asynchronously, got {answered:?}"
+        );
+    }
+
+    /// The timeout class bounds the whole RPC, not just the dispatcher call:
+    /// at the deadline the client is answered, the read is cancelled and the
+    /// slot is free for the next request.
+    #[tokio::test(start_paused = true)]
+    async fn rpc_timeout_answers_cancels_the_read_and_frees_its_slot() {
+        let mut session = ParkedRelaySession::open(|config| {
+            config.max_in_flight_rpcs_per_connection = 1;
+        })
+        .await;
+
+        let parked_id = RequestId::new();
+        let mut request = session.parked_read(parked_id.clone());
+        request.timeout_class = RemoteTimeoutClass::Interactive;
+        assert_spawned(&session.send(request).await);
+        tokio::time::timeout(Duration::from_secs(2), session.entered.notified())
+            .await
+            .expect("the read must reach its handler");
+        assert_eq!(session.available_slots(), 0);
+
+        let answered = session.next_rpc_response().await;
+        assert_eq!(answered.request_id, parked_id);
+        assert_eq!(
+            answered.error.as_ref().unwrap().error.code,
+            "remote_rpc_timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(2), session.dropped.notified())
+            .await
+            .expect("the deadline must cancel the parked read");
+        assert_eq!(session.available_slots(), 1);
+
+        // The freed slot admits the next RPC instead of refusing it.
+        assert_spawned(&session.send_read(RequestId::new()).await);
+        tokio::time::timeout(Duration::from_secs(2), session.entered.notified())
+            .await
+            .expect("the next read must run after the deadline freed the slot");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ending_a_relay_session_aborts_its_in_flight_rpcs() {
+        let mut session = ParkedRelaySession::open(|config| {
+            config.max_in_flight_rpcs_per_connection = 2;
+        })
+        .await;
+        assert_spawned(&session.send_read(RequestId::new()).await);
+        tokio::time::timeout(Duration::from_secs(2), session.entered.notified())
+            .await
+            .expect("the read must reach its handler");
+
+        // The desktop drops a session's attachment tasks when the session ends.
+        drop(std::mem::take(&mut session.attachments));
+        tokio::time::timeout(Duration::from_secs(2), session.dropped.notified())
+            .await
+            .expect("ending the session must cancel its in-flight read");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finished_rpc_frees_its_slot_while_the_outbound_queue_is_full() {
+        let mut session = ParkedRelaySession::open(|config| {
+            config.max_in_flight_rpcs_per_connection = 1;
+            config.outbound_queue_capacity = 1;
+        })
+        .await;
+        // Fill the session's outbound queue so the response cannot be queued.
+        while session
+            .outbound_tx
+            .try_send(RelayRemoteOutbound::Binary(Vec::new()))
+            .is_ok()
+        {}
+
+        session.release.notify_one();
+        assert_spawned(&session.send_read(RequestId::new()).await);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.available_slots() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a finished RPC must release its slot before its response is queued");
+        assert!(
+            session.outbound_tx.capacity() == 0,
+            "the queue is still full, so the response is still waiting"
+        );
+        assert_spawned(&session.send_read(RequestId::new()).await);
+    }
+
+    /// A peer that stops reading cannot make the connection hold an unbounded
+    /// number of finished responses: once `PENDING_RPCS_PER_SLOT` times the
+    /// slot count are waiting, new RPCs are refused even though execution
+    /// slots are free, and admission resumes as soon as the peer reads again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_reader_bounds_pending_responses_and_refuses_new_rpcs() {
+        let mut session = ParkedRelaySession::open(|config| {
+            config.max_in_flight_rpcs_per_connection = 1;
+            config.outbound_queue_capacity = 1;
+        })
+        .await;
+        // The peer stops reading: the outbound queue is full from here on.
+        while session
+            .outbound_tx
+            .try_send(RelayRemoteOutbound::Binary(Vec::new()))
+            .is_ok()
+        {}
+
+        let budget = PENDING_RPCS_PER_SLOT;
+        for _ in 0..budget {
+            session.release.notify_one();
+            assert_spawned(&session.send_read(RequestId::new()).await);
+            // Wait until the read has finished and its slot is free again, so
+            // its response is now parked behind the full queue.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while session.available_slots() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("a finished RPC must release its execution slot");
+        }
+        let rpcs = session.attachments.rpcs.as_ref().unwrap();
+        assert_eq!(rpcs.in_flight(), budget, "every parked response is a task");
+        assert_eq!(rpcs.pending.available_permits(), 0);
+
+        // An execution slot is free, yet the next RPC is refused inline
+        // instead of becoming one more parked response.
+        assert_eq!(session.available_slots(), 1);
+        let refused = session.send_read(RequestId::new()).await;
+        let [RemoteJsonMessageV2::RpcResponse(refused)] = refused.as_slice() else {
+            panic!("a stalled connection must refuse inline, got {refused:?}");
+        };
+        assert_eq!(
+            refused.error.as_ref().unwrap().error.code,
+            "remote_rpc_concurrency_limit"
+        );
+        assert_eq!(
+            session.attachments.rpcs.as_ref().unwrap().in_flight(),
+            budget,
+            "a refused RPC must not add a task"
+        );
+
+        // The peer reads again: the parked responses drain and the budget
+        // comes back, so the next RPC is admitted.
+        for _ in 0..budget {
+            session.next_rpc_response().await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session
+                .attachments
+                .rpcs
+                .as_ref()
+                .unwrap()
+                .pending
+                .available_permits()
+                < budget
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("queued responses must return their pending permits");
+        assert_spawned(&session.send_read(RequestId::new()).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_direct_socket_aborts_its_in_flight_rpcs() {
+        let session = ParkedRelaySession::open(|_| {}).await;
+        let gateway = session.gateway.clone();
+        let address = gateway.start().await.unwrap().unwrap();
+        let origin = format!("http://{address}");
+        let ticket = issue_test_ticket(&gateway, session.auth.clone()).await;
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(ws_request(address, &origin, &ticket.subprotocol))
+                .await
+                .unwrap();
+
+        let device_public = PublicKey::from(&session.device_identity);
+        let client_ephemeral = StaticSecret::random_from_rng(OsRng);
+        let identity = gateway.identity().unwrap();
+        let mut hello = RemoteHello {
+            client_id: "socket-close-client".to_string(),
+            client_type: vibex_core::RemoteClientType::Browser,
+            app_version: "test".to_string(),
+            protocol_range: RemoteProtocolVersionRange::v2(),
+            device_id: session.auth.device_id.clone(),
+            device_identity_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(device_public.as_bytes()),
+            client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(PublicKey::from(&client_ephemeral).as_bytes()),
+            identity_proof: String::new(),
+            relay_auth: None,
+            transport_endpoint: None,
+            permission_context_hash: None,
+            capabilities: vec!["rpc".to_string()],
+            enabled_features: Vec::new(),
+            last_session_epoch: None,
+            cursors: Vec::new(),
+        };
+        let transcript = hello_transcript(
+            &hello,
+            &ticket.proof_challenge,
+            identity.server_id(),
+            gateway.status().session_epoch,
+        )
+        .unwrap();
+        let server_public =
+            decode_x25519_public_key(&identity.public_key_base64(), "test_server_key_invalid")
+                .unwrap();
+        let shared = session.device_identity.diffie_hellman(&server_public);
+        let key = derive_key(
+            shared.as_bytes(),
+            b"vibex.remote.v2.identity-proof",
+            &transcript,
+        )
+        .unwrap();
+        hello.identity_proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(authentication_tag(&key, &transcript).unwrap());
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RemoteJsonMessageV2::Control(
+                    RemoteControlMessageV2::Hello(hello),
+                ))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_json_message(&mut socket).await,
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(_))
+        ));
+
+        let request = session.parked_read(RequestId::new());
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RemoteJsonMessageV2::RpcRequest(request))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), session.entered.notified())
+            .await
+            .expect("the read must reach its handler");
+
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(2), session.dropped.notified())
+            .await
+            .expect("closing the socket must cancel its in-flight read");
+        gateway.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_rpcs_shutdown_aborts_tasks_and_frees_slots() {
+        let request = RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None);
+        let mut rpcs = ConnectionRpcs::new(1);
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let permit = rpcs.acquire(&request).unwrap();
+        let guard = NotifyOnDrop(dropped.clone());
+        rpcs.spawn(async move {
+            let _permit = permit;
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(rpcs.in_flight(), 1);
+        assert_eq!(
+            rpcs.acquire(&request)
+                .unwrap_err()
+                .error
+                .unwrap()
+                .error
+                .code,
+            "remote_rpc_concurrency_limit"
+        );
+
+        // What `run_v2_socket` does once the socket has closed.
+        rpcs.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("shutdown must abort the in-flight task");
+        assert_eq!(rpcs.in_flight(), 0);
+        assert!(rpcs.acquire(&request).is_ok());
+    }
+
+    /// Only an operation the server classifies as read-only is cancelled. A
+    /// client that leaves out the mutation contract cannot make a mutating
+    /// operation cancellable, and a contract makes even a read run to the end.
+    #[test]
+    fn rpc_cancellability_comes_from_the_operation_not_the_mutation_contract() {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let rpc = |operation, payload: serde_json::Value| {
+            let request = RemoteRpcRequestV2::new(operation, Some(payload));
+            assert!(request.mutation.is_none());
+            request
+        };
+        let agent = |payload: vibex_core::RemoteAgentRequest| {
+            rpc(
+                RemoteOperationKind::AgentSession,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+        let provider = |payload: vibex_core::RemoteProviderRequest| {
+            rpc(
+                RemoteOperationKind::ProviderSettings,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+
+        // Mutations sent without a contract, as an older client might.
+        let delete_session = agent(vibex_core::RemoteAgentRequest::DeleteSession(
+            vibex_core::RemoteAgentSessionActionRequest {
+                auth: auth.clone(),
+                session_id: VibexSessionId::new(),
+            },
+        ));
+        assert!(!rpc_is_cancellable(&delete_session));
+        // Not in `RemoteProviderRequest::is_mutation`, yet it deletes a prompt.
+        let delete_prompt = provider(vibex_core::RemoteProviderRequest::PromptDelete(
+            vibex_core::RemoteProviderPromptDeleteRequest {
+                auth: auth.clone(),
+                request: vibex_core::PromptDeleteRequest {
+                    prompt_id: vibex_core::PromptId::new(),
+                },
+            },
+        ));
+        assert!(!rpc_is_cancellable(&delete_prompt));
+
+        // Reads are cancellable.
+        let sidebar = agent(vibex_core::RemoteAgentRequest::GetSidebarOrganization(
+            vibex_core::RemoteSidebarOrganizationRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_is_cancellable(&sidebar));
+        let prompts = provider(vibex_core::RemoteProviderRequest::PromptList(
+            vibex_core::RemoteProviderPromptListRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_is_cancellable(&prompts));
+
+        // A contract only makes it stricter.
+        let mut contracted = sidebar.clone();
+        contracted.mutation = Some(RemoteMutationContract {
+            idempotency_key: "sidebar-read".to_string(),
+            expected_revision: None,
+            expected_generation: None,
+        });
+        assert!(!rpc_is_cancellable(&contracted));
+
+        // Anything the server cannot classify runs to the end.
+        let undecodable = rpc(
+            RemoteOperationKind::AgentSession,
+            serde_json::json!({ "type": "not_an_operation", "data": {} }),
+        );
+        assert!(!rpc_is_cancellable(&undecodable));
+        let mut missing = sidebar;
+        missing.payload = None;
+        assert!(!rpc_is_cancellable(&missing));
+        let mut unknown = prompts;
+        unknown.operation = "not_an_operation".to_string();
+        assert!(!rpc_is_cancellable(&unknown));
+    }
+
+    #[test]
+    fn rpc_timeout_follows_the_timeout_class() {
+        assert_eq!(
+            rpc_timeout(RemoteTimeoutClass::Interactive),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            rpc_timeout(RemoteTimeoutClass::Standard),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            rpc_timeout(RemoteTimeoutClass::LongRunning),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn priority_rpcs_keep_reserved_slots_when_ordinary_reads_fill_the_rest() {
+        let rpcs = ConnectionRpcs::new(DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION);
+        let read = RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None);
+        let catalog = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(serde_json::json!({ "type": "list_sessions", "data": {} })),
+        );
+        let mut interactive = read.clone();
+        interactive.timeout_class = RemoteTimeoutClass::Interactive;
+
+        let mut held = Vec::new();
+        while let Ok(permit) = rpcs.acquire(&read) {
+            held.push(permit);
+        }
+        assert_eq!(
+            held.len(),
+            DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION - MAX_PRIORITY_RESERVED_RPCS_PER_CONNECTION
+        );
+        held.push(
+            rpcs.acquire(&catalog)
+                .expect("catalogue read uses the reserve"),
+        );
+        held.push(
+            rpcs.acquire(&interactive)
+                .expect("interactive RPC uses the reserve"),
+        );
+        while let Ok(permit) = rpcs.acquire(&catalog) {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION);
+        assert_eq!(
+            rpcs.acquire(&interactive)
+                .unwrap_err()
+                .error
+                .unwrap()
+                .error
+                .code,
+            "remote_rpc_concurrency_limit"
+        );
+        // A tiny limit keeps every slot general.
+        assert_eq!(ConnectionRpcs::new(1).reserved.available_permits(), 0);
     }
 }

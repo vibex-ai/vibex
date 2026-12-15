@@ -919,7 +919,7 @@ impl RelayPublicationInfo {
         if self.protocol_version != RelayProtocolVersion::foundation() {
             return Err(VibexError::capability(
                 "relay_protocol_incompatible",
-                "the self-hosted Relay protocol is incompatible",
+                "the Relay protocol is incompatible",
             ));
         }
         if !self.features.pc_websocket
@@ -929,7 +929,7 @@ impl RelayPublicationInfo {
         {
             return Err(VibexError::capability(
                 "relay_transport_unavailable",
-                "the self-hosted Relay does not expose the required mobile transport surface",
+                "the Relay does not expose the required mobile transport surface",
             ));
         }
         if self.traffic_quota.exceeded {
@@ -985,13 +985,13 @@ impl RelayPublicationProbe for HttpRelayPublicationProbe {
             .map_err(|_| {
                 VibexError::process(
                     "relay_publication_probe_failed",
-                    "the self-hosted Relay could not be reached",
+                    "the Relay could not be reached",
                 )
             })?;
         if response.status() != StatusCode::OK {
             return Err(VibexError::process(
                 "relay_publication_probe_failed",
-                "the self-hosted Relay returned an unexpected status",
+                "the Relay returned an unexpected status",
             ));
         }
         let bytes = read_bounded_http_body(
@@ -999,14 +999,14 @@ impl RelayPublicationProbe for HttpRelayPublicationProbe {
             DIRECT_PROBE_MAX_BYTES,
             "relay_publication_probe_failed",
             "relay_publication_probe_response_too_large",
-            "the self-hosted Relay returned an unreadable response",
-            "the self-hosted Relay info response is too large",
+            "the Relay returned an unreadable response",
+            "the Relay info response is too large",
         )
         .await?;
         serde_json::from_slice(&bytes).map_err(|_| {
             VibexError::validation(
                 "relay_publication_probe_invalid",
-                "the self-hosted Relay returned invalid endpoint information",
+                "the Relay returned invalid endpoint information",
             )
         })
     }
@@ -2005,6 +2005,11 @@ impl RemoteConnectivityController {
         let relay_quota_exhausted = relay_status.state == crate::RelayClientConnectionState::Error
             && relay_status.last_error_code.as_deref()
                 == Some(RelayErrorCode::TrafficLimitExceeded.as_str());
+        // The Relay blocked this network or its daily allowance is used up:
+        // the client waits it out, and the method says why it is offline.
+        let relay_refusal_code = relay_status_is_refusal(&relay_status)
+            .then(|| relay_status.last_error_code.clone())
+            .flatten();
         let methods = RemoteConnectivityMethod::ALL
             .into_iter()
             .map(|method| {
@@ -2034,6 +2039,11 @@ impl RemoteConnectivityController {
                     ownership: runtime.ownership,
                     error_code: if is_exhausted_relay {
                         Some(RelayErrorCode::TrafficLimitExceeded.as_str().to_string())
+                    } else if method == RemoteConnectivityMethod::SelfHostedRelay
+                        && desired_enabled
+                        && relay_refusal_code.is_some()
+                    {
+                        relay_refusal_code.clone()
                     } else {
                         runtime
                             .error_code
@@ -3779,6 +3789,17 @@ impl RemoteConnectivityController {
                 let status = self.inner.relay.get_status().await;
                 match status.state {
                     crate::RelayClientConnectionState::Connected => return Ok(status),
+                    // A refusal will not clear within this wait; report it
+                    // instead of a timeout. The client keeps retrying on its
+                    // own schedule.
+                    crate::RelayClientConnectionState::Retrying
+                        if relay_status_is_refusal(&status) =>
+                    {
+                        return Err(VibexError::process(
+                            status.last_error_code.clone().unwrap_or_default(),
+                            status.last_error.clone().unwrap_or_default(),
+                        ));
+                    }
                     crate::RelayClientConnectionState::Error => {
                         if status.last_error_code.as_deref()
                             == Some(RelayErrorCode::TrafficLimitExceeded.as_str())
@@ -3790,7 +3811,7 @@ impl RemoteConnectivityController {
                         }
                         return Err(VibexError::process(
                             "relay_connection_failed",
-                            "the self-hosted Relay connection failed",
+                            "the Relay connection failed",
                         ));
                     }
                     _ => tokio::time::sleep(Duration::from_millis(25)).await,
@@ -3799,10 +3820,7 @@ impl RemoteConnectivityController {
         })
         .await
         .map_err(|_| {
-            VibexError::process(
-                "relay_connection_timeout",
-                "the self-hosted Relay connection timed out",
-            )
+            VibexError::process("relay_connection_timeout", "the Relay connection timed out")
         })?
     }
 
@@ -3906,6 +3924,17 @@ pub(crate) fn gateway_local_record(gateway: &RemoteGateway) -> Option<HomeLocalG
 /// enabled, not disabled.
 fn default_local_clients_enabled() -> bool {
     true
+}
+
+/// Whether the Relay client is waiting out a refusal it reports by code: an
+/// address ban or a used-up daily allowance.
+fn relay_status_is_refusal(status: &crate::RelayClientStatus) -> bool {
+    status.state == crate::RelayClientConnectionState::Retrying
+        && matches!(
+            status.last_error_code.as_deref(),
+            Some(vibex_core::RELAY_NETWORK_BLOCKED_CODE)
+                | Some(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE)
+        )
 }
 
 fn desired_for(settings: &RemoteConnectivitySettingsV1, method: RemoteConnectivityMethod) -> bool {

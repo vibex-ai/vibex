@@ -42,6 +42,7 @@ js-sys = "0.3"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 vibex-agent = { path = "../agent" }
 serde_json.workspace = true
 vibex-db = { path = "../db" }

@@ -555,6 +555,52 @@ mod tests {
     }
 
     #[test]
+    fn relay_refusal_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Blocked by the Relay",
+            "Daily limit reached",
+            "The Relay has temporarily blocked this network. Vibex will retry automatically",
+            "The Relay has temporarily blocked this network. Try again later.",
+            "The Relay refused the connection at one of its limits",
+            "The Relay refused the connection at one of its limits. Try again later.",
+            "The Relay's daily traffic allowance is used up. Try again after 00:00 UTC.",
+            "The Relay's daily traffic allowance is used up. Vibex will reconnect after it resets at 00:00 UTC",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for Relay key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                assert!(
+                    !translated.to_lowercase().contains("self-hosted"),
+                    "{key:?} must not call the Relay self-hosted for {locale:?}"
+                );
+                if key.contains("00:00 UTC") {
+                    assert!(
+                        translated.contains("00:00"),
+                        "{key:?} must keep the reset time for {locale:?}: {translated:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ad_hoc_split_copy_rows_cover_all_shipped_languages() {
         let added_locales = [
             Locale::Ja,

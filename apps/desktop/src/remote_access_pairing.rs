@@ -600,6 +600,15 @@ impl PairingViewState {
         {
             return (relay_traffic_limit_exceeded_pill_label(), ColorName::Red);
         }
+        // The Relay client waits these out and reconnects by itself, so the
+        // row says why it is offline rather than reporting a failure.
+        if owns_snapshot
+            && let Some(label) = snapshot
+                .and_then(|s| s.error_code.as_deref())
+                .and_then(relay_refusal_pill_label)
+        {
+            return (label, ColorName::Amber);
+        }
         let state = if owns_snapshot {
             snapshot.map_or(RemoteMethodState::Disabled, |snapshot| snapshot.state)
         } else {
@@ -3533,6 +3542,23 @@ fn relay_traffic_limit_exceeded_pill_label() -> &'static str {
     )
 }
 
+/// Pill for a Relay that is refusing this desktop for now.
+fn relay_refusal_pill_label(code: &str) -> Option<&'static str> {
+    match code {
+        vibex_core::RELAY_NETWORK_BLOCKED_CODE => Some(locale::text(
+            "Blocked by the Relay",
+            "已被中继暂时屏蔽",
+            "已被中繼暫時封鎖",
+        )),
+        vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE => Some(locale::text(
+            "Daily limit reached",
+            "已达每日限额",
+            "已達每日限額",
+        )),
+        _ => None,
+    }
+}
+
 fn method_state_label(state: RemoteMethodState) -> &'static str {
     match state {
         RemoteMethodState::Disabled => locale::text("Off", "未启用", "未啟用"),
@@ -3595,6 +3621,24 @@ fn remote_error_label(code: &str) -> &'static str {
             "Relay unavailable: traffic limit reached",
             "中继服务不可用：已达最大限额",
             "中繼服務不可用：已達最大限額",
+        ),
+        vibex_core::RELAY_NETWORK_BLOCKED_CODE => locale::text(
+            "The Relay has temporarily blocked this network. Vibex will retry automatically",
+            "中继已暂时屏蔽此网络，Vibex 会自动重试",
+            "中繼已暫時封鎖此網路，Vibex 會自動重試",
+        ),
+        vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE => locale::text(
+            "The Relay's daily traffic allowance is used up. Vibex will reconnect after it resets at 00:00 UTC",
+            "中继的每日流量额度已用完，Vibex 会在 UTC 00:00 重置后重新连接",
+            "中繼的每日流量額度已用完，Vibex 會在 UTC 00:00 重置後重新連線",
+        ),
+        "relay_rate_limit"
+        | "relay_bandwidth_limit"
+        | "relay_queue_limit"
+        | "relay_connection_limit" => locale::text(
+            "The Relay refused the connection at one of its limits",
+            "中继因触及其限制而拒绝了连接",
+            "中繼因觸及其限制而拒絕了連線",
         ),
         "tailscale_not_found" | "tailscale_daemon_offline" | "tailscale_dns_unavailable" => {
             locale::text(
@@ -3742,6 +3786,57 @@ mod tests {
             .expect("pairing renderer should remain inspectable");
         assert!(render.contains("self.present_notice(window, cx);"));
         assert!(render.contains("self.ensure_nsh_host(window, cx)"));
+    }
+
+    #[test]
+    fn relay_refusals_say_the_relay_blocked_this_network_not_self_hosted() {
+        assert_eq!(
+            remote_error_label(vibex_core::RELAY_NETWORK_BLOCKED_CODE),
+            locale::text(
+                "The Relay has temporarily blocked this network. Vibex will retry automatically",
+                "中继已暂时屏蔽此网络，Vibex 会自动重试",
+                "中繼已暫時封鎖此網路，Vibex 會自動重試",
+            )
+        );
+        assert_eq!(
+            remote_error_label(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE),
+            locale::text(
+                "The Relay's daily traffic allowance is used up. Vibex will reconnect after it resets at 00:00 UTC",
+                "中继的每日流量额度已用完，Vibex 会在 UTC 00:00 重置后重新连接",
+                "中繼的每日流量額度已用完，Vibex 會在 UTC 00:00 重置後重新連線",
+            )
+        );
+        let limited = locale::text(
+            "The Relay refused the connection at one of its limits",
+            "中继因触及其限制而拒绝了连接",
+            "中繼因觸及其限制而拒絕了連線",
+        );
+        for code in [
+            "relay_rate_limit",
+            "relay_bandwidth_limit",
+            "relay_queue_limit",
+            "relay_connection_limit",
+        ] {
+            assert_eq!(remote_error_label(code), limited);
+            assert!(!remote_error_label(code).contains("self-hosted"));
+        }
+        assert_eq!(
+            relay_refusal_pill_label(vibex_core::RELAY_NETWORK_BLOCKED_CODE),
+            Some(locale::text(
+                "Blocked by the Relay",
+                "已被中继暂时屏蔽",
+                "已被中繼暫時封鎖",
+            ))
+        );
+        assert_eq!(
+            relay_refusal_pill_label(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE),
+            Some(locale::text(
+                "Daily limit reached",
+                "已达每日限额",
+                "已達每日限額"
+            ))
+        );
+        assert_eq!(relay_refusal_pill_label("relay_rate_limit"), None);
     }
 
     #[test]

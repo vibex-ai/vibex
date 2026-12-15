@@ -409,6 +409,7 @@ RelayClientStatus {
   last_heartbeat_ack_ms,
   reconnect_attempt,
   next_retry_at_ms,
+  last_error_code,
   last_error
 }
 ```
@@ -449,6 +450,36 @@ RelayClientStatus {
 - Relay E2EE success never creates `RemoteAuthContext`. Business authorization
   still comes from the `RemoteAuthProof` embedded in typed remote request
   payloads (or v2 hello identity proof) and checked by `RemoteTrustService`.
+- A Relay refusal at one of its limits is not a dropped link. The PC client
+  classifies it with `RelayError::refusal`, both when the WebSocket upgrade is
+  refused and when an `Error` frame arrives after the upgrade (a room over its
+  daily allowance is refused at hello, after a successful 101). Every refused
+  room hello also counts as a violation charged to the desktop's address, so
+  fast retries are what turn one limit hit into an address ban:
+  - `NetworkBlocked` (429 `rate_limit`, "client address is temporarily
+    banned…"): wait `Retry-After` when sent, otherwise 10 min, then ×6 per
+    repeat, capped at 1 h. Attempts against a banned address cost no
+    violation, so the cap keeps the desktop from staying offline long after a
+    short ban lifts. Status: `retrying` with `last_error_code =
+    relay_network_blocked`.
+  - `DailyAllowanceExhausted` (`bandwidth_limit`, room or address daily
+    traffic): wait until 00:00 UTC. Status code
+    `relay_daily_allowance_exhausted`.
+  - `Limited` (other rate, bandwidth, queue or connection limits): ordinary
+    backoff, but never sooner than 60 s, and never the 1 s reconnect a link
+    that had heartbeated gets.
+  - Every wait gets up to 20 % jitter, applied before the status message is
+    written so the wait it names matches `next_retry_at_ms`. A connection
+    that heartbeats resets the ban escalation, whether it then disconnects or
+    ends in a refusal. `traffic_limit_exceeded` stays fatal, as before.
+  - `RemoteConnectivityController` reports the two refusal codes as the Relay
+    method's `error_code`. The desktop shows "Blocked by the Relay" / "Daily
+    limit reached", and `wait_for_relay_connected` returns the code at once
+    instead of timing out.
+- Client transports map the same refusals to `relay_network_blocked` /
+  `relay_daily_allowance_exhausted`, and every other limit to "the Relay
+  rejected the connection at one of its limits". The copy never says
+  "self-hosted": the official Relay sends the same codes.
 
 ### 4. Validation & Error Matrix
 
@@ -511,6 +542,14 @@ RelayClientStatus {
   and reject a raw grant or mismatched result envelope.
 - Revoked-device Relay test proving decryption succeeds but business dispatch
   returns encrypted `remote_device_revoked` without a Relay auth bypass.
+- Refusal tests: `relay_ban_backs_off_for_the_ban_window_then_reconnects`
+  (ban → long wait + `relay_network_blocked` status → reconnects once the ban
+  lifts), `relay_daily_allowance_refusal_waits_for_the_reset`,
+  `refusal_backoff_escalates_like_the_relay_but_stays_bounded`,
+  `refusal_after_a_healthy_connection_resets_ban_strikes`,
+  `refusal_message_names_the_jittered_delay`,
+  `relay_refusals_are_classified_for_retry` (core), and
+  `relay_limit_errors_name_the_relay_and_recognise_bans` (client).
 
 ### 7. Wrong vs Correct
 

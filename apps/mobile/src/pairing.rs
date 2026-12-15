@@ -1950,6 +1950,24 @@ pub(crate) fn error_text(error: &BackendError) -> SharedString {
             "请求超时，连接仍保持在线。",
             "請求逾時，連線仍保持在線。",
         ),
+        vibex_core::RELAY_NETWORK_BLOCKED_CODE => copy::text(
+            "The Relay has temporarily blocked this network. Try again later.",
+            "中继已暂时屏蔽此网络，请稍后再试。",
+            "中繼已暫時封鎖此網路，請稍後再試。",
+        ),
+        vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE => copy::text(
+            "The Relay's daily traffic allowance is used up. Try again after 00:00 UTC.",
+            "中继的每日流量额度已用完，请在 UTC 00:00 后再试。",
+            "中繼的每日流量額度已用完，請在 UTC 00:00 後再試。",
+        ),
+        "relay_rate_limit"
+        | "relay_bandwidth_limit"
+        | "relay_queue_limit"
+        | "relay_connection_limit" => copy::text(
+            "The Relay refused the connection at one of its limits. Try again later.",
+            "中继因触及其限制而拒绝了连接，请稍后再试。",
+            "中繼因觸及其限制而拒絕了連線，請稍後再試。",
+        ),
         _ if error.kind == vibex_backend::BackendErrorKind::Offline => copy::text(
             "The runtime could not be reached.",
             "无法连接到运行时。",
@@ -2290,6 +2308,27 @@ mod tests {
                     | "中繼服務不可用：已達最大限額"
             ),
             "unexpected self-hosted relay error text: {self_hosted_text}"
+        );
+        let blocked = error_text(&BackendError::offline(
+            vibex_core::RELAY_NETWORK_BLOCKED_CODE,
+            "the Relay has temporarily blocked this network",
+        ));
+        assert!(
+            matches!(
+                blocked.as_ref(),
+                "The Relay has temporarily blocked this network. Try again later."
+                    | "中继已暂时屏蔽此网络，请稍后再试。"
+                    | "中繼已暫時封鎖此網路，請稍後再試。"
+            ),
+            "unexpected Relay ban error text: {blocked}"
+        );
+        let limited = error_text(&BackendError::offline(
+            vibex_core::RelayErrorCode::RateLimit.as_str(),
+            "the Relay rejected the connection at one of its limits",
+        ));
+        assert!(
+            !limited.contains("self-hosted") && !limited.contains("could not be reached"),
+            "a Relay limit must say the Relay refused it: {limited}"
         );
         text("relay-traffic-limit-error-text-ok")
     }
