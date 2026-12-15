@@ -4850,14 +4850,25 @@ pub(crate) fn message_attachments(
             |item| item.id.clone(),
             move |item, _| {
                 let on_open = on_open.clone();
-                let kind = item.with_untracked(|entry| {
-                    crate::ui::inline_token::classify_attachment_item(
+                let (kind, file_icon_kind) = item.with_untracked(|entry| {
+                    let kind = crate::ui::inline_token::classify_attachment_item(
                         &entry.mime_type,
                         &entry.label,
                         &entry.uri,
-                    )
+                    );
+                    let file_icon_kind = (kind == crate::ui::inline_token::InlineTokenKind::File)
+                        .then(|| {
+                            crate::ui::inline_token::resolve_file_icon_kind(
+                                Some(&entry.uri),
+                                Some(&entry.label),
+                            )
+                        })
+                        .flatten();
+                    (kind, file_icon_kind)
                 });
-                let icon_src = crate::ui::inline_token::token_icon_src(kind, None);
+                let icon_src = file_icon_kind
+                    .map(crate::ui::inline_token::FileIconKind::icon)
+                    .unwrap_or_else(|| crate::ui::inline_token::token_icon_src(kind, None));
                 button()
                     .on_press(move || {
                         let item = item.get_untracked();
@@ -4876,7 +4887,11 @@ pub(crate) fn message_attachments(
                         svg(icon_src)
                             .size(px(13.0))
                             .flex_shrink_0()
-                            .text_color(move || crate::ui::inline_token::token_color(kind)),
+                            .text_color(move || {
+                                file_icon_kind
+                                    .map(crate::ui::inline_token::FileIconKind::color)
+                                    .unwrap_or_else(|| crate::ui::inline_token::token_color(kind))
+                            }),
                     )
                     .child(
                         text(move || item.with(|item| item.label.clone()))
@@ -7371,13 +7386,24 @@ fn composer(
                                     move |item, _| {
                                         let on_remove = on_remove.clone();
                                         let on_open = on_open.clone();
-                                        let kind = item.with_untracked(|entry| {
-                                            crate::ui::inline_token::classify_attachment_item(
-                                                &entry.mime_type,
-                                                &entry.label,
-                                                &entry.uri,
-                                            )
-                                        });
+                                        let (kind, file_icon_kind) =
+                                            item.with_untracked(|entry| {
+                                                let kind = crate::ui::inline_token::classify_attachment_item(
+                                                    &entry.mime_type,
+                                                    &entry.label,
+                                                    &entry.uri,
+                                                );
+                                                let file_icon_kind = (kind
+                                                    == crate::ui::inline_token::InlineTokenKind::File)
+                                                    .then(|| {
+                                                        crate::ui::inline_token::resolve_file_icon_kind(
+                                                            Some(&entry.uri),
+                                                            Some(&entry.label),
+                                                        )
+                                                    })
+                                                    .flatten();
+                                                (kind, file_icon_kind)
+                                            });
                                         let on_press: Rc<dyn Fn()> = Rc::new(move || {
                                             let entry = item.get_untracked();
                                             on_open(&entry);
@@ -7386,6 +7412,7 @@ fn composer(
                                             kind,
                                             None,
                                             None,
+                                            file_icon_kind,
                                             move || {
                                                 SharedString::from(
                                                     item.with(|item| item.label.clone()),
@@ -7410,7 +7437,7 @@ fn composer(
                                     },
                                     move |entry, _| {
                                         let on_activate = on_activate.clone();
-                                        let (kind, agent_identity, bot_avatar_svg) =
+                                        let (kind, agent_identity, bot_avatar_svg, file_icon_kind) =
                                             entry.with_untracked(|(_, s)| {
                                                 let avatar_svg = known_entities.with_untracked(
                                                     |entities| {
@@ -7421,10 +7448,20 @@ fn composer(
                                                         .map(str::to_string)
                                                     },
                                                 );
+                                                let file_icon_kind = (s.token.kind
+                                                    == crate::ui::inline_token::InlineTokenKind::File)
+                                                    .then(|| {
+                                                        crate::ui::inline_token::resolve_file_icon_kind(
+                                                            Some(&s.token.target),
+                                                            Some(&s.token.label),
+                                                        )
+                                                    })
+                                                    .flatten();
                                                 (
                                                     s.token.kind,
                                                     s.token.agent_identity.clone(),
                                                     avatar_svg,
+                                                    file_icon_kind,
                                                 )
                                             });
                                         let on_press: Rc<dyn Fn()> = Rc::new(move || {
@@ -7436,6 +7473,7 @@ fn composer(
                                             kind,
                                             agent_identity,
                                             bot_avatar_svg,
+                                            file_icon_kind,
                                             move || {
                                                 SharedString::from(
                                                     entry.with(|(_, s)| s.token.label.clone()),

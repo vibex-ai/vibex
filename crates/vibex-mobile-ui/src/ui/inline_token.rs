@@ -543,6 +543,266 @@ pub fn token_from_custom_node(node: &CustomNode) -> Option<InlineToken> {
     })
 }
 
+/// Dedicated file-type icon category matching Desktop's `FileIconKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileIconKind {
+    Directory,
+    Code,
+    Java,
+    Rust,
+    TypeScript,
+    JavaScript,
+    Json,
+    Markdown,
+    Image,
+    Svg,
+    Audio,
+    Video,
+    Archive,
+    Database,
+    Spreadsheet,
+    Font,
+    Pdf,
+    Office,
+    Config,
+    Lock,
+    Secret,
+    Script,
+    Style,
+    Markup,
+    Text,
+    Symlink,
+}
+
+impl FileIconKind {
+    /// Icon SVG matching Desktop's file-icon mapping.
+    pub fn icon(self) -> ImageSrc {
+        match self {
+            Self::Directory => icon!("folder"),
+            Self::Code | Self::Rust | Self::TypeScript | Self::JavaScript => icon!("file-code"),
+            Self::Java => icon!("coffee"),
+            Self::Script => icon!("file-terminal"),
+            Self::Json => icon!("file-braces"),
+            Self::Markdown => icon!("book-open-text"),
+            Self::Image => icon!("image"),
+            Self::Svg | Self::Markup => icon!("code-xml"),
+            Self::Archive => icon!("file-archive"),
+            Self::Database => icon!("database"),
+            Self::Spreadsheet => icon!("file-spreadsheet"),
+            Self::Style => icon!("hash"),
+            Self::Audio => icon!("audio-lines"),
+            Self::Video => icon!("file-video-camera"),
+            Self::Symlink => icon!("file-symlink"),
+            Self::Config => icon!("file-cog"),
+            Self::Lock => icon!("file-lock"),
+            Self::Secret => icon!("file-key"),
+            Self::Font => icon!("file-type"),
+            Self::Pdf | Self::Office | Self::Text => icon!("file-text"),
+        }
+    }
+
+    /// Semantic token name in `apps/mobile/theme.json` for this file icon.
+    pub const fn color_token_name(self) -> &'static str {
+        match self {
+            Self::Archive => "right-rail-file-icon-archive",
+            Self::Audio => "right-rail-file-icon-audio",
+            Self::Code | Self::Java | Self::Rust | Self::TypeScript => "right-rail-file-icon-code",
+            Self::Config => "right-rail-file-icon-config",
+            Self::Database | Self::Spreadsheet => "right-rail-file-icon-data",
+            Self::Directory => "right-rail-file-icon-directory",
+            Self::Font => "right-rail-file-icon-font",
+            Self::Image | Self::Svg => "right-rail-file-icon-image",
+            Self::Json => "right-rail-file-icon-json",
+            Self::Lock => "right-rail-file-icon-lock",
+            Self::Markdown => "right-rail-file-icon-markdown",
+            Self::Markup => "right-rail-file-icon-markup",
+            Self::JavaScript | Self::Script => "right-rail-file-icon-script",
+            Self::Secret => "right-rail-file-icon-secret",
+            Self::Style => "right-rail-file-icon-style",
+            Self::Symlink => "right-rail-file-icon-symlink",
+            Self::Video => "right-rail-file-icon-video",
+            Self::Pdf | Self::Office | Self::Text => "right-rail-file-icon-text",
+        }
+    }
+
+    /// Resolved icon foreground color for the current light/dark appearance.
+    pub fn color(self) -> Hsla {
+        let fallback: fn() -> Hsla = match self {
+            Self::Code | Self::Java | Self::Rust | Self::TypeScript | Self::Markdown => {
+                theme::accent_blue
+            }
+            Self::Image | Self::Svg => theme::accent_blue,
+            Self::JavaScript | Self::Script | Self::Archive | Self::Lock | Self::Secret => {
+                theme::accent_yellow
+            }
+            Self::Markup => theme::accent_yellow,
+            Self::Config => theme::accent_red,
+            Self::Database | Self::Spreadsheet => theme::accent_green,
+            Self::Style => theme::accent_cyan,
+            Self::Json | Self::Audio | Self::Video | Self::Font | Self::Symlink => {
+                theme::accent_purple
+            }
+            Self::Directory | Self::Pdf | Self::Office | Self::Text => theme::text_muted,
+        };
+        theme::color_token_or(self.color_token_name(), fallback)
+    }
+}
+
+fn strip_line_col_suffix(source: &str) -> &str {
+    let Some((without_last, last)) = source.rsplit_once(':') else {
+        return source;
+    };
+    if last.is_empty() || !last.bytes().all(|byte| byte.is_ascii_digit()) {
+        return source;
+    }
+    let Some((without_line, line)) = without_last.rsplit_once(':') else {
+        return without_last;
+    };
+    if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) {
+        without_line
+    } else {
+        without_last
+    }
+}
+
+fn pct_decode_segment(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex_val = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn file_icon_kind_for_name(name: &str) -> Option<FileIconKind> {
+    let lower = name.to_lowercase();
+    if lower.starts_with(".env") {
+        return Some(FileIconKind::Secret);
+    }
+    if lower.starts_with(".git") {
+        return Some(FileIconKind::Config);
+    }
+    match lower.as_str() {
+        ".dockerignore" | ".editorconfig" | ".eslintignore" | ".eslintrc" | ".npmrc"
+        | ".prettierrc" | "cargo.toml" | "dockerfile" | "go.mod" | "tsconfig.json"
+        | "vite.config.js" | "vite.config.mjs" | "vite.config.ts" => {
+            return Some(FileIconKind::Config);
+        }
+        "bun.lock" | "cargo.lock" | "go.sum" | "package-lock.json" | "pnpm-lock.yaml"
+        | "yarn.lock" => return Some(FileIconKind::Lock),
+        "justfile" | "makefile" => return Some(FileIconKind::Script),
+        "license" => return Some(FileIconKind::Text),
+        "readme" => return Some(FileIconKind::Markdown),
+        "package.json" => return Some(FileIconKind::Json),
+        _ => {}
+    }
+    let extension =
+        if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+            Some("ts")
+        } else {
+            lower.rsplit_once('.').map(|(_, ext)| ext)
+        };
+    match extension {
+        Some(
+            "c" | "clj" | "cpp" | "cs" | "dart" | "erl" | "ex" | "exs" | "fs" | "fsx" | "go" | "h"
+            | "hpp" | "kt" | "kts" | "lua" | "php" | "py" | "r" | "rb" | "scala" | "swift",
+        ) => Some(FileIconKind::Code),
+        Some("java") => Some(FileIconKind::Java),
+        Some("rs") => Some(FileIconKind::Rust),
+        Some("ts" | "tsx") => Some(FileIconKind::TypeScript),
+        Some("js" | "jsx" | "mjs" | "cjs") => Some(FileIconKind::JavaScript),
+        Some("json" | "json5" | "jsonc" | "jsonl") => Some(FileIconKind::Json),
+        Some("md" | "mdx" | "markdown") => Some(FileIconKind::Markdown),
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "heic" | "ico" | "tiff",
+        ) => Some(FileIconKind::Image),
+        Some("svg") => Some(FileIconKind::Svg),
+        Some("aac" | "flac" | "m4a" | "mp3" | "ogg" | "wav") => Some(FileIconKind::Audio),
+        Some("avi" | "mkv" | "mov" | "mp4" | "webm") => Some(FileIconKind::Video),
+        Some("zip" | "gz" | "tar" | "7z" | "bz2" | "rar" | "tgz" | "xz") => {
+            Some(FileIconKind::Archive)
+        }
+        Some("db" | "sqlite" | "sql") => Some(FileIconKind::Database),
+        Some("csv" | "ods" | "xls" | "xlsx") => Some(FileIconKind::Spreadsheet),
+        Some("otf" | "ttf" | "woff" | "woff2") => Some(FileIconKind::Font),
+        Some("pdf") => Some(FileIconKind::Pdf),
+        Some("doc" | "docx" | "ppt" | "pptx") => Some(FileIconKind::Office),
+        Some("toml" | "yaml" | "yml" | "ini" | "env" | "conf") => Some(FileIconKind::Config),
+        Some("lock") => Some(FileIconKind::Lock),
+        Some("bash" | "bat" | "cmd" | "fish" | "ps1" | "sh" | "zsh") => Some(FileIconKind::Script),
+        Some("css" | "less" | "sass" | "scss") => Some(FileIconKind::Style),
+        Some("astro" | "htm" | "html" | "svelte" | "vue" | "xml") => Some(FileIconKind::Markup),
+        Some("cer" | "crt" | "key" | "p12" | "pem") => Some(FileIconKind::Secret),
+        Some("log" | "txt") => Some(FileIconKind::Text),
+        _ => None,
+    }
+}
+
+fn file_icon_kind_for_hint(hint: &str) -> Option<FileIconKind> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trimmed = trimmed
+        .strip_prefix("reference:file:")
+        .unwrap_or(trimmed)
+        .trim_start_matches('@');
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    if without_query.is_empty() {
+        return None;
+    }
+    let without_scheme = if without_query
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        &without_query[7..]
+    } else {
+        without_query
+    };
+    let clean = strip_line_col_suffix(without_scheme);
+    if clean.is_empty() {
+        return None;
+    }
+    if (clean.ends_with('/') || clean.ends_with('\\'))
+        && clean.chars().any(|ch| ch != '/' && ch != '\\')
+    {
+        return Some(FileIconKind::Directory);
+    }
+    let basename = clean
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())?;
+    let decoded = pct_decode_segment(basename);
+    file_icon_kind_for_name(&decoded)
+}
+
+/// Resolves the dedicated [`FileIconKind`] for a file reference from its
+/// target path/URI (preferred) or visible label, returning `None` when no
+/// specific file icon applies so the caller falls back to the generic glyph.
+pub fn resolve_file_icon_kind(target: Option<&str>, label: Option<&str>) -> Option<FileIconKind> {
+    target
+        .and_then(file_icon_kind_for_hint)
+        .or_else(|| label.and_then(file_icon_kind_for_hint))
+}
+
 /// Render a `CustomNode` inline token as a tappable colored icon + text run.
 pub fn render_custom_inline_token(
     node: &CustomNode,
@@ -556,7 +816,12 @@ pub fn render_custom_inline_token(
     let label = token.label.clone();
     let bot_avatar_svg = resolve_bot_avatar_svg(&token, known);
     let bot_primary_rgb = bot_avatar_svg.and_then(extract_bot_avatar_primary_rgb);
-    let icon_src = token_icon_src(kind, token.agent_identity.as_deref());
+    let file_icon_kind = (kind == InlineTokenKind::File)
+        .then(|| resolve_file_icon_kind(Some(&token.target), Some(&label)))
+        .flatten();
+    let icon_src = file_icon_kind
+        .map(FileIconKind::icon)
+        .unwrap_or_else(|| token_icon_src(kind, token.agent_identity.as_deref()));
     let activate_token = token.clone();
 
     let leading_icon = if let Some(svg_markup) = bot_avatar_svg {
@@ -568,7 +833,11 @@ pub fn render_custom_inline_token(
         svg(icon_src)
             .size(px(14.0))
             .flex_shrink_0()
-            .text_color(move || resolved_token_color(kind, bot_primary_rgb))
+            .text_color(move || {
+                file_icon_kind
+                    .map(FileIconKind::color)
+                    .unwrap_or_else(|| resolved_token_color(kind, bot_primary_rgb))
+            })
             .into_element()
     };
 
@@ -1574,5 +1843,58 @@ mod tests {
         let white_dark = adapt_bot_color_for_surface(pure_white, true);
         assert!(hsla_relative_luminance(white_light) <= 0.255);
         assert!(white_dark.l > 0.99);
+    }
+
+    #[test]
+    fn resolves_file_icon_kind_for_links_and_fallbacks() {
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///home/user/vibex/apps/desktop/src/theme.rs#L10-L20"),
+                Some("theme::apply_appearance"),
+            ),
+            Some(FileIconKind::Rust)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///C:/work/notes%20plan.md:354"),
+                Some("notes plan"),
+            ),
+            Some(FileIconKind::Markdown)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(Some("reference:file:Cargo.toml"), Some("Cargo.toml")),
+            Some(FileIconKind::Config)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(Some("@scripts/release.sh:12:4"), Some("release.sh")),
+            Some(FileIconKind::Script)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(Some("vibex-attachment:0"), Some("report.json")),
+            Some(FileIconKind::Json)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///home/user/vibex/apps/desktop/"),
+                Some("desktop")
+            ),
+            Some(FileIconKind::Directory)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///home/user/vibex/unknown_blob"),
+                Some("unknown")
+            ),
+            None
+        );
+        assert_eq!(resolve_file_icon_kind(Some("file:///"), None), None);
+        assert_eq!(
+            FileIconKind::Rust.color_token_name(),
+            "right-rail-file-icon-code"
+        );
+        assert_eq!(
+            FileIconKind::Config.color_token_name(),
+            "right-rail-file-icon-config"
+        );
     }
 }

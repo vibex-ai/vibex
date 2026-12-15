@@ -83720,6 +83720,14 @@ impl VibexWorkbench {
                             chip_kind,
                             None,
                             None,
+                            (chip_kind == vibex_ui::inline_token::InlineTokenKind::File)
+                                .then(|| {
+                                    inline_tokens::resolve_file_icon_kind(
+                                        attachment.path.as_deref(),
+                                        Some(&label),
+                                    )
+                                })
+                                .flatten(),
                             px(13.0),
                             chip_color,
                             cx,

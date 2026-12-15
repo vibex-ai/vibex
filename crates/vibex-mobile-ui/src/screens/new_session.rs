@@ -408,17 +408,29 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                             |attachment| attachment.id.clone(),
                                             move |attachment, _| {
                                                 let on_remove = on_remove.clone();
-                                                let kind = attachment.with_untracked(|item| {
-                                                    crate::ui::inline_token::classify_attachment_item(
-                                                        &item.mime_type,
-                                                        &item.label,
-                                                        &item.uri,
-                                                    )
-                                                });
+                                                let (kind, file_icon_kind) =
+                                                    attachment.with_untracked(|item| {
+                                                        let kind = crate::ui::inline_token::classify_attachment_item(
+                                                            &item.mime_type,
+                                                            &item.label,
+                                                            &item.uri,
+                                                        );
+                                                        let file_icon_kind = (kind
+                                                            == crate::ui::inline_token::InlineTokenKind::File)
+                                                            .then(|| {
+                                                                crate::ui::inline_token::resolve_file_icon_kind(
+                                                                    Some(&item.uri),
+                                                                    Some(&item.label),
+                                                                )
+                                                            })
+                                                            .flatten();
+                                                        (kind, file_icon_kind)
+                                                    });
                                                 compose::typed_chip(
                                                     kind,
                                                     None,
                                                     None,
+                                                    file_icon_kind,
                                                     move || {
                                                         SharedString::from(
                                                             attachment
@@ -448,17 +460,28 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                                 )
                                             },
                                             move |entry, _| {
-                                                let (kind, agent_identity) =
+                                                let (kind, agent_identity, file_icon_kind) =
                                                     entry.with_untracked(|(_, s)| {
+                                                        let file_icon_kind = (s.token.kind
+                                                            == crate::ui::inline_token::InlineTokenKind::File)
+                                                            .then(|| {
+                                                                crate::ui::inline_token::resolve_file_icon_kind(
+                                                                    Some(&s.token.target),
+                                                                    Some(&s.token.label),
+                                                                )
+                                                            })
+                                                            .flatten();
                                                         (
                                                             s.token.kind,
                                                             s.token.agent_identity.clone(),
+                                                            file_icon_kind,
                                                         )
                                                     });
                                                 compose::typed_chip(
                                                     kind,
                                                     agent_identity,
                                                     None,
+                                                    file_icon_kind,
                                                     move || {
                                                         SharedString::from(
                                                             entry.with(|(_, s)| {

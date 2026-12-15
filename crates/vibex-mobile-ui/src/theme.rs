@@ -784,7 +784,9 @@ pub fn accent_cyan() -> Hsla {
     color_token_or("chart-category-3", accent_blue)
 }
 
-fn color_token_or(name: &str, fallback: fn() -> Hsla) -> Hsla {
+/// Resolves `name` from the active theme, falling back to `fallback` when the
+/// token is absent (for example in minimal test themes).
+pub fn color_token_or(name: &str, fallback: fn() -> Hsla) -> Hsla {
     theme().color(name).map(color).unwrap_or_else(fallback)
 }
 

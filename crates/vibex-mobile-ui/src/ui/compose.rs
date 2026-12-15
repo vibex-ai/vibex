@@ -300,11 +300,14 @@ pub fn typed_chip(
     kind: super::inline_token::InlineTokenKind,
     agent_identity: Option<String>,
     bot_avatar_svg: Option<String>,
+    file_icon_kind: Option<super::inline_token::FileIconKind>,
     label: impl IntoReactive<SharedString>,
     on_press: Option<std::rc::Rc<dyn Fn()>>,
     on_remove: impl Fn() + 'static,
 ) -> View {
-    let icon_src = super::inline_token::token_icon_src(kind, agent_identity.as_deref());
+    let icon_src = file_icon_kind
+        .map(super::inline_token::FileIconKind::icon)
+        .unwrap_or_else(|| super::inline_token::token_icon_src(kind, agent_identity.as_deref()));
     let bot_avatar_markup = (kind == super::inline_token::InlineTokenKind::Bot)
         .then(|| {
             bot_avatar_svg
@@ -324,7 +327,13 @@ pub fn typed_chip(
         svg(icon_src)
             .size(px(13.0))
             .flex_shrink_0()
-            .text_color(move || super::inline_token::resolved_token_color(kind, bot_primary_rgb))
+            .text_color(move || {
+                file_icon_kind
+                    .map(super::inline_token::FileIconKind::color)
+                    .unwrap_or_else(|| {
+                        super::inline_token::resolved_token_color(kind, bot_primary_rgb)
+                    })
+            })
             .into_element()
     };
     let body = button()

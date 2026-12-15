@@ -28,7 +28,8 @@ use gpui_base::text::{
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, h_flex, input::InlineTokenContext, tooltip::Tooltip,
 };
-use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
+use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState, FileEntryKind};
+use vibex_desktop_model::{FileIconKind, file_icon_descriptor};
 use vibex_ui::{
     bot_avatar::{AvatarRenderPalette, AvatarRgba, render_bot_avatar_svg},
     inline_token::{
@@ -37,7 +38,7 @@ use vibex_ui::{
     },
 };
 
-use crate::assets::agent_brand_icon;
+use crate::assets::{agent_brand_icon, file_icon};
 use crate::locale::{ResolvedLocale, text_for};
 
 const PLUGIN_NAME: &str = "vibex-inline-token";
@@ -380,11 +381,87 @@ fn bot_id_from_target(target: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+fn strip_line_col_suffix(source: &str) -> &str {
+    let Some((without_last, last)) = source.rsplit_once(':') else {
+        return source;
+    };
+    if last.is_empty() || !last.bytes().all(|byte| byte.is_ascii_digit()) {
+        return source;
+    }
+    let Some((without_line, line)) = without_last.rsplit_once(':') else {
+        return without_last;
+    };
+    if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) {
+        without_line
+    } else {
+        without_last
+    }
+}
+
+fn file_icon_kind_for_hint(hint: &str) -> Option<FileIconKind> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trimmed = trimmed
+        .strip_prefix("reference:file:")
+        .unwrap_or(trimmed)
+        .trim_start_matches('@');
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    if without_query.is_empty() {
+        return None;
+    }
+    let without_scheme = if without_query
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        &without_query[7..]
+    } else {
+        without_query
+    };
+    let clean = strip_line_col_suffix(without_scheme);
+    if clean.is_empty() {
+        return None;
+    }
+    if (clean.ends_with('/') || clean.ends_with('\\'))
+        && clean.chars().any(|ch| ch != '/' && ch != '\\')
+    {
+        return Some(FileIconKind::Directory);
+    }
+    let basename = clean
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())?;
+    let decoded = percent_encoding::percent_decode_str(basename).decode_utf8_lossy();
+    let kind = file_icon_descriptor(decoded.as_ref(), FileEntryKind::File).kind;
+    if matches!(kind, FileIconKind::File | FileIconKind::Other) {
+        None
+    } else {
+        Some(kind)
+    }
+}
+
+/// Resolves the dedicated [`FileIconKind`] for a file reference from its
+/// target path/URI (preferred) or visible label, returning `None` when no
+/// specific file icon applies so the caller falls back to the generic glyph.
+pub(super) fn resolve_file_icon_kind(
+    target: Option<&str>,
+    label: Option<&str>,
+) -> Option<FileIconKind> {
+    target
+        .and_then(file_icon_kind_for_hint)
+        .or_else(|| label.and_then(file_icon_kind_for_hint))
+}
+
 /// Renders the icon paired with an inline token at `size` and tinted with `color`.
+///
+/// File tokens with a recognized [`FileIconKind`] use that file type's own
+/// glyph and semantic icon color, falling back to the generic file glyph tinted
+/// with `color` when no specific file icon matches.
 pub(super) fn inline_token_icon(
     kind: InlineTokenKind,
     agent_identity: Option<&str>,
     bot_avatar: Option<&BotAvatar>,
+    file_icon_kind: Option<FileIconKind>,
     size: Pixels,
     color: Hsla,
     cx: &App,
@@ -415,11 +492,17 @@ pub(super) fn inline_token_icon(
             .size(size)
             .text_color(color)
             .into_any_element(),
-        InlineTokenKind::File => Icon::default()
-            .path("icons/vibex/file-text.svg")
-            .size(size)
-            .text_color(color)
-            .into_any_element(),
+        InlineTokenKind::File => {
+            if let Some(file_kind) = file_icon_kind {
+                file_icon(file_kind, cx).size(size).into_any_element()
+            } else {
+                Icon::default()
+                    .path("icons/vibex/file-text.svg")
+                    .size(size)
+                    .text_color(color)
+                    .into_any_element()
+            }
+        }
         InlineTokenKind::Image => Icon::default()
             .path("icons/vibex/image.svg")
             .size(size)
@@ -509,6 +592,12 @@ pub(super) fn render_styled_composer_token(
     let bot_avatar = (kind == InlineTokenKind::Bot)
         .then(|| resolve_composer_bot_avatar(token.id(), token.label(), bots))
         .flatten();
+    let file_icon_kind = (kind == InlineTokenKind::File)
+        .then(|| {
+            resolve_file_icon_kind(Some(token.id()), Some(token.text()))
+                .or_else(|| resolve_file_icon_kind(Some(token.label()), None))
+        })
+        .flatten();
     let color = resolved_inline_token_color(kind, bot_avatar, cx);
     let theme = cx.theme();
     let selected = if super::composer_token_is_collaborator(token) {
@@ -562,6 +651,7 @@ pub(super) fn render_styled_composer_token(
                     kind,
                     agent_identity.as_deref(),
                     bot_avatar,
+                    file_icon_kind,
                     icon_size,
                     icon_color,
                     cx,
@@ -719,15 +809,21 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         cx: &mut App,
     ) -> Option<InlineElement> {
         let parsed = node.data::<ParsedInlineToken>()?;
-        let (kind, label, agent_identity, bot_avatar) = match parsed {
+        let (kind, label, target, agent_identity, bot_avatar) = match parsed {
             ParsedInlineToken::Token(token) => (
                 token.kind,
                 token.label.clone(),
+                Some(token.target.as_str()),
                 token.agent_identity.as_deref(),
                 self.resolve_bot_avatar(token),
             ),
-            ParsedInlineToken::Attachment { kind, label, .. } => (*kind, label.clone(), None, None),
+            ParsedInlineToken::Attachment { kind, label, .. } => {
+                (*kind, label.clone(), None, None, None)
+            }
         };
+        let file_icon_kind = (kind == InlineTokenKind::File)
+            .then(|| resolve_file_icon_kind(target, Some(&label)))
+            .flatten();
 
         let color = resolved_inline_token_color(kind, bot_avatar, cx);
         let font_size = f32::from(context.font_size()).max(11.0);
@@ -803,6 +899,7 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
                         kind,
                         agent_identity,
                         bot_avatar,
+                        file_icon_kind,
                         icon_size,
                         color,
                         cx,
@@ -971,5 +1068,50 @@ mod tests {
             assert!(hsla_relative_luminance(bot_avatar_inline_text_color(&avatar, false)) <= 0.255);
             assert!(hsla_relative_luminance(bot_avatar_inline_text_color(&avatar, true)) >= 0.22);
         }
+    }
+
+    #[test]
+    fn resolves_file_icon_kind_for_links_attachments_and_fallbacks() {
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///home/user/vibex/apps/desktop/src/theme.rs#L10-L20"),
+                Some("theme::apply_appearance"),
+            ),
+            Some(FileIconKind::Rust)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///C:/work/notes%20plan.md:354"),
+                Some("notes plan"),
+            ),
+            Some(FileIconKind::Markdown)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(Some("reference:file:Cargo.toml"), Some("Cargo.toml")),
+            Some(FileIconKind::Config)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(Some("@scripts/release.sh:12:4"), Some("release.sh")),
+            Some(FileIconKind::Script)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(Some("vibex-attachment:0"), Some("report.json")),
+            Some(FileIconKind::Json)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///home/user/vibex/apps/desktop/"),
+                Some("desktop")
+            ),
+            Some(FileIconKind::Directory)
+        );
+        assert_eq!(
+            resolve_file_icon_kind(
+                Some("file:///home/user/vibex/unknown_blob"),
+                Some("unknown")
+            ),
+            None
+        );
+        assert_eq!(resolve_file_icon_kind(Some("file:///"), None), None);
     }
 }
