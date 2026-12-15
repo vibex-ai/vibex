@@ -2451,6 +2451,38 @@ impl crate::ForgeBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn update_forge_entity(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::UpdateForgeEntityInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn set_issue_state(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::SetIssueStateInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn update_project_item_status(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::UpdateProjectItemStatusInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn add_project_draft_issue(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::AddProjectDraftIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
     fn rerun_ci(
         &self,
         _idempotency_key: String,

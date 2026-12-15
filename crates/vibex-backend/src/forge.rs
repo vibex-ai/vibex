@@ -140,6 +140,30 @@ pub trait ForgeBackend: BackendBound {
         input: CreateIssueInput,
     ) -> BackendFuture<'_, ForgeActionReceipt>;
 
+    fn update_forge_entity(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateForgeEntityInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn set_issue_state(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetIssueStateInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn update_project_item_status(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateProjectItemStatusInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn add_project_draft_issue(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddProjectDraftIssueInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
     fn rerun_ci(
         &self,
         idempotency_key: String,

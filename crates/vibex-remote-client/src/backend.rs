@@ -10199,6 +10199,50 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         })
     }
 
+    fn update_forge_entity(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateForgeEntityInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::UpdateForgeEntity {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn set_issue_state(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetIssueStateInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetIssueState {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn update_project_item_status(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateProjectItemStatusInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::UpdateProjectItemStatus {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn add_project_draft_issue(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddProjectDraftIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::AddProjectDraftIssue {
+            idempotency_key,
+            input,
+        })
+    }
+
     fn rerun_ci(
         &self,
         idempotency_key: String,

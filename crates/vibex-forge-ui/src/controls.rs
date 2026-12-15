@@ -1,15 +1,16 @@
 //! Restrained, native-feeling desktop NSH controls and localized label helpers
 //! for the Vibex Repo Hub.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nsh_base::{button, text_view};
+use nsh_base::{button, input, text_view};
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{ChangeRequestState, CheckRollupState};
 use vibex_ui::RepoHubTab;
 
 use crate::{
-    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubLocale},
+    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot},
     icons,
     theme::{ForgeTheme, contrast_fg, with_alpha},
 };
@@ -690,4 +691,684 @@ pub fn inspector_section_title(label: impl Into<String>, theme: ForgeTheme) -> i
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.fg_muted)
+}
+
+/// Splits comma/semicolon/newline-separated label or assignee input into trimmed,
+/// case-insensitively deduplicated tokens.
+pub fn parse_comma_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', '\n']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Collects known repository labels from currently loaded issues and active detail views,
+/// excluding labels already attached to the target entity.
+pub fn collect_repo_label_suggestions(snap: &ForgeHubSnapshot, existing: &[String]) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_if_new = |label: &str| {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if existing.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            return;
+        }
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    for issue in &snap.issues {
+        for lbl in &issue.labels {
+            push_if_new(lbl);
+        }
+    }
+    if let Some(pr) = snap.selected_pr_detail.as_ref() {
+        for lbl in &pr.labels {
+            push_if_new(lbl);
+        }
+    }
+    if let Some(issue) = snap.selected_issue_detail.as_ref() {
+        for lbl in &issue.summary.labels {
+            push_if_new(lbl);
+        }
+    }
+    out.sort_by_key(|a| a.to_ascii_lowercase());
+    out.truncate(8);
+    out
+}
+
+/// Deterministic tonal label pill with a compact 1-click remove (`×`) button.
+pub fn removable_label_chip(
+    label: &str,
+    disabled: bool,
+    theme: ForgeTheme,
+    on_remove: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tint = deterministic_tint(label, theme);
+    let bg = with_alpha(tint, if theme.dark { 0.16 } else { 0.11 });
+    let hover_bg = with_alpha(tint, if theme.dark { 0.28 } else { 0.20 });
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .h(px(22.0))
+        .pl(px(8.0))
+        .pr(px(3.0))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(bg)
+        .child(
+            text(label.to_string())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tint),
+        )
+        .child(
+            button()
+                .disabled(disabled)
+                .on_press(on_remove)
+                .size(px(16.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .opacity(if disabled { 0.45 } else { 0.8 })
+                .hover(move |s| s.bg(hover_bg).opacity(1.0))
+                .child(svg(icons::x_mark()).size(px(9.5)).text_color(tint)),
+        )
+}
+
+/// Assignee row inside the right inspector with avatar, `@login`, and 1-click unassign (`×`).
+pub fn removable_assignee_row(
+    login: &str,
+    disabled: bool,
+    theme: ForgeTheme,
+    on_remove: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .min_w(px(0.0))
+                .flex_1()
+                .child(user_avatar(login, 20.0, theme))
+                .child(
+                    text(format!("@{login}"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                ),
+        )
+        .child(icon_btn(
+            icons::x_mark(),
+            20.0,
+            10.5,
+            theme.fg_muted,
+            None,
+            disabled,
+            theme,
+            on_remove,
+        ))
+}
+
+/// Inline Markdown title + body editor shared between PR Overview and Issue Detail cards.
+pub fn inline_entity_description_editor(
+    title_draft: Signal<String>,
+    body_draft: Signal<String>,
+    busy: bool,
+    locale: ForgeHubLocale,
+    theme: ForgeTheme,
+    on_cancel: impl Fn() + 'static,
+    on_save: impl Fn(String, String) + 'static,
+) -> View {
+    let title_val = title_draft.get();
+    let body_val = body_draft.get();
+    let can_save = !busy && !title_val.trim().is_empty();
+
+    view()
+        .w_full()
+        .p(px(16.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(locale.tr("Title", "标题", "標題"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .value(title_val)
+                                .placeholder(locale.tr("Enter title", "输入标题", "輸入標題"))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(13.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| title_draft.set(v.to_string())),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(locale.tr(
+                        "Description (Markdown)",
+                        "正文（支持 Markdown）",
+                        "正文（支援 Markdown）",
+                    ))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .multiline(true)
+                                .min_h(px(140.0))
+                                .value(body_val)
+                                .placeholder(locale.tr(
+                                    "Write description in Markdown",
+                                    "输入正文内容（支持 Markdown）",
+                                    "輸入正文內容（支援 Markdown）",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(13.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| body_draft.set(v.to_string())),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .pt(px(2.0))
+                .child(ghost_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    false,
+                    busy,
+                    theme,
+                    on_cancel,
+                ))
+                .child(primary_btn(
+                    locale.tr("Save", "保存修改", "儲存變更"),
+                    Some(icons::check()),
+                    !can_save,
+                    theme,
+                    move || {
+                        let next_title = title_draft.get_untracked().trim().to_string();
+                        if !next_title.is_empty() {
+                            let next_body = body_draft.get_untracked();
+                            on_save(next_title, next_body);
+                        }
+                    },
+                )),
+        )
+}
+
+/// Reusable right-inspector Assignees management section (1-click Assign me, remove, inline add + quick picks).
+#[allow(clippy::too_many_arguments)]
+pub fn inspector_assignees_editor(
+    assignees: &[String],
+    active_login: Option<&str>,
+    suggested_logins: &[String],
+    adding_open: Signal<bool>,
+    input_draft: Signal<String>,
+    busy: bool,
+    locale: ForgeHubLocale,
+    theme: ForgeTheme,
+    top_divider: bool,
+    on_add: impl Fn(Vec<String>) + Clone + 'static,
+    on_remove: impl Fn(String) + Clone + 'static,
+) -> View {
+    let mut header_actions = view().flex_row().items_center().gap(px(4.0));
+
+    if let Some(me) = active_login.map(str::trim).filter(|s| !s.is_empty())
+        && !assignees.iter().any(|a| a.eq_ignore_ascii_case(me))
+    {
+        let me_owned = me.to_string();
+        let add_me = on_add.clone();
+        let hover = theme.surface_hover;
+        header_actions = header_actions.child(
+            button()
+                .disabled(busy)
+                .on_press(move || add_me(vec![me_owned.clone()]))
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .opacity(if busy { 0.45 } else { 1.0 })
+                .hover(move |s| s.bg(hover))
+                .child(
+                    text(locale.tr("Assign me", "指派给我", "指派給我"))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.info),
+                ),
+        );
+    }
+
+    header_actions = header_actions.child(icon_btn(
+        if adding_open.get() {
+            icons::x_mark()
+        } else {
+            icons::plus()
+        },
+        20.0,
+        11.0,
+        theme.fg_muted,
+        if adding_open.get() {
+            Some(theme.surface_active)
+        } else {
+            None
+        },
+        busy,
+        theme,
+        move || {
+            let next = !adding_open.get_untracked();
+            adding_open.set(next);
+            if !next {
+                input_draft.set(String::new());
+            }
+        },
+    ));
+
+    let mut block = view().w_full().flex_col().gap(px(8.0));
+    if top_divider {
+        block = block
+            .pt(px(10.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle);
+    }
+    block = block.child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(inspector_section_title(
+                locale.tr("Assignees", "指派给", "指派給"),
+                theme,
+            ))
+            .child(header_actions),
+    );
+
+    if assignees.is_empty() {
+        block = block.child(
+            text(locale.tr("No assignees", "未指派", "未指派"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        for login in assignees {
+            let login_owned = login.clone();
+            let rm = on_remove.clone();
+            block = block.child(removable_assignee_row(login, busy, theme, move || {
+                rm(login_owned.clone())
+            }));
+        }
+    }
+
+    if adding_open.get() {
+        let draft_val = input_draft.get();
+        let can_add = !busy && !parse_comma_tokens(&draft_val).is_empty();
+        let add_submit = on_add.clone();
+
+        let mut add_box = view().w_full().pt(px(2.0)).flex_col().gap(px(6.0)).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .value(draft_val)
+                                .placeholder(locale.tr(
+                                    "GitHub login",
+                                    "输入 GitHub 用户名",
+                                    "輸入 GitHub 使用者名稱",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| input_draft.set(v.to_string())),
+                        ),
+                )
+                .child(secondary_btn(
+                    locale.tr("Add", "添加", "新增"),
+                    None,
+                    !can_add,
+                    theme,
+                    move || {
+                        let tokens = parse_comma_tokens(&input_draft.get_untracked());
+                        if !tokens.is_empty() {
+                            input_draft.set(String::new());
+                            adding_open.set(false);
+                            add_submit(tokens);
+                        }
+                    },
+                )),
+        );
+
+        let quick_picks: Vec<String> = suggested_logins
+            .iter()
+            .filter(|login| !assignees.iter().any(|a| a.eq_ignore_ascii_case(login)))
+            .take(5)
+            .cloned()
+            .collect();
+        if !quick_picks.is_empty() {
+            let mut picks_row = view().w_full().flex_row().flex_wrap().gap(px(4.0));
+            for login in quick_picks {
+                let add_pick = on_add.clone();
+                let hover = theme.surface_hover;
+                let login_for_click = login.clone();
+                picks_row = picks_row.child(
+                    button()
+                        .disabled(busy)
+                        .on_press(move || {
+                            adding_open.set(false);
+                            add_pick(vec![login_for_click.clone()]);
+                        })
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded_full()
+                        .bg(theme.surface_card)
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .hover(move |s| s.bg(hover))
+                        .child(user_avatar(&login, 14.0, theme))
+                        .child(
+                            text(format!("@{login}"))
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_secondary),
+                        ),
+                );
+            }
+            add_box = add_box.child(picks_row);
+        }
+
+        block = block.child(add_box);
+    }
+
+    block
+}
+
+/// Reusable right-inspector Labels management section (removable chips, inline add, repo label suggestions).
+#[allow(clippy::too_many_arguments)]
+pub fn inspector_labels_editor(
+    labels: &[String],
+    suggested_labels: &[String],
+    adding_open: Signal<bool>,
+    input_draft: Signal<String>,
+    busy: bool,
+    locale: ForgeHubLocale,
+    theme: ForgeTheme,
+    on_add: impl Fn(Vec<String>) + Clone + 'static,
+    on_remove: impl Fn(String) + Clone + 'static,
+) -> View {
+    let mut block = view()
+        .w_full()
+        .pt(px(10.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(inspector_section_title(
+                    locale.tr("Labels", "标签", "標籤"),
+                    theme,
+                ))
+                .child(icon_btn(
+                    if adding_open.get() {
+                        icons::x_mark()
+                    } else {
+                        icons::plus()
+                    },
+                    20.0,
+                    11.0,
+                    theme.fg_muted,
+                    if adding_open.get() {
+                        Some(theme.surface_active)
+                    } else {
+                        None
+                    },
+                    busy,
+                    theme,
+                    move || {
+                        let next = !adding_open.get_untracked();
+                        adding_open.set(next);
+                        if !next {
+                            input_draft.set(String::new());
+                        }
+                    },
+                )),
+        );
+
+    if labels.is_empty() {
+        block = block.child(
+            text(locale.tr("No labels", "无标签", "無標籤"))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        let mut wrap = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        for lbl in labels {
+            let lbl_owned = lbl.clone();
+            let rm = on_remove.clone();
+            wrap = wrap.child(removable_label_chip(lbl, busy, theme, move || {
+                rm(lbl_owned.clone())
+            }));
+        }
+        block = block.child(wrap);
+    }
+
+    if adding_open.get() {
+        let draft_val = input_draft.get();
+        let can_add = !busy && !parse_comma_tokens(&draft_val).is_empty();
+        let add_submit = on_add.clone();
+
+        let mut add_box = view().w_full().pt(px(2.0)).flex_col().gap(px(6.0)).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .value(draft_val)
+                                .placeholder(locale.tr(
+                                    "Add labels (comma separated)",
+                                    "输入标签（逗号分隔）",
+                                    "輸入標籤（逗號分隔）",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| input_draft.set(v.to_string())),
+                        ),
+                )
+                .child(secondary_btn(
+                    locale.tr("Add", "添加", "新增"),
+                    None,
+                    !can_add,
+                    theme,
+                    move || {
+                        let tokens = parse_comma_tokens(&input_draft.get_untracked());
+                        if !tokens.is_empty() {
+                            input_draft.set(String::new());
+                            adding_open.set(false);
+                            add_submit(tokens);
+                        }
+                    },
+                )),
+        );
+
+        if !suggested_labels.is_empty() {
+            let mut picks_row = view().w_full().flex_row().flex_wrap().gap(px(4.0));
+            for lbl in suggested_labels {
+                let add_pick = on_add.clone();
+                let tint = deterministic_tint(lbl, theme);
+                let bg = with_alpha(tint, if theme.dark { 0.12 } else { 0.08 });
+                let hover_bg = with_alpha(tint, if theme.dark { 0.22 } else { 0.15 });
+                let lbl_for_click = lbl.clone();
+                picks_row = picks_row.child(
+                    button()
+                        .disabled(busy)
+                        .on_press(move || {
+                            adding_open.set(false);
+                            add_pick(vec![lbl_for_click.clone()]);
+                        })
+                        .h(px(21.0))
+                        .px(px(7.0))
+                        .rounded_full()
+                        .bg(bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(svg(icons::plus()).size(px(9.5)).text_color(tint))
+                        .child(
+                            text(lbl.clone())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tint),
+                        ),
+                );
+            }
+            add_box = add_box.child(picks_row);
+        }
+
+        block = block.child(add_box);
+    }
+
+    block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_comma_tokens_splits_trims_and_deduplicates_case_insensitively() {
+        let tokens = parse_comma_tokens(" bug, Enhancement ; BUG \n docs,  ");
+        assert_eq!(tokens, vec!["bug", "Enhancement", "docs"]);
+    }
+
+    #[test]
+    fn collect_repo_label_suggestions_excludes_existing_and_deduplicates() {
+        let snap = ForgeHubSnapshot {
+            issues: vec![vibex_core::ForgeIssueSummary {
+                repo: vibex_core::ForgeRepoRef {
+                    kind: vibex_core::ForgeKind::GitHub,
+                    host: "github.com".to_string(),
+                    owner: "org".to_string(),
+                    name: "repo".to_string(),
+                    remote_name: "origin".to_string(),
+                },
+                number: 1,
+                title: "t".to_string(),
+                state: "open".to_string(),
+                author_login: "alice".to_string(),
+                labels: vec!["bug".to_string(), "P1".to_string(), "docs".to_string()],
+                assignees: vec![],
+                comment_count: 0,
+                updated_at_ms: 0,
+                html_url: String::new(),
+                linked_session_ids: vec![],
+                linked_bot_item_ids: vec![],
+                linked_pr_numbers: vec![],
+            }],
+            ..Default::default()
+        };
+        let suggestions = collect_repo_label_suggestions(&snap, &["BUG".to_string()]);
+        assert_eq!(suggestions, vec!["docs".to_string(), "P1".to_string()]);
+    }
 }

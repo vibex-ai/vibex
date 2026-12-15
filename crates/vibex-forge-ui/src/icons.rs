@@ -218,3 +218,11 @@ pub fn package() -> ImageSrc {
 pub fn corner_down_right() -> ImageSrc {
     make(r#"<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>"#)
 }
+
+pub fn edit() -> ImageSrc {
+    make(r#"<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>"#)
+}
+
+pub fn arrow_left() -> ImageSrc {
+    make(r#"<path d="M19 12H5"/><path d="m11 18-6-6 6-6"/>"#)
+}

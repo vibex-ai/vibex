@@ -24,10 +24,12 @@ use vibex_ui::{
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, PrSubTab},
     controls::{
-        check_state_color, check_state_icon, check_state_label, format_duration_ms,
-        format_relative_time, ghost_btn, icon_btn, inspector_section_title, label_chip,
-        markdown_view, menu_row, muted_chip, pr_state_color, pr_state_label, primary_btn,
-        review_decision_label, secondary_btn, status_pill, user_avatar,
+        check_state_color, check_state_icon, check_state_label, collect_repo_label_suggestions,
+        format_duration_ms, format_relative_time, ghost_btn, icon_btn,
+        inline_entity_description_editor, inspector_assignees_editor, inspector_labels_editor,
+        inspector_section_title, markdown_view, menu_row, muted_chip, pr_state_color,
+        pr_state_label, primary_btn, review_decision_label, secondary_btn, status_pill,
+        user_avatar,
     },
     diff_syntax::{highlight_line, token_color},
     icons,
@@ -50,6 +52,13 @@ pub struct PrDetailSignals {
     pub reply_thread_body: Signal<String>,
     pub show_resolved_threads: Signal<bool>,
     pub expanded_resolved_threads: Signal<HashSet<String>>,
+    pub editing_body: Signal<bool>,
+    pub edit_title_draft: Signal<String>,
+    pub edit_body_draft: Signal<String>,
+    pub adding_label: Signal<bool>,
+    pub label_input: Signal<String>,
+    pub adding_assignee: Signal<bool>,
+    pub assignee_input: Signal<String>,
 }
 
 impl PrDetailSignals {
@@ -69,6 +78,13 @@ impl PrDetailSignals {
             reply_thread_body: signal(String::new()),
             show_resolved_threads: signal(false),
             expanded_resolved_threads: signal(HashSet::new()),
+            editing_body: signal(false),
+            edit_title_draft: signal(String::new()),
+            edit_body_draft: signal(String::new()),
+            adding_label: signal(false),
+            label_input: signal(String::new()),
+            adding_assignee: signal(false),
+            assignee_input: signal(String::new()),
         }
     }
 
@@ -86,6 +102,13 @@ impl PrDetailSignals {
         self.reply_thread_body.set(String::new());
         self.show_resolved_threads.set(false);
         self.expanded_resolved_threads.set(HashSet::new());
+        self.editing_body.set(false);
+        self.edit_title_draft.set(String::new());
+        self.edit_body_draft.set(String::new());
+        self.adding_label.set(false);
+        self.label_input.set(String::new());
+        self.adding_assignee.set(false);
+        self.assignee_input.set(String::new());
     }
 }
 
@@ -555,6 +578,7 @@ pub fn render_pr_detail(
                         is_open,
                         theme,
                         bridge.clone(),
+                        signals,
                     ))
             } else {
                 view()
@@ -1276,7 +1300,75 @@ fn render_pr_overview(
     let pr_num = pr.number;
     let pr_rel_time = format_relative_time(pr.updated_at_ms, snap.now_ms, locale);
 
-    // Description plate with author header bar
+    // Description plate with author header bar + inline Markdown edit mode
+    let is_editing_body = signals.editing_body.get();
+    let seed_title = pr.title.clone();
+    let seed_body = detail.body.clone();
+    let orig_title = pr.title.clone();
+    let orig_body = detail.body.clone();
+    let b_save_edit = bridge.clone();
+
+    let mut desc_header_right = view().flex_row().items_center().gap(px(8.0)).child(
+        text(pr_rel_time)
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted),
+    );
+    if !is_editing_body {
+        desc_header_right = desc_header_right.child(ghost_btn(
+            locale.tr("Edit", "编辑", "編輯"),
+            Some(icons::edit()),
+            false,
+            snap.busy_action,
+            theme,
+            move || {
+                signals.edit_title_draft.set(seed_title.clone());
+                signals.edit_body_draft.set(seed_body.clone());
+                signals.editing_body.set(true);
+            },
+        ));
+    }
+
+    let desc_body_el: AnyElement = if is_editing_body {
+        inline_entity_description_editor(
+            signals.edit_title_draft,
+            signals.edit_body_draft,
+            snap.busy_action,
+            locale,
+            theme,
+            move || {
+                signals.editing_body.set(false);
+            },
+            move |next_title, next_body| {
+                let title_opt = (next_title != orig_title).then_some(next_title);
+                let body_opt = (next_body != orig_body).then_some(next_body);
+                signals.editing_body.set(false);
+                if title_opt.is_some() || body_opt.is_some() {
+                    b_save_edit.send(ForgeHubCommand::UpdatePrMetadata {
+                        pr_number: pr_num,
+                        title: title_opt,
+                        body: body_opt,
+                        add_labels: Vec::new(),
+                        remove_labels: Vec::new(),
+                        add_assignees: Vec::new(),
+                        remove_assignees: Vec::new(),
+                    });
+                }
+            },
+        )
+        .into_element()
+    } else {
+        view()
+            .w_full()
+            .p(px(18.0))
+            .child(markdown_view(
+                detail.body.clone(),
+                locale.tr("No description provided", "暂无描述", "暫無描述"),
+                theme,
+                bridge.clone(),
+            ))
+            .into_element()
+    };
+
     col = col.child(
         view()
             .w_full()
@@ -1311,18 +1403,9 @@ fn render_pr_overview(
                             )
                             .child(muted_chip(locale.tr("Author", "作者", "作者"), theme)),
                     )
-                    .child(
-                        text(pr_rel_time)
-                            .text_size(px(11.5))
-                            .text_color(theme.fg_muted),
-                    ),
+                    .child(desc_header_right),
             )
-            .child(view().w_full().p(px(18.0)).child(markdown_view(
-                detail.body.clone(),
-                locale.tr("No description provided", "暂无描述", "暫無描述"),
-                theme,
-                bridge.clone(),
-            ))),
+            .child(desc_body_el),
     );
 
     // Review threads
@@ -1749,6 +1832,7 @@ fn render_pr_overview(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pr_inspector(
     detail: &ChangeRequestDetail,
     snap: &ForgeHubSnapshot,
@@ -1757,6 +1841,7 @@ fn render_pr_inspector(
     is_open: bool,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
+    signals: PrDetailSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let pr = &detail.summary;
@@ -1995,70 +2080,114 @@ fn render_pr_inspector(
     }
     reviewers_sec = reviewers_sec.child(rev_block);
 
-    // Assignees block
-    let mut assign_block = view()
-        .w_full()
-        .pt(px(10.0))
-        .border_t(px(1.0))
-        .border_color(theme.border_subtle)
-        .flex_col()
-        .gap(px(8.0))
-        .child(inspector_section_title(
-            locale.tr("Assignees", "指派给", "指派給"),
-            theme,
-        ));
-    if detail.assignees.is_empty() {
-        assign_block = assign_block.child(
-            text(locale.tr("No assignees", "未指派", "未指派"))
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-        );
-    } else {
-        for login in &detail.assignees {
-            assign_block = assign_block.child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(user_avatar(login, 20.0, theme))
-                    .child(
-                        text(format!("@{login}"))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    ),
-            );
+    // Collect participant logins for quick-pick assignee suggestions
+    let mut suggested_logins: Vec<String> = Vec::new();
+    let mut push_login = |login: &str| {
+        let trimmed = login.trim();
+        if !trimmed.is_empty()
+            && !suggested_logins
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            suggested_logins.push(trimmed.to_string());
+        }
+    };
+    if let Some(me) = snap
+        .readiness
+        .as_ref()
+        .and_then(|r| r.active_login.as_deref())
+    {
+        push_login(me);
+    }
+    push_login(&pr.author_login);
+    for login in reviewer_states.keys() {
+        push_login(login);
+    }
+    for c in &detail.timeline_comments {
+        push_login(&c.author_login);
+    }
+    for t in &detail.review_threads {
+        for c in &t.comments {
+            push_login(&c.author_login);
         }
     }
+
+    let pr_num = pr.number;
+    let active_login = snap
+        .readiness
+        .as_ref()
+        .and_then(|r| r.active_login.as_deref());
+    let b_add_assignee = bridge.clone();
+    let b_rm_assignee = bridge.clone();
+    let assign_block = inspector_assignees_editor(
+        &detail.assignees,
+        active_login,
+        &suggested_logins,
+        signals.adding_assignee,
+        signals.assignee_input,
+        snap.busy_action,
+        locale,
+        theme,
+        true,
+        move |add_assignees| {
+            b_add_assignee.send(ForgeHubCommand::UpdatePrMetadata {
+                pr_number: pr_num,
+                title: None,
+                body: None,
+                add_labels: Vec::new(),
+                remove_labels: Vec::new(),
+                add_assignees,
+                remove_assignees: Vec::new(),
+            });
+        },
+        move |login| {
+            b_rm_assignee.send(ForgeHubCommand::UpdatePrMetadata {
+                pr_number: pr_num,
+                title: None,
+                body: None,
+                add_labels: Vec::new(),
+                remove_labels: Vec::new(),
+                add_assignees: Vec::new(),
+                remove_assignees: vec![login],
+            });
+        },
+    );
     reviewers_sec = reviewers_sec.child(assign_block);
 
-    // Labels block
-    let mut labels_block = view()
-        .w_full()
-        .pt(px(10.0))
-        .border_t(px(1.0))
-        .border_color(theme.border_subtle)
-        .flex_col()
-        .gap(px(8.0))
-        .child(inspector_section_title(
-            locale.tr("Labels", "标签", "標籤"),
-            theme,
-        ));
-    if detail.labels.is_empty() {
-        labels_block = labels_block.child(
-            text(locale.tr("No labels", "无标签", "無標籤"))
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-        );
-    } else {
-        let mut wrap = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-        for lbl in &detail.labels {
-            wrap = wrap.child(label_chip(lbl, theme));
-        }
-        labels_block = labels_block.child(wrap);
-    }
+    let suggested_labels = collect_repo_label_suggestions(snap, &detail.labels);
+    let b_add_label = bridge.clone();
+    let b_rm_label = bridge.clone();
+    let labels_block = inspector_labels_editor(
+        &detail.labels,
+        &suggested_labels,
+        signals.adding_label,
+        signals.label_input,
+        snap.busy_action,
+        locale,
+        theme,
+        move |add_labels| {
+            b_add_label.send(ForgeHubCommand::UpdatePrMetadata {
+                pr_number: pr_num,
+                title: None,
+                body: None,
+                add_labels,
+                remove_labels: Vec::new(),
+                add_assignees: Vec::new(),
+                remove_assignees: Vec::new(),
+            });
+        },
+        move |lbl| {
+            b_rm_label.send(ForgeHubCommand::UpdatePrMetadata {
+                pr_number: pr_num,
+                title: None,
+                body: None,
+                add_labels: Vec::new(),
+                remove_labels: vec![lbl],
+                add_assignees: Vec::new(),
+                remove_assignees: Vec::new(),
+            });
+        },
+    );
     reviewers_sec = reviewers_sec.child(labels_block);
 
     rail = rail.child(reviewers_sec);

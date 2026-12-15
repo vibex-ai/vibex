@@ -23,16 +23,16 @@ use gpui_component::{
 };
 use vibex_backend::{BackendFacade, DisconnectedBackend};
 use vibex_core::{
-    BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, ForgeCapabilities,
-    ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    AddProjectDraftIssueInput, BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery,
+    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
+    CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput,
+    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
+    ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
     ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery,
     MergeChangeRequestInput, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
-    RedactedLogTail, ReplyReviewThreadInput, RerunCiInput, ReviewEvent,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, WorkspaceId,
-    unix_timestamp_ms,
+    RedactedLogTail, ReplyReviewThreadInput, RerunCiInput, ReviewEvent, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput, WorkspaceId, unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
@@ -1581,6 +1581,24 @@ impl ForgeHubView {
             }
             ForgeHubCommand::ConfirmMergePr => self.confirm_merge_pr(cx),
             ForgeHubCommand::CloseSelectedPr => self.close_selected_pr(cx),
+            ForgeHubCommand::UpdatePrMetadata {
+                pr_number,
+                title,
+                body,
+                add_labels,
+                remove_labels,
+                add_assignees,
+                remove_assignees,
+            } => self.update_pr_metadata(
+                pr_number,
+                title,
+                body,
+                add_labels,
+                remove_labels,
+                add_assignees,
+                remove_assignees,
+                cx,
+            ),
             ForgeHubCommand::StartPrPreview {
                 confirmed_external_fork,
             } => self.start_pr_preview(confirmed_external_fork, cx),
@@ -1599,6 +1617,28 @@ impl ForgeHubView {
                 self.load_active_tab(Some(num), false, cx);
             }
             ForgeHubCommand::SubmitIssueComment { body } => self.submit_issue_comment(body, cx),
+            ForgeHubCommand::UpdateIssueMetadata {
+                issue_number,
+                title,
+                body,
+                add_labels,
+                remove_labels,
+                add_assignees,
+                remove_assignees,
+            } => self.update_issue_metadata(
+                issue_number,
+                title,
+                body,
+                add_labels,
+                remove_labels,
+                add_assignees,
+                remove_assignees,
+                cx,
+            ),
+            ForgeHubCommand::SetIssueState {
+                issue_number,
+                closed,
+            } => self.set_issue_state(issue_number, closed, cx),
             ForgeHubCommand::WorkOnSelectedIssue => self.work_on_selected_issue(cx),
             ForgeHubCommand::DispatchSelectedIssueToBot => self.dispatch_selected_issue_to_bot(cx),
 
@@ -1622,6 +1662,34 @@ impl ForgeHubView {
                 self.selected_board_id = Some(board_id);
                 cx.notify();
             }
+            ForgeHubCommand::MoveProjectItemStatus {
+                board_id,
+                item_id,
+                field_id,
+                option_id,
+                target_column_name,
+            } => self.move_project_item_status(
+                board_id,
+                item_id,
+                field_id,
+                option_id,
+                target_column_name,
+                cx,
+            ),
+            ForgeHubCommand::CreateProjectDraftIssue {
+                board_id,
+                title,
+                body,
+                status_field_id,
+                status_option_id,
+            } => self.create_project_draft_issue(
+                board_id,
+                title,
+                body,
+                status_field_id,
+                status_option_id,
+                cx,
+            ),
             ForgeHubCommand::WorkOnBoardIssue {
                 issue_number,
                 title,
@@ -2768,6 +2836,513 @@ impl ForgeHubView {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn update_pr_metadata(
+        &mut self,
+        pr_number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        add_labels: Vec<String>,
+        remove_labels: Vec<String>,
+        add_assignees: Vec<String>,
+        remove_assignees: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self
+            .selected_pr_detail
+            .as_ref()
+            .filter(|d| d.summary.number == pr_number)
+            .map(|d| d.summary.repo.clone())
+            .or_else(|| {
+                self.prs
+                    .iter()
+                    .find(|p| p.number == pr_number)
+                    .map(|p| p.repo.clone())
+            })
+            .or_else(|| self.repo.clone())
+        else {
+            return;
+        };
+        let repo_key = repo.repo_key();
+        let active_login = self.readiness.as_ref().and_then(|r| r.active_login.clone());
+        let resolved_add_assignees: Vec<String> = add_assignees
+            .iter()
+            .map(|a| {
+                if a.eq_ignore_ascii_case("@me") {
+                    active_login.clone().unwrap_or_else(|| a.clone())
+                } else {
+                    a.trim().trim_start_matches('@').to_string()
+                }
+            })
+            .filter(|a| !a.is_empty())
+            .collect();
+
+        // Optimistically reflect edits locally so UI feels instant.
+        if let Some(detail) = self
+            .selected_pr_detail
+            .as_mut()
+            .filter(|d| d.summary.number == pr_number)
+        {
+            if let Some(t) = title.as_ref() {
+                detail.summary.title = t.clone();
+            }
+            if let Some(b) = body.as_ref() {
+                detail.body = b.clone();
+            }
+            apply_string_list_delta(&mut detail.labels, &add_labels, &remove_labels);
+            apply_string_list_delta(
+                &mut detail.assignees,
+                &resolved_add_assignees,
+                &remove_assignees,
+            );
+        }
+        if let Some(cached) = self.pr_detail_cache.get_mut(&(repo_key.clone(), pr_number)) {
+            if let Some(t) = title.as_ref() {
+                cached.detail.summary.title = t.clone();
+            }
+            if let Some(b) = body.as_ref() {
+                cached.detail.body = b.clone();
+            }
+            apply_string_list_delta(&mut cached.detail.labels, &add_labels, &remove_labels);
+            apply_string_list_delta(
+                &mut cached.detail.assignees,
+                &resolved_add_assignees,
+                &remove_assignees,
+            );
+        }
+        if let Some(t) = title.as_ref()
+            && let Some(summary) = self.prs.iter_mut().find(|p| p.number == pr_number)
+        {
+            summary.title = t.clone();
+        }
+
+        let title_changed = title.is_some();
+        let input = UpdateForgeEntityInput {
+            repo,
+            entity_kind: ForgeEntityKind::Pr,
+            number: pr_number,
+            title,
+            body,
+            add_labels,
+            remove_labels,
+            add_assignees,
+            remove_assignees,
+        };
+        let key = format!("edit_pr:{repo_key}:{pr_number}:{}", unix_timestamp_ms());
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().update_forge_entity(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.pr_detail_cache.remove(&(repo_key, pr_number));
+                        if title_changed {
+                            view.invalidate_list_cache_for_tab(RepoHubTab::ChangeRequests);
+                        }
+                        view.notice_message = Some(
+                            locale::text("Pull request updated", "PR 已更新", "PR 已更新")
+                                .to_string(),
+                        );
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_issue_metadata(
+        &mut self,
+        issue_number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        add_labels: Vec<String>,
+        remove_labels: Vec<String>,
+        add_assignees: Vec<String>,
+        remove_assignees: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self
+            .selected_issue_detail
+            .as_ref()
+            .filter(|d| d.summary.number == issue_number)
+            .map(|d| d.summary.repo.clone())
+            .or_else(|| {
+                self.issues
+                    .iter()
+                    .find(|i| i.number == issue_number)
+                    .map(|i| i.repo.clone())
+            })
+            .or_else(|| self.repo.clone())
+        else {
+            return;
+        };
+        let repo_key = repo.repo_key();
+        let active_login = self.readiness.as_ref().and_then(|r| r.active_login.clone());
+        let resolved_add_assignees: Vec<String> = add_assignees
+            .iter()
+            .map(|a| {
+                if a.eq_ignore_ascii_case("@me") {
+                    active_login.clone().unwrap_or_else(|| a.clone())
+                } else {
+                    a.trim().trim_start_matches('@').to_string()
+                }
+            })
+            .filter(|a| !a.is_empty())
+            .collect();
+
+        // Optimistically update issue detail, cache, and master list summary.
+        if let Some(detail) = self
+            .selected_issue_detail
+            .as_mut()
+            .filter(|d| d.summary.number == issue_number)
+        {
+            if let Some(t) = title.as_ref() {
+                detail.summary.title = t.clone();
+            }
+            if let Some(b) = body.as_ref() {
+                detail.body = b.clone();
+            }
+            apply_string_list_delta(&mut detail.summary.labels, &add_labels, &remove_labels);
+            apply_string_list_delta(
+                &mut detail.summary.assignees,
+                &resolved_add_assignees,
+                &remove_assignees,
+            );
+        }
+        if let Some(cached) = self
+            .issue_detail_cache
+            .get_mut(&(repo_key.clone(), issue_number))
+        {
+            if let Some(t) = title.as_ref() {
+                cached.detail.summary.title = t.clone();
+            }
+            if let Some(b) = body.as_ref() {
+                cached.detail.body = b.clone();
+            }
+            apply_string_list_delta(
+                &mut cached.detail.summary.labels,
+                &add_labels,
+                &remove_labels,
+            );
+            apply_string_list_delta(
+                &mut cached.detail.summary.assignees,
+                &resolved_add_assignees,
+                &remove_assignees,
+            );
+        }
+        if let Some(summary) = self.issues.iter_mut().find(|i| i.number == issue_number) {
+            if let Some(t) = title.as_ref() {
+                summary.title = t.clone();
+            }
+            apply_string_list_delta(&mut summary.labels, &add_labels, &remove_labels);
+            apply_string_list_delta(
+                &mut summary.assignees,
+                &resolved_add_assignees,
+                &remove_assignees,
+            );
+        }
+
+        let input = UpdateForgeEntityInput {
+            repo,
+            entity_kind: ForgeEntityKind::Issue,
+            number: issue_number,
+            title,
+            body,
+            add_labels,
+            remove_labels,
+            add_assignees,
+            remove_assignees,
+        };
+        let key = format!(
+            "edit_issue:{repo_key}:{issue_number}:{}",
+            unix_timestamp_ms()
+        );
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().update_forge_entity(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.issue_detail_cache.remove(&(repo_key, issue_number));
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Issues);
+                        view.notice_message = Some(
+                            locale::text("Issue updated", "议题已更新", "議題已更新").to_string(),
+                        );
+                        view.select_issue_inner(issue_number, true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                        view.select_issue_inner(issue_number, true, cx);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                        view.select_issue_inner(issue_number, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn set_issue_state(&mut self, issue_number: u64, closed: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self
+            .selected_issue_detail
+            .as_ref()
+            .filter(|d| d.summary.number == issue_number)
+            .map(|d| d.summary.repo.clone())
+            .or_else(|| {
+                self.issues
+                    .iter()
+                    .find(|i| i.number == issue_number)
+                    .map(|i| i.repo.clone())
+            })
+            .or_else(|| self.repo.clone())
+        else {
+            return;
+        };
+        let repo_key = repo.repo_key();
+        let next_state = if closed { "closed" } else { "open" };
+        if let Some(detail) = self
+            .selected_issue_detail
+            .as_mut()
+            .filter(|d| d.summary.number == issue_number)
+        {
+            detail.summary.state = next_state.to_string();
+        }
+        if let Some(summary) = self.issues.iter_mut().find(|i| i.number == issue_number) {
+            summary.state = next_state.to_string();
+        }
+
+        let input = SetIssueStateInput {
+            repo,
+            number: issue_number,
+            closed,
+        };
+        let key = format!(
+            "issue_state:{repo_key}:{issue_number}:{next_state}:{}",
+            unix_timestamp_ms()
+        );
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().set_issue_state(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.issue_detail_cache.remove(&(repo_key, issue_number));
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Issues);
+                        view.notice_message = Some(
+                            if closed {
+                                locale::text("Issue closed", "议题已关闭", "議題已關閉")
+                            } else {
+                                locale::text("Issue reopened", "议题已重新打开", "議題已重新開啟")
+                            }
+                            .to_string(),
+                        );
+                        view.load_active_tab(None, true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                        view.select_issue_inner(issue_number, true, cx);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                        view.select_issue_inner(issue_number, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn move_project_item_status(
+        &mut self,
+        board_id: String,
+        item_id: String,
+        field_id: String,
+        option_id: Option<String>,
+        target_column_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        // Optimistically move card between columns in the displayed board.
+        if let Some(board) = self.project_boards.iter_mut().find(|b| b.id == board_id) {
+            let mut moved_item = None;
+            for col in &mut board.columns {
+                if let Some(pos) = col.items.iter().position(|it| it.id == item_id) {
+                    moved_item = Some(col.items.remove(pos));
+                    break;
+                }
+            }
+            if let Some(mut item) = moved_item {
+                item.status = target_column_name.clone();
+                if let Some(dest) = board.columns.iter_mut().find(|c| {
+                    (option_id.is_some() && c.option_id == option_id)
+                        || c.name == target_column_name
+                }) {
+                    dest.items.insert(0, item);
+                } else {
+                    board.columns.push(vibex_core::ForgeProjectColumn {
+                        name: target_column_name.clone(),
+                        option_id: option_id.clone(),
+                        items: vec![item],
+                    });
+                }
+            }
+        }
+
+        let repo_key = repo.repo_key();
+        let input = UpdateProjectItemStatusInput {
+            repo,
+            project_id: board_id,
+            item_id: item_id.clone(),
+            field_id,
+            option_id,
+        };
+        let key = format!(
+            "project_status:{repo_key}:{item_id}:{}",
+            unix_timestamp_ms()
+        );
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().update_project_item_status(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Projects);
+                        view.notice_message = Some(
+                            locale::text(
+                                "Moved to status column",
+                                "已移动到目标状态列",
+                                "已移動到目標狀態欄",
+                            )
+                            .to_string(),
+                        );
+                        view.load_active_tab(None, true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Projects);
+                        view.load_active_tab(None, true, cx);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Projects);
+                        view.load_active_tab(None, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn create_project_draft_issue(
+        &mut self,
+        board_id: String,
+        title: String,
+        body: String,
+        status_field_id: Option<String>,
+        status_option_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed_title = title.trim().to_string();
+        if trimmed_title.is_empty() {
+            return;
+        }
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let repo_key = repo.repo_key();
+        let trimmed_body = body.trim().to_string();
+        let input = AddProjectDraftIssueInput {
+            repo,
+            project_id: board_id,
+            title: trimmed_title,
+            body: if trimmed_body.is_empty() {
+                None
+            } else {
+                Some(trimmed_body)
+            },
+            status_field_id,
+            status_option_id,
+        };
+        let key = format!("project_draft:{repo_key}:{}", unix_timestamp_ms());
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().add_project_draft_issue(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Projects);
+                        view.notice_message = Some(
+                            locale::text(
+                                "Draft issue added to board",
+                                "草稿事项已添加到看板",
+                                "草稿事項已新增到看板",
+                            )
+                            .to_string(),
+                        );
+                        view.load_active_tab(None, true, cx);
+                    }
+                    Ok(Err(err)) => view.error_message = Some(err.message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn work_on_selected_issue(&mut self, cx: &mut Context<Self>) {
         let Some(ws_id) = self.workspace_id.clone() else {
             return;
@@ -3383,6 +3958,32 @@ impl Render for ForgeHubView {
 // ---------------------------------------------------------------------------
 // Theme, Locale & NSH Bridge Helpers
 // ---------------------------------------------------------------------------
+
+fn apply_string_list_delta(target: &mut Vec<String>, add: &[String], remove: &[String]) {
+    if !remove.is_empty() {
+        target.retain(|existing| {
+            let norm = existing.trim().trim_start_matches('@');
+            !remove
+                .iter()
+                .any(|r| r.trim().trim_start_matches('@').eq_ignore_ascii_case(norm))
+        });
+    }
+    for item in add {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = trimmed.trim_start_matches('@');
+        if !target.iter().any(|existing| {
+            existing
+                .trim()
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(norm)
+        }) {
+            target.push(trimmed.to_string());
+        }
+    }
+}
 
 fn forge_locale_to_nsh_locale(locale: ForgeHubLocale) -> Option<nsh_core::platform::Locale> {
     let tag = match locale {

@@ -393,6 +393,15 @@ pub enum ForgeHubCommand {
     SetMergeDeleteBranch(bool),
     ConfirmMergePr,
     CloseSelectedPr,
+    UpdatePrMetadata {
+        pr_number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        add_labels: Vec<String>,
+        remove_labels: Vec<String>,
+        add_assignees: Vec<String>,
+        remove_assignees: Vec<String>,
+    },
     StartPrPreview {
         confirmed_external_fork: bool,
     },
@@ -403,6 +412,19 @@ pub enum ForgeHubCommand {
     OpenLinkedIssue(u64),
     SubmitIssueComment {
         body: String,
+    },
+    UpdateIssueMetadata {
+        issue_number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        add_labels: Vec<String>,
+        remove_labels: Vec<String>,
+        add_assignees: Vec<String>,
+        remove_assignees: Vec<String>,
+    },
+    SetIssueState {
+        issue_number: u64,
+        closed: bool,
     },
     WorkOnSelectedIssue,
     DispatchSelectedIssueToBot,
@@ -420,6 +442,20 @@ pub enum ForgeHubCommand {
 
     SelectRelease(String),
     SelectProjectBoard(String),
+    MoveProjectItemStatus {
+        board_id: String,
+        item_id: String,
+        field_id: String,
+        option_id: Option<String>,
+        target_column_name: String,
+    },
+    CreateProjectDraftIssue {
+        board_id: String,
+        title: String,
+        body: String,
+        status_field_id: Option<String>,
+        status_option_id: Option<String>,
+    },
     WorkOnBoardIssue {
         issue_number: u64,
         title: String,

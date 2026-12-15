@@ -10,21 +10,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use vibex_core::{
-    BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal, BotTodayForgeHighlights,
-    BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail,
-    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState, ChangeRequestSummary,
-    CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput,
-    CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary, ForgeActionReceipt,
-    ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
-    ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
-    ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
-    ForgeReviewDraft, ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest,
-    IssueListQuery, IssuePage, LinkSessionForgeInput, MergeChangeRequestInput,
-    MergeCleanupDecisionInput, MergeCleanupOffer, MergeCleanupStatus, PostCommentInput,
-    PreviewPrInput, PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput, RequestId,
-    RerunCiInput, SessionForgeLink, SetReviewThreadResolvedInput, SubmitReviewInput,
-    TeardownPrPreviewInput, VibexError, VibexResult, VibexSessionId, WorkspaceId,
-    managed_worktree_name_slug, unix_timestamp_ms,
+    AddProjectDraftIssueInput, BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal,
+    BotTodayForgeHighlights, BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus,
+    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
+    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary,
+    ForgeActionReceipt, ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
+    ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkspaceBinding,
+    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
+    LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
+    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail,
+    ReplyReviewThreadInput, RequestId, RerunCiInput, SessionForgeLink, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
@@ -1355,6 +1356,168 @@ impl ForgeHandle {
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { ci.rerun_ci(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn update_forge_entity(
+        &self,
+        idempotency_key: &str,
+        input: UpdateForgeEntityInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let entity_kind = input.entity_kind;
+        let number = input.number;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        match entity_kind {
+            ForgeEntityKind::Pr => {
+                let cr = provider.change_requests().ok_or_else(|| {
+                    VibexError::capability(
+                        "forge_unsupported",
+                        "Pull request editing not supported",
+                    )
+                })?;
+                self.execute_ledger_write(
+                    idempotency_key,
+                    "update_change_request",
+                    &repo,
+                    Some(number),
+                    None,
+                    ForgeEntityKind::Pr,
+                    &call_ctx,
+                    |ctx| {
+                        let input_ref = &input;
+                        Box::pin(async move { cr.update_change_request(input_ref, &ctx).await })
+                    },
+                )
+                .await
+            }
+            ForgeEntityKind::Issue => {
+                let issues = provider.issues().ok_or_else(|| {
+                    VibexError::capability("forge_unsupported", "Issue editing not supported")
+                })?;
+                self.execute_ledger_write(
+                    idempotency_key,
+                    "update_issue",
+                    &repo,
+                    Some(number),
+                    None,
+                    ForgeEntityKind::Issue,
+                    &call_ctx,
+                    |ctx| {
+                        let input_ref = &input;
+                        Box::pin(async move { issues.update_issue(input_ref, &ctx).await })
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn set_issue_state(
+        &self,
+        idempotency_key: &str,
+        input: SetIssueStateInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let number = input.number;
+        let action_name = if input.closed {
+            "close_issue"
+        } else {
+            "reopen_issue"
+        };
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let issues = provider.issues().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Issue state update not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            action_name,
+            &repo,
+            Some(number),
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { issues.set_issue_state(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn update_project_item_status(
+        &self,
+        idempotency_key: &str,
+        input: UpdateProjectItemStatusInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let projects = provider.project_boards().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Project boards not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "update_project_item_status",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { projects.update_project_item_status(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn add_project_draft_issue(
+        &self,
+        idempotency_key: &str,
+        input: AddProjectDraftIssueInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let projects = provider.project_boards().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Project boards not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "add_project_draft_issue",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { projects.add_project_draft_issue(input_ref, &ctx).await })
             },
         )
         .await
@@ -2984,6 +3147,32 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.rerun_ci(&idempotency_key, input).await?,
+            )),
+            A::UpdateForgeEntity {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.update_forge_entity(&idempotency_key, input).await?,
+            )),
+            A::SetIssueState {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.set_issue_state(&idempotency_key, input).await?,
+            )),
+            A::UpdateProjectItemStatus {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.update_project_item_status(&idempotency_key, input)
+                    .await?,
+            )),
+            A::AddProjectDraftIssue {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.add_project_draft_issue(&idempotency_key, input)
+                    .await?,
             )),
             A::AddReviewDraft {
                 repo_key,

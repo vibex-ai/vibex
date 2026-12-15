@@ -1057,11 +1057,70 @@ pub struct ForgeProjectItem {
     pub assignees: Vec<String>,
 }
 
+/// Request to edit title, body, labels, or assignees on a PR or Issue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateForgeEntityInput {
+    pub repo: ForgeRepoRef,
+    pub entity_kind: ForgeEntityKind,
+    pub number: u64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+    #[serde(default)]
+    pub remove_labels: Vec<String>,
+    #[serde(default)]
+    pub add_assignees: Vec<String>,
+    #[serde(default)]
+    pub remove_assignees: Vec<String>,
+}
+
+/// Request to close or reopen an issue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetIssueStateInput {
+    pub repo: ForgeRepoRef,
+    pub number: u64,
+    pub closed: bool,
+}
+
+/// Request to move a GitHub Projects V2 item to a different Status column (or clear it).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectItemStatusInput {
+    pub repo: ForgeRepoRef,
+    pub project_id: String,
+    pub item_id: String,
+    pub field_id: String,
+    #[serde(default)]
+    pub option_id: Option<String>,
+}
+
+/// Request to add a quick draft issue to a GitHub Projects V2 board.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddProjectDraftIssueInput {
+    pub repo: ForgeRepoRef,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub status_field_id: Option<String>,
+    #[serde(default)]
+    pub status_option_id: Option<String>,
+}
+
 /// Column grouping items by `Status` on a GitHub Projects V2 board.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeProjectColumn {
     pub name: String,
+    #[serde(default)]
+    pub option_id: Option<String>,
     #[serde(default)]
     pub items: Vec<ForgeProjectItem>,
 }
@@ -1075,6 +1134,8 @@ pub struct ForgeProjectBoard {
     pub title: String,
     #[serde(default)]
     pub html_url: String,
+    #[serde(default)]
+    pub status_field_id: Option<String>,
     #[serde(default)]
     pub columns: Vec<ForgeProjectColumn>,
 }
@@ -1180,6 +1241,22 @@ pub enum RemoteForgeAction {
     CreateIssue {
         idempotency_key: String,
         input: CreateIssueInput,
+    },
+    UpdateForgeEntity {
+        idempotency_key: String,
+        input: UpdateForgeEntityInput,
+    },
+    SetIssueState {
+        idempotency_key: String,
+        input: SetIssueStateInput,
+    },
+    UpdateProjectItemStatus {
+        idempotency_key: String,
+        input: UpdateProjectItemStatusInput,
+    },
+    AddProjectDraftIssue {
+        idempotency_key: String,
+        input: AddProjectDraftIssueInput,
     },
     RerunCi {
         idempotency_key: String,

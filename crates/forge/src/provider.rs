@@ -10,12 +10,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestSummary,
-    CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
-    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoRef,
-    IssueListQuery, IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail,
-    ReplyReviewThreadInput, RerunCiInput, SetReviewThreadResolvedInput, SubmitReviewInput,
+    AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
+    ChangeRequestSummary, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
+    ForgeEntityKind, ForgeIssueDetail, ForgeKind, ForgeProjectBoard, ForgeReadiness,
+    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoRef, IssueListQuery, IssuePage,
+    MergeChangeRequestInput, PostCommentInput, RedactedLogTail, ReplyReviewThreadInput,
+    RerunCiInput, SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput,
 };
 
 use crate::error::{ForgeError, ForgeResult};
@@ -142,6 +144,16 @@ pub trait ChangeRequestProvider: Send + Sync {
         ))
     }
 
+    async fn update_change_request(
+        &self,
+        _input: &UpdateForgeEntityInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "editing change requests is not supported by this provider".to_string(),
+        ))
+    }
+
     async fn post_comment(
         &self,
         input: &PostCommentInput,
@@ -181,6 +193,26 @@ pub trait IssueProvider: Send + Sync {
         input: &CreateIssueInput,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn update_issue(
+        &self,
+        _input: &UpdateForgeEntityInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "editing issues is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn set_issue_state(
+        &self,
+        _input: &SetIssueStateInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "closing or reopening issues is not supported by this provider".to_string(),
+        ))
+    }
 }
 
 /// CI Workflow / Pipeline operations.
@@ -248,6 +280,26 @@ pub trait ProjectBoardProvider: Send + Sync {
         limit: u32,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<Vec<ForgeProjectBoard>>;
+
+    async fn update_project_item_status(
+        &self,
+        _input: &UpdateProjectItemStatusInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "updating project board item status is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn add_project_draft_issue(
+        &self,
+        _input: &AddProjectDraftIssueInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "creating project draft issues is not supported by this provider".to_string(),
+        ))
+    }
 }
 
 /// Registry mapping `ForgeKind` to concrete `ForgeProvider` implementations.

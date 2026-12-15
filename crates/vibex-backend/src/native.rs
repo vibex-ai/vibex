@@ -7304,6 +7304,62 @@ impl crate::ForgeBackend for NativeBackend {
         })
     }
 
+    fn update_forge_entity(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateForgeEntityInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .update_forge_entity(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_issue_state(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetIssueStateInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .set_issue_state(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn update_project_item_status(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateProjectItemStatusInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .update_project_item_status(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn add_project_draft_issue(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddProjectDraftIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .add_project_draft_issue(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn rerun_ci(
         &self,
         idempotency_key: String,

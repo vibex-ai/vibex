@@ -30,9 +30,10 @@ pub use crate::bridge::{
 };
 
 use crate::{
-    ci_release::{CiDetailSignals, ReleaseDetailSignals},
+    ci_release::{CiDetailSignals, ProjectsBoardSignals, ReleaseDetailSignals},
     controls::{empty_state, icon_btn},
     header::{HeaderPopover, render_header, render_header_popover_overlay},
+    issue_detail::IssueDetailSignals,
     master_list::CiListFilterSignals,
     pr_detail::PrDetailSignals,
     theme::ForgeTheme,
@@ -115,15 +116,17 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let ci_filters = CiListFilterSignals::new();
     let ci_signals = CiDetailSignals::new();
     let release_signals = ReleaseDetailSignals::new();
+    let projects_signals = ProjectsBoardSignals::new();
     let pr_signals = PrDetailSignals::new();
-    let issue_comment_draft = signal(String::new());
-    let issue_overflow_open = signal(false);
+    let issue_signals = IssueDetailSignals::new();
     let create_title_draft = signal(String::new());
     let create_body_draft = signal(String::new());
 
     let last_pr = stored(Option::<u64>::None);
+    let last_issue = stored(Option::<u64>::None);
     let last_ci_run = stored(Option::<u64>::None);
     let last_release_tag = stored(Option::<String>::None);
+    let last_board_id = stored(Option::<String>::None);
     let last_create_mode = stored(CreateComposerMode::None);
 
     let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
@@ -133,21 +136,28 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         (stage_w - clamped_list_w) >= 820.0
     });
 
-    // Reset transient per-PR, per-CI-run, and per-release state when selection
-    // changes, and prefill PR template when Create PR modal opens.
+    // Reset transient per-PR, per-Issue, per-CI-run, per-release, and per-board
+    // state when selection changes, and prefill PR template when Create PR modal opens.
     effect(move || {
-        let (sel_pr, sel_ci, sel_rel, create_mode, pr_template) = snapshot.with(|s| {
-            (
-                s.selected_pr_number,
-                s.selected_ci_run_id,
-                s.selected_release_tag.clone(),
-                s.create_mode,
-                s.conventions.pr_template.clone(),
-            )
-        });
+        let (sel_pr, sel_issue, sel_ci, sel_rel, sel_board, create_mode, pr_template) = snapshot
+            .with(|s| {
+                (
+                    s.selected_pr_number,
+                    s.selected_issue_number,
+                    s.selected_ci_run_id,
+                    s.selected_release_tag.clone(),
+                    s.selected_board_id.clone(),
+                    s.create_mode,
+                    s.conventions.pr_template.clone(),
+                )
+            });
         let prev_pr = last_pr.with(|slot| std::mem::replace(slot, sel_pr));
         if prev_pr != sel_pr {
             pr_signals.reset_for_pr();
+        }
+        let prev_issue = last_issue.with(|slot| std::mem::replace(slot, sel_issue));
+        if prev_issue != sel_issue {
+            issue_signals.reset_for_issue();
         }
         let prev_ci = last_ci_run.with(|slot| std::mem::replace(slot, sel_ci));
         if prev_ci != sel_ci {
@@ -156,6 +166,10 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let prev_rel = last_release_tag.with(|slot| std::mem::replace(slot, sel_rel.clone()));
         if prev_rel != sel_rel {
             release_signals.reset_for_release();
+        }
+        let prev_board = last_board_id.with(|slot| std::mem::replace(slot, sel_board.clone()));
+        if prev_board != sel_board {
+            projects_signals.reset_for_board();
         }
         let prev_mode = last_create_mode.with(|slot| std::mem::replace(slot, create_mode));
         if prev_mode != create_mode && create_mode != CreateComposerMode::None {
@@ -248,8 +262,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                             &snap,
                             theme,
                             b_main.clone(),
-                            issue_comment_draft,
-                            issue_overflow_open,
+                            issue_signals,
                             show_inspector,
                         )
                         .into_element(),
@@ -279,9 +292,12 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 RepoHubTab::Releases => {
                     ci_release::render_release_detail(&snap, theme, b_main.clone(), release_signals)
                 }
-                RepoHubTab::Projects => {
-                    ci_release::render_projects_detail(&snap, theme, b_main.clone())
-                }
+                RepoHubTab::Projects => ci_release::render_projects_detail(
+                    &snap,
+                    theme,
+                    b_main.clone(),
+                    projects_signals,
+                ),
             };
 
             let list_pane = view()

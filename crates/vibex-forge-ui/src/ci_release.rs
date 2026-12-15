@@ -77,6 +77,44 @@ impl Default for ReleaseDetailSignals {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ProjectsBoardSignals {
+    pub search_filter: Signal<String>,
+    pub adding_draft: Signal<bool>,
+    pub draft_title: Signal<String>,
+    pub draft_body: Signal<String>,
+    pub draft_column_opt: Signal<Option<String>>,
+    pub moving_item_id: Signal<Option<String>>,
+}
+
+impl ProjectsBoardSignals {
+    pub fn new() -> Self {
+        Self {
+            search_filter: signal(String::new()),
+            adding_draft: signal(false),
+            draft_title: signal(String::new()),
+            draft_body: signal(String::new()),
+            draft_column_opt: signal(None),
+            moving_item_id: signal(None),
+        }
+    }
+
+    pub fn reset_for_board(&self) {
+        self.search_filter.set(String::new());
+        self.adding_draft.set(false);
+        self.draft_title.set(String::new());
+        self.draft_body.set(String::new());
+        self.draft_column_opt.set(None);
+        self.moving_item_id.set(None);
+    }
+}
+
+impl Default for ProjectsBoardSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Detail stage for CI Runs — renders workflow metadata, interactive job/step
 /// breakdown, quick job filtering, actions, and redacted failure logs.
 pub fn render_ci_detail(
@@ -1639,13 +1677,14 @@ fn kv_row(label: &'static str, value: String, theme: ForgeTheme) -> impl IntoEle
         )
 }
 
-/// Detects GitHub CLI / GraphQL errors caused by a missing `read:project`
-/// OAuth token scope when querying Projects V2 boards.
+/// Detects GitHub CLI / GraphQL errors caused by a missing `read:project` or `project`
+/// OAuth token scope when reading or mutating Projects V2 boards.
 pub fn is_missing_project_scope_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("read:project")
         || lower.contains("not been granted the required scopes")
-        || (lower.contains("projectsv2") && lower.contains("scope"))
+        || ((lower.contains("projectv2") || lower.contains("projectsv2"))
+            && (lower.contains("scope") || lower.contains("project")))
 }
 
 fn render_projects_scope_setup_card(
@@ -1663,9 +1702,9 @@ fn render_projects_scope_setup_card(
         .unwrap_or("github.com");
     let is_default_host = host.eq_ignore_ascii_case("github.com");
     let refresh_cmd = if is_default_host {
-        "gh auth refresh -s read:project".to_string()
+        "gh auth refresh -s project".to_string()
     } else {
-        format!("gh auth refresh --hostname {host} -s read:project")
+        format!("gh auth refresh --hostname {host} -s project")
     };
     let tokens_url = format!("https://{host}/settings/tokens");
 
@@ -1724,8 +1763,8 @@ fn render_projects_scope_setup_card(
                         .child(
                             text(locale.tr(
                                 "Projects V2 Scope Required",
-                                "需要 read:project 权限",
-                                "需要 read:project 權限",
+                                "需要 project 权限",
+                                "需要 project 權限",
                             ))
                             .text_size(px(17.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1733,9 +1772,9 @@ fn render_projects_scope_setup_card(
                         )
                         .child(
                             text(locale.tr(
-                                "Your GitHub CLI token does not include the read:project scope needed to read Projects V2 boards. Grant the scope once in your terminal and refresh.",
-                                "当前 GitHub CLI 令牌未包含读取 Projects V2 看板所需的 read:project 权限。请在终端执行下方命令补充授权后刷新。",
-                                "目前 GitHub CLI 權杖未包含讀取 Projects V2 看板所需的 read:project 權限。請在終端執行下方指令補充授權後重新整理。",
+                                "Your GitHub CLI token does not include the project scope needed to view and update Projects V2 boards. Grant the scope once in your terminal and refresh.",
+                                "当前 GitHub CLI 令牌未包含查看与操作 Projects V2 看板所需的 project 权限。请在终端执行下方命令补充授权后刷新。",
+                                "目前 GitHub CLI 權杖未包含檢視與操作 Projects V2 看板所需的 project 權限。請在終端執行下方指令補充授權後重新整理。",
                             ))
                             .text_size(px(13.0))
                             .line_height(px(20.0))
@@ -1820,11 +1859,13 @@ fn render_projects_scope_setup_card(
         .into_element()
 }
 
-/// Calm Projects V2 Kanban board with borderless column wells and quiet item cards.
+/// Calm Projects V2 Kanban board with borderless column wells, search filtering,
+/// quick draft creation, status column quick-switching, and in-app PR/Issue jumps.
 pub fn render_projects_detail(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
+    signals: ProjectsBoardSignals,
 ) -> AnyElement {
     let locale = snap.locale;
     let board = snap
@@ -1864,6 +1905,14 @@ pub fn render_projects_detail(
         .into_element();
     };
 
+    let board_id = board.id.clone();
+    let status_field_id = board.status_field_id.clone();
+    let current_repo_full_name = snap
+        .repo
+        .as_ref()
+        .map(|r| format!("{}/{}", r.owner, r.name));
+    let filter_raw = signals.search_filter.get();
+    let filter_query = filter_raw.trim().to_ascii_lowercase();
     let total_items: usize = board.columns.iter().map(|c| c.items.len()).sum();
     let subtitle = locale.tr_fmt(
         "{cols} columns · {items} items",
@@ -1875,11 +1924,90 @@ pub fn render_projects_detail(
         ],
     );
 
-    let mut header = view()
+    let mut search_box = view()
+        .w(px(196.0))
+        .h(px(30.0))
+        .px(px(9.0))
+        .rounded(px(8.0))
+        .bg(theme.input_bg)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            svg(icons::search())
+                .size(px(12.5))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            input()
+                .flex_1()
+                .min_w(px(0.0))
+                .value(filter_raw.clone())
+                .placeholder(locale.tr("Filter cards", "筛选卡片", "篩選卡片"))
+                .placeholder_color(theme.fg_muted)
+                .caret_color(theme.fg)
+                .text_size(px(12.0))
+                .text_color(theme.fg)
+                .on_change(move |v: &str| signals.search_filter.set(v.to_string())),
+        );
+    if !filter_raw.is_empty() {
+        search_box = search_box.child(icon_btn(
+            icons::x_mark(),
+            18.0,
+            10.0,
+            theme.fg_muted,
+            None,
+            false,
+            theme,
+            move || signals.search_filter.set(String::new()),
+        ));
+    }
+
+    let adding_draft = signals.adding_draft.get();
+    let default_col_opt = board.columns.iter().find_map(|c| c.option_id.clone());
+    let mut header_actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_shrink_0()
+        .child(search_box)
+        .child(secondary_btn(
+            locale.tr("Add Draft", "添加草稿", "新增草稿"),
+            Some(icons::plus()),
+            snap.busy_action,
+            theme,
+            move || {
+                let next = !signals.adding_draft.get_untracked();
+                signals.adding_draft.set(next);
+                if next && signals.draft_column_opt.get_untracked().is_none() {
+                    signals.draft_column_opt.set(default_col_opt.clone());
+                }
+            },
+        ));
+
+    if !board.html_url.is_empty() {
+        let url = board.html_url.clone();
+        let b_open = bridge.clone();
+        header_actions = header_actions.child(icon_btn(
+            icons::external_link(),
+            30.0,
+            14.0,
+            theme.fg_secondary,
+            None,
+            false,
+            theme,
+            move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
+        ));
+    }
+
+    let header = view()
         .w_full()
         .flex_shrink_0()
         .px(px(24.0))
-        .py(px(18.0))
+        .py(px(16.0))
         .border_b(px(1.0))
         .border_color(theme.border_subtle)
         .flex_row()
@@ -1888,6 +2016,8 @@ pub fn render_projects_detail(
         .gap(px(12.0))
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_col()
                 .gap(px(3.0))
                 .child(
@@ -1904,7 +2034,8 @@ pub fn render_projects_detail(
                             text(board.title.clone())
                                 .text_size(px(18.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
+                                .text_color(theme.fg)
+                                .truncate(),
                         ),
                 )
                 .child(
@@ -1912,25 +2043,222 @@ pub fn render_projects_detail(
                         .text_size(px(12.0))
                         .text_color(theme.fg_muted),
                 ),
-        );
+        )
+        .child(header_actions);
 
-    if !board.html_url.is_empty() {
-        let url = board.html_url.clone();
-        let b_open = bridge.clone();
-        header = header.child(secondary_btn(
-            locale.tr("Open in Browser", "在浏览器打开", "在瀏覽器開啟"),
-            Some(icons::external_link()),
-            false,
-            theme,
-            move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
-        ));
+    let mut stage = view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .bg(theme.canvas_bg)
+        .child(header);
+
+    // Inline quick draft issue composer bar
+    if adding_draft {
+        let draft_title_val = signals.draft_title.get();
+        let draft_body_val = signals.draft_body.get();
+        let selected_opt = signals.draft_column_opt.get();
+        let can_create_draft = !snap.busy_action && !draft_title_val.trim().is_empty();
+        let b_create = bridge.clone();
+        let board_id_create = board_id.clone();
+        let status_field_create = status_field_id.clone();
+
+        let mut col_pills = view()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0))
+            .child(
+                text(locale.tr("Column", "放入列", "放入欄"))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+            );
+        for col in &board.columns {
+            if let Some(opt_id) = col.option_id.clone() {
+                let active = selected_opt.as_deref() == Some(opt_id.as_str());
+                let opt_click = opt_id.clone();
+                col_pills = col_pills.child(
+                    button()
+                        .on_press(move || signals.draft_column_opt.set(Some(opt_click.clone())))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded_full()
+                        .bg(if active {
+                            theme.surface_active
+                        } else {
+                            theme.surface_card
+                        })
+                        .border(px(1.0))
+                        .border_color(if active {
+                            theme.border_strong
+                        } else {
+                            theme.border_subtle
+                        })
+                        .child(
+                            text(col.name.clone())
+                                .text_size(px(11.0))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { theme.fg } else { theme.fg_secondary }),
+                        ),
+                );
+            }
+        }
+
+        let mut composer_bar = view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(24.0))
+            .py(px(12.0))
+            .bg(theme.surface_subtle)
+            .border_b(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(theme.input_bg)
+                            .border(px(1.0))
+                            .border_color(theme.border)
+                            .child(
+                                input()
+                                    .w_full()
+                                    .value(draft_title_val)
+                                    .placeholder(locale.tr(
+                                        "Draft issue title",
+                                        "输入草稿事项标题",
+                                        "輸入草稿事項標題",
+                                    ))
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(theme.fg)
+                                    .text_size(px(12.5))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| {
+                                        signals.draft_title.set(v.to_string());
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(theme.input_bg)
+                            .border(px(1.0))
+                            .border_color(theme.border)
+                            .child(
+                                input()
+                                    .w_full()
+                                    .value(draft_body_val)
+                                    .placeholder(locale.tr(
+                                        "Optional note",
+                                        "可选备注说明",
+                                        "可選備註說明",
+                                    ))
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(theme.fg)
+                                    .text_size(px(12.5))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| {
+                                        signals.draft_body.set(v.to_string());
+                                    }),
+                            ),
+                    )
+                    .child(ghost_btn(
+                        locale.tr("Cancel", "取消", "取消"),
+                        None,
+                        false,
+                        snap.busy_action,
+                        theme,
+                        move || {
+                            signals.adding_draft.set(false);
+                            signals.draft_title.set(String::new());
+                            signals.draft_body.set(String::new());
+                        },
+                    ))
+                    .child(primary_btn(
+                        locale.tr("Add", "添加", "新增"),
+                        Some(icons::plus()),
+                        !can_create_draft,
+                        theme,
+                        move || {
+                            let title = signals.draft_title.get_untracked().trim().to_string();
+                            if !title.is_empty() {
+                                let body = signals.draft_body.get_untracked();
+                                let col_opt = signals.draft_column_opt.get_untracked();
+                                signals.adding_draft.set(false);
+                                signals.draft_title.set(String::new());
+                                signals.draft_body.set(String::new());
+                                b_create.send(ForgeHubCommand::CreateProjectDraftIssue {
+                                    board_id: board_id_create.clone(),
+                                    title,
+                                    body,
+                                    status_field_id: status_field_create.clone(),
+                                    status_option_id: col_opt,
+                                });
+                            }
+                        },
+                    )),
+            );
+
+        if status_field_id.is_some() && board.columns.iter().any(|c| c.option_id.is_some()) {
+            composer_bar = composer_bar.child(col_pills);
+        }
+
+        stage = stage.child(composer_bar);
     }
 
     let mut cols_row = view().flex_row().items_start().gap(px(14.0)).p(px(24.0));
+    let total_cols = board.columns.len();
+    let can_move_columns = status_field_id.is_some() && total_cols > 1;
+    let moving_item_active = signals.moving_item_id.get();
 
-    for col in &board.columns {
+    for (col_idx, col) in board.columns.iter().enumerate() {
+        let filtered_items: Vec<_> = col
+            .items
+            .iter()
+            .filter(|item| {
+                if filter_query.is_empty() {
+                    return true;
+                }
+                item.title.to_ascii_lowercase().contains(&filter_query)
+                    || item
+                        .entity_number
+                        .is_some_and(|n| format!("#{n}").contains(&filter_query))
+                    || item
+                        .assignees
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(&filter_query))
+            })
+            .collect();
+
+        let count_label = if filter_query.is_empty() {
+            col.items.len().to_string()
+        } else {
+            format!("{}/{}", filtered_items.len(), col.items.len())
+        };
+
         let mut column_well = view()
-            .w(px(276.0))
+            .w(px(284.0))
             .flex_shrink_0()
             .p(px(10.0))
             .rounded(px(12.0))
@@ -1951,10 +2279,107 @@ pub fn render_projects_detail(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg),
                     )
-                    .child(muted_chip(col.items.len().to_string(), theme)),
+                    .child(muted_chip(count_label, theme)),
             );
 
-        for item in &col.items {
+        if filtered_items.is_empty() {
+            column_well = column_well.child(
+                view()
+                    .w_full()
+                    .py(px(18.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(if filter_query.is_empty() {
+                            locale.tr("No items", "暂无事项", "暫無事項")
+                        } else {
+                            locale.tr("No matches", "无匹配项", "無符合項目")
+                        })
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+
+        for item in filtered_items {
+            let item_title = match item.entity_number {
+                Some(n) => format!("#{n} {}", item.title),
+                None => item.title.clone(),
+            };
+            let is_same_repo = match (
+                item.repo_full_name.as_deref(),
+                current_repo_full_name.as_deref(),
+            ) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, _) => true,
+                _ => false,
+            };
+
+            let (entity_icon, entity_color) = match item.entity_kind {
+                Some(ForgeEntityKind::Pr) => (icons::git_pull_request(), theme.info),
+                Some(ForgeEntityKind::Issue) => (icons::circle_dot(), theme.success),
+                None => (icons::edit(), theme.fg_muted),
+            };
+
+            let title_row: AnyElement = if is_same_repo
+                && let (Some(kind), Some(num)) = (item.entity_kind, item.entity_number)
+            {
+                let b_jump = bridge.clone();
+                let hover = theme.surface_hover;
+                button()
+                    .on_press(move || match kind {
+                        ForgeEntityKind::Pr => b_jump.send(ForgeHubCommand::OpenLinkedPr(num)),
+                        ForgeEntityKind::Issue => {
+                            b_jump.send(ForgeHubCommand::OpenLinkedIssue(num));
+                        }
+                    })
+                    .w_full()
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(hover))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(
+                        svg(entity_icon)
+                            .size(px(13.0))
+                            .mt(px(2.5))
+                            .flex_shrink_0()
+                            .text_color(entity_color),
+                    )
+                    .child(
+                        text(item_title)
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    )
+                    .into_element()
+            } else {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(
+                        svg(entity_icon)
+                            .size(px(13.0))
+                            .mt(px(2.5))
+                            .flex_shrink_0()
+                            .text_color(entity_color),
+                    )
+                    .child(
+                        text(item_title)
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    )
+                    .into_element()
+            };
+
             let mut card = view()
                 .w_full()
                 .p(px(12.0))
@@ -1963,39 +2388,41 @@ pub fn render_projects_detail(
                 .shadow_xs()
                 .flex_col()
                 .gap(px(6.0))
-                .child(
-                    text(match item.entity_number {
-                        Some(n) => format!("#{n} {}", item.title),
-                        None => item.title.clone(),
-                    })
-                    .text_size(px(12.5))
-                    .line_height(px(18.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-                );
+                .child(title_row);
 
             if !item.assignees.is_empty() {
-                card = card.child(
-                    text(
-                        item.assignees
-                            .iter()
-                            .map(|a| format!("@{a}"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_muted),
-                );
+                let mut assignees_row = view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0));
+                for login in item.assignees.iter().take(3) {
+                    assignees_row = assignees_row.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(user_avatar(login, 15.0, theme))
+                            .child(
+                                text(format!("@{login}"))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted),
+                            ),
+                    );
+                }
+                card = card.child(assignees_row);
             }
 
-            let mut card_actions = view().flex_row().items_center().gap(px(4.0)).pt(px(2.0));
+            // Card footer actions: left (Work / Bot / Open) + right (← / → / Move)
+            let mut left_actions = view().flex_row().items_center().gap(px(4.0));
             if item.entity_kind == Some(ForgeEntityKind::Issue)
                 && let Some(num) = item.entity_number
             {
                 let title = item.title.clone();
                 let b_work = bridge.clone();
                 let b_bot = bridge.clone();
-                card_actions = card_actions
+                left_actions = left_actions
                     .child(ghost_btn(
                         locale.tr("Work", "处理", "處理"),
                         Some(icons::sparkles()),
@@ -2024,31 +2451,169 @@ pub fn render_projects_detail(
             }
             if let Some(url) = item.html_url.clone() {
                 let b_open = bridge.clone();
-                card_actions = card_actions.child(ghost_btn(
-                    locale.tr("Open", "打开", "開啟"),
-                    Some(icons::external_link()),
-                    false,
+                left_actions = left_actions.child(icon_btn(
+                    icons::external_link(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    None,
                     false,
                     theme,
                     move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
                 ));
             }
 
-            card = card.child(card_actions);
+            let mut footer_row = view()
+                .w_full()
+                .pt(px(2.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(left_actions);
+
+            if can_move_columns && let Some(field_id) = status_field_id.clone() {
+                let mut move_controls = view().flex_row().items_center().gap(px(2.0));
+                if col_idx > 0 {
+                    let prev_col = &board.columns[col_idx - 1];
+                    let b_left = bridge.clone();
+                    let bid = board_id.clone();
+                    let iid = item.id.clone();
+                    let fid = field_id.clone();
+                    let opt = prev_col.option_id.clone();
+                    let cname = prev_col.name.clone();
+                    move_controls = move_controls.child(icon_btn(
+                        icons::arrow_left(),
+                        22.0,
+                        11.5,
+                        theme.fg_muted,
+                        None,
+                        snap.busy_action,
+                        theme,
+                        move || {
+                            signals.moving_item_id.set(None);
+                            b_left.send(ForgeHubCommand::MoveProjectItemStatus {
+                                board_id: bid.clone(),
+                                item_id: iid.clone(),
+                                field_id: fid.clone(),
+                                option_id: opt.clone(),
+                                target_column_name: cname.clone(),
+                            });
+                        },
+                    ));
+                }
+                if col_idx + 1 < total_cols {
+                    let next_col = &board.columns[col_idx + 1];
+                    let b_right = bridge.clone();
+                    let bid = board_id.clone();
+                    let iid = item.id.clone();
+                    let fid = field_id.clone();
+                    let opt = next_col.option_id.clone();
+                    let cname = next_col.name.clone();
+                    move_controls = move_controls.child(icon_btn(
+                        icons::arrow_right(),
+                        22.0,
+                        11.5,
+                        theme.fg_muted,
+                        None,
+                        snap.busy_action,
+                        theme,
+                        move || {
+                            signals.moving_item_id.set(None);
+                            b_right.send(ForgeHubCommand::MoveProjectItemStatus {
+                                board_id: bid.clone(),
+                                item_id: iid.clone(),
+                                field_id: fid.clone(),
+                                option_id: opt.clone(),
+                                target_column_name: cname.clone(),
+                            });
+                        },
+                    ));
+                }
+
+                let is_move_open = moving_item_active.as_deref() == Some(item.id.as_str());
+                let toggle_id = item.id.clone();
+                move_controls = move_controls.child(ghost_btn(
+                    locale.tr("Move", "移动", "移動"),
+                    None,
+                    is_move_open,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        let cur = signals.moving_item_id.get_untracked();
+                        if cur.as_deref() == Some(toggle_id.as_str()) {
+                            signals.moving_item_id.set(None);
+                        } else {
+                            signals.moving_item_id.set(Some(toggle_id.clone()));
+                        }
+                    },
+                ));
+
+                footer_row = footer_row.child(move_controls);
+            }
+
+            card = card.child(footer_row);
+
+            // Expanded inline column switcher when `Move` is open for this card
+            if can_move_columns
+                && moving_item_active.as_deref() == Some(item.id.as_str())
+                && let Some(field_id) = status_field_id.clone()
+            {
+                let mut picker = view()
+                    .w_full()
+                    .pt(px(6.0))
+                    .border_t(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0));
+                for (target_idx, target_col) in board.columns.iter().enumerate() {
+                    if target_idx == col_idx {
+                        continue;
+                    }
+                    let b_move = bridge.clone();
+                    let bid = board_id.clone();
+                    let iid = item.id.clone();
+                    let fid = field_id.clone();
+                    let opt = target_col.option_id.clone();
+                    let cname = target_col.name.clone();
+                    let hover = theme.surface_hover;
+                    picker = picker.child(
+                        button()
+                            .disabled(snap.busy_action)
+                            .on_press(move || {
+                                signals.moving_item_id.set(None);
+                                b_move.send(ForgeHubCommand::MoveProjectItemStatus {
+                                    board_id: bid.clone(),
+                                    item_id: iid.clone(),
+                                    field_id: fid.clone(),
+                                    option_id: opt.clone(),
+                                    target_column_name: cname.clone(),
+                                });
+                            })
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.surface_subtle)
+                            .hover(move |s| s.bg(hover))
+                            .child(
+                                text(target_col.name.clone())
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_secondary),
+                            ),
+                    );
+                }
+                card = card.child(picker);
+            }
+
             column_well = column_well.child(card);
         }
 
         cols_row = cols_row.child(column_well);
     }
 
-    view()
-        .flex_1()
-        .size_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .flex_col()
-        .bg(theme.canvas_bg)
-        .child(header)
+    stage
         .child(
             scroll()
                 .flex_1()

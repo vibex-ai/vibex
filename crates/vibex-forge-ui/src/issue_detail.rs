@@ -11,24 +11,72 @@ use vibex_ui::format_usage_attribution;
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
     controls::{
-        format_relative_time, icon_btn, inspector_section_title, issue_state_label, label_chip,
-        markdown_view, menu_row, muted_chip, primary_btn, secondary_btn, status_pill, user_avatar,
+        collect_repo_label_suggestions, format_relative_time, ghost_btn, icon_btn,
+        inline_entity_description_editor, inspector_assignees_editor, inspector_labels_editor,
+        inspector_section_title, issue_state_label, label_chip, markdown_view, menu_row,
+        muted_chip, primary_btn, secondary_btn, status_pill, user_avatar,
     },
     icons,
     theme::{ForgeTheme, with_alpha},
 };
+
+#[derive(Clone, Copy)]
+pub struct IssueDetailSignals {
+    pub comment_draft: Signal<String>,
+    pub overflow_open: Signal<bool>,
+    pub editing_body: Signal<bool>,
+    pub edit_title_draft: Signal<String>,
+    pub edit_body_draft: Signal<String>,
+    pub adding_label: Signal<bool>,
+    pub label_input: Signal<String>,
+    pub adding_assignee: Signal<bool>,
+    pub assignee_input: Signal<String>,
+}
+
+impl IssueDetailSignals {
+    pub fn new() -> Self {
+        Self {
+            comment_draft: signal(String::new()),
+            overflow_open: signal(false),
+            editing_body: signal(false),
+            edit_title_draft: signal(String::new()),
+            edit_body_draft: signal(String::new()),
+            adding_label: signal(false),
+            label_input: signal(String::new()),
+            adding_assignee: signal(false),
+            assignee_input: signal(String::new()),
+        }
+    }
+
+    pub fn reset_for_issue(&self) {
+        self.overflow_open.set(false);
+        self.editing_body.set(false);
+        self.edit_title_draft.set(String::new());
+        self.edit_body_draft.set(String::new());
+        self.adding_label.set(false);
+        self.label_input.set(String::new());
+        self.adding_assignee.set(false);
+        self.assignee_input.set(String::new());
+    }
+}
+
+impl Default for IssueDetailSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub fn render_issue_detail(
     detail: &ForgeIssueDetail,
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
-    comment_draft: Signal<String>,
-    overflow_open: Signal<bool>,
+    signals: IssueDetailSignals,
     show_inspector: bool,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let issue = &detail.summary;
+    let issue_num = issue.number;
     let is_closed = issue.state.eq_ignore_ascii_case("closed");
     let state_color = if is_closed {
         theme.merged
@@ -42,6 +90,8 @@ pub fn render_issue_detail(
         .filter(|u| u.linked_session_count > 0)
         .map(format_usage_attribution);
 
+    let comment_draft = signals.comment_draft;
+    let overflow_open = signals.overflow_open;
     let b_work = bridge.clone();
     let b_bot = bridge.clone();
     let b_submit = bridge.clone();
@@ -153,7 +203,75 @@ pub fn render_issue_detail(
         )
         .child(meta_row);
 
-    // Main reading column: description card with author header + comments + composer
+    // Main reading column: description card with author header + inline Markdown edit + comments + composer
+    let is_editing_body = signals.editing_body.get();
+    let seed_title = issue.title.clone();
+    let seed_body = detail.body.clone();
+    let orig_title = issue.title.clone();
+    let orig_body = detail.body.clone();
+    let b_save_edit = bridge.clone();
+
+    let mut desc_header_right = view().flex_row().items_center().gap(px(8.0)).child(
+        text(rel_time)
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted),
+    );
+    if !is_editing_body {
+        desc_header_right = desc_header_right.child(ghost_btn(
+            locale.tr("Edit", "编辑", "編輯"),
+            Some(icons::edit()),
+            false,
+            snap.busy_action,
+            theme,
+            move || {
+                signals.edit_title_draft.set(seed_title.clone());
+                signals.edit_body_draft.set(seed_body.clone());
+                signals.editing_body.set(true);
+            },
+        ));
+    }
+
+    let desc_body_el: AnyElement = if is_editing_body {
+        inline_entity_description_editor(
+            signals.edit_title_draft,
+            signals.edit_body_draft,
+            snap.busy_action,
+            locale,
+            theme,
+            move || {
+                signals.editing_body.set(false);
+            },
+            move |next_title, next_body| {
+                let title_opt = (next_title != orig_title).then_some(next_title);
+                let body_opt = (next_body != orig_body).then_some(next_body);
+                signals.editing_body.set(false);
+                if title_opt.is_some() || body_opt.is_some() {
+                    b_save_edit.send(ForgeHubCommand::UpdateIssueMetadata {
+                        issue_number: issue_num,
+                        title: title_opt,
+                        body: body_opt,
+                        add_labels: Vec::new(),
+                        remove_labels: Vec::new(),
+                        add_assignees: Vec::new(),
+                        remove_assignees: Vec::new(),
+                    });
+                }
+            },
+        )
+        .into_element()
+    } else {
+        view()
+            .w_full()
+            .p(px(18.0))
+            .child(markdown_view(
+                detail.body.clone(),
+                locale.tr("No description provided", "暂无描述", "暫無描述"),
+                theme,
+                bridge.clone(),
+            ))
+            .into_element()
+    };
+
     let mut main_col = view()
         .flex_1()
         .min_w(px(0.0))
@@ -193,18 +311,9 @@ pub fn render_issue_detail(
                                 )
                                 .child(muted_chip(locale.tr("Author", "作者", "作者"), theme)),
                         )
-                        .child(
-                            text(rel_time)
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_muted),
-                        ),
+                        .child(desc_header_right),
                 )
-                .child(view().w_full().p(px(18.0)).child(markdown_view(
-                    detail.body.clone(),
-                    locale.tr("No description provided", "暂无描述", "暫無描述"),
-                    theme,
-                    bridge.clone(),
-                ))),
+                .child(desc_body_el),
         );
 
     if !detail.comments.is_empty() {
@@ -332,6 +441,7 @@ pub fn render_issue_detail(
                 usage_badge.as_deref(),
                 theme,
                 bridge.clone(),
+                signals,
             ))
     } else {
         view()
@@ -368,6 +478,7 @@ pub fn render_issue_detail(
             .to_string();
         let b_copy = bridge.clone();
         let b_open = bridge.clone();
+        let b_state = bridge.clone();
 
         let menu = view()
             .w(px(200.0))
@@ -404,6 +515,35 @@ pub fn render_issue_detail(
                     overflow_open.set(false);
                     b_open.send(ForgeHubCommand::OpenExternalUrl(url_open.clone()));
                 },
+            ))
+            .child(
+                view()
+                    .my(px(4.0))
+                    .h(px(1.0))
+                    .w_full()
+                    .bg(theme.border_subtle),
+            )
+            .child(menu_row(
+                if is_closed {
+                    locale.tr("Reopen Issue", "重新打开议题", "重新開啟議題")
+                } else {
+                    locale.tr("Close Issue", "关闭议题", "關閉議題")
+                },
+                if is_closed {
+                    icons::refresh()
+                } else {
+                    icons::x_circle()
+                },
+                false,
+                !is_closed,
+                theme,
+                move || {
+                    overflow_open.set(false);
+                    b_state.send(ForgeHubCommand::SetIssueState {
+                        issue_number: issue_num,
+                        closed: !is_closed,
+                    });
+                },
             ));
 
         root = root.child(
@@ -430,9 +570,11 @@ fn render_issue_inspector(
     usage_badge: Option<&str>,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
+    signals: IssueDetailSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let issue = &detail.summary;
+    let issue_num = issue.number;
 
     let mut rail = view().w(px(272.0)).flex_shrink_0().flex_col().gap(px(14.0));
 
@@ -445,67 +587,105 @@ fn render_issue_inspector(
         .flex_col()
         .gap(px(12.0));
 
-    // Assignees
-    let mut assign_block = view()
-        .w_full()
-        .flex_col()
-        .gap(px(8.0))
-        .child(inspector_section_title(
-            locale.tr("Assignees", "指派给", "指派給"),
-            theme,
-        ));
-    if issue.assignees.is_empty() {
-        assign_block = assign_block.child(
-            text(locale.tr("No assignees", "未指派", "未指派"))
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-        );
-    } else {
-        for login in &issue.assignees {
-            assign_block = assign_block.child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(user_avatar(login, 20.0, theme))
-                    .child(
-                        text(format!("@{login}"))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    ),
-            );
+    // Collect participant logins for quick-pick assignee suggestions
+    let mut suggested_logins: Vec<String> = Vec::new();
+    let mut push_login = |login: &str| {
+        let trimmed = login.trim();
+        if !trimmed.is_empty()
+            && !suggested_logins
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            suggested_logins.push(trimmed.to_string());
         }
+    };
+    if let Some(me) = snap
+        .readiness
+        .as_ref()
+        .and_then(|r| r.active_login.as_deref())
+    {
+        push_login(me);
     }
+    push_login(&issue.author_login);
+    for c in &detail.comments {
+        push_login(&c.author_login);
+    }
+
+    let active_login = snap
+        .readiness
+        .as_ref()
+        .and_then(|r| r.active_login.as_deref());
+    let b_add_assignee = bridge.clone();
+    let b_rm_assignee = bridge.clone();
+    let assign_block = inspector_assignees_editor(
+        &issue.assignees,
+        active_login,
+        &suggested_logins,
+        signals.adding_assignee,
+        signals.assignee_input,
+        snap.busy_action,
+        locale,
+        theme,
+        false,
+        move |add_assignees| {
+            b_add_assignee.send(ForgeHubCommand::UpdateIssueMetadata {
+                issue_number: issue_num,
+                title: None,
+                body: None,
+                add_labels: Vec::new(),
+                remove_labels: Vec::new(),
+                add_assignees,
+                remove_assignees: Vec::new(),
+            });
+        },
+        move |login| {
+            b_rm_assignee.send(ForgeHubCommand::UpdateIssueMetadata {
+                issue_number: issue_num,
+                title: None,
+                body: None,
+                add_labels: Vec::new(),
+                remove_labels: Vec::new(),
+                add_assignees: Vec::new(),
+                remove_assignees: vec![login],
+            });
+        },
+    );
     meta_card = meta_card.child(assign_block);
 
-    // Labels
-    let mut labels_block = view()
-        .w_full()
-        .pt(px(10.0))
-        .border_t(px(1.0))
-        .border_color(theme.border_subtle)
-        .flex_col()
-        .gap(px(8.0))
-        .child(inspector_section_title(
-            locale.tr("Labels", "标签", "標籤"),
-            theme,
-        ));
-    if issue.labels.is_empty() {
-        labels_block = labels_block.child(
-            text(locale.tr("No labels", "无标签", "無標籤"))
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-        );
-    } else {
-        let mut wrap = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-        for lbl in &issue.labels {
-            wrap = wrap.child(label_chip(lbl, theme));
-        }
-        labels_block = labels_block.child(wrap);
-    }
+    let suggested_labels = collect_repo_label_suggestions(snap, &issue.labels);
+    let b_add_label = bridge.clone();
+    let b_rm_label = bridge.clone();
+    let labels_block = inspector_labels_editor(
+        &issue.labels,
+        &suggested_labels,
+        signals.adding_label,
+        signals.label_input,
+        snap.busy_action,
+        locale,
+        theme,
+        move |add_labels| {
+            b_add_label.send(ForgeHubCommand::UpdateIssueMetadata {
+                issue_number: issue_num,
+                title: None,
+                body: None,
+                add_labels,
+                remove_labels: Vec::new(),
+                add_assignees: Vec::new(),
+                remove_assignees: Vec::new(),
+            });
+        },
+        move |lbl| {
+            b_rm_label.send(ForgeHubCommand::UpdateIssueMetadata {
+                issue_number: issue_num,
+                title: None,
+                body: None,
+                add_labels: Vec::new(),
+                remove_labels: vec![lbl],
+                add_assignees: Vec::new(),
+                remove_assignees: Vec::new(),
+            });
+        },
+    );
     meta_card = meta_card.child(labels_block);
 
     // Development / Linked Pull Requests

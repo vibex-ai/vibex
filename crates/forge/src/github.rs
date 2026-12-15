@@ -10,15 +10,17 @@ use chrono::DateTime;
 use semver::Version;
 use serde_json::Value;
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeCiJob,
-    ForgeCiStep, ForgeComment, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
-    ForgeKind, ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness,
-    ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoRef, ForgeReview,
-    ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage, MergeChangeRequestInput,
-    MergeMethod, PostCommentInput, RedactedLogTail, ReplyReviewThreadInput, RerunCiInput,
-    ReviewEvent, SetReviewThreadResolvedInput, SubmitReviewInput,
+    AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
+    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage,
+    CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities,
+    ForgeCheckRun, ForgeCiJob, ForgeCiStep, ForgeComment, ForgeDiffFile, ForgeEntityKind,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeKind, ForgeProjectBoard, ForgeProjectColumn,
+    ForgeProjectItem, ForgeReadiness, ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
+    MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail,
+    ReplyReviewThreadInput, RerunCiInput, ReviewEvent, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, UpdateForgeEntityInput,
+    UpdateProjectItemStatusInput,
 };
 
 use crate::cli_runner::{CliOutput, CliRequest, CliRunner};
@@ -301,6 +303,106 @@ impl GhForgeProvider {
             });
         }
         Ok(parsed)
+    }
+
+    async fn edit_entity_cli(
+        &self,
+        subcmd: &str,
+        input: &UpdateForgeEntityInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let mut args = vec![
+            subcmd.to_string(),
+            "edit".to_string(),
+            input.number.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+        ];
+        let mut mutated = false;
+
+        if let Some(title) = input.title.as_deref() {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ForgeError::PolicyRejected(
+                    "title cannot be empty".to_string(),
+                ));
+            }
+            args.push("--title".to_string());
+            args.push(trimmed.to_string());
+            mutated = true;
+        }
+
+        let stdin_bytes = if let Some(body) = input.body.as_ref() {
+            args.push("--body-file".to_string());
+            args.push("-".to_string());
+            mutated = true;
+            Some(body.as_bytes().to_vec())
+        } else {
+            None
+        };
+
+        for label in &input.add_labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                args.push("--add-label".to_string());
+                args.push(trimmed.to_string());
+                mutated = true;
+            }
+        }
+        for label in &input.remove_labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                args.push("--remove-label".to_string());
+                args.push(trimmed.to_string());
+                mutated = true;
+            }
+        }
+        for assignee in &input.add_assignees {
+            let normalized = normalize_gh_assignee(assignee);
+            if !normalized.is_empty() {
+                args.push("--add-assignee".to_string());
+                args.push(normalized);
+                mutated = true;
+            }
+        }
+        for assignee in &input.remove_assignees {
+            let normalized = normalize_gh_assignee(assignee);
+            if !normalized.is_empty() {
+                args.push("--remove-assignee".to_string());
+                args.push(normalized);
+                mutated = true;
+            }
+        }
+
+        if !mutated {
+            return Err(ForgeError::PolicyRejected(
+                "no changes specified for edit".to_string(),
+            ));
+        }
+
+        let out = self
+            .run_gh(&input.repo.host, args, stdin_bytes, None, ctx, true)
+            .await?;
+
+        let label = if subcmd == "pr" {
+            "Pull Request updated"
+        } else {
+            "Issue updated"
+        };
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.number),
+            html_url: extract_first_url(&out.stdout),
+            message: Some(label.to_string()),
+        })
+    }
+}
+
+fn normalize_gh_assignee(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("@me") || trimmed.eq_ignore_ascii_case("@copilot") {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.trim_start_matches('@').to_string()
     }
 }
 
@@ -1210,6 +1312,14 @@ mutation($threadId: ID!) {
         })
     }
 
+    async fn update_change_request(
+        &self,
+        input: &UpdateForgeEntityInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        self.edit_entity_cli("pr", input, ctx).await
+    }
+
     async fn post_comment(
         &self,
         input: &PostCommentInput,
@@ -1508,6 +1618,41 @@ query($owner: String!, $name: String!, $number: Int!) {
             message: Some("Issue created".to_string()),
         })
     }
+
+    async fn update_issue(
+        &self,
+        input: &UpdateForgeEntityInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        self.edit_entity_cli("issue", input, ctx).await
+    }
+
+    async fn set_issue_state(
+        &self,
+        input: &SetIssueStateInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let action = if input.closed { "close" } else { "reopen" };
+        let args = vec![
+            "issue".to_string(),
+            action.to_string(),
+            input.number.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+        ];
+        let out = self
+            .run_gh(&input.repo.host, args, None, None, ctx, true)
+            .await?;
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.number),
+            html_url: extract_first_url(&out.stdout),
+            message: Some(if input.closed {
+                "Issue closed".to_string()
+            } else {
+                "Issue reopened".to_string()
+            }),
+        })
+    }
 }
 
 #[async_trait]
@@ -1772,6 +1917,15 @@ impl ProjectBoardProvider for GhForgeProvider {
         number
         title
         url
+        field(name: "Status") {
+          ... on ProjectV2SingleSelectField {
+            id
+            options {
+              id
+              name
+            }
+          }
+        }
         items(first: 40) {
           nodes {
             id
@@ -1842,10 +1996,34 @@ impl ProjectBoardProvider for GhForgeProvider {
                 .unwrap_or("Untitled Project")
                 .to_string();
             let html_url = node["url"].as_str().unwrap_or_default().to_string();
+            let status_field_id = node["field"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
 
             let mut column_order: Vec<String> = Vec::new();
+            let mut column_option_ids: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
             let mut column_items: std::collections::HashMap<String, Vec<ForgeProjectItem>> =
                 std::collections::HashMap::new();
+
+            // Seed columns from the board's configured Status options so empty columns stay visible.
+            if let Some(opts) = node["field"]["options"].as_array() {
+                for opt in opts {
+                    let Some(name) = opt["name"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let opt_id = opt["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if !column_option_ids.contains_key(name) {
+                        column_order.push(name.to_string());
+                    }
+                    column_option_ids.insert(name.to_string(), opt_id);
+                    column_items.entry(name.to_string()).or_default();
+                }
+            }
 
             if let Some(item_nodes) = node["items"]["nodes"].as_array() {
                 for item in item_nodes {
@@ -1890,6 +2068,7 @@ impl ProjectBoardProvider for GhForgeProvider {
                     };
                     if !column_items.contains_key(&status) {
                         column_order.push(status.clone());
+                        column_option_ids.entry(status.clone()).or_insert(None);
                     }
                     column_items.entry(status).or_default().push(entry);
                 }
@@ -1898,6 +2077,7 @@ impl ProjectBoardProvider for GhForgeProvider {
             let columns = column_order
                 .into_iter()
                 .map(|name| ForgeProjectColumn {
+                    option_id: column_option_ids.remove(&name).flatten(),
                     items: column_items.remove(&name).unwrap_or_default(),
                     name,
                 })
@@ -1908,10 +2088,164 @@ impl ProjectBoardProvider for GhForgeProvider {
                 number,
                 title,
                 html_url,
+                status_field_id,
                 columns,
             });
         }
         Ok(boards)
+    }
+
+    async fn update_project_item_status(
+        &self,
+        input: &UpdateProjectItemStatusInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let project_id = input.project_id.trim();
+        let item_id = input.item_id.trim();
+        let field_id = input.field_id.trim();
+        if project_id.is_empty() || item_id.is_empty() || field_id.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "project_id, item_id, and field_id are required".to_string(),
+            ));
+        }
+
+        if let Some(option_id) = input
+            .option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            const MUTATION: &str = r#"
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+  updateProjectV2ItemFieldValue(input: {
+    projectId: $projectId,
+    itemId: $itemId,
+    fieldId: $fieldId,
+    value: { singleSelectOptionId: $optionId }
+  }) {
+    projectV2Item { id }
+  }
+}
+"#;
+            let _ = self
+                .run_graphql_mutation(
+                    &input.repo,
+                    MUTATION,
+                    serde_json::json!({
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "fieldId": field_id,
+                        "optionId": option_id,
+                    }),
+                    ctx,
+                )
+                .await?;
+        } else {
+            const MUTATION: &str = r#"
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!) {
+  clearProjectV2ItemFieldValue(input: {
+    projectId: $projectId,
+    itemId: $itemId,
+    fieldId: $fieldId
+  }) {
+    projectV2Item { id }
+  }
+}
+"#;
+            let _ = self
+                .run_graphql_mutation(
+                    &input.repo,
+                    MUTATION,
+                    serde_json::json!({
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "fieldId": field_id,
+                    }),
+                    ctx,
+                )
+                .await?;
+        }
+
+        Ok(RemoteWriteOutcome {
+            entity_number: None,
+            html_url: None,
+            message: Some("Project item status updated".to_string()),
+        })
+    }
+
+    async fn add_project_draft_issue(
+        &self,
+        input: &AddProjectDraftIssueInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let project_id = input.project_id.trim();
+        let title = input.title.trim();
+        if project_id.is_empty() || title.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "project_id and draft title are required".to_string(),
+            ));
+        }
+
+        const ADD_MUTATION: &str = r#"
+mutation($projectId: ID!, $title: String!, $body: String) {
+  addProjectV2DraftIssue(input: {
+    projectId: $projectId,
+    title: $title,
+    body: $body
+  }) {
+    projectItem { id }
+  }
+}
+"#;
+        let parsed = self
+            .run_graphql_mutation(
+                &input.repo,
+                ADD_MUTATION,
+                serde_json::json!({
+                    "projectId": project_id,
+                    "title": title,
+                    "body": input.body.as_deref().unwrap_or(""),
+                }),
+                ctx,
+            )
+            .await?;
+
+        let new_item_id = parsed["data"]["addProjectV2DraftIssue"]["projectItem"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+
+        if let (Some(item_id), Some(field_id), Some(option_id)) = (
+            new_item_id,
+            input
+                .status_field_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            input
+                .status_option_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let _ = self
+                .update_project_item_status(
+                    &UpdateProjectItemStatusInput {
+                        repo: input.repo.clone(),
+                        project_id: project_id.to_string(),
+                        item_id: item_id.to_string(),
+                        field_id: field_id.to_string(),
+                        option_id: Some(option_id.to_string()),
+                    },
+                    ctx,
+                )
+                .await?;
+        }
+
+        Ok(RemoteWriteOutcome {
+            entity_number: None,
+            html_url: None,
+            message: Some("Draft issue added to project".to_string()),
+        })
     }
 }
 
@@ -2948,5 +3282,164 @@ mod tests {
             resolve_outcome.message.as_deref(),
             Some("Review thread resolved")
         );
+    }
+
+    #[tokio::test]
+    async fn edit_entity_and_issue_state_build_expected_cli_args() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json("edit", "https://github.com/vibex-ai/vibex/pull/65\n");
+        mock.push_ok_json("close", "https://github.com/vibex-ai/vibex/issues/61\n");
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+
+        let err = provider
+            .update_change_request(
+                &UpdateForgeEntityInput {
+                    repo: sample_repo(),
+                    entity_kind: ForgeEntityKind::Pr,
+                    number: 65,
+                    title: None,
+                    body: None,
+                    add_labels: Vec::new(),
+                    remove_labels: Vec::new(),
+                    add_assignees: Vec::new(),
+                    remove_assignees: Vec::new(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::PolicyRejected(_)));
+
+        let edited = provider
+            .update_change_request(
+                &UpdateForgeEntityInput {
+                    repo: sample_repo(),
+                    entity_kind: ForgeEntityKind::Pr,
+                    number: 65,
+                    title: Some("Updated PR title".to_string()),
+                    body: Some("## Summary\nUpdated body".to_string()),
+                    add_labels: vec!["bug".to_string()],
+                    remove_labels: vec!["wontfix".to_string()],
+                    add_assignees: vec!["@me".to_string(), "@octocat".to_string()],
+                    remove_assignees: vec!["olduser".to_string()],
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("edit pr");
+        assert_eq!(edited.entity_number, Some(65));
+
+        let closed = provider
+            .set_issue_state(
+                &SetIssueStateInput {
+                    repo: sample_repo(),
+                    number: 61,
+                    closed: true,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("close issue");
+        assert_eq!(closed.entity_number, Some(61));
+        assert_eq!(closed.message.as_deref(), Some("Issue closed"));
+
+        let calls = mock.recorded_requests();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].args.contains(&"--title".to_string()));
+        assert!(calls[0].args.contains(&"--body-file".to_string()));
+        assert!(calls[0].args.contains(&"--add-label".to_string()));
+        assert!(calls[0].args.contains(&"--remove-label".to_string()));
+        assert!(calls[0].args.contains(&"@me".to_string()));
+        assert!(calls[0].args.contains(&"octocat".to_string()));
+        assert_eq!(calls[1].args[0], "issue");
+        assert_eq!(calls[1].args[1], "close");
+    }
+
+    #[tokio::test]
+    async fn projects_v2_parses_status_options_and_dispatches_mutations() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"projectsV2":{"nodes":[{
+                "id":"PVT_1",
+                "number":1,
+                "title":"Roadmap",
+                "url":"https://github.com/orgs/vibex-ai/projects/1",
+                "field":{"id":"PVTSSF_status","options":[
+                    {"id":"opt_todo","name":"Todo"},
+                    {"id":"opt_prog","name":"In Progress"},
+                    {"id":"opt_done","name":"Done"}
+                ]},
+                "items":{"nodes":[{
+                    "id":"PVTI_1",
+                    "fieldValueByName":{"name":"Todo"},
+                    "content":{"__typename":"Issue","number":61,"title":"Fix sync","url":"https://github.com/vibex-ai/vibex/issues/61","repository":{"nameWithOwner":"vibex-ai/vibex"},"assignees":{"nodes":[{"login":"stillmoon"}]}}
+                }]}
+            }]}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_1"}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"addProjectV2DraftIssue":{"projectItem":{"id":"PVTI_new"}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_new"}}}}"#,
+        );
+
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+        let boards = provider
+            .list_project_boards(&sample_repo(), 5, &ForgeCallContext::default())
+            .await
+            .expect("boards");
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].status_field_id.as_deref(), Some("PVTSSF_status"));
+        assert_eq!(boards[0].columns.len(), 3);
+        assert_eq!(boards[0].columns[0].name, "Todo");
+        assert_eq!(boards[0].columns[0].option_id.as_deref(), Some("opt_todo"));
+        assert_eq!(boards[0].columns[0].items.len(), 1);
+        assert_eq!(boards[0].columns[1].name, "In Progress");
+        assert_eq!(boards[0].columns[1].items.len(), 0);
+
+        let moved = provider
+            .update_project_item_status(
+                &UpdateProjectItemStatusInput {
+                    repo: sample_repo(),
+                    project_id: "PVT_1".to_string(),
+                    item_id: "PVTI_1".to_string(),
+                    field_id: "PVTSSF_status".to_string(),
+                    option_id: Some("opt_prog".to_string()),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("move status");
+        assert_eq!(
+            moved.message.as_deref(),
+            Some("Project item status updated")
+        );
+
+        let added = provider
+            .add_project_draft_issue(
+                &AddProjectDraftIssueInput {
+                    repo: sample_repo(),
+                    project_id: "PVT_1".to_string(),
+                    title: "Draft follow-up".to_string(),
+                    body: Some("Notes".to_string()),
+                    status_field_id: Some("PVTSSF_status".to_string()),
+                    status_option_id: Some("opt_todo".to_string()),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("add draft");
+        assert_eq!(
+            added.message.as_deref(),
+            Some("Draft issue added to project")
+        );
+        assert_eq!(mock.recorded_requests().len(), 4);
     }
 }
