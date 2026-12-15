@@ -1174,7 +1174,7 @@ struct ComposerSubmissionLocator {
 }
 const SIDEBAR_HOVER_PREVIEW_CLOSE_DELAY: Duration = Duration::from_millis(120);
 const SIDEBAR_HOVER_PREVIEW_SUPPRESS_DELAY: Duration = Duration::from_millis(450);
-const NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION: Duration = Duration::from_millis(100);
+const NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION: Duration = Duration::from_millis(75);
 const NEW_SESSION_PROJECT_MENU_MAX_HEIGHT: f32 = 360.0;
 /// Everything in the project menu that is not a project row: padding, the
 /// section label, the search field, the divider, and the two fixed rows under
@@ -58664,11 +58664,14 @@ impl VibexWorkbench {
         }
         self.runtime_menu_closing_since = Some(Instant::now());
         self.runtime_provider_search_focus_pending = false;
+        if motion::reduced_motion(cx) {
+            self.finish_runtime_menu_close(window, cx);
+            return;
+        }
         cx.notify();
+        let exit_duration = motion::MENU_OUT.total().mul_f32(motion::speed_scale());
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(motion::MENU_OUT.total())
-                .await;
+            cx.background_executor().timer(exit_duration).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.finish_runtime_menu_close(window, cx);
             });
@@ -81519,9 +81522,12 @@ impl VibexWorkbench {
                 .into_any_element()
         } else {
             Transition::new(NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION)
-                .ease(motion::MENU_IN.curve.easing())
+                .ease(motion::MENU_OUT.curve.easing())
                 .fade(1.0, 0.0)
-                .apply(project_menu_panel, "new-session-project-menu-close")
+                .apply(
+                    project_menu_panel.shadow_none(),
+                    "new-session-project-menu-close",
+                )
                 .into_any_element()
         };
         let project_trigger_bounds_entity = cx.weak_entity();
@@ -111715,9 +111721,10 @@ fn runtime_menu_hairline(cx: &App) -> Hsla {
 
 /// Entrance or exit motion for a provider/model popover panel.
 ///
-/// The exit branch also lays an occluding overlay over the panel: the dying
-/// rows must not take clicks, and the overlay keeps a stray press from
-/// reaching whatever sits underneath.
+/// The exit branch drops the panel's outer shadow so GPUI's per-primitive
+/// opacity fade cannot expose a dark shadow slab through the translucent
+/// surface, and lays an occluding overlay over the panel so dying rows cannot
+/// take clicks or let stray presses reach what sits underneath.
 fn runtime_menu_motion(
     id: String,
     closing: Option<Instant>,
@@ -111727,7 +111734,10 @@ fn runtime_menu_motion(
         Some(since) => motion::menu_out(
             SharedString::from(format!("{id}-out")),
             motion::exit_progress(since),
-            panel.relative().child(div().absolute().inset_0().occlude()),
+            panel
+                .shadow_none()
+                .relative()
+                .child(div().absolute().inset_0().occlude()),
         )
         .into_any_element(),
         None => motion::menu_in(SharedString::from(id), panel).into_any_element(),

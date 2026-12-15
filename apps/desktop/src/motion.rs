@@ -215,9 +215,9 @@ pub const FADE_QUICK: MotionSpec = MotionSpec::new(150, EASE);
 pub const OVERLAY_FADE: MotionSpec = MotionSpec::new(200, EASE_OUT_EXPO);
 /// Popover-in: 0.14s, fade + translateY −2.
 pub const MENU_IN: MotionSpec = MotionSpec::new(140, EASE);
-/// Popover-out: 0.1s — quicker than the entrance (exits should get out of the
-/// way; the Radix convention of a shorter close than open).
-pub const MENU_OUT: MotionSpec = MotionSpec::new(100, EASE);
+/// Popover-out: 0.075s ease-out — starts clearing immediately and finishes
+/// briskly so dismissed popovers never linger on screen.
+pub const MENU_OUT: MotionSpec = MotionSpec::new(75, EASE_OUT);
 /// Dialog-in: 0.18s, fade + 2px rise.
 pub const DIALOG_IN: MotionSpec = MotionSpec::new(180, EASE);
 /// Sidebar / pane width+height transitions: 200ms ease-out.
@@ -312,15 +312,18 @@ pub fn exit_progress(since: Instant) -> f32 {
 }
 
 /// Popover exit: the reverse of [`menu_in`] — fade to 0 + translateY 0→−2 over
-/// [`MENU_OUT`]. `t` is the eased progress from [`exit_progress`]; the element
-/// must stay mounted for the whole timeline, which is the owner's job (the
-/// state is held alive until [`MENU_OUT::total`](MotionSpec::total) elapses).
+/// [`MENU_OUT`]. `t` is the eased progress from [`exit_progress`]; combining it
+/// with GPUI's animation `delta` prevents replays on remount while ensuring
+/// retained frames and reduced-motion snaps never stall at an earlier `t`.
 pub fn menu_out<E>(id: impl Into<ElementId>, t: f32, element: E) -> AnimationElement<E>
 where
     E: Styled + IntoElement + 'static,
 {
-    element.with_animation(id, MENU_OUT.animation(), move |el, _| {
-        el.relative().opacity(1.0 - t).top(px(-2.0 * t))
+    element.with_animation(id, MENU_OUT.animation(), move |el, delta| {
+        let progress = t.max(delta).clamp(0.0, 1.0);
+        el.relative()
+            .opacity(1.0 - progress)
+            .top(px(-2.0 * progress))
     })
 }
 

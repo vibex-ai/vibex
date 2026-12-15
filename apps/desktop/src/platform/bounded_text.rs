@@ -1,4 +1,4 @@
-//! Linux-only bounded font stack.
+//! Linux-only bounded font stack and in-window popup host policy.
 //!
 //! `gpui-pre-linux` builds its text system with `CosmicTextSystem::new`, which
 //! enumerates every font installed on the machine. Vibex deliberately keeps the
@@ -9,27 +9,49 @@
 //! The wrapper also resolves the generic families the UI names directly
 //! (`monospace`, `sans-serif`) to bundled families: a bounded database has no
 //! fontconfig behind it to answer them, so `font_id` would otherwise fail.
+//!
+//! Finally, [`BoundedFontPlatform::open_window`] wraps each Linux window in
+//! [`InWindowPopupWindow`], which suppresses [`PlatformWindow::popup_host`] so
+//! `deferred(...).beyond_window()` popovers and menus render inside the main
+//! window scene instead of spawning separate `xdg_popup` (Wayland) or
+//! override-redirect (X11) surfaces. Separate OS popup surfaces incur an async
+//! configure round-trip and per-popup wgpu swapchain setup on open, and Linux
+//! compositors (such as Hyprland's `fadePopups`, KWin, Mutter, and picom) apply
+//! slow window open/close fade animations and snapshot destroyed popups on
+//! close, leaving sluggish fades and visible afterimages across popovers.
 
+use std::any::Any;
 use std::borrow::Cow;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
 use futures_channel::oneshot;
 use gpui::{
-    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, AppLifecyclePhase,
-    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DevicePixels, Font,
-    FontFallbacks, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GraphicalEnvironment,
-    Hsla, Keymap, LineLayout, Menu, MenuItem, MissingGlyphSink, OwnedMenu, PathPromptOptions,
-    Pixels, Platform, PlatformDisplay, PlatformGestures, PlatformInfo, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, RenderGlyphParams,
-    ScreenCaptureSource, Size, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, ThermalState, WindowAppearance, WindowButtonLayout, WindowParams,
-    WindowingRequest,
+    A11yCallbacks, Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, AppLifecyclePhase,
+    BackgroundExecutor, Bounds, Capslock, ClipboardItem, ClipboardReadError, ComposedScene,
+    Corners, CursorStyle, Decorations, DevicePixels, DispatchEventResult, ExternalDragPayload,
+    Font, FontFallbacks, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs,
+    GraphicalEnvironment, Hsla, KeyDownEvent, KeybindingKeystroke, Keymap, LineLayout, Menu,
+    MenuItem, MissingGlyphSink, NativeViewId, OwnedMenu, PathPromptOptions, Pixels, Platform,
+    PlatformAtlas, PlatformCompositionSurface, PlatformDisplay, PlatformGestures, PlatformInfo,
+    PlatformInput, PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformPopupHost, PlatformSurfaceAttachment, PlatformTextSystem, PlatformWindow, Point,
+    PowerMode, PromptButton, PromptLevel, RenderGlyphParams, RequestFrameOptions, ResizeEdge,
+    Scene, ScreenCaptureSource, Size, SystemNotification, SystemNotificationResponse,
+    SystemWindowTab, Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode,
+    ThermalState, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButtonLayout,
+    WindowControlArea, WindowControls, WindowDecorations, WindowInsets, WindowParams,
+    WindowVisibility, WindowingRequest, accesskit, layer_shell,
 };
 use gpui_wgpu::CosmicTextSystem;
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+};
 use smallvec::SmallVec;
 
 /// The family GPUI falls back to when a requested family is unavailable.
@@ -146,8 +168,484 @@ impl PlatformTextSystem for BoundedTextSystem {
     }
 }
 
+/// Wraps a Linux [`PlatformWindow`] so `gpui-fast`'s `beyond_window` layers
+/// fall back to in-window deferred rendering instead of creating separate
+/// Wayland `xdg_popup` or X11 override-redirect popup surfaces.
+struct InWindowPopupWindow {
+    inner: Box<dyn PlatformWindow>,
+}
+
+impl HasWindowHandle for InWindowPopupWindow {
+    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+        self.inner.window_handle()
+    }
+}
+
+impl HasDisplayHandle for InWindowPopupWindow {
+    fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+        self.inner.display_handle()
+    }
+}
+
+impl PlatformWindow for InWindowPopupWindow {
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.inner.bounds()
+    }
+
+    fn is_maximized(&self) -> bool {
+        self.inner.is_maximized()
+    }
+
+    fn window_bounds(&self) -> WindowBounds {
+        self.inner.window_bounds()
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.inner.content_size()
+    }
+
+    fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
+        self.inner.visual_viewport_bounds()
+    }
+
+    fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_visual_viewport_changed(callback);
+    }
+
+    fn prepare_frame(&self) -> bool {
+        self.inner.prepare_frame()
+    }
+
+    fn resize(&mut self, size: Size<Pixels>) {
+        self.inner.resize(size);
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.inner.scale_factor()
+    }
+
+    fn appearance(&self) -> WindowAppearance {
+        self.inner.appearance()
+    }
+
+    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        self.inner.display()
+    }
+
+    fn mouse_position(&self) -> Point<Pixels> {
+        self.inner.mouse_position()
+    }
+
+    fn modifiers(&self) -> gpui::Modifiers {
+        self.inner.modifiers()
+    }
+
+    fn capslock(&self) -> Capslock {
+        self.inner.capslock()
+    }
+
+    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.inner.set_input_handler(input_handler);
+    }
+
+    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+        self.inner.take_input_handler()
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        self.inner.set_text_input_configuration(configuration);
+    }
+
+    fn prompt(
+        &self,
+        level: PromptLevel,
+        msg: &str,
+        detail: Option<&str>,
+        answers: &[PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        self.inner.prompt(level, msg, detail, answers)
+    }
+
+    fn activate(&self) {
+        self.inner.activate();
+    }
+
+    fn request_attention(&self) {
+        self.inner.request_attention();
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    fn visibility(&self) -> WindowVisibility {
+        self.inner.visibility()
+    }
+
+    fn is_hovered(&self) -> bool {
+        self.inner.is_hovered()
+    }
+
+    fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.inner.background_appearance()
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.inner.set_title(title);
+    }
+
+    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        self.inner.set_background_appearance(background_appearance);
+    }
+
+    fn minimize(&self) {
+        self.inner.minimize();
+    }
+
+    fn zoom(&self) {
+        self.inner.zoom();
+    }
+
+    fn toggle_fullscreen(&self) {
+        self.inner.toggle_fullscreen();
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.inner.is_fullscreen()
+    }
+
+    fn debug_state(&self) -> serde_json::Value {
+        self.inner.debug_state()
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        self.inner.frame_waker()
+    }
+
+    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        self.inner.on_request_frame(callback);
+    }
+
+    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+        self.inner.on_input(callback);
+    }
+
+    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.inner.on_active_status_change(callback);
+    }
+
+    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
+        self.inner.on_visibility_change(callback);
+    }
+
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.inner.on_hover_status_change(callback);
+    }
+
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.inner.on_resize(callback);
+    }
+
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_moved(callback);
+    }
+
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_display_changed(callback);
+    }
+
+    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.inner.on_should_close(callback);
+    }
+
+    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+        self.inner.on_hit_test_window_control(callback);
+    }
+
+    fn on_close(&self, callback: Box<dyn FnOnce()>) {
+        self.inner.on_close(callback);
+    }
+
+    unsafe fn attach_native_view(
+        &self,
+        id: NativeViewId,
+        view: NonNull<c_void>,
+    ) -> Option<Box<dyn Any>> {
+        // SAFETY: Caller upholds the `PlatformWindow::attach_native_view` contract.
+        unsafe { self.inner.attach_native_view(id, view) }
+    }
+
+    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
+        self.inner.set_focused_native_view(id);
+    }
+
+    fn on_hit_test_native_view(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
+    ) {
+        self.inner.on_hit_test_native_view(callback);
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
+        self.inner.on_native_view_focused(callback);
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
+        self.inner.on_key_down_before_native_view(callback);
+    }
+
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_appearance_changed(callback);
+    }
+
+    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_button_layout_changed(callback);
+    }
+
+    fn draw(&self, scene: &Scene) {
+        self.inner.draw(scene);
+    }
+
+    fn draw_composed(&self, scene: ComposedScene<'_>) {
+        self.inner.draw_composed(scene);
+    }
+
+    fn enable_window_composition(&self) -> Result<()> {
+        self.inner.enable_window_composition()
+    }
+
+    fn create_native_surface(&self) -> Result<Rc<dyn PlatformSurfaceAttachment>> {
+        self.inner.create_native_surface()
+    }
+
+    fn set_composition_order(&self, fast_surfaces: &[PlatformCompositionSurface]) -> Result<()> {
+        self.inner.set_composition_order(fast_surfaces)
+    }
+
+    fn popup_host(&self) -> Option<&dyn PlatformPopupHost> {
+        None
+    }
+
+    fn schedule_frame(&self) {
+        self.inner.schedule_frame();
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.inner.sprite_atlas()
+    }
+
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        self.inner.is_subpixel_rendering_supported()
+    }
+
+    fn get_title(&self) -> String {
+        self.inner.get_title()
+    }
+
+    fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
+        self.inner.tabbed_windows()
+    }
+
+    fn tab_bar_visible(&self) -> bool {
+        self.inner.tab_bar_visible()
+    }
+
+    fn set_edited(&mut self, edited: bool) {
+        self.inner.set_edited(edited);
+    }
+
+    fn set_document_path(&self, path: Option<&Path>) {
+        self.inner.set_document_path(path);
+    }
+
+    fn can_preview_files(&self) -> bool {
+        self.inner.can_preview_files()
+    }
+
+    fn preview_file(&self, path: &Path, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
+        self.inner.preview_file(path, dismiss_keystrokes);
+    }
+
+    fn toggle_simple_fullscreen(&self) {
+        self.inner.toggle_simple_fullscreen();
+    }
+
+    fn is_simple_fullscreen(&self) -> bool {
+        self.inner.is_simple_fullscreen()
+    }
+
+    fn show_character_palette(&self) {
+        self.inner.show_character_palette();
+    }
+
+    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
+        self.inner
+            .titlebar_double_click(is_resizable, is_minimizable);
+    }
+
+    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_move_tab_to_new_window(callback);
+    }
+
+    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_merge_all_windows(callback);
+    }
+
+    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_select_previous_tab(callback);
+    }
+
+    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_select_next_tab(callback);
+    }
+
+    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_toggle_tab_bar(callback);
+    }
+
+    fn merge_all_windows(&self) {
+        self.inner.merge_all_windows();
+    }
+
+    fn move_tab_to_new_window(&self) {
+        self.inner.move_tab_to_new_window();
+    }
+
+    fn toggle_window_tab_overview(&self) {
+        self.inner.toggle_window_tab_overview();
+    }
+
+    fn set_tabbing_identifier(&self, identifier: Option<String>) {
+        self.inner.set_tabbing_identifier(identifier);
+    }
+
+    fn native_window_state(&self) -> Option<Vec<u8>> {
+        self.inner.native_window_state()
+    }
+
+    fn restore_native_window_state(&self, state: &[u8]) {
+        self.inner.restore_native_window_state(state);
+    }
+
+    fn inner_window_bounds(&self) -> WindowBounds {
+        self.inner.inner_window_bounds()
+    }
+
+    fn request_decorations(&self, decorations: WindowDecorations) {
+        self.inner.request_decorations(decorations);
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        self.inner.show_window_menu(position);
+    }
+
+    fn start_window_move(&self) {
+        self.inner.start_window_move();
+    }
+
+    fn can_start_external_drag(&self) -> bool {
+        self.inner.can_start_external_drag()
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        self.inner.start_external_drag(payload)
+    }
+
+    fn start_window_resize(&self, edge: ResizeEdge) {
+        self.inner.start_window_resize(edge);
+    }
+
+    fn set_exclusive_zone(&self, zone: Pixels) {
+        self.inner.set_exclusive_zone(zone);
+    }
+
+    fn set_exclusive_edge(&self, edge: layer_shell::Anchor) {
+        self.inner.set_exclusive_edge(edge);
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.inner.set_input_region(region);
+    }
+
+    fn window_decorations(&self) -> Decorations {
+        self.inner.window_decorations()
+    }
+
+    fn set_app_id(&mut self, app_id: &str) {
+        self.inner.set_app_id(app_id);
+    }
+
+    fn map_window(&mut self) -> anyhow::Result<()> {
+        self.inner.map_window()
+    }
+
+    fn window_controls(&self) -> WindowControls {
+        self.inner.window_controls()
+    }
+
+    fn set_client_inset(&self, inset: Pixels) {
+        self.inner.set_client_inset(inset);
+    }
+
+    fn set_client_corner_radii(&self, radii: Corners<Pixels>) {
+        self.inner.set_client_corner_radii(radii);
+    }
+
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        self.inner.gpu_specs()
+    }
+
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.inner.update_ime_position(bounds);
+    }
+
+    fn insets(&self) -> WindowInsets {
+        self.inner.insets()
+    }
+
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
+        self.inner.on_insets_changed(callback);
+    }
+
+    fn set_back_handler(&self, callback: Box<dyn FnMut()>) {
+        self.inner.set_back_handler(callback);
+    }
+
+    fn set_back_enabled(&self, enabled: bool) {
+        self.inner.set_back_enabled(enabled);
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.inner.show_soft_keyboard();
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.inner.hide_soft_keyboard();
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        self.inner.text_input_state_changed(change);
+    }
+
+    fn play_system_bell(&self) {
+        self.inner.play_system_bell();
+    }
+
+    fn a11y_init(&self, callbacks: A11yCallbacks) {
+        self.inner.a11y_init(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.inner.a11y_tree_update(tree_update);
+    }
+
+    fn a11y_update_window_bounds(&self) {
+        self.inner.a11y_update_window_bounds();
+    }
+}
+
 /// Delegates every [`Platform`] call to the real Linux platform, installing the
-/// bounded text system.
+/// bounded text system and keeping popovers inside the main window scene.
 struct BoundedFontPlatform {
     inner: Rc<dyn Platform>,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -250,7 +748,9 @@ impl Platform for BoundedFontPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        self.inner.open_window(handle, options)
+        self.inner.open_window(handle, options).map(|window| {
+            Box::new(InWindowPopupWindow { inner: window }) as Box<dyn PlatformWindow>
+        })
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -589,12 +1089,33 @@ mod tests {
 
     type CapturedA11ySlot = Arc<Mutex<Option<A11yCallbacks>>>;
 
-    /// Captures the `A11yCallbacks` installed by `Window::new` while delegating
-    /// every other `PlatformWindow` method to a headless Linux window.
+    struct RecordingPopupHost {
+        presents: Arc<AtomicUsize>,
+    }
+
+    impl PlatformPopupHost for RecordingPopupHost {
+        fn popup_room(&self, _at: Point<Pixels>) -> Option<Bounds<Pixels>> {
+            Some(Bounds::new(
+                Point::default(),
+                Size::new(gpui::px(800.0), gpui::px(600.0)),
+            ))
+        }
+
+        fn present_popup(&self, _popup: &gpui::PopupFrame, _scene: &Scene) {
+            self.presents.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn hide_popup(&self, _popup: u64) {}
+    }
+
+    /// Captures the `A11yCallbacks` installed by `Window::new` and optionally
+    /// exposes a recording `PlatformPopupHost` while delegating every other
+    /// `PlatformWindow` method to a headless Linux window.
     struct A11yHookWindow {
         inner: Box<dyn PlatformWindow>,
         callbacks: CapturedA11ySlot,
         tree_updates: Arc<AtomicUsize>,
+        popup_host: Option<RecordingPopupHost>,
     }
 
     impl HasWindowHandle for A11yHookWindow {
@@ -733,6 +1254,11 @@ mod tests {
         fn draw(&self, scene: &Scene) {
             self.inner.draw(scene);
         }
+        fn popup_host(&self) -> Option<&dyn PlatformPopupHost> {
+            self.popup_host
+                .as_ref()
+                .map(|host| host as &dyn PlatformPopupHost)
+        }
         fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
             self.inner.sprite_atlas()
         }
@@ -758,6 +1284,7 @@ mod tests {
         dispatcher: Arc<TestDispatcher>,
         callbacks: CapturedA11ySlot,
         tree_updates: Arc<AtomicUsize>,
+        popup_presents: Option<Arc<AtomicUsize>>,
     }
 
     impl Platform for A11yHookPlatform {
@@ -815,11 +1342,21 @@ mod tests {
             options: WindowParams,
         ) -> anyhow::Result<Box<dyn PlatformWindow>> {
             let window = self.inner.open_window(handle, options)?;
-            Ok(Box::new(A11yHookWindow {
+            let wrapped = A11yHookWindow {
                 inner: window,
                 callbacks: self.callbacks.clone(),
                 tree_updates: self.tree_updates.clone(),
-            }))
+                popup_host: self
+                    .popup_presents
+                    .as_ref()
+                    .map(|presents| RecordingPopupHost {
+                        presents: presents.clone(),
+                    }),
+            };
+            if self.popup_presents.is_some() {
+                assert!(wrapped.popup_host().is_some());
+            }
+            Ok(Box::new(wrapped))
         }
         fn window_appearance(&self) -> WindowAppearance {
             self.inner.window_appearance()
@@ -1018,6 +1555,7 @@ mod tests {
             dispatcher,
             callbacks: callbacks.clone(),
             tree_updates: tree_updates.clone(),
+            popup_presents: None,
         });
         let platform = wrap_platform(hook_platform);
 
@@ -1143,5 +1681,54 @@ mod tests {
             });
             draw_frame(cx, window);
         });
+    }
+
+    struct BeyondWindowPopupView;
+
+    impl Render for BeyondWindowPopupView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(gpui::deferred(div().child("Popover content")).beyond_window())
+        }
+    }
+
+    #[test]
+    fn in_window_popup_window_suppresses_platform_popup_host() {
+        let presents = Arc::new(AtomicUsize::new(0));
+        let dispatcher = Arc::new(TestDispatcher::new(0));
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_task = ran.clone();
+
+        let hook_platform: Rc<dyn Platform> = Rc::new(A11yHookPlatform {
+            inner: gpui_platform::current_platform(true),
+            dispatcher,
+            callbacks: Arc::new(Mutex::new(None)),
+            tree_updates: Arc::new(AtomicUsize::new(0)),
+            popup_presents: Some(presents.clone()),
+        });
+        let platform = wrap_platform(hook_platform);
+
+        Application::with_platform(platform).run(move |cx| {
+            let open_task = cx.open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|_| BeyondWindowPopupView)
+            });
+            cx.spawn(async move |cx| {
+                let window = open_task.await.expect("open headless window");
+                cx.update(|cx| {
+                    draw_frame(cx, window.into());
+                    ran_in_task.store(true, Ordering::Release);
+                });
+            })
+            .detach();
+        });
+
+        assert!(
+            ran.load(Ordering::Acquire),
+            "popup host test body did not run"
+        );
+        assert_eq!(
+            presents.load(Ordering::Relaxed),
+            0,
+            "BoundedFontPlatform must keep beyond_window popups in-window instead of invoking PlatformPopupHost"
+        );
     }
 }
