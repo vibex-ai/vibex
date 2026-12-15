@@ -15605,12 +15605,6 @@ impl CodeWorkbench {
                     .get(browser_tab_id)
                     .is_some_and(|label| label.loading)
         );
-        let parent_label = match &tab.target {
-            PreviewTarget::File { path } | PreviewTarget::GitDiff { path, .. } => {
-                relative_parent_path(path).to_string()
-            }
-            _ => String::new(),
-        };
         let browser_favicon = match &tab.target {
             PreviewTarget::Browser { browser_tab_id, .. } => self
                 .browser_tab_labels
@@ -15923,27 +15917,6 @@ impl CodeWorkbench {
                             .when_some(target_status_color, |this, color| this.text_color(color))
                             .when(target_deleted, |this| this.line_through())
                             .child(label),
-                    )
-                    .when_some(
-                        (!parent_label.is_empty()).then_some(parent_label.clone()),
-                        |this, parent_label| {
-                            this.child(
-                                div()
-                                    .min_w_0()
-                                    .flex_none()
-                                    .max_w(px(96.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(
-                                        cx.theme().muted_foreground.opacity(if active_tab {
-                                            0.85
-                                        } else {
-                                            0.6
-                                        }),
-                                    )
-                                    .child(parent_label),
-                            )
-                        },
                     )
                     .when(!pinned, |this| {
                         this.child(
@@ -17622,6 +17595,10 @@ impl CodeWorkbench {
                 preview_pane.into_any_element()
             };
 
+            let md_external_file = is_local_external_path(&path);
+            let (md_parent_path, md_breadcrumb_segments) =
+                Self::breadcrumb_segments(&path, md_external_file);
+
             return v_flex()
                 .size_full()
                 .min_h_0()
@@ -17640,16 +17617,25 @@ impl CodeWorkbench {
                             h_flex()
                                 .min_w_0()
                                 .flex_1()
+                                .items_center()
                                 .gap_2()
-                                .child(
-                                    div().min_w_0().truncate().text_xs().font_medium().child(
-                                        Path::new(&path)
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .unwrap_or(path.as_str())
-                                            .to_string(),
-                                    ),
-                                )
+                                .when(!md_breadcrumb_segments.is_empty(), |this| {
+                                    this.child(self.render_editor_breadcrumbs(
+                                        &format!("md:{path}"),
+                                        md_breadcrumb_segments,
+                                        cx,
+                                    ))
+                                })
+                                .when(md_external_file && !md_parent_path.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(md_parent_path.clone()),
+                                    )
+                                })
                                 .child(preview_badge(locale::text("Preview", "预览", "預覽"), cx)),
                         )
                         .child(
@@ -17787,24 +17773,8 @@ impl CodeWorkbench {
                     .map(editor_status)
                     .unwrap_or_else(|| "Loading".to_string())
             };
-            let parent_path = relative_parent_path(&path).to_string();
-            let breadcrumb_segments: Vec<(String, String)> =
-                if external_file || parent_path.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut acc = String::new();
-                    parent_path
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(|seg| {
-                            if !acc.is_empty() {
-                                acc.push('/');
-                            }
-                            acc.push_str(seg);
-                            (seg.to_string(), acc.clone())
-                        })
-                        .collect()
-                };
+            let (parent_path, breadcrumb_segments) =
+                Self::breadcrumb_segments(&path, external_file);
             let input_state = binding.input.read(cx);
             let cursor = input_state.cursor_position();
             let line_count = input_state.text().lines_len().max(1);
@@ -18444,6 +18414,27 @@ impl CodeWorkbench {
                 cx,
             ),
         }
+    }
+
+    fn breadcrumb_segments(path: &str, external_file: bool) -> (String, Vec<(String, String)>) {
+        let parent_path = relative_parent_path(path).to_string();
+        let segments = if external_file || parent_path.is_empty() {
+            Vec::new()
+        } else {
+            let mut acc = String::new();
+            parent_path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|seg| {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    (seg.to_string(), acc.clone())
+                })
+                .collect()
+        };
+        (parent_path, segments)
     }
 
     #[inline(never)]
@@ -19727,11 +19718,7 @@ impl CodeWorkbench {
                 cx,
             )
         };
-        let title = Path::new(&path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path.as_str())
-            .to_string();
+        let (_, diff_breadcrumb_segments) = Self::breadcrumb_segments(&path, false);
         let edit_path = path.clone();
         let edit_tab_id = tab_id.to_string();
         let locate_path = path.clone();
@@ -19751,55 +19738,42 @@ impl CodeWorkbench {
             .min_h_0()
             .child(
                 h_flex()
-                    .min_h(px(48.0))
+                    .h(px(30.0))
                     .flex_none()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
+                    .gap_2()
+                    .px_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().muted.opacity(0.20))
+                    .bg(cx.theme().muted.opacity(0.18))
                     .child(
-                        v_flex()
+                        // The staged/unstaged badge names the document,
+                        // so it reads with the path breadcrumbs on the
+                        // information side; the action side stays buttons only.
+                        h_flex()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                // The staged/unstaged badge names the document,
-                                // so it reads with the title on the information
-                                // side; the action side stays buttons only.
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(title),
-                                    )
-                                    .child(preview_badge(
-                                        if key.staged {
-                                            locale::text("staged", "已暂存", "已暫存")
-                                        } else {
-                                            locale::text("unstaged", "未暂存", "未暫存")
-                                        },
-                                        cx,
-                                    ))
-                                    .when(truncated, |this| {
-                                        this.child(preview_destructive_badge("truncated", cx))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(path.clone()),
-                            ),
+                            .items_center()
+                            .gap_2()
+                            .when(!diff_breadcrumb_segments.is_empty(), |this| {
+                                this.child(self.render_editor_breadcrumbs(
+                                    tab_id,
+                                    diff_breadcrumb_segments,
+                                    cx,
+                                ))
+                            })
+                            .child(preview_badge(
+                                if key.staged {
+                                    locale::text("staged", "已暂存", "已暫存")
+                                } else {
+                                    locale::text("unstaged", "未暂存", "未暫存")
+                                },
+                                cx,
+                            ))
+                            .when(truncated, |this| {
+                                this.child(preview_destructive_badge("truncated", cx))
+                            }),
                     )
                     .child(
                         h_flex()
@@ -36934,10 +36908,10 @@ mod tests {
             .expect("the diff header should remain inspectable");
 
         // The staged/unstaged badge names the document, so it rides the
-        // information side after the title; the action side stays buttons.
-        let title = diff
-            .find(".child(title),")
-            .expect("the diff header should keep its title");
+        // information side after the path breadcrumbs; the action side stays buttons.
+        let breadcrumbs = diff
+            .find("self.render_editor_breadcrumbs(")
+            .expect("the diff header should render path breadcrumbs");
         let badge = diff
             .find("if key.staged {")
             .expect("the diff header should keep its staged badge");
@@ -36947,7 +36921,7 @@ mod tests {
         let locate = diff
             .find("format!(\"git-diff-reveal:")
             .expect("the diff header should offer a locate button");
-        assert!(title < badge && badge < open && open < locate);
+        assert!(breadcrumbs < badge && badge < open && open < locate);
         assert!(diff.contains("preview_destructive_badge(\"truncated\", cx)"));
     }
 
