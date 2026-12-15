@@ -16,14 +16,14 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Styled as _,
-    StyledImage as _, div, img, px,
+    StyledImage as _, div, img,
 };
 use sha2::{Digest, Sha256};
 use vibex_desktop_model::{
     BackgroundImageFit, BackgroundImageUiState, background_image_file_name_is_valid,
 };
 
-use crate::{locale, theme};
+use crate::theme;
 
 /// Directory under the runtime home that holds imported background images.
 pub(crate) const BACKGROUND_IMAGE_DIRECTORY: &str = "backgrounds";
@@ -80,9 +80,6 @@ const BACKGROUND_IMAGE_DOWNSCALE_JPEG_QUALITY: u8 = 90;
 /// decoded frames, which covers a 720p loop of about two seconds and is what
 /// keeps an animated wallpaper from allocating like a video player.
 const BACKGROUND_IMAGE_MAX_ANIMATION_PIXELS: u64 = 48_000_000;
-
-/// The preview size the appearance page paints a stored image at.
-pub(crate) const BACKGROUND_IMAGE_THUMBNAIL_SIZE: f32 = 36.0;
 
 /// Maps a sniffed image format to the canonical extension stored in the managed
 /// background directory.
@@ -432,70 +429,6 @@ pub(crate) fn wallpaper_layer(
                 .bg(theme::wallpaper_veil(is_dark, state.dim_percent)),
         )
         .into_any_element()
-}
-
-/// A small preview of the stored image for the appearance page.
-pub(crate) fn thumbnail(path: &Path) -> AnyElement {
-    img(path.to_path_buf())
-        .w(px(BACKGROUND_IMAGE_THUMBNAIL_SIZE))
-        .h(px(BACKGROUND_IMAGE_THUMBNAIL_SIZE))
-        .flex_none()
-        .rounded(px(6.0))
-        .overflow_hidden()
-        .object_fit(ObjectFit::Cover)
-        .into_any_element()
-}
-
-/// The labels the appearance page paints for the wallpaper controls.
-///
-/// They live here rather than at the call site because the settings search
-/// finds a row by its own title: the page and the search index read the same
-/// string, so a row can never be listed under a title it does not carry.
-pub(crate) fn setting_title() -> &'static str {
-    locale::text("Background image", "背景图片", "背景圖片")
-}
-
-pub(crate) fn setting_description() -> &'static str {
-    locale::text(
-        "Paint an image of your own behind the workbench. The theme's panels turn translucent so it shows through, and the veil below keeps the text on them readable. A GIF or animated WebP loops while the window is active, and holds still under reduced motion.",
-        "在工作台后面铺一张自己的图片。主题面板会变为半透明以透出图片，下方暗化用于保证文字可读。GIF 或动态 WebP 会在窗口激活时循环播放，开启减少动效时保持静止。",
-        "在工作台後面鋪一張自己的圖片。主題面板會變為半透明以透出圖片，下方暗化用於保證文字可讀。GIF 或動態 WebP 會在視窗啟用時循環播放，開啟減少動效時保持靜止。",
-    )
-}
-
-/// The localized name of a fit, for the settings control.
-pub(crate) fn fit_label(fit: BackgroundImageFit) -> &'static str {
-    match fit {
-        BackgroundImageFit::Cover => locale::text("Fill the window", "铺满窗口", "鋪滿視窗"),
-        BackgroundImageFit::Contain => locale::text("Show it all", "完整显示", "完整顯示"),
-        BackgroundImageFit::Fill => locale::text("Stretch to fit", "拉伸填充", "拉伸填充"),
-    }
-}
-
-/// The row that offers the three fits, described as the set of choices rather
-/// than as the one selected, because that is what the row is for.
-pub(crate) fn fit_title() -> &'static str {
-    locale::text("Fit", "填充方式", "填充方式")
-}
-
-pub(crate) fn fit_setting_description() -> &'static str {
-    locale::text(
-        "Fill the window and crop whatever overflows, show the whole image inside it, or stretch it to the window's shape.",
-        "铺满窗口并裁掉超出部分、完整显示整张图片，或将图片拉伸到窗口比例。",
-        "鋪滿視窗並裁掉超出部分、完整顯示整張圖片，或將圖片拉伸到視窗比例。",
-    )
-}
-
-pub(crate) fn veil_title() -> &'static str {
-    locale::text("Image veil", "图片暗化", "圖片暗化")
-}
-
-pub(crate) fn veil_description() -> &'static str {
-    locale::text(
-        "How much of the theme's page color is laid over the image. Raise it when text is hard to read on a bright picture.",
-        "主题底色覆盖在图片上的比例。图片较亮、文字不易阅读时调高。",
-        "主題底色覆蓋在圖片上的比例。圖片較亮、文字不易閱讀時調高。",
-    )
 }
 
 #[cfg(test)]

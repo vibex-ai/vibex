@@ -11179,6 +11179,7 @@ dependencies = [
  "vibex-relay-server",
  "vibex-remote",
  "vibex-remote-client",
+ "vibex-settings-ui",
  "vibex-terminal",
  "vibex-topbar-ui",
  "vibex-tui",
@@ -11637,6 +11638,21 @@ dependencies = [
  "vibex-remote",
  "vibex-remote-client",
  "vibex-tui",
+]
+
+[[package]]
+name = "vibex-settings-ui"
+version = "0.1.15"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "nsh-base",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "vibex-core",
+ "vibex-desktop-model",
+ "vibex-ui",
 ]
 
 [[package]]

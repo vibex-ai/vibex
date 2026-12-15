@@ -1,0 +1,1146 @@
+//! Terminal, Browser, Computer, and Phone settings pages for the NSH Settings
+//! surface. Strictly borderless tonal color-block design.
+
+use std::sync::Arc;
+
+use nsh_core::prelude::*;
+use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy};
+use vibex_desktop_model::{
+    BrowserSearchEngine, BrowserStartPage, ComputerPanelMode, PhoneLivePreviewRoute,
+    TerminalOpenMode, TerminalWorkingDirectory,
+};
+
+use crate::{
+    bridge::{ComputerReadinessKind, SettingsBridge, SettingsCommand, SettingsSnapshot},
+    controls::{
+        DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, primary_btn,
+        secondary_btn, segmented_control, select_dropdown, setting_row, settings_card,
+        status_badge, text_field, toggle_switch,
+    },
+    icons,
+    state::{ActiveSettingsModal, SettingsUiSignals},
+    theme::SettingsTheme,
+};
+
+fn is_highlighted(signals: SettingsUiSignals, title: &str) -> bool {
+    signals
+        .highlighted_title
+        .get()
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case(title))
+}
+
+// ---------------------------------------------------------------------------
+// 8. Terminal
+// ---------------------------------------------------------------------------
+
+pub fn render_terminal_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let term = &snap.terminal;
+
+    let open_idx = match term.open_mode {
+        TerminalOpenMode::BottomPanel => 0,
+        TerminalOpenMode::Composer => 1,
+    };
+    let b_open = bridge.clone();
+    let term_title = locale.tr(
+        "Terminal shell & behavior",
+        "终端 Shell 与行为",
+        "終端機 Shell 與行為",
+    );
+    let open_row = setting_row(
+        locale.tr("Open terminal in", "终端打开位置", "終端機開啟位置"),
+        Some(
+            locale
+                .tr(
+                    "Open interactive terminals in the bottom panel or inline inside the Composer.",
+                    "在底部面板中打开终端，或内联切换在输入框区域。",
+                    "於底部面板開啟終端機，或內嵌切換於輸入框區域。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Bottom panel", "底部面板", "底部面板")),
+                SegmentItem::text(locale.tr("Composer", "输入框区域", "輸入框區域")),
+            ],
+            open_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = if idx == 0 {
+                    TerminalOpenMode::BottomPanel
+                } else {
+                    TerminalOpenMode::Composer
+                };
+                b_open.send(SettingsCommand::SetTerminalOpenMode(mode));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, term_title),
+        theme,
+    );
+
+    let sys_label = locale.tr("System default", "系统默认", "系統預設");
+    let mut shell_opts = vec![DropdownOption::new("", sys_label)];
+    for (label, path) in snap.available_shells.iter() {
+        shell_opts.push(DropdownOption {
+            value: path.clone(),
+            label: label.clone(),
+            detail: Some(path.clone()),
+        });
+    }
+    let current_shell = term.shell.as_deref().unwrap_or("");
+    let current_shell_label = if current_shell.is_empty() {
+        sys_label.to_string()
+    } else {
+        snap.available_shells
+            .iter()
+            .find(|(_, p)| p == current_shell)
+            .map(|(l, _)| l.clone())
+            .unwrap_or_else(|| current_shell.to_string())
+    };
+    let b_shell = bridge.clone();
+    let cur_shell_for_modal = current_shell.to_string();
+    let shell_row = setting_row(
+        locale.tr("Default shell", "默认 Shell", "預設 Shell"),
+        Some(
+            locale
+                .tr(
+                    "Shell executable launched for new interactive terminals.",
+                    "新建交互式终端时默认启动的 Shell 程序。",
+                    "新增互動式終端機時預設啟動的 Shell 程式。",
+                )
+                .to_string(),
+        ),
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(select_dropdown(
+                "terminal-shell",
+                current_shell_label,
+                current_shell,
+                shell_opts,
+                false,
+                false,
+                190.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |v| {
+                    b_shell.send(SettingsCommand::SetTerminalShell(
+                        (!v.is_empty()).then_some(v),
+                    ));
+                },
+            ))
+            .child(secondary_btn(
+                locale.tr("Custom", "自定义路径", "自訂路徑"),
+                Some(icons::terminal()),
+                false,
+                true,
+                32.0,
+                theme,
+                move || {
+                    signals.custom_shell_draft.set(cur_shell_for_modal.clone());
+                    signals.custom_shell_error.set(None);
+                    signals
+                        .active_modal
+                        .set(Some(ActiveSettingsModal::CustomShell));
+                },
+            ))
+            .into_element(),
+        stacked,
+        false,
+        theme,
+    );
+
+    let wd_idx = match term.working_directory {
+        TerminalWorkingDirectory::CurrentWorktree => 0,
+        TerminalWorkingDirectory::ProjectRoot => 1,
+        TerminalWorkingDirectory::CurrentFile => 2,
+    };
+    let b_wd = bridge.clone();
+    let wd_row = setting_row(
+        locale.tr("Working directory", "初始工作目录", "初始工作目錄"),
+        Some(
+            locale
+                .tr(
+                    "Directory new terminals start in when opened from a project.",
+                    "从项目中新建终端时的默认起始目录。",
+                    "從專案中新增終端機時的預設起始目錄。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Current worktree", "当前 Worktree", "目前 Worktree")),
+                SegmentItem::text(locale.tr("Project root", "项目根目录", "專案根目錄")),
+                SegmentItem::text(locale.tr("Current file", "当前文件目录", "目前檔案目錄")),
+            ],
+            wd_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let wd = match idx {
+                    1 => TerminalWorkingDirectory::ProjectRoot,
+                    2 => TerminalWorkingDirectory::CurrentFile,
+                    _ => TerminalWorkingDirectory::CurrentWorktree,
+                };
+                b_wd.send(SettingsCommand::SetTerminalWorkingDirectory(wd));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    settings_card(
+        Some(locale.tr("Terminal", "终端", "終端機")),
+        None,
+        None,
+        vec![open_row, shell_row, wd_row],
+        theme,
+    )
+    .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// 9. Browser
+// ---------------------------------------------------------------------------
+
+pub fn render_browser_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let br = &snap.browser;
+    let meta = &snap.browser_meta;
+
+    // -- Navigation & search card --
+    let start_opts = vec![
+        DropdownOption::new("google", "Google"),
+        DropdownOption::new("bing", "Bing"),
+        DropdownOption::new("baidu", "Baidu"),
+        DropdownOption::new("custom", locale.tr("Custom", "自定义", "自訂")),
+    ];
+    let start_label = match br.start_page {
+        BrowserStartPage::Google => "Google",
+        BrowserStartPage::Bing => "Bing",
+        BrowserStartPage::Baidu => "Baidu",
+        BrowserStartPage::Custom => locale.tr("Custom", "自定义", "自訂"),
+    };
+    let b_sp = bridge.clone();
+    let sp_title = locale.tr("Start page", "起始页", "起始頁");
+    let mut nav_rows = vec![setting_row(
+        sp_title,
+        Some(
+            locale
+                .tr(
+                    "Default web page opened for every new embedded browser tab.",
+                    "新建内置浏览器标签页时默认打开的网页。",
+                    "新增內建瀏覽器分頁時預設開啟的網頁。",
+                )
+                .to_string(),
+        ),
+        select_dropdown(
+            "browser-start-page",
+            start_label,
+            br.start_page.storage_value(),
+            start_opts,
+            false,
+            false,
+            170.0,
+            signals.open_dropdown,
+            signals.dropdown_search,
+            locale,
+            theme,
+            move |v| {
+                if let Some(sp) = BrowserStartPage::from_storage_value(&v) {
+                    b_sp.send(SettingsCommand::SetBrowserStartPage(sp));
+                }
+            },
+        ),
+        stacked,
+        is_highlighted(signals, sp_title),
+        theme,
+    )];
+
+    if br.start_page == BrowserStartPage::Custom {
+        let draft = signals.browser_start_url_draft.get();
+        let valid = vibex_desktop_model::browser_start_page_is_usable(&draft);
+        let b_sp_url = bridge.clone();
+        nav_rows.push(card_block(
+            view()
+                .flex_col()
+                .w_full()
+                .gap(px(6.0))
+                .child(text_field(
+                    draft.clone(),
+                    "https://example.com/",
+                    true,
+                    false,
+                    false,
+                    None,
+                    theme,
+                    move |v| {
+                        signals.browser_start_url_draft.set(v.clone());
+                        b_sp_url.send(SettingsCommand::SetBrowserStartPageUrl(v));
+                    },
+                ))
+                .children((!draft.trim().is_empty() && !valid).then(|| {
+                    text(locale.tr(
+                        "Enter a valid http:// or https:// URL; otherwise Google is used as fallback.",
+                        "请输入有效的 http:// 或 https:// 地址，否则将回退到默认起始页。",
+                        "請輸入有效的 http:// 或 https:// 網址，否則將回退至預設起始頁。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.warning)
+                }))
+                .into_element(),
+            false,
+            theme,
+        ));
+    }
+
+    let engine_opts = vec![
+        DropdownOption::new("google", "Google"),
+        DropdownOption::new("bing", "Bing"),
+        DropdownOption::new("baidu", "Baidu"),
+        DropdownOption::new("duck_duck_go", "DuckDuckGo"),
+        DropdownOption::new("custom", locale.tr("Custom", "自定义", "自訂")),
+    ];
+    let engine_label = match br.search_engine {
+        BrowserSearchEngine::Google => "Google",
+        BrowserSearchEngine::Bing => "Bing",
+        BrowserSearchEngine::Baidu => "Baidu",
+        BrowserSearchEngine::DuckDuckGo => "DuckDuckGo",
+        BrowserSearchEngine::Custom => locale.tr("Custom", "自定义", "自訂"),
+    };
+    let b_se = bridge.clone();
+    let se_title = locale.tr("Search engine", "搜索引擎", "搜尋引擎");
+    nav_rows.push(setting_row(
+        se_title,
+        Some(
+            locale
+                .tr(
+                    "Search engine used when typing keywords into the address bar.",
+                    "在浏览器地址栏输入关键词搜索时使用的引擎。",
+                    "於瀏覽器網址列輸入關鍵字搜尋時使用的引擎。",
+                )
+                .to_string(),
+        ),
+        select_dropdown(
+            "browser-search-engine",
+            engine_label,
+            br.search_engine.storage_value(),
+            engine_opts,
+            false,
+            false,
+            170.0,
+            signals.open_dropdown,
+            signals.dropdown_search,
+            locale,
+            theme,
+            move |v| {
+                if let Some(se) = BrowserSearchEngine::from_storage_value(&v) {
+                    b_se.send(SettingsCommand::SetBrowserSearchEngine(se));
+                }
+            },
+        ),
+        stacked,
+        is_highlighted(signals, se_title),
+        theme,
+    ));
+
+    if br.search_engine == BrowserSearchEngine::Custom {
+        let draft = signals.browser_search_url_draft.get();
+        let valid = vibex_desktop_model::browser_search_url_is_usable(&draft);
+        let b_se_url = bridge.clone();
+        nav_rows.push(card_block(
+            view()
+                .flex_col()
+                .w_full()
+                .gap(px(6.0))
+                .child(text_field(
+                    draft.clone(),
+                    "https://example.com/search?q={query}",
+                    true,
+                    false,
+                    false,
+                    None,
+                    theme,
+                    move |v| {
+                        signals.browser_search_url_draft.set(v.clone());
+                        b_se_url.send(SettingsCommand::SetBrowserSearchEngineUrl(v));
+                    },
+                ))
+                .children((!draft.trim().is_empty() && !valid).then(|| {
+                    text(locale.tr(
+                        "Custom search URL must be http(s):// and include `{query}`.",
+                        "自定义搜索模板必须是 http(s):// 链接且包含 `{query}` 占位符。",
+                        "自訂搜尋範本必須為 http(s):// 連結且包含 `{query}` 預留位置。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.warning)
+                }))
+                .into_element(),
+            false,
+            theme,
+        ));
+    }
+
+    let nav_card = settings_card(
+        Some(locale.tr("Navigation", "导航与搜索", "導覽與搜尋")),
+        None,
+        None,
+        nav_rows,
+        theme,
+    );
+
+    // -- Rendering & Data card --
+    let lossless = br.capture_quality == BrowserCaptureQuality::High;
+    let b_lossless = bridge.clone();
+    let downloads = br.downloads_enabled;
+    let b_dl = bridge.clone();
+    let b_scan = bridge.clone();
+
+    let mut data_rows = vec![
+        setting_row(
+            locale.tr("Lossless frames", "无损画面传输", "無損畫面傳輸"),
+            Some(
+                locale
+                    .tr(
+                        "Use lossless PNG frames when HD mode is enabled (higher bandwidth).",
+                        "开启高清模式时使用无损画面帧（占用更多带宽）。",
+                        "開啟高畫質模式時使用無損畫面幀（佔用較多頻寬）。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(lossless, false, theme, move || {
+                let next = if lossless {
+                    BrowserCaptureQuality::Standard
+                } else {
+                    BrowserCaptureQuality::High
+                };
+                b_lossless.send(SettingsCommand::SetBrowserCaptureQuality(next));
+            }),
+            stacked,
+            false,
+            theme,
+        ),
+        setting_row(
+            locale.tr("Allow downloads", "允许网页下载", "允許網頁下載"),
+            Some(
+                locale
+                    .tr(
+                        "Allow pages in the embedded browser to save files to the runtime download directory.",
+                        "允许内置浏览器中的网页向运行时下载目录写入文件。",
+                        "允許內建瀏覽器中的網頁向執行階段下載目錄寫入檔案。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(downloads, false, theme, move || {
+                b_dl.send(SettingsCommand::SetBrowserDownloadsEnabled(!downloads));
+            }),
+            stacked,
+            false,
+            theme,
+        ),
+    ];
+
+    if meta.remote_runtime_degraded {
+        data_rows.push(card_block(
+            callout_banner(
+                icons::info(),
+                locale.tr(
+                    "Connected to a remote runtime. Local browser profile import only scans browsers on this machine.",
+                    "当前连接到远端运行时，本地浏览器登录态导入仅适用于本机浏览器。",
+                    "目前連線至遠端執行階段，本機瀏覽器登入狀態匯入僅適用於本機瀏覽器。",
+                ),
+                theme.info,
+                None,
+                theme,
+            ),
+            false,
+            theme,
+        ));
+    }
+
+    let import_title = locale.tr(
+        "Browser login state & data",
+        "浏览器登录态与数据",
+        "瀏覽器登入狀態與資料",
+    );
+    data_rows.push(setting_row(
+        locale.tr(
+            "Import browser login state",
+            "导入浏览器登录态",
+            "匯入瀏覽器登入狀態",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Copy cookies and site logins from a local Chrome, Edge, or Brave profile.",
+                    "从本机 Chrome、Edge 或 Brave 配置文件导入 Cookie 与站点登录状态。",
+                    "從本機 Chrome、Edge 或 Brave 設定檔匯入 Cookie 與網站登入狀態。",
+                )
+                .to_string(),
+        ),
+        secondary_btn(
+            locale.tr("Import profile", "导入配置文件", "匯入設定檔"),
+            Some(icons::download()),
+            meta.importing,
+            true,
+            30.0,
+            theme,
+            move || {
+                signals.browser_import_choice.set(None);
+                b_scan.send(SettingsCommand::ScanBrowserProfiles);
+                signals
+                    .active_modal
+                    .set(Some(ActiveSettingsModal::BrowserProfileImport));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, import_title),
+        theme,
+    ));
+
+    data_rows.push(setting_row(
+        locale.tr("Clear browser data", "清除浏览器数据", "清除瀏覽器資料"),
+        Some(
+            locale
+                .tr(
+                    "Delete cookies, cache, and local storage stored by the embedded browser.",
+                    "清除内置浏览器中保存的 Cookie、缓存与站点存储数据。",
+                    "清除內建瀏覽器中儲存的 Cookie、快取與網站儲存資料。",
+                )
+                .to_string(),
+        ),
+        danger_btn(
+            if meta.clearing {
+                locale.tr("Clearing", "清理中", "清理中")
+            } else {
+                locale.tr("Clear data", "清除数据", "清除資料")
+            },
+            Some(icons::trash()),
+            false,
+            meta.clearing,
+            30.0,
+            theme,
+            move || {
+                signals
+                    .active_modal
+                    .set(Some(ActiveSettingsModal::ConfirmClearBrowserData));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    ));
+
+    let data_card = settings_card(
+        Some(locale.tr("Capture & data", "渲染与数据", "渲染與資料")),
+        None,
+        None,
+        data_rows,
+        theme,
+    );
+
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(20.0))
+        .child(nav_card)
+        .child(data_card)
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// 10. Computer Use
+// ---------------------------------------------------------------------------
+
+pub fn render_computer_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let cu = &snap.computer;
+    let meta = &snap.computer_meta;
+
+    let badge_color = match meta.readiness {
+        ComputerReadinessKind::Ready => theme.success,
+        ComputerReadinessKind::Off => theme.fg_muted,
+        ComputerReadinessKind::DriverMissing
+        | ComputerReadinessKind::PermissionPending
+        | ComputerReadinessKind::RemoteRuntime => theme.warning,
+        ComputerReadinessKind::DriverUnresponsive | ComputerReadinessKind::Blocked => theme.danger,
+    };
+
+    let cu_title = locale.tr("Computer use", "电脑操作", "電腦操作");
+    let enabled = cu.enabled;
+    let b_en = bridge.clone();
+    let vd = cu.virtual_desktop;
+    let b_vd = bridge.clone();
+    let b_install = bridge.clone();
+    let b_recheck = bridge.clone();
+
+    let driver_gate = matches!(
+        meta.readiness,
+        ComputerReadinessKind::DriverMissing | ComputerReadinessKind::DriverUnresponsive
+    );
+    let cu_switch = view()
+        .opacity(if driver_gate { 0.48 } else { 1.0 })
+        .child(toggle_switch(enabled, false, theme, move || {
+            b_en.send(SettingsCommand::SetComputerEnabled(!enabled));
+        }))
+        .into_element();
+
+    let mut status_rows = vec![
+        setting_row(
+            cu_title,
+            Some(
+                locale
+                    .tr(
+                        "Allow Agents to inspect the desktop screen and perform mouse/keyboard actions.",
+                        "允许 Agent 查看桌面画面并执行鼠标与键盘操作。",
+                        "允許 Agent 檢視桌面畫面並執行滑鼠與鍵盤操作。",
+                    )
+                    .to_string(),
+            ),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(status_badge(meta.readiness_badge.clone(), badge_color))
+                .child(cu_switch)
+                .into_element(),
+            stacked,
+            is_highlighted(signals, cu_title),
+            theme,
+        ),
+        setting_row(
+            locale.tr("Isolated virtual desktop", "隔离虚拟桌面", "隔離虛擬桌面"),
+            Some(
+                locale
+                    .tr(
+                        "Run Agent GUI applications inside an isolated virtual desktop so they never disturb your active workspace.",
+                        "在隔离的虚拟桌面中运行 Agent 启动的应用，避免打扰当前桌面。",
+                        "於隔離的虛擬桌面中執行 Agent 啟動的應用程式，避免干擾目前桌面。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(vd, false, theme, move || {
+                b_vd.send(SettingsCommand::SetComputerVirtualDesktop(!vd));
+            }),
+            stacked,
+            false,
+            theme,
+        ),
+        setting_row(
+            locale.tr("Desktop driver", "桌面操作驱动", "桌面操作驅動"),
+            Some(meta.readiness_note.clone()),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .children((!meta.driver_installed).then(|| {
+                    primary_btn(
+                        if meta.driver_busy {
+                            locale.tr("Installing", "安装中", "安裝中")
+                        } else {
+                            locale.tr("Install driver", "安装驱动", "安裝驅動")
+                        },
+                        Some(icons::download()),
+                        meta.driver_busy,
+                        30.0,
+                        theme,
+                        move || b_install.send(SettingsCommand::InstallComputerDriver),
+                    )
+                }))
+                .child(secondary_btn(
+                    locale.tr("Check again", "重新检测", "重新偵測"),
+                    Some(icons::refresh()),
+                    meta.driver_busy,
+                    true,
+                    30.0,
+                    theme,
+                    move || b_recheck.send(SettingsCommand::RecheckComputerDriver),
+                ))
+                .into_element(),
+            stacked,
+            false,
+            theme,
+        ),
+    ];
+
+    if let Some(perms) = &meta.permissions_summary {
+        status_rows.push(card_block(
+            callout_banner(icons::shield_alert(), perms, theme.info, None, theme),
+            false,
+            theme,
+        ));
+    }
+
+    let core_card = settings_card(
+        Some(locale.tr("Status & driver", "状态与驱动", "狀態與驅動")),
+        None,
+        None,
+        status_rows,
+        theme,
+    );
+
+    // -- Panel group (exact grouping verified by desktop tests: panel_row + auto_open_row) --
+    let panel_idx = match cu.panel_mode {
+        ComputerPanelMode::Window => 0,
+        ComputerPanelMode::Floating => 1,
+    };
+    let b_pm = bridge.clone();
+    let b_open_panel = bridge.clone();
+    let auto_open = cu.auto_open_panel;
+    let b_auto_open = bridge.clone();
+
+    let panel_card = settings_card(
+        Some(locale.tr("Panel", "面板", "面板")),
+        None,
+        Some(secondary_btn(
+            locale.tr("Open panel", "打开面板", "開啟面板"),
+            Some(icons::monitor()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || b_open_panel.send(SettingsCommand::OpenComputerPanel),
+        )),
+        vec![
+            setting_row(
+                locale.tr("Panel style", "面板窗口模式", "面板視窗模式"),
+                Some(
+                    locale
+                        .tr(
+                            "Open as a regular window or a compact floating overlay.",
+                            "以标准窗口或悬浮置顶窗口形式显示监控面板。",
+                            "以標準視窗或懸浮置頂視窗形式顯示監控面板。",
+                        )
+                        .to_string(),
+                ),
+                segmented_control(
+                    vec![
+                        SegmentItem::text(locale.tr("Window", "窗口", "視窗")),
+                        SegmentItem::text(locale.tr("Floating", "悬浮窗", "懸浮窗")),
+                    ],
+                    panel_idx,
+                    true,
+                    30.0,
+                    false,
+                    theme,
+                    move |idx| {
+                        let mode = if idx == 0 {
+                            ComputerPanelMode::Window
+                        } else {
+                            ComputerPanelMode::Floating
+                        };
+                        b_pm.send(SettingsCommand::SetComputerPanelMode(mode));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ),
+            setting_row(
+                locale.tr("Open automatically", "自动打开面板", "自動開啟面板"),
+                Some(
+                    locale
+                        .tr(
+                            "Show the live panel automatically when an Agent starts computer use.",
+                            "当 Agent 开始执行桌面操作时自动弹出监控与急停面板。",
+                            "當 Agent 開始執行桌面操作時自動彈出監控與急停面板。",
+                        )
+                        .to_string(),
+                ),
+                toggle_switch(auto_open, false, theme, move || {
+                    b_auto_open.send(SettingsCommand::SetComputerAutoOpenPanel(!auto_open));
+                }),
+                stacked,
+                false,
+                theme,
+            ),
+        ],
+        theme,
+    );
+
+    // -- Approval & Calls --
+    let appr_idx = match cu.approval_policy {
+        ComputerApprovalPolicy::Allow => 0,
+        ComputerApprovalPolicy::Ask => 1,
+        ComputerApprovalPolicy::Deny => 2,
+    };
+    let b_appr = bridge.clone();
+    let self_target = cu.allow_self_target;
+    let b_self = bridge.clone();
+    let timeouts: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+    let to_idx = timeouts
+        .iter()
+        .position(|t| *t == cu.call_timeout_ms)
+        .unwrap_or(1);
+    let b_to = bridge.clone();
+
+    let safety_card = settings_card(
+        Some(locale.tr("Approval & calls", "审批与调用", "審批與呼叫")),
+        None,
+        None,
+        vec![
+            setting_row(
+                locale.tr("Approval policy", "操作审批策略", "操作審批策略"),
+                Some(
+                    locale
+                        .tr(
+                            "Decide whether desktop actions run automatically, require confirmation, or are blocked.",
+                            "决定桌面操作是自动放行、每次询问还是全部拒绝。",
+                            "決定桌面操作是自動放行、每次詢問或是全部拒絕。",
+                        )
+                        .to_string(),
+                ),
+                segmented_control(
+                    vec![
+                        SegmentItem::text(locale.tr("Allow", "允许", "允許")),
+                        SegmentItem::text(locale.tr("Ask", "询问", "詢問")),
+                        SegmentItem::text(locale.tr("Deny", "拒绝", "拒絕")),
+                    ],
+                    appr_idx,
+                    true,
+                    30.0,
+                    false,
+                    theme,
+                    move |idx| {
+                        let pol = match idx {
+                            0 => ComputerApprovalPolicy::Allow,
+                            2 => ComputerApprovalPolicy::Deny,
+                            _ => ComputerApprovalPolicy::Ask,
+                        };
+                        b_appr.send(SettingsCommand::SetComputerApprovalPolicy(pol));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ),
+            setting_row(
+                locale.tr("Vibex’s own windows", "允许操作 Vibex 自身窗口", "允許操作 Vibex 自身視窗"),
+                Some(
+                    locale
+                        .tr(
+                            "Keep disabled to prevent feedback loops where an Agent clicks its own controls.",
+                            "建议保持关闭，防止 Agent 误操作 Vibex 自身界面造成循环。",
+                            "建議保持關閉，防止 Agent 誤操作 Vibex 自身介面造成循環。",
+                        )
+                        .to_string(),
+                ),
+                toggle_switch(self_target, false, theme, move || {
+                    b_self.send(SettingsCommand::SetComputerAllowSelfTarget(!self_target));
+                }),
+                stacked,
+                false,
+                theme,
+            ),
+            setting_row(
+                locale.tr("Call timeout", "单次操作超时", "單次操作逾時"),
+                None,
+                segmented_control(
+                    vec![
+                        SegmentItem::text("15s"),
+                        SegmentItem::text("30s"),
+                        SegmentItem::text("60s"),
+                        SegmentItem::text("120s"),
+                    ],
+                    to_idx,
+                    true,
+                    28.0,
+                    false,
+                    theme,
+                    move |idx| {
+                        let ms = timeouts.get(idx).copied().unwrap_or(30_000);
+                        b_to.send(SettingsCommand::SetComputerCallTimeoutMs(ms));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ),
+        ],
+        theme,
+    );
+
+    // -- This platform & Capabilities --
+    let mut plat_rows = Vec::new();
+    if !meta.platform_note.is_empty() {
+        plat_rows.push(card_block(
+            text(meta.platform_note.clone())
+                .text_size(px(12.0))
+                .line_height(px(17.5))
+                .text_color(theme.fg_secondary)
+                .into_element(),
+            false,
+            theme,
+        ));
+    }
+    if meta.show_wayland_setting {
+        let wl_idx = match cu.wayland_opt_in {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        let b_wl = bridge.clone();
+        plat_rows.push(setting_row(
+            locale.tr("Experimental Wayland backend", "实验性 Wayland 后端", "實驗性 Wayland 後端"),
+            Some(meta.wayland_detail.clone().unwrap_or_else(|| {
+                locale
+                    .tr(
+                        "Automatic enables Wayland capture when native Wayland windows are detected.",
+                        "自动模式会在检测到原生 Wayland 窗口时自动启用。",
+                        "自動模式會在偵測到原生 Wayland 視窗時自動啟用。",
+                    )
+                    .to_string()
+            })),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Automatic", "自动", "自動")),
+                    SegmentItem::text(locale.tr("On", "开启", "開啟")),
+                    SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                ],
+                wl_idx,
+                true,
+                28.0,
+                false,
+                theme,
+                move |idx| {
+                    let val = match idx {
+                        1 => Some(true),
+                        2 => Some(false),
+                        _ => None,
+                    };
+                    b_wl.send(SettingsCommand::SetComputerWaylandOptIn(val));
+                },
+            ),
+            stacked,
+            false,
+            theme,
+        ));
+    }
+    for cap in &meta.capabilities {
+        plat_rows.push(setting_row(
+            cap.name.clone(),
+            Some(cap.detail.clone()),
+            status_badge(
+                if cap.available {
+                    locale.tr("Available", "支持", "支援")
+                } else {
+                    locale.tr("Unavailable", "不支持", "不支援")
+                },
+                if cap.available {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                },
+            )
+            .into_element(),
+            stacked,
+            false,
+            theme,
+        ));
+    }
+
+    let platform_card = settings_card(
+        Some(locale.tr("This platform", "当前平台能力", "目前平台能力")),
+        None,
+        None,
+        plat_rows,
+        theme,
+    );
+
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(20.0))
+        .child(core_card)
+        .child(panel_card)
+        .child(safety_card)
+        .child(platform_card)
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// 11. Phone
+// ---------------------------------------------------------------------------
+
+pub fn render_phone_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let ph = &snap.phone;
+    let live = ph.live_preview_enabled;
+    let b_live = bridge.clone();
+    let ph_title = locale.tr("Phone live preview", "手机实时预览", "手機即時預覽");
+
+    let live_card = settings_card(
+        Some(locale.tr("Live preview", "实时画面预览", "即時畫面預覽")),
+        None,
+        None,
+        vec![setting_row(
+            ph_title,
+            Some(
+                locale
+                    .tr(
+                        "Stream a live view of paired mobile devices while Agents interact with them.",
+                        "在 Agent 操作已配对手机时实时预览手机屏幕。",
+                        "於 Agent 操作已配對手機時即時預覽手機螢幕。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(live, false, theme, move || {
+                b_live.send(SettingsCommand::SetPhoneLivePreviewEnabled(!live));
+            }),
+            stacked,
+            is_highlighted(signals, ph_title),
+            theme,
+        )],
+        theme,
+    );
+
+    let route_idx = match ph.live_preview_route {
+        PhoneLivePreviewRoute::AnyRoute => 0,
+        PhoneLivePreviewRoute::DirectOnly | PhoneLivePreviewRoute::Off => 1,
+    };
+    let b_route = bridge.clone();
+
+    let widths: [u32; 3] = [360, 480, 720];
+    let w_idx = widths
+        .iter()
+        .position(|w| *w == ph.live_preview_max_width)
+        .unwrap_or(1);
+    let b_w = bridge.clone();
+
+    let mut bw_rows = vec![
+        setting_row(
+            locale.tr("Relay live preview", "通过中继传输实时预览", "透過中繼傳輸即時預覽"),
+            Some(
+                locale
+                    .tr(
+                        "Direct only avoids sending continuous preview frames through a metered Relay.",
+                        "选择“仅直连”可避免通过中继服务器持续传输预览画面。",
+                        "選擇「僅直連」可避免透過中繼伺服器持續傳輸預覽畫面。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Any route", "任意链路", "任意鏈路")),
+                    SegmentItem::text(locale.tr("Direct only", "仅直连", "僅直連")),
+                ],
+                route_idx,
+                true,
+                30.0,
+                !live,
+                theme,
+                move |idx| {
+                    let route = if idx == 0 {
+                        PhoneLivePreviewRoute::AnyRoute
+                    } else {
+                        PhoneLivePreviewRoute::DirectOnly
+                    };
+                    b_route.send(SettingsCommand::SetPhoneLivePreviewRoute(route));
+                },
+            ),
+            stacked,
+            false,
+            theme,
+        ),
+        setting_row(
+            locale.tr("Preview size", "预览清晰度", "預覽解析度"),
+            Some(
+                locale
+                    .tr(
+                        "Longest edge of streamed preview frames in pixels.",
+                        "实时预览画面的最长边像素尺寸。",
+                        "即時預覽畫面的最長邊像素尺寸。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text("360 px"),
+                    SegmentItem::text("480 px"),
+                    SegmentItem::text("720 px"),
+                ],
+                w_idx,
+                true,
+                30.0,
+                !live,
+                theme,
+                move |idx| {
+                    let w = widths.get(idx).copied().unwrap_or(480);
+                    b_w.send(SettingsCommand::SetPhoneLivePreviewMaxWidth(w));
+                },
+            ),
+            stacked,
+            false,
+            theme,
+        ),
+    ];
+
+    if live && ph.live_preview_route == PhoneLivePreviewRoute::DirectOnly {
+        bw_rows.push(card_block(
+            callout_banner(
+                icons::info(),
+                locale.tr(
+                    "Live preview will stay paused over Relay connections; step snapshots still appear in the timeline.",
+                    "通过中继连接时实时预览将保持暂停，时间线仍会保留每一步的静态截图。",
+                    "透過中繼連線時即時預覽將保持暫停，時間軸仍會保留每一步的靜態截圖。",
+                ),
+                theme.info,
+                None,
+                theme,
+            ),
+            false,
+            theme,
+        ));
+    }
+
+    let bw_card = settings_card(
+        Some(locale.tr("Bandwidth", "带宽与画质", "頻寬與畫質")),
+        None,
+        None,
+        bw_rows,
+        theme,
+    );
+
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(20.0))
+        .child(live_card)
+        .child(bw_card)
+        .into_element()
+}

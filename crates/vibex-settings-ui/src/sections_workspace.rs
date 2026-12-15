@@ -1,0 +1,2449 @@
+//! Session, Archived, and Helper AI settings pages for the NSH Settings surface.
+//! Strictly borderless tonal color-block design.
+
+use std::sync::Arc;
+
+use nsh_base::button;
+use nsh_core::prelude::*;
+use vibex_core::IntelligentUiMode;
+use vibex_desktop_model::{
+    ComposerQueueSendMode, HelperAiSource, MessageSendKey, ReasoningDisplayMode,
+    ReasoningExpansionMode, SessionContentWidthMode,
+};
+
+use crate::{
+    bridge::{
+        ArchivedFolderItem, ArchivedGroupItem, ArchivedSelectionKey, ArchivedSessionItem,
+        ArchivedSortOrder, ArchivedTypeFilter, HelperAiTestSnapshot, SettingsBridge,
+        SettingsCommand, SettingsLocale, SettingsSection, SettingsSnapshot,
+    },
+    controls::{
+        DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, ghost_btn, icon_btn,
+        muted_pill, number_stepper, primary_btn, secondary_btn, segmented_control, select_dropdown,
+        setting_row, settings_card, status_badge, text_field, toggle_switch,
+    },
+    icons,
+    state::{ActiveSettingsModal, SettingsUiSignals},
+    theme::{SettingsTheme, mix_hsla},
+};
+
+fn is_highlighted(signals: SettingsUiSignals, title: &str) -> bool {
+    signals
+        .highlighted_title
+        .get()
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case(title))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Session
+// ---------------------------------------------------------------------------
+
+pub fn render_session_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let sess = &snap.session;
+    let behavior = &snap.desktop_behavior;
+
+    // -- Layout & Cards --
+    let turn_rail = sess.turn_preview_rail;
+    let b_rail = bridge.clone();
+    let rail_title = locale.tr("Turn preview rail", "轮次预览导轨", "輪次預覽導軌");
+    let rail_row = setting_row(
+        rail_title,
+        Some(
+            locale
+                .tr(
+                    "Show a quick-jump navigation rail alongside session turns.",
+                    "在会话侧边显示轮次快速跳转导轨。",
+                    "在工作階段側邊顯示輪次快速跳轉導軌。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(turn_rail, false, theme, move || {
+            b_rail.send(SettingsCommand::SetTurnPreviewRail(!turn_rail));
+        }),
+        stacked,
+        is_highlighted(signals, rail_title),
+        theme,
+    );
+
+    let gen_status = sess.show_agent_generation_status;
+    let b_gen = bridge.clone();
+    let gen_row = setting_row(
+        locale.tr(
+            "Show agent generation status",
+            "显示 Agent 生成状态",
+            "顯示 Agent 生成狀態",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Display live streaming status chips while the Agent is responding.",
+                    "Agent 输出过程中在气泡底部显示实时生成状态。",
+                    "Agent 輸出過程中於氣泡底部顯示即時生成狀態。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(gen_status, false, theme, move || {
+            b_gen.send(SettingsCommand::SetShowAgentGenerationStatus(!gen_status));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let width_idx = match sess.content_width {
+        SessionContentWidthMode::Narrow => 0,
+        SessionContentWidthMode::Standard => 1,
+        SessionContentWidthMode::Full => 2,
+    };
+    let b_width = bridge.clone();
+    let width_title = locale.tr("Session content width", "会话内容宽度", "工作階段內容寬度");
+    let width_row = setting_row(
+        width_title,
+        Some(
+            locale
+                .tr(
+                    "Maximum reading width of the conversation column.",
+                    "对话内容区域的最大阅读宽度。",
+                    "對話內容區域的最大閱讀寬度。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Narrow", "窄幅", "窄幅")),
+                SegmentItem::text(locale.tr("Standard", "标准", "標準")),
+                SegmentItem::text(locale.tr("Full", "全宽", "全寬")),
+            ],
+            width_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = match idx {
+                    0 => SessionContentWidthMode::Narrow,
+                    2 => SessionContentWidthMode::Full,
+                    _ => SessionContentWidthMode::Standard,
+                };
+                b_width.send(SettingsCommand::SetSessionContentWidth(mode));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, width_title),
+        theme,
+    );
+
+    let reason_idx = match sess.reasoning_display_mode {
+        ReasoningDisplayMode::LatestAtBottom => 0,
+        ReasoningDisplayMode::Timeline => 1,
+    };
+    let b_reason = bridge.clone();
+    let reason_title = locale.tr("Reasoning display", "思考过程显示", "思考過程顯示");
+    let reason_row = setting_row(
+        reason_title,
+        Some(
+            locale
+                .tr(
+                    "Keep reasoning pinned at the bottom or inline inside the turn timeline.",
+                    "将思考块固定在底部最新处，或按时间线内联展示。",
+                    "將思考區塊固定於底部最新處，或依時間軸內嵌顯示。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Latest at bottom", "固定在底部", "固定於底部")),
+                SegmentItem::text(locale.tr("Timeline", "时间线内联", "時間軸內嵌")),
+            ],
+            reason_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = if idx == 0 {
+                    ReasoningDisplayMode::LatestAtBottom
+                } else {
+                    ReasoningDisplayMode::Timeline
+                };
+                b_reason.send(SettingsCommand::SetReasoningDisplayMode(mode));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, reason_title),
+        theme,
+    );
+
+    let reason_exp = sess.reasoning_expanded_by_default;
+    let b_rexp = bridge.clone();
+    let rexp_row = setting_row(
+        locale.tr(
+            "Reasoning expanded by default",
+            "默认展开思考过程",
+            "預設展開思考過程",
+        ),
+        None,
+        toggle_switch(reason_exp, false, theme, move || {
+            b_rexp.send(SettingsCommand::SetReasoningExpandedByDefault(!reason_exp));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let rexp_mode_idx = match sess.reasoning_expansion_mode {
+        ReasoningExpansionMode::Full => 0,
+        ReasoningExpansionMode::Window => 1,
+    };
+    let b_rexp_mode = bridge.clone();
+    let rexp_mode_row = setting_row(
+        locale.tr(
+            "Reasoning expansion mode",
+            "思考展开显示方式",
+            "思考展開顯示方式",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Stream the full thought block or a compact rolling window.",
+                    "展开时显示完整思考文本或滚动显示最新几行。",
+                    "展開時顯示完整思考文字或捲動顯示最新數行。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Full", "完整内容", "完整內容")),
+                SegmentItem::text(locale.tr("Window", "滚动窗口", "捲動視窗")),
+            ],
+            rexp_mode_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = if idx == 0 {
+                    ReasoningExpansionMode::Full
+                } else {
+                    ReasoningExpansionMode::Window
+                };
+                b_rexp_mode.send(SettingsCommand::SetReasoningExpansionMode(mode));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let enh_cmd = sess.enhanced_command_execution_display;
+    let b_ecmd = bridge.clone();
+    let ecmd_row = setting_row(
+        locale.tr(
+            "Enhanced command execution display",
+            "增强命令执行展示",
+            "增強指令執行顯示",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Render structured command cards with exit badges and output previews.",
+                    "以结构化卡片展示命令、退出码与输出预览。",
+                    "以結構化卡片顯示指令、結束碼與輸出預覽。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(enh_cmd, false, theme, move || {
+            b_ecmd.send(SettingsCommand::SetEnhancedCommandExecutionDisplay(
+                !enh_cmd,
+            ));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let enh_file = sess.enhanced_file_operation_display;
+    let b_efile = bridge.clone();
+    let efile_row = setting_row(
+        locale.tr(
+            "Enhanced file operation display",
+            "增强文件操作展示",
+            "增強檔案操作顯示",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Show inline diff summaries for file reads, edits, and writes.",
+                    "在时间线中以结构化 Diff 卡片展示文件读写与编辑。",
+                    "於時間軸中以結構化 Diff 卡片顯示檔案讀寫與編輯。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(enh_file, false, theme, move || {
+            b_efile.send(SettingsCommand::SetEnhancedFileOperationDisplay(!enh_file));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let collapse_tools = sess.auto_collapse_tool_calls;
+    let b_ctools = bridge.clone();
+    let ctools_title = locale.tr(
+        "Auto-collapse tool calls",
+        "自动折叠工具调用",
+        "自動摺疊工具呼叫",
+    );
+    let ctools_row = setting_row(
+        ctools_title,
+        Some(
+            locale
+                .tr(
+                    "Fold runs of tool calls into a compact one-line summary.",
+                    "将连续工具调用折叠为紧凑单行摘要。",
+                    "將連續工具呼叫摺疊為精簡單行摘要。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(collapse_tools, false, theme, move || {
+            b_ctools.send(SettingsCommand::SetAutoCollapseToolCalls(!collapse_tools));
+        }),
+        stacked,
+        is_highlighted(signals, ctools_title),
+        theme,
+    );
+
+    let display_card = settings_card(
+        Some(locale.tr("Display & cards", "布局与卡片展示", "版面與卡片顯示")),
+        None,
+        None,
+        vec![
+            rail_row,
+            gen_row,
+            width_row,
+            reason_row,
+            rexp_row,
+            rexp_mode_row,
+            ecmd_row,
+            efile_row,
+            ctools_row,
+        ],
+        theme,
+    );
+
+    // -- Session extensions (exact order: Message reactions, Auto-update title, Predict next input, Intelligent UI) --
+    let reactions = snap.message_reactions_enabled;
+    let b_react = bridge.clone();
+    let react_row = setting_row(
+        locale.tr("Message reactions", "消息表情回应", "訊息表情回應"),
+        Some(
+            locale
+                .tr(
+                    "Allow Agents to acknowledge messages with a quick emoji reaction.",
+                    "允许 Agent 用轻量的表情回应确认你的消息。",
+                    "允許 Agent 以輕量表情回應確認你的訊息。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(reactions, false, theme, move || {
+            b_react.send(SettingsCommand::SetMessageReactionsEnabled(!reactions));
+        }),
+        stacked,
+        is_highlighted(
+            signals,
+            locale.tr("Session extensions", "会话扩展能力", "工作階段擴充功能"),
+        ),
+        theme,
+    );
+
+    let auto_title = sess.auto_update_session_title;
+    let b_atitle = bridge.clone();
+    let atitle_row = setting_row(
+        locale.tr(
+            "Auto-update session title",
+            "自动更新会话标题",
+            "自動更新工作階段標題",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Keep the session title aligned as the conversation topic shifts.",
+                    "随对话主题变化自动刷新当前会话标题。",
+                    "隨對話主題變化自動更新目前工作階段標題。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(auto_title, false, theme, move || {
+            b_atitle.send(SettingsCommand::SetAutoUpdateSessionTitle(!auto_title));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let predict = sess.predict_session_input;
+    let b_pred = bridge.clone();
+    let pred_row = setting_row(
+        locale.tr("Predict next input", "预测下一条输入", "預測下一則輸入"),
+        Some(
+            locale
+                .tr(
+                    "Suggest a Tab-acceptable follow-up prompt in the composer after a turn.",
+                    "每轮完成后在输入框提供可按 Tab 采纳的后续建议。",
+                    "每輪完成後於輸入框提供可按 Tab 採納的後續建議。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(predict, false, theme, move || {
+            b_pred.send(SettingsCommand::SetPredictSessionInput(!predict));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let iui_idx = match sess.intelligent_ui_mode {
+        IntelligentUiMode::Off => 0,
+        IntelligentUiMode::NativeOnly => 1,
+        IntelligentUiMode::Full => 2,
+    };
+    let b_iui = bridge.clone();
+    let iui_row = setting_row(
+        locale.tr("Intelligent UI", "智能 UI 卡片", "智慧 UI 卡片"),
+        Some(
+            locale
+                .tr(
+                    "Allow Agents to render interactive cards or rich HTML previews in the timeline.",
+                    "控制 Agent 是否可在时间线中渲染交互式卡片或完整 HTML 界面。",
+                    "控制 Agent 是否可於時間軸中渲染互動卡片或完整 HTML 介面。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                SegmentItem::text(locale.tr("Native only", "仅原生组件", "僅原生元件")),
+                SegmentItem::text(locale.tr("Full", "完整支持", "完整支援")),
+            ],
+            iui_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = match idx {
+                    1 => IntelligentUiMode::NativeOnly,
+                    2 => IntelligentUiMode::Full,
+                    _ => IntelligentUiMode::Off,
+                };
+                b_iui.send(SettingsCommand::SetIntelligentUiMode(mode));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let ext_card = settings_card(
+        Some(locale.tr("Session extensions", "会话扩展能力", "工作階段擴充功能")),
+        None,
+        None,
+        vec![react_row, atitle_row, pred_row, iui_row],
+        theme,
+    );
+
+    // -- Composer & Auto-continue --
+    let queue_idx = match snap.composer_queue_mode {
+        ComposerQueueSendMode::Automatic => 0,
+        ComposerQueueSendMode::Manual => 1,
+    };
+    let b_queue = bridge.clone();
+    let queue_row = setting_row(
+        locale.tr("Queue sending", "队列消息发送", "佇列訊息傳送"),
+        Some(
+            locale
+                .tr(
+                    "Automatically dispatch queued follow-ups when a turn completes, or hold for manual send.",
+                    "当前轮次完成后自动发送排队消息，或等待手动触发。",
+                    "目前輪次完成後自動傳送排隊訊息，或等待手動觸發。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Automatic", "自动发送", "自動傳送")),
+                SegmentItem::text(locale.tr("Manual", "手动确认", "手動確認")),
+            ],
+            queue_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = if idx == 0 {
+                    ComposerQueueSendMode::Automatic
+                } else {
+                    ComposerQueueSendMode::Manual
+                };
+                b_queue.send(SettingsCommand::SetComposerQueueMode(mode));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let send_idx = match snap.composer_send_key {
+        MessageSendKey::Enter => 0,
+        MessageSendKey::CommandEnter => 1,
+    };
+    let b_send = bridge.clone();
+    let send_title = locale.tr("Composer send key", "消息发送快捷键", "訊息傳送快捷鍵");
+    let send_row = setting_row(
+        send_title,
+        Some(
+            locale
+                .tr(
+                    "Choose whether Enter sends immediately or inserts a newline.",
+                    "选择按 Enter 直接发送还是换行。",
+                    "選擇按 Enter 直接傳送或是換行。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text("Enter"),
+                SegmentItem::text("Cmd / Ctrl + Enter"),
+            ],
+            send_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let key = if idx == 0 {
+                    MessageSendKey::Enter
+                } else {
+                    MessageSendKey::CommandEnter
+                };
+                b_send.send(SettingsCommand::SetComposerSendKey(key));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, send_title),
+        theme,
+    );
+
+    let ac_default = sess.auto_continue_enabled_by_default;
+    let b_ac = bridge.clone();
+    let ac_title = locale.tr("Auto-continue", "自动继续", "自動繼續");
+    let ac_row = setting_row(
+        ac_title,
+        Some(
+            locale
+                .tr(
+                    "Enable automatic continuation by default for all projects.",
+                    "为所有项目默认开启自动继续执行。",
+                    "為所有專案預設開啟自動繼續執行。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(ac_default, false, theme, move || {
+            b_ac.send(SettingsCommand::SetAutoContinueEnabledByDefault(
+                !ac_default,
+            ));
+        }),
+        stacked,
+        is_highlighted(signals, ac_title),
+        theme,
+    );
+
+    let ac_ov = snap.auto_continue_override_count;
+    let b_ac_clear = bridge.clone();
+    let ac_clear_row = setting_row(
+        locale.tr(
+            "Per-project & session overrides",
+            "项目与会话级覆盖",
+            "專案與工作階段層級覆蓋",
+        ),
+        Some(locale.tr_fmt(
+            "{count} project/session override(s) saved.",
+            "当前已保存 {count} 项独立覆盖配置。",
+            "目前已儲存 {count} 項獨立覆蓋設定。",
+            &[("count", ac_ov.to_string())],
+        )),
+        secondary_btn(
+            locale.tr("Clear defaults", "清除覆盖", "清除覆蓋"),
+            None,
+            ac_ov == 0,
+            true,
+            30.0,
+            theme,
+            move || b_ac_clear.send(SettingsCommand::ClearAutoContinueOverrides),
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let composer_card = settings_card(
+        Some(locale.tr(
+            "Composer & continuation",
+            "输入与自动继续",
+            "輸入與自動繼續",
+        )),
+        None,
+        None,
+        vec![queue_row, send_row, ac_row, ac_clear_row],
+        theme,
+    );
+
+    // -- Agent notifications --
+    let master_on = behavior.notifications_enabled;
+    let n_comp = behavior.notify_agent_completed;
+    let n_input = behavior.notify_agent_needs_input;
+    let n_fail = behavior.notify_agent_failed;
+    let b_nc = bridge.clone();
+    let b_ni = bridge.clone();
+    let b_nf = bridge.clone();
+    let notif_title = locale.tr("Agent notifications", "Agent 事件通知", "Agent 事件通知");
+    let mut notif_rows = Vec::new();
+    if !master_on {
+        notif_rows.push(card_block(
+            callout_banner(
+                icons::info(),
+                locale.tr(
+                    "System notifications are turned off in General.",
+                    "系统通知总开关已在“通用”中关闭。",
+                    "系統通知總開關已在「一般」中關閉。",
+                ),
+                theme.fg_muted,
+                None,
+                theme,
+            ),
+            false,
+            theme,
+        ));
+    }
+    notif_rows.push(setting_row(
+        locale.tr("Completed", "工作完成", "工作完成"),
+        Some(
+            locale
+                .tr(
+                    "Notify when an Agent finishes a response.",
+                    "Agent 完成回复时发送通知。",
+                    "Agent 完成回覆時傳送通知。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(n_comp, !master_on, theme, move || {
+            b_nc.send(SettingsCommand::SetNotifyAgentCompleted(!n_comp));
+        }),
+        stacked,
+        is_highlighted(signals, notif_title),
+        theme,
+    ));
+    notif_rows.push(setting_row(
+        locale.tr("Needs input", "需要确认", "需要確認"),
+        Some(
+            locale
+                .tr(
+                    "Notify when an Agent asks for approval or input.",
+                    "Agent 请求权限审批或等待输入时发送通知。",
+                    "Agent 請求權限審批或等待輸入時傳送通知。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(n_input, !master_on, theme, move || {
+            b_ni.send(SettingsCommand::SetNotifyAgentNeedsInput(!n_input));
+        }),
+        stacked,
+        false,
+        theme,
+    ));
+    notif_rows.push(setting_row(
+        locale.tr("Failed", "出现错误", "發生錯誤"),
+        Some(
+            locale
+                .tr(
+                    "Notify when an Agent turn stops with an error.",
+                    "Agent 执行出错中断时发送通知。",
+                    "Agent 執行出錯中斷時傳送通知。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(n_fail, !master_on, theme, move || {
+            b_nf.send(SettingsCommand::SetNotifyAgentFailed(!n_fail));
+        }),
+        stacked,
+        false,
+        theme,
+    ));
+
+    let notif_card = settings_card(Some(notif_title), None, None, notif_rows, theme);
+
+    // -- Runtime, agents & archived shortcut --
+    let b_clear_rt = bridge.clone();
+    let b_open_mgmt = bridge.clone();
+    let b_go_arch = bridge.clone();
+    let rt_card = settings_card(
+        Some(locale.tr("Runtime & archive", "运行时与归档", "執行階段與封存")),
+        None,
+        None,
+        vec![
+            setting_row(
+                locale.tr("Remembered runtime", "记住的运行时", "記住的執行階段"),
+                Some(
+                    locale
+                        .tr(
+                            "Clear the last connected remote runtime so Vibex starts on Local.",
+                            "清除上次记住的远端运行时，下次启动回到本地。",
+                            "清除上次記住的遠端執行階段，下次啟動回到本機。",
+                        )
+                        .to_string(),
+                ),
+                secondary_btn(
+                    locale.tr("Clear", "清除", "清除"),
+                    None,
+                    !snap.has_remembered_runtime,
+                    true,
+                    30.0,
+                    theme,
+                    move || b_clear_rt.send(SettingsCommand::ClearRememberedRuntime),
+                ),
+                stacked,
+                false,
+                theme,
+            ),
+            setting_row(
+                locale.tr("Agent management", "Agent 与模型管理", "Agent 與模型管理"),
+                Some(
+                    locale
+                        .tr(
+                            "Configure installed Agents, providers, and model gateway routes.",
+                            "配置已安装的 Agent、模型供应商与路由网关。",
+                            "設定已安裝的 Agent、模型供應商與路由閘道。",
+                        )
+                        .to_string(),
+                ),
+                secondary_btn(
+                    locale.tr("Open Management", "打开管理中心", "開啟管理中心"),
+                    Some(icons::external_link()),
+                    false,
+                    true,
+                    30.0,
+                    theme,
+                    move || b_open_mgmt.send(SettingsCommand::OpenAgentManagement),
+                ),
+                stacked,
+                false,
+                theme,
+            ),
+            setting_row(
+                locale.tr("Archived sessions", "已归档会话", "已封存工作階段"),
+                Some(
+                    locale
+                        .tr(
+                            "Browse, restore, or permanently remove archived sessions and folders.",
+                            "浏览、恢复或永久删除已归档的会话与文件夹。",
+                            "瀏覽、還原或永久刪除已封存的工作階段與資料夾。",
+                        )
+                        .to_string(),
+                ),
+                secondary_btn(
+                    locale.tr("Manage", "前往管理", "前往管理"),
+                    Some(icons::archive()),
+                    false,
+                    true,
+                    30.0,
+                    theme,
+                    move || {
+                        b_go_arch.send(SettingsCommand::SelectSection(SettingsSection::Archived))
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ),
+        ],
+        theme,
+    );
+
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(20.0))
+        .child(display_card)
+        .child(ext_card)
+        .child(composer_card)
+        .child(notif_card)
+        .child(rt_card)
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Archived
+// ---------------------------------------------------------------------------
+
+fn matches_archived_query(q: &str, text: &str, project: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    text.to_lowercase().contains(q) || project.to_lowercase().contains(q)
+}
+
+fn folder_session_count(folder: &ArchivedFolderItem) -> usize {
+    folder.sessions.len()
+        + folder
+            .groups
+            .iter()
+            .map(|g| g.sessions.len())
+            .sum::<usize>()
+        + folder
+            .folders
+            .iter()
+            .map(folder_session_count)
+            .sum::<usize>()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_archived_session_row(
+    item: &ArchivedSessionItem,
+    indent: f32,
+    locale: SettingsLocale,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let key = ArchivedSelectionKey::Session(item.id.clone());
+    let selected = signals.archived_selected.get().contains(&key);
+    let key_toggle = key.clone();
+    let id_preview = item.id.clone();
+    let id_restore_open = item.id.clone();
+    let id_restore = item.id.clone();
+    let id_del = item.id.clone();
+    let title_del = item.title.clone();
+
+    let b_preview = bridge.clone();
+    let b_ro = bridge.clone();
+    let b_r = bridge;
+
+    let row_bg = if selected {
+        theme.tinted_surface(theme.primary)
+    } else {
+        theme.nested_tile_bg()
+    };
+    let hover_bg = mix_hsla(row_bg, theme.fg, if theme.dark { 0.05 } else { 0.03 });
+
+    view()
+        .w_full()
+        .pl(px(indent))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .bg(row_bg)
+                .hover(move |s| s.bg(hover_bg))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let mut set = signals.archived_selected.get_untracked();
+                                    if !set.remove(&key_toggle) {
+                                        set.insert(key_toggle.clone());
+                                    }
+                                    signals.archived_selected.set(set);
+                                })
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .flex_shrink_0()
+                                .bg(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.segmented_track(true)
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .children(selected.then(|| {
+                                    svg(icons::check())
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.primary_fg)
+                                })),
+                        )
+                        .child(
+                            svg(if item.is_terminal {
+                                icons::square_terminal()
+                            } else {
+                                icons::bot()
+                            })
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    b_preview.send(SettingsCommand::OpenArchivedSessionPreview(
+                                        id_preview.clone(),
+                                    ));
+                                })
+                                .flex_col()
+                                .items_start()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .gap(px(2.0))
+                                .child(
+                                    text(item.title.clone())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!(
+                                        "{} · {} · {}",
+                                        item.project_name, item.agent_label, item.archived_at_label
+                                    ))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(secondary_btn(
+                            locale.tr("Restore & open", "恢复并打开", "還原並開啟"),
+                            None,
+                            false,
+                            false,
+                            26.0,
+                            theme,
+                            move || {
+                                b_ro.send(SettingsCommand::RestoreArchivedSessionAndOpen(
+                                    id_restore_open.clone(),
+                                ));
+                            },
+                        ))
+                        .child(ghost_btn(
+                            locale.tr("Restore", "恢复", "還原"),
+                            None,
+                            false,
+                            false,
+                            26.0,
+                            theme,
+                            move || {
+                                b_r.send(SettingsCommand::RestoreArchivedSession(
+                                    id_restore.clone(),
+                                ));
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::trash(),
+                            26.0,
+                            12.0,
+                            theme.danger,
+                            false,
+                            theme,
+                            move || {
+                                signals.active_modal.set(Some(
+                                    ActiveSettingsModal::ArchivedConfirmDeleteSession {
+                                        id: id_del.clone(),
+                                        title: title_del.clone(),
+                                    },
+                                ));
+                            },
+                        )),
+                ),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_archived_group_tree(
+    group: &ArchivedGroupItem,
+    indent: f32,
+    locale: SettingsLocale,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let key = ArchivedSelectionKey::Group(group.id.clone());
+    let selected = signals.archived_selected.get().contains(&key);
+    let expanded = signals.archived_expanded.get().contains(&group.id);
+    let gid_exp = group.id.clone();
+    let key_toggle = key.clone();
+    let gid_restore = group.id.clone();
+    let gid_del = group.id.clone();
+    let gname_del = group.name.clone();
+    let gcount = group.sessions.len();
+    let b_restore = bridge.clone();
+
+    let mut container = view()
+        .flex_col()
+        .w_full()
+        .gap(px(4.0))
+        .pl(px(indent))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .bg(if selected {
+                    theme.tinted_surface(theme.primary)
+                } else {
+                    theme.surface_subtle
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let mut set = signals.archived_selected.get_untracked();
+                                    if !set.remove(&key_toggle) {
+                                        set.insert(key_toggle.clone());
+                                    }
+                                    signals.archived_selected.set(set);
+                                })
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .flex_shrink_0()
+                                .bg(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.segmented_track(true)
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .children(selected.then(|| {
+                                    svg(icons::check())
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.primary_fg)
+                                })),
+                        )
+                        .child(icon_btn(
+                            if expanded {
+                                icons::chevron_down()
+                            } else {
+                                icons::chevron_right()
+                            },
+                            22.0,
+                            12.0,
+                            theme.fg_muted,
+                            false,
+                            theme,
+                            move || {
+                                let mut set = signals.archived_expanded.get_untracked();
+                                if !set.remove(&gid_exp) {
+                                    set.insert(gid_exp.clone());
+                                }
+                                signals.archived_expanded.set(set);
+                            },
+                        ))
+                        .child(
+                            svg(icons::layers())
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.info),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .child(
+                                    text(group.name.clone())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!(
+                                        "{} · {} · {}",
+                                        group.project_name,
+                                        locale.tr_fmt(
+                                            "{n} session(s)",
+                                            "{n} 个会话",
+                                            "{n} 個工作階段",
+                                            &[("n", gcount.to_string())]
+                                        ),
+                                        group.archived_at_label
+                                    ))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(ghost_btn(
+                            locale.tr("Restore", "恢复", "還原"),
+                            None,
+                            false,
+                            false,
+                            26.0,
+                            theme,
+                            move || {
+                                b_restore.send(SettingsCommand::RestoreArchivedGroup(
+                                    gid_restore.clone(),
+                                ))
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::trash(),
+                            26.0,
+                            12.0,
+                            theme.danger,
+                            false,
+                            theme,
+                            move || {
+                                signals.active_modal.set(Some(
+                                    ActiveSettingsModal::ArchivedConfirmDeleteGroup {
+                                        id: gid_del.clone(),
+                                        name: gname_del.clone(),
+                                        session_count: gcount,
+                                    },
+                                ));
+                            },
+                        )),
+                ),
+        );
+
+    if expanded {
+        for s in &group.sessions {
+            container = container.child(render_archived_session_row(
+                s,
+                16.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+    }
+
+    container.into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_archived_folder_tree(
+    folder: &ArchivedFolderItem,
+    indent: f32,
+    locale: SettingsLocale,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let key = ArchivedSelectionKey::Folder(folder.id.clone());
+    let selected = signals.archived_selected.get().contains(&key);
+    let expanded = signals.archived_expanded.get().contains(&folder.id);
+    let fid_exp = folder.id.clone();
+    let key_toggle = key.clone();
+    let fid_restore = folder.id.clone();
+    let fid_del = folder.id.clone();
+    let fname_del = folder.name.clone();
+    let scount = folder_session_count(folder);
+    let b_restore = bridge.clone();
+
+    let mut container = view()
+        .flex_col()
+        .w_full()
+        .gap(px(4.0))
+        .pl(px(indent))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .bg(if selected {
+                    theme.tinted_surface(theme.primary)
+                } else {
+                    theme.surface_subtle
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let mut set = signals.archived_selected.get_untracked();
+                                    if !set.remove(&key_toggle) {
+                                        set.insert(key_toggle.clone());
+                                    }
+                                    signals.archived_selected.set(set);
+                                })
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .flex_shrink_0()
+                                .bg(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.segmented_track(true)
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .children(selected.then(|| {
+                                    svg(icons::check())
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.primary_fg)
+                                })),
+                        )
+                        .child(icon_btn(
+                            if expanded {
+                                icons::chevron_down()
+                            } else {
+                                icons::chevron_right()
+                            },
+                            22.0,
+                            12.0,
+                            theme.fg_muted,
+                            false,
+                            theme,
+                            move || {
+                                let mut set = signals.archived_expanded.get_untracked();
+                                if !set.remove(&fid_exp) {
+                                    set.insert(fid_exp.clone());
+                                }
+                                signals.archived_expanded.set(set);
+                            },
+                        ))
+                        .child(
+                            svg(icons::folder())
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.warning),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .child(
+                                    text(folder.name.clone())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!(
+                                        "{} · {} · {}",
+                                        folder.project_name,
+                                        locale.tr_fmt(
+                                            "{n} session(s)",
+                                            "{n} 个会话",
+                                            "{n} 個工作階段",
+                                            &[("n", scount.to_string())]
+                                        ),
+                                        folder.archived_at_label
+                                    ))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(ghost_btn(
+                            locale.tr("Restore", "恢复", "還原"),
+                            None,
+                            false,
+                            false,
+                            26.0,
+                            theme,
+                            move || {
+                                b_restore.send(SettingsCommand::RestoreArchivedFolder(
+                                    fid_restore.clone(),
+                                ))
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::trash(),
+                            26.0,
+                            12.0,
+                            theme.danger,
+                            false,
+                            theme,
+                            move || {
+                                signals.active_modal.set(Some(
+                                    ActiveSettingsModal::ArchivedConfirmDeleteFolder {
+                                        id: fid_del.clone(),
+                                        name: fname_del.clone(),
+                                        session_count: scount,
+                                    },
+                                ));
+                            },
+                        )),
+                ),
+        );
+
+    if expanded {
+        for sub in &folder.folders {
+            container = container.child(render_archived_folder_tree(
+                sub,
+                16.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+        for grp in &folder.groups {
+            container = container.child(render_archived_group_tree(
+                grp,
+                16.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+        for s in &folder.sessions {
+            container = container.child(render_archived_session_row(
+                s,
+                16.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+    }
+
+    container.into_element()
+}
+
+pub fn render_archived_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let arch = &snap.archived;
+    let auto_days = snap.session.auto_archive_after_days;
+    let auto_expanded = signals.archived_auto_expanded.get();
+
+    // -- Auto-archive collapsible card --
+    let auto_status_text = match auto_days {
+        None => locale.tr("Off", "已关闭", "已關閉").to_string(),
+        Some(d) => locale.tr_fmt(
+            "After {d} days",
+            "{d} 天无活动后归档",
+            "{d} 天無活動後封存",
+            &[("d", d.to_string())],
+        ),
+    };
+    let mut auto_rows = vec![setting_row(
+        locale.tr("Auto-archive inactive sessions", "自动归档非活跃会话", "自動封存非活躍工作階段"),
+        Some(
+            locale
+                .tr(
+                    "Automatically archive top-level sessions that have been inactive. Pinned or active turns are never touched.",
+                    "自动归档长时间无活动的顶层会话。置顶会话与正在运行的会话不会被归档。",
+                    "自動封存長時間無活動的頂層工作階段。置頂與執行中的工作階段不會被封存。",
+                )
+                .to_string(),
+        ),
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(status_badge(
+                auto_status_text,
+                if auto_days.is_some() {
+                    theme.primary
+                } else {
+                    theme.fg_muted
+                },
+            ))
+            .child(ghost_btn(
+                if auto_expanded {
+                    locale.tr("Hide", "收起", "收合")
+                } else {
+                    locale.tr("Configure", "配置", "設定")
+                },
+                Some(if auto_expanded {
+                    icons::chevron_up()
+                } else {
+                    icons::chevron_down()
+                }),
+                false,
+                false,
+                28.0,
+                theme,
+                move || signals.archived_auto_expanded.set(!auto_expanded),
+            ))
+            .into_element(),
+        stacked,
+        false,
+        theme,
+    )];
+
+    if let Some(status_text) = arch.auto_archive_status_text.as_ref() {
+        auto_rows.push(
+            view()
+                .px(px(16.0))
+                .pb(px(10.0))
+                .child(
+                    text(status_text.clone())
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                )
+                .into_element(),
+        );
+    }
+
+    if auto_expanded {
+        let day_choices: [Option<u8>; 5] = [None, Some(7), Some(14), Some(30), Some(90)];
+        let active_idx = day_choices
+            .iter()
+            .position(|c| *c == auto_days)
+            .unwrap_or(0);
+        let b_auto = bridge.clone();
+        auto_rows.push(card_block(
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                    SegmentItem::text("7d"),
+                    SegmentItem::text("14d"),
+                    SegmentItem::text("30d"),
+                    SegmentItem::text("90d"),
+                ],
+                active_idx,
+                true,
+                30.0,
+                false,
+                theme,
+                move |idx| {
+                    let chosen = day_choices.get(idx).copied().flatten();
+                    b_auto.send(SettingsCommand::SetAutoArchiveAfterDays(chosen));
+                },
+            ),
+            false,
+            theme,
+        ));
+    }
+
+    let auto_card = settings_card(
+        Some(locale.tr("Auto-archive", "自动归档策略", "自動封存策略")),
+        None,
+        None,
+        auto_rows,
+        theme,
+    );
+
+    // -- Filters & actions bar --
+    let q = signals.archived_search.get().trim().to_lowercase();
+    let proj_filter = signals.archived_project_filter.get();
+    let type_filter = signals.archived_type_filter.get();
+    let sort_order = signals.archived_sort.get();
+
+    let mut proj_opts = vec![DropdownOption::new(
+        "",
+        locale.tr("All projects", "全部项目", "全部專案"),
+    )];
+    for p in &arch.projects {
+        proj_opts.push(DropdownOption::new(p.id.clone(), p.name.clone()));
+    }
+    let proj_label = proj_filter
+        .as_deref()
+        .and_then(|id| arch.projects.iter().find(|p| p.id == id))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| {
+            locale
+                .tr("All projects", "全部项目", "全部專案")
+                .to_string()
+        });
+
+    let sort_opts = vec![
+        DropdownOption::new(
+            "archived",
+            locale.tr("Archived time", "按归档时间", "依封存時間"),
+        ),
+        DropdownOption::new(
+            "active",
+            locale.tr("Last active", "按最后活跃", "依最後活躍"),
+        ),
+        DropdownOption::new(
+            "created",
+            locale.tr("Created time", "按创建时间", "依建立時間"),
+        ),
+    ];
+    let (sort_key, sort_label) = match sort_order {
+        ArchivedSortOrder::ArchivedAt => (
+            "archived",
+            locale.tr("Archived time", "按归档时间", "依封存時間"),
+        ),
+        ArchivedSortOrder::LastActiveAt => (
+            "active",
+            locale.tr("Last active", "按最后活跃", "依最後活躍"),
+        ),
+        ArchivedSortOrder::CreatedAt => (
+            "created",
+            locale.tr("Created time", "按创建时间", "依建立時間"),
+        ),
+    };
+
+    let type_idx = match type_filter {
+        ArchivedTypeFilter::All => 0,
+        ArchivedTypeFilter::Folders => 1,
+        ArchivedTypeFilter::Groups => 2,
+        ArchivedTypeFilter::Sessions => 3,
+    };
+
+    // Filter & sort items
+    let mut folders: Vec<_> = if matches!(
+        type_filter,
+        ArchivedTypeFilter::All | ArchivedTypeFilter::Folders
+    ) {
+        arch.folders
+            .iter()
+            .filter(|f| {
+                proj_filter
+                    .as_ref()
+                    .is_none_or(|pid| f.project_id.as_deref() == Some(pid.as_str()))
+            })
+            .filter(|f| matches_archived_query(&q, &f.name, &f.project_name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut groups: Vec<_> = if matches!(
+        type_filter,
+        ArchivedTypeFilter::All | ArchivedTypeFilter::Groups
+    ) {
+        arch.groups
+            .iter()
+            .filter(|g| {
+                proj_filter
+                    .as_ref()
+                    .is_none_or(|pid| g.project_id.as_deref() == Some(pid.as_str()))
+            })
+            .filter(|g| matches_archived_query(&q, &g.name, &g.project_name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut sessions: Vec<_> = if matches!(
+        type_filter,
+        ArchivedTypeFilter::All | ArchivedTypeFilter::Sessions
+    ) {
+        arch.sessions
+            .iter()
+            .filter(|s| {
+                proj_filter
+                    .as_ref()
+                    .is_none_or(|pid| s.project_id.as_deref() == Some(pid.as_str()))
+            })
+            .filter(|s| matches_archived_query(&q, &s.title, &s.project_name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let sort_key_fn = |a: i64, b: i64, c: i64| match sort_order {
+        ArchivedSortOrder::ArchivedAt => a,
+        ArchivedSortOrder::LastActiveAt => b,
+        ArchivedSortOrder::CreatedAt => c,
+    };
+    folders.sort_by(|x, y| {
+        sort_key_fn(y.archived_at_ms, y.active_at_ms, y.created_at_ms).cmp(&sort_key_fn(
+            x.archived_at_ms,
+            x.active_at_ms,
+            x.created_at_ms,
+        ))
+    });
+    groups.sort_by(|x, y| {
+        sort_key_fn(y.archived_at_ms, y.active_at_ms, y.created_at_ms).cmp(&sort_key_fn(
+            x.archived_at_ms,
+            x.active_at_ms,
+            x.created_at_ms,
+        ))
+    });
+    sessions.sort_by(|x, y| {
+        sort_key_fn(y.archived_at_ms, y.active_at_ms, y.created_at_ms).cmp(&sort_key_fn(
+            x.archived_at_ms,
+            x.active_at_ms,
+            x.created_at_ms,
+        ))
+    });
+
+    let mut visible_keys: Vec<ArchivedSelectionKey> = Vec::new();
+    for f in &folders {
+        visible_keys.push(ArchivedSelectionKey::Folder(f.id.clone()));
+    }
+    for g in &groups {
+        visible_keys.push(ArchivedSelectionKey::Group(g.id.clone()));
+    }
+    for s in &sessions {
+        visible_keys.push(ArchivedSelectionKey::Session(s.id.clone()));
+    }
+
+    let selected_set = signals.archived_selected.get();
+    let all_selected =
+        !visible_keys.is_empty() && visible_keys.iter().all(|k| selected_set.contains(k));
+    let keys_for_all = visible_keys.clone();
+
+    let b_ref = bridge.clone();
+    let total_sessions = arch.total_session_count;
+    let total_containers = arch.total_container_count;
+
+    let toolbar = view()
+        .flex_col()
+        .w_full()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(view().flex_1().min_w(px(180.0)).child(text_field(
+                    signals.archived_search.get(),
+                    locale.tr("Search archived items…", "搜索归档项…", "搜尋封存項目…"),
+                    false,
+                    false,
+                    false,
+                    None,
+                    theme,
+                    move |v| signals.archived_search.set(v),
+                )))
+                .child(select_dropdown(
+                    "archived-project-filter",
+                    proj_label,
+                    proj_filter.as_deref().unwrap_or(""),
+                    proj_opts,
+                    false,
+                    false,
+                    150.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        signals
+                            .archived_project_filter
+                            .set((!v.is_empty()).then_some(v));
+                    },
+                ))
+                .child(select_dropdown(
+                    "archived-sort-order",
+                    sort_label,
+                    sort_key,
+                    sort_opts,
+                    false,
+                    false,
+                    140.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        let next = match v.as_str() {
+                            "active" => ArchivedSortOrder::LastActiveAt,
+                            "created" => ArchivedSortOrder::CreatedAt,
+                            _ => ArchivedSortOrder::ArchivedAt,
+                        };
+                        signals.archived_sort.set(next);
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(segmented_control(
+                    vec![
+                        SegmentItem::text(locale.tr("All", "全部", "全部")),
+                        SegmentItem::text(locale.tr("Folders", "文件夹", "資料夾")),
+                        SegmentItem::text(locale.tr("Groups", "会话组", "群組")),
+                        SegmentItem::text(locale.tr("Sessions", "会话", "工作階段")),
+                    ],
+                    type_idx,
+                    true,
+                    28.0,
+                    false,
+                    theme,
+                    move |idx| {
+                        let next = match idx {
+                            1 => ArchivedTypeFilter::Folders,
+                            2 => ArchivedTypeFilter::Groups,
+                            3 => ArchivedTypeFilter::Sessions,
+                            _ => ArchivedTypeFilter::All,
+                        };
+                        signals.archived_type_filter.set(next);
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ghost_btn(
+                            if all_selected {
+                                locale.tr("Deselect all", "取消全选", "取消全選")
+                            } else {
+                                locale.tr("Select all", "全选", "全選")
+                            },
+                            None,
+                            all_selected,
+                            visible_keys.is_empty(),
+                            28.0,
+                            theme,
+                            move || {
+                                if all_selected {
+                                    signals.archived_selected.set(Default::default());
+                                } else {
+                                    signals
+                                        .archived_selected
+                                        .set(keys_for_all.iter().cloned().collect());
+                                }
+                            },
+                        ))
+                        .child(ghost_btn(
+                            locale.tr("Refresh", "刷新", "重新整理"),
+                            Some(icons::refresh()),
+                            false,
+                            arch.loading,
+                            28.0,
+                            theme,
+                            move || b_ref.send(SettingsCommand::RefreshArchived),
+                        ))
+                        .child(danger_btn(
+                            locale.tr("Delete all", "全部删除", "全部刪除"),
+                            Some(icons::trash()),
+                            false,
+                            total_sessions == 0 && total_containers == 0,
+                            28.0,
+                            theme,
+                            move || {
+                                signals.active_modal.set(Some(
+                                    ActiveSettingsModal::ArchivedConfirmDeleteAll {
+                                        session_count: total_sessions,
+                                        container_count: total_containers,
+                                    },
+                                ));
+                            },
+                        )),
+                ),
+        );
+
+    let mut list_rows: Vec<AnyElement> = vec![card_block(toolbar.into_element(), false, theme)];
+
+    if !selected_set.is_empty() {
+        let sel_count = selected_set.len();
+        let sel_vec: Vec<_> = selected_set.iter().cloned().collect();
+        let b_batch_restore = bridge.clone();
+        let batch_bar = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(9.0))
+            .bg(theme.tinted_surface(theme.primary))
+            .child(
+                text(locale.tr_fmt(
+                    "{n} selected",
+                    "已选择 {n} 项",
+                    "已選取 {n} 項",
+                    &[("n", sel_count.to_string())],
+                ))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(primary_btn(
+                        locale.tr("Restore selected", "恢复所选", "還原所選"),
+                        None,
+                        false,
+                        28.0,
+                        theme,
+                        move || {
+                            signals.archived_selected.set(Default::default());
+                            b_batch_restore
+                                .send(SettingsCommand::RestoreSelectedArchived(sel_vec.clone()));
+                        },
+                    ))
+                    .child(danger_btn(
+                        locale.tr("Delete selected", "删除所选", "刪除所選"),
+                        None,
+                        true,
+                        false,
+                        28.0,
+                        theme,
+                        move || {
+                            signals.active_modal.set(Some(
+                                ActiveSettingsModal::ArchivedConfirmDeleteSelected {
+                                    count: sel_count,
+                                },
+                            ));
+                        },
+                    ))
+                    .child(ghost_btn(
+                        locale.tr("Clear", "取消", "取消"),
+                        None,
+                        false,
+                        false,
+                        28.0,
+                        theme,
+                        move || signals.archived_selected.set(Default::default()),
+                    )),
+            )
+            .into_element();
+        list_rows.push(card_block(batch_bar, false, theme));
+    }
+
+    if folders.is_empty() && groups.is_empty() && sessions.is_empty() {
+        let empty_msg = if arch.loading {
+            locale.tr(
+                "Loading archived items…",
+                "正在加载归档列表…",
+                "正在載入封存清單…",
+            )
+        } else if !q.is_empty() || proj_filter.is_some() || type_filter != ArchivedTypeFilter::All {
+            locale.tr(
+                "No archived items match the current filters.",
+                "没有符合当前筛选条件的归档项。",
+                "沒有符合目前篩選條件的封存項目。",
+            )
+        } else {
+            locale.tr(
+                "No archived sessions, groups, or folders.",
+                "暂无已归档的会话、会话组或文件夹。",
+                "暫無已封存的工作階段、群組或資料夾。",
+            )
+        };
+        list_rows.push(card_block(
+            view()
+                .w_full()
+                .py(px(28.0))
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    svg(icons::archive())
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(empty_msg)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_muted),
+                )
+                .into_element(),
+            false,
+            theme,
+        ));
+    } else {
+        let mut tree = view().flex_col().w_full().gap(px(5.0));
+        for f in folders {
+            tree = tree.child(render_archived_folder_tree(
+                f,
+                0.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+        for g in groups {
+            tree = tree.child(render_archived_group_tree(
+                g,
+                0.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+        for s in sessions {
+            tree = tree.child(render_archived_session_row(
+                s,
+                0.0,
+                locale,
+                signals,
+                theme,
+                bridge.clone(),
+            ));
+        }
+        list_rows.push(card_block(tree.into_element(), false, theme));
+    }
+
+    if arch.has_more {
+        let b_more = bridge.clone();
+        list_rows.push(card_block(
+            view()
+                .w_full()
+                .flex_row()
+                .justify_center()
+                .child(secondary_btn(
+                    locale.tr("Load more", "加载更多", "載入更多"),
+                    None,
+                    arch.loading,
+                    true,
+                    30.0,
+                    theme,
+                    move || b_more.send(SettingsCommand::LoadMoreArchived),
+                ))
+                .into_element(),
+            false,
+            theme,
+        ));
+    }
+
+    let archive_card = settings_card(
+        Some(locale.tr("Archived items", "归档列表", "封存清單")),
+        None,
+        Some(
+            muted_pill(
+                locale.tr_fmt(
+                    "{s} sessions · {c} containers",
+                    "{s} 个会话 · {c} 个容器",
+                    "{s} 個工作階段 · {c} 個容器",
+                    &[
+                        ("s", total_sessions.to_string()),
+                        ("c", total_containers.to_string()),
+                    ],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        ),
+        list_rows,
+        theme,
+    );
+
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(20.0))
+        .child(auto_card)
+        .child(archive_card)
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Helper AI
+// ---------------------------------------------------------------------------
+
+pub fn render_helper_ai_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let helper = &snap.helper_ai;
+    let cat = &snap.helper_ai_catalog;
+
+    let src_idx = match helper.source {
+        HelperAiSource::Off => 0,
+        HelperAiSource::Gateway => 1,
+        HelperAiSource::Provider => 2,
+    };
+    let b_src = bridge.clone();
+    let title = locale.tr("Helper AI", "辅助 AI", "輔助 AI");
+
+    let mut source_rows = vec![setting_row(
+        locale.tr("Model source", "模型来源", "模型來源"),
+        Some(
+            locale
+                .tr(
+                    "Choose where built-in one-shot helpers (draft polish, commit messages) send requests.",
+                    "选择内置单次辅助功能（草稿润色、生成提交信息等）使用的模型来源。",
+                    "選擇內建單次輔助功能（草稿潤飾、產生提交訊息等）使用的模型來源。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                SegmentItem::text(locale.tr("Model Gateway", "模型网关", "模型閘道")),
+                SegmentItem::text(locale.tr("Provider", "供应商", "供應商")),
+            ],
+            src_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let src = match idx {
+                    1 => HelperAiSource::Gateway,
+                    2 => HelperAiSource::Provider,
+                    _ => HelperAiSource::Off,
+                };
+                b_src.send(SettingsCommand::SetHelperAiSource(src));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, title),
+        theme,
+    )];
+
+    if let Some(err) = &cat.error {
+        source_rows.push(card_block(
+            callout_banner(icons::alert_triangle(), err, theme.warning, None, theme),
+            false,
+            theme,
+        ));
+    }
+
+    match helper.source {
+        HelperAiSource::Off => {}
+        HelperAiSource::Gateway => {
+            if cat.loaded && !cat.gateway_running {
+                source_rows.push(card_block(
+                    callout_banner(
+                        icons::info(),
+                        locale.tr(
+                            "Model Gateway is currently stopped. Start it in Management to use gateway models.",
+                            "模型网关当前未运行，请先在管理中心启动模型网关。",
+                            "模型閘道目前未執行，請先於管理中心啟動模型閘道。",
+                        ),
+                        theme.warning,
+                        None,
+                        theme,
+                    ),
+                    false,
+                    theme,
+                ));
+            }
+            let gw_opts: Vec<DropdownOption> = cat
+                .gateway_models
+                .iter()
+                .map(|m| DropdownOption::new(m.id.clone(), m.label.clone()))
+                .collect();
+            let sel_gw = helper.gateway_model.as_deref().unwrap_or("");
+            let sel_gw_label = cat
+                .gateway_models
+                .iter()
+                .find(|m| m.id == sel_gw)
+                .map(|m| m.label.clone())
+                .unwrap_or_else(|| {
+                    if sel_gw.is_empty() {
+                        locale
+                            .tr("Select a model", "选择模型", "選擇模型")
+                            .to_string()
+                    } else {
+                        sel_gw.to_string()
+                    }
+                });
+            let b_gw = bridge.clone();
+            source_rows.push(setting_row(
+                locale.tr("Gateway model", "网关模型", "閘道模型"),
+                None,
+                select_dropdown(
+                    "helper-ai-gw-model",
+                    sel_gw_label,
+                    sel_gw,
+                    gw_opts,
+                    true,
+                    cat.gateway_models.is_empty(),
+                    260.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        b_gw.send(SettingsCommand::SetHelperAiGatewayModel(
+                            (!v.is_empty()).then_some(v),
+                        ));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ));
+        }
+        HelperAiSource::Provider => {
+            let prov_opts: Vec<DropdownOption> = cat
+                .providers
+                .iter()
+                .map(|p| DropdownOption::new(p.id.clone(), p.name.clone()))
+                .collect();
+            let sel_prov_id = helper.provider_profile_id.as_deref().unwrap_or("");
+            let matched_prov = cat.providers.iter().find(|p| p.id == sel_prov_id);
+            if cat.providers_loaded && !sel_prov_id.is_empty() && matched_prov.is_none() {
+                source_rows.push(card_block(
+                    callout_banner(
+                        icons::alert_triangle(),
+                        locale.tr(
+                            "The saved provider profile no longer exists. Pick another provider below.",
+                            "之前选择的供应商已不存在，请在下方重新选择。",
+                            "先前選擇的供應商已不存在，請於下方重新選擇。",
+                        ),
+                        theme.warning,
+                        None,
+                        theme,
+                    ),
+                    false,
+                    theme,
+                ));
+            }
+            let sel_prov_label = matched_prov.map(|p| p.name.clone()).unwrap_or_else(|| {
+                locale
+                    .tr("Select a provider", "选择供应商", "選擇供應商")
+                    .to_string()
+            });
+            let b_prov = bridge.clone();
+            source_rows.push(setting_row(
+                locale.tr("Provider", "模型供应商", "模型供應商"),
+                None,
+                select_dropdown(
+                    "helper-ai-provider",
+                    sel_prov_label,
+                    sel_prov_id,
+                    prov_opts,
+                    true,
+                    cat.providers.is_empty(),
+                    240.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        b_prov.send(SettingsCommand::SetHelperAiProviderProfile(
+                            (!v.is_empty()).then_some(v),
+                        ));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ));
+
+            let model_opts: Vec<DropdownOption> = matched_prov
+                .map(|p| {
+                    p.models
+                        .iter()
+                        .map(|m| DropdownOption::new(m.clone(), m.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sel_model = helper.provider_model.as_deref().unwrap_or("");
+            let sel_model_label = if sel_model.is_empty() {
+                locale
+                    .tr("Select a model", "选择模型", "選擇模型")
+                    .to_string()
+            } else {
+                sel_model.to_string()
+            };
+            let b_pm = bridge.clone();
+            source_rows.push(setting_row(
+                locale.tr("Model", "模型", "模型"),
+                None,
+                select_dropdown(
+                    "helper-ai-provider-model",
+                    sel_model_label,
+                    sel_model,
+                    model_opts.clone(),
+                    true,
+                    model_opts.is_empty(),
+                    240.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        b_pm.send(SettingsCommand::SetHelperAiProviderModel(
+                            (!v.is_empty()).then_some(v),
+                        ));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ));
+        }
+    }
+
+    let b_refresh = bridge.clone();
+    let source_card = settings_card(
+        Some(locale.tr("Source", "模型配置", "模型設定")),
+        None,
+        Some(ghost_btn(
+            locale.tr("Refresh", "刷新", "重新整理"),
+            Some(icons::refresh()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || b_refresh.send(SettingsCommand::RefreshHelperAiCatalog),
+        )),
+        source_rows,
+        theme,
+    );
+
+    // -- Run options --
+    let temp_choices: [u8; 5] = [0, 2, 5, 8, 10];
+    let temp_idx = temp_choices
+        .iter()
+        .position(|t| *t == helper.temperature_tenths)
+        .unwrap_or(1);
+    let b_temp = bridge.clone();
+    let temp_row = setting_row(
+        locale.tr("Temperature", "采样温度", "採樣溫度"),
+        Some(
+            locale
+                .tr(
+                    "Lower values produce steadier, more deterministic helper output.",
+                    "较低的温度可获得更稳定、确定性更高的辅助输出。",
+                    "較低的溫度可獲得更穩定、確定性更高的輔助輸出。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text("0.0"),
+                SegmentItem::text("0.2"),
+                SegmentItem::text("0.5"),
+                SegmentItem::text("0.8"),
+                SegmentItem::text("1.0"),
+            ],
+            temp_idx,
+            true,
+            28.0,
+            false,
+            theme,
+            move |idx| {
+                let t = temp_choices.get(idx).copied().unwrap_or(2);
+                b_temp.send(SettingsCommand::SetHelperAiTemperatureTenths(t));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let tok_choices: [u32; 5] = [256, 512, 1024, 2048, 4096];
+    let tok_idx = tok_choices
+        .iter()
+        .position(|t| *t == helper.max_output_tokens)
+        .unwrap_or(2);
+    let b_tok = bridge.clone();
+    let tok_row = setting_row(
+        locale.tr("Max output tokens", "最大输出 Token", "最大輸出 Token"),
+        None,
+        segmented_control(
+            vec![
+                SegmentItem::text("256"),
+                SegmentItem::text("512"),
+                SegmentItem::text("1024"),
+                SegmentItem::text("2048"),
+                SegmentItem::text("4096"),
+            ],
+            tok_idx,
+            true,
+            28.0,
+            false,
+            theme,
+            move |idx| {
+                let t = tok_choices.get(idx).copied().unwrap_or(1024);
+                b_tok.send(SettingsCommand::SetHelperAiMaxOutputTokens(t));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let timeout = helper.timeout_secs;
+    let b_tdec = bridge.clone();
+    let b_tinc = bridge.clone();
+    let timeout_row = setting_row(
+        locale.tr("Timeout", "超时时间", "逾時時間"),
+        None,
+        number_stepper(
+            format!("{timeout} s"),
+            timeout > 5,
+            timeout < 120,
+            theme,
+            move || {
+                b_tdec.send(SettingsCommand::SetHelperAiTimeoutSecs(
+                    timeout.saturating_sub(5).max(5),
+                ));
+            },
+            move || {
+                b_tinc.send(SettingsCommand::SetHelperAiTimeoutSecs(
+                    (timeout + 5).min(120),
+                ));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let inc_ctx = helper.include_project_context;
+    let b_ctx = bridge.clone();
+    let ctx_row = setting_row(
+        locale.tr(
+            "Include project context",
+            "附带项目上下文",
+            "附帶專案上下文",
+        ),
+        Some(
+            locale
+                .tr(
+                    "Allow helpers to include CLAUDE.md / AGENTS.md instructions when relevant.",
+                    "允许辅助功能在相关场景下附带 CLAUDE.md / AGENTS.md 项目说明。",
+                    "允許輔助功能於相關情境下附帶 CLAUDE.md / AGENTS.md 專案說明。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(inc_ctx, false, theme, move || {
+            b_ctx.send(SettingsCommand::SetHelperAiIncludeProjectContext(!inc_ctx));
+        }),
+        stacked,
+        false,
+        theme,
+    );
+
+    let configured = helper.is_configured();
+    let testing = matches!(snap.helper_ai_test, HelperAiTestSnapshot::Running);
+    let b_test = bridge.clone();
+    let mut run_rows = vec![
+        temp_row,
+        tok_row,
+        timeout_row,
+        ctx_row,
+        setting_row(
+            locale.tr("Connection test", "连通性测试", "連線測試"),
+            Some(
+                locale
+                    .tr(
+                        "Send a minimal \"Reply with OK\" prompt using the configuration above.",
+                        "使用上述配置发送一次极简的“Reply with OK”测试请求。",
+                        "使用上述設定傳送一次極簡的「Reply with OK」測試請求。",
+                    )
+                    .to_string(),
+            ),
+            primary_btn(
+                if testing {
+                    locale.tr("Testing", "测试中", "測試中")
+                } else {
+                    locale.tr("Test connection", "测试连接", "測試連線")
+                },
+                Some(icons::sparkles()),
+                !configured || testing,
+                30.0,
+                theme,
+                move || b_test.send(SettingsCommand::TestHelperAi),
+            ),
+            stacked,
+            false,
+            theme,
+        ),
+    ];
+
+    match &snap.helper_ai_test {
+        HelperAiTestSnapshot::Passed(msg) => {
+            run_rows.push(card_block(
+                callout_banner(icons::check_circle(), msg, theme.success, None, theme),
+                false,
+                theme,
+            ));
+        }
+        HelperAiTestSnapshot::Failed(msg) => {
+            run_rows.push(card_block(
+                callout_banner(icons::x_circle(), msg, theme.danger, None, theme),
+                false,
+                theme,
+            ));
+        }
+        HelperAiTestSnapshot::Idle | HelperAiTestSnapshot::Running => {}
+    }
+
+    let run_card = settings_card(
+        Some(locale.tr("Run options", "运行参数", "執行參數")),
+        None,
+        None,
+        run_rows,
+        theme,
+    );
+
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(20.0))
+        .child(source_card)
+        .child(run_card)
+        .into_element()
+}

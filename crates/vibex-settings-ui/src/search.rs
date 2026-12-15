@@ -1,0 +1,841 @@
+//! Localized Settings Search catalog, bidirectional matcher, and keyboard
+//! selection wrapping for the NSH Settings surface.
+
+use crate::bridge::{SettingsLocale, SettingsSection};
+
+pub const SETTINGS_SEARCH_MAX_RESULTS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSearchCandidate {
+    pub section: SettingsSection,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub keywords: &'static [&'static str],
+}
+
+/// Builds the full localized search catalog across all 17 settings sections,
+/// automatically omitting `SettingsSection::Channels` when the IM channels beta
+/// switch is off.
+pub fn settings_search_candidates(
+    locale: SettingsLocale,
+    im_channels_visible: bool,
+) -> Vec<SettingsSearchCandidate> {
+    let t =
+        |en: &'static str, zh_cn: &'static str, zh_tw: &'static str| locale.tr(en, zh_cn, zh_tw);
+
+    let mut out = vec![
+        // General
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("Language", "语言", "語言"),
+            description: t("Interface display language", "界面显示语言", "介面顯示語言"),
+            keywords: &["language", "locale", "语言", "語言", "i18n"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("When closing Vibex", "关闭 Vibex 时", "關閉 Vibex 時"),
+            description: t(
+                "Keep running in system tray or quit Vibex",
+                "保留在系统托盘后台运行或退出 Vibex",
+                "保留在系統匣背景執行或結束 Vibex",
+            ),
+            keywords: &["close", "tray", "quit", "托盘", "关闭", "退出"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("On startup", "启动时", "啟動時"),
+            description: t(
+                "Restore previous workspace or start a new session",
+                "恢复上次工作区或打开新会话",
+                "還原上次工作區或開啟新工作階段",
+            ),
+            keywords: &["startup", "restore", "launch", "启动", "恢复"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("Launch at login", "开机自动启动", "登入時自動啟動"),
+            description: t(
+                "Start Vibex automatically when you sign in",
+                "登录系统时自动启动 Vibex",
+                "登入系統時自動啟動 Vibex",
+            ),
+            keywords: &["autostart", "login", "boot", "开机", "自启"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("Setup guide", "新手引导", "設定指南"),
+            description: t(
+                "Reopen the onboarding walkthrough",
+                "重新打开初始化引导",
+                "重新開啟引導流程",
+            ),
+            keywords: &["onboarding", "setup", "guide", "引导", "向导"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("Network proxy", "网络代理", "網路代理"),
+            description: t(
+                "Configure outbound HTTP/SOCKS proxy and bypass list",
+                "配置出站 HTTP/SOCKS 代理与绕过列表",
+                "設定出站 HTTP/SOCKS 代理與繞過清單",
+            ),
+            keywords: &[
+                "proxy", "network", "http", "socks", "bypass", "代理", "网络",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t("System notifications", "系统通知", "系統通知"),
+            description: t(
+                "Master switch for desktop notifications",
+                "桌面系统通知总开关",
+                "桌面系統通知總開關",
+            ),
+            keywords: &["notifications", "alert", "通知", "提醒"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::General,
+            title: t(
+                "Vibex TUI local clients",
+                "Vibex TUI 本地客户端",
+                "Vibex TUI 本地用戶端",
+            ),
+            description: t(
+                "Allow local Vibex TUI clients on this machine to attach",
+                "允许本机 Vibex TUI 客户端连接",
+                "允許本機 Vibex TUI 用戶端連線",
+            ),
+            keywords: &["tui", "cli", "local", "listener", "终端客户端", "本地连接"],
+        },
+        // Appearance
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Color scheme", "配色模式", "配色模式"),
+            description: t(
+                "System, Light, or Dark appearance",
+                "跟随系统、浅色或深色外观",
+                "跟隨系統、淺色或深色外觀",
+            ),
+            keywords: &[
+                "theme", "dark", "light", "system", "外观", "深色", "浅色", "主题",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Themes", "主题配色", "主題配色"),
+            description: t(
+                "Choose paired light and dark palettes",
+                "选择配对的浅色与深色主题",
+                "選擇配對的淺色與深色主題",
+            ),
+            keywords: &["palette", "theme", "color", "主题", "配色"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Background image", "背景图片", "背景圖片"),
+            description: t(
+                "Wallpaper image, fit mode, and veil dim level",
+                "自定义背景壁纸、填充方式与遮罩浓度",
+                "自訂背景桌布、填滿方式與遮罩濃度",
+            ),
+            keywords: &[
+                "wallpaper",
+                "background",
+                "image",
+                "veil",
+                "dim",
+                "壁纸",
+                "背景",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Window scale", "窗口缩放", "視窗縮放"),
+            description: t(
+                "Scale the entire desktop interface",
+                "缩放整个桌面界面比例",
+                "縮放整個桌面介面比例",
+            ),
+            keywords: &["zoom", "scale", "dpi", "缩放", "比例"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Reduced motion", "减弱动态效果", "減少動態效果"),
+            description: t(
+                "Minimize UI animations and transitions",
+                "减少界面动画与过渡效果",
+                "減少介面動畫與過場效果",
+            ),
+            keywords: &["motion", "animation", "accessibility", "动画", "无障碍"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Home arena", "首页竞技场", "首頁競技場"),
+            description: t(
+                "Show ambient arena scene on new-session home",
+                "在新建会话首页显示竞技场场景",
+                "在新增會話首頁顯示競技場場景",
+            ),
+            keywords: &["arena", "home", "boss", "首页", "竞技场"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t(
+                "Pause animation when inactive",
+                "窗口失焦时暂停动画",
+                "視窗非使用中時暫停動畫",
+            ),
+            description: t(
+                "Save power while window is in background",
+                "窗口处于后台时暂停动画以节能",
+                "視窗於背景時暫停動畫以節能",
+            ),
+            keywords: &["pause", "inactive", "power", "battery", "后台", "节能"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("High contrast", "高对比度", "高對比度"),
+            description: t(
+                "Increase visual contrast across surfaces",
+                "增强界面色彩对比度",
+                "增強介面色彩對比度",
+            ),
+            keywords: &["contrast", "accessibility", "对比度"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Interface font", "界面字体", "介面字型"),
+            description: t(
+                "UI font family, size, and weight",
+                "界面字体族、字号与字重",
+                "介面字型、字級與字重",
+            ),
+            keywords: &["font", "ui", "typeface", "size", "weight", "字体", "字号"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Code font", "代码字体", "程式碼字型"),
+            description: t(
+                "Monospace font for editor, diffs, and terminal",
+                "编辑器、Diff 与终端使用的等宽字体",
+                "編輯器、Diff 與終端機使用的等寬字型",
+            ),
+            keywords: &[
+                "font",
+                "code",
+                "mono",
+                "monospace",
+                "terminal",
+                "代码字体",
+                "等宽",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Terminal ligatures", "终端连字", "終端機連字"),
+            description: t(
+                "Enable programming ligatures in terminal",
+                "在终端中启用编程连字",
+                "在終端機中啟用程式連字",
+            ),
+            keywords: &["ligatures", "font", "terminal", "连字"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Terminal opacity", "终端不透明度", "終端機不透明度"),
+            description: t(
+                "Let wallpaper show through terminal background",
+                "让背景透过终端表面显示",
+                "讓背景透過終端機表面顯示",
+            ),
+            keywords: &["opacity", "transparent", "terminal", "透明度"],
+        },
+        // Shortcuts
+        SettingsSearchCandidate {
+            section: SettingsSection::Shortcuts,
+            title: t("Toggle sidebar", "切换侧栏", "切換側邊欄"),
+            description: t(
+                "Keyboard shortcut to show or hide sidebar",
+                "显示或隐藏侧边栏的快捷键",
+                "顯示或隱藏側邊欄的快捷鍵",
+            ),
+            keywords: &["shortcut", "sidebar", "keybind", "快捷键", "侧栏"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Shortcuts,
+            title: t(
+                "Toggle conversation / terminal",
+                "切换对话/终端模式",
+                "切換對話/終端機模式",
+            ),
+            description: t(
+                "Switch composer between Agent conversation and terminal",
+                "在对话与终端输入模式间切换",
+                "在對話與終端機輸入模式間切換",
+            ),
+            keywords: &[
+                "shortcut",
+                "composer",
+                "terminal",
+                "输入模式",
+                "切换模式",
+                "快捷键",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Shortcuts,
+            title: t("Keyboard shortcuts", "键盘快捷键", "鍵盤快捷鍵"),
+            description: t(
+                "Customize or reset all workbench shortcuts",
+                "自定义或重置所有工作台快捷键",
+                "自訂或重設所有工作台快捷鍵",
+            ),
+            keywords: &[
+                "shortcuts",
+                "keybindings",
+                "hotkeys",
+                "keys",
+                "快捷键",
+                "按键",
+            ],
+        },
+        // Workbench
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t("Sidebar hierarchy", "侧栏层级样式", "側邊欄層級樣式"),
+            description: t(
+                "Compact or Detailed project/session tree",
+                "紧凑或详细的项目会话树",
+                "緊湊或詳細的專案工作階段樹",
+            ),
+            keywords: &[
+                "sidebar",
+                "hierarchy",
+                "compact",
+                "detailed",
+                "侧栏",
+                "层级",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t(
+                "Show Git change count",
+                "显示 Git 变更计数",
+                "顯示 Git 變更計數",
+            ),
+            description: t(
+                "Display modified file counts in sidebar",
+                "在侧栏中显示已修改文件数量",
+                "在側邊欄顯示已修改檔案數量",
+            ),
+            keywords: &["git", "diff", "badge", "sidebar", "变更"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t(
+                "Default new-session location",
+                "新建会话默认位置",
+                "新增工作階段預設位置",
+            ),
+            description: t(
+                "Current checkout or isolated Git worktree",
+                "当前工作目录或新建 Git Worktree",
+                "目前工作目錄或新增 Git Worktree",
+            ),
+            keywords: &["worktree", "checkout", "session", "location", "工作树"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t("Editor window", "编辑器窗口模式", "編輯器視窗模式"),
+            description: t(
+                "Open preview/editor inline or in a separate window",
+                "内联打开或独立窗口打开编辑器",
+                "內嵌開啟或獨立視窗開啟編輯器",
+            ),
+            keywords: &["editor", "preview", "window", "inline", "编辑器"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t(
+                "Workspace state scope",
+                "工作区状态作用域",
+                "工作區狀態作用範圍",
+            ),
+            description: t(
+                "Track editor tabs per project, session, or group",
+                "按项目、会话或会话组保存编辑器状态",
+                "依專案、工作階段或群組保存編輯器狀態",
+            ),
+            keywords: &["workspace", "scope", "tabs", "layout", "工作区"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t("Editor autosave", "编辑器自动保存", "編輯器自動儲存"),
+            description: t(
+                "Manual, After delay, or On focus change",
+                "手动保存、延迟自动保存或失焦自动保存",
+                "手動儲存、延遲自動儲存或失焦自動儲存",
+            ),
+            keywords: &["autosave", "save", "delay", "editor", "自动保存"],
+        },
+        // Session
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Turn preview rail", "轮次预览导轨", "輪次預覽導軌"),
+            description: t(
+                "Show quick-jump rail along session turns",
+                "在会话旁显示轮次快速跳转导轨",
+                "在工作階段旁顯示輪次快速跳轉導軌",
+            ),
+            keywords: &["rail", "preview", "turns", "timeline", "导轨"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Session content width", "会话内容宽度", "工作階段內容寬度"),
+            description: t(
+                "Narrow, Standard, or Full conversation column",
+                "窄幅、标准或全宽对话区域",
+                "窄幅、標準或全寬對話區域",
+            ),
+            keywords: &["width", "layout", "column", "宽度", "会话"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Reasoning display", "思考过程显示", "思考過程顯示"),
+            description: t(
+                "Placement, default expansion, and streaming window",
+                "思考块展示位置、默认展开与流式窗口",
+                "思考區塊位置、預設展開與串流視窗",
+            ),
+            keywords: &["reasoning", "thinking", "thought", "思考", "推理"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t(
+                "Auto-collapse tool calls",
+                "自动折叠工具调用",
+                "自動摺疊工具呼叫",
+            ),
+            description: t(
+                "Fold completed tool call runs into summary rows",
+                "将连续工具调用折叠为单行摘要",
+                "將連續工具呼叫摺疊為單行摘要",
+            ),
+            keywords: &[
+                "collapse",
+                "tools",
+                "fold",
+                "tool calls",
+                "折叠",
+                "工具调用",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Session extensions", "会话扩展能力", "工作階段擴充功能"),
+            description: t(
+                "Reactions, auto title, input prediction, Intelligent UI",
+                "表情回应、自动标题、输入预测与智能 UI",
+                "表情回應、自動標題、輸入預測與智慧 UI",
+            ),
+            keywords: &[
+                "reactions",
+                "title",
+                "predict",
+                "intelligent ui",
+                "智能",
+                "扩展",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Composer send key", "消息发送快捷键", "訊息傳送快捷鍵"),
+            description: t(
+                "Queue sending mode and Enter vs Cmd/Ctrl+Enter",
+                "排队发送模式及回车发送键",
+                "佇列傳送模式與 Enter 傳送鍵",
+            ),
+            keywords: &["composer", "send", "enter", "queue", "发送", "排队"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Auto-continue", "自动继续", "自動繼續"),
+            description: t(
+                "Default auto-continue behavior across projects",
+                "全局默认自动继续及覆盖清理",
+                "全域預設自動繼續與覆蓋清理",
+            ),
+            keywords: &["auto-continue", "continue", "自动继续"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Session,
+            title: t("Agent notifications", "Agent 事件通知", "Agent 事件通知"),
+            description: t(
+                "Notify on completed, needs input, or failed turns",
+                "在完成、等待输入或出错时通知",
+                "於完成、等待輸入或出錯時通知",
+            ),
+            keywords: &[
+                "notifications",
+                "completed",
+                "failed",
+                "input",
+                "通知",
+                "需要输入",
+                "失败",
+            ],
+        },
+        // Archived
+        SettingsSearchCandidate {
+            section: SettingsSection::Archived,
+            title: t("Archived sessions", "已归档会话", "已封存工作階段"),
+            description: t(
+                "Auto-archive policy, browse, restore, or delete",
+                "自动归档策略、浏览、恢复与永久删除",
+                "自動封存策略、瀏覽、還原與永久刪除",
+            ),
+            keywords: &[
+                "archive",
+                "archived",
+                "restore",
+                "auto-archive",
+                "归档",
+                "恢复",
+            ],
+        },
+        // Helper AI
+        SettingsSearchCandidate {
+            section: SettingsSection::HelperAi,
+            title: t("Helper AI", "辅助 AI", "輔助 AI"),
+            description: t(
+                "Model source, run options, and connection test",
+                "模型来源、运行参数与连通性测试",
+                "模型來源、執行參數與連線測試",
+            ),
+            keywords: &[
+                "helper", "ai", "utility", "gateway", "provider", "辅助", "模型",
+            ],
+        },
+        // Terminal
+        SettingsSearchCandidate {
+            section: SettingsSection::Terminal,
+            title: t(
+                "Terminal shell & behavior",
+                "终端 Shell 与行为",
+                "終端機 Shell 與行為",
+            ),
+            description: t(
+                "Open location, default shell, and working directory",
+                "打开位置、默认 Shell 与工作目录",
+                "開啟位置、預設 Shell 與工作目錄",
+            ),
+            keywords: &["terminal", "shell", "zsh", "bash", "powershell", "终端"],
+        },
+        // Browser
+        SettingsSearchCandidate {
+            section: SettingsSection::Browser,
+            title: t("Start page", "起始页", "起始頁"),
+            description: t(
+                "Default page opened for new browser tabs",
+                "新建浏览器标签页的默认地址",
+                "新增瀏覽器分頁的預設網址",
+            ),
+            keywords: &["browser", "start page", "homepage", "起始页", "浏览器"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Browser,
+            title: t("Search engine", "搜索引擎", "搜尋引擎"),
+            description: t(
+                "Engine used when searching from the address bar",
+                "浏览器地址栏使用的搜索引擎",
+                "瀏覽器網址列使用的搜尋引擎",
+            ),
+            keywords: &[
+                "browser",
+                "search engine",
+                "google",
+                "bing",
+                "搜索引擎",
+                "浏览器",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Browser,
+            title: t(
+                "Browser login state & data",
+                "浏览器登录态与数据",
+                "瀏覽器登入狀態與資料",
+            ),
+            description: t(
+                "Import cookies/profiles, lossless frames, downloads, clear data",
+                "导入本地浏览器登录态、无损画面、下载与清理数据",
+                "匯入本地瀏覽器登入狀態、無損畫面、下載與清理資料",
+            ),
+            keywords: &[
+                "cookies",
+                "import",
+                "downloads",
+                "lossless",
+                "clear",
+                "登录态",
+                "导入",
+            ],
+        },
+        // Computer
+        SettingsSearchCandidate {
+            section: SettingsSection::Computer,
+            title: t("Computer use", "电脑操作", "電腦操作"),
+            description: t(
+                "Desktop driver, virtual desktop, panel, approval, Wayland",
+                "桌面驱动、虚拟桌面、监控面板、审批策略与 Wayland",
+                "桌面驅動、虛擬桌面、監控面板、審批策略與 Wayland",
+            ),
+            keywords: &[
+                "computer",
+                "driver",
+                "wayland",
+                "approval",
+                "virtual desktop",
+                "电脑操作",
+                "驱动",
+            ],
+        },
+        // Phone
+        SettingsSearchCandidate {
+            section: SettingsSection::Phone,
+            title: t("Phone live preview", "手机实时预览", "手機即時預覽"),
+            description: t(
+                "Live preview toggle, Relay route policy, and resolution",
+                "实时画面开关、中继路由与预览分辨率",
+                "即時畫面開關、中繼路由與預覽解析度",
+            ),
+            keywords: &[
+                "phone",
+                "mobile",
+                "preview",
+                "relay",
+                "bandwidth",
+                "手机",
+                "预览",
+            ],
+        },
+        // Connections
+        SettingsSearchCandidate {
+            section: SettingsSection::Connections,
+            title: t("Remote instances", "远端实例", "遠端實例"),
+            description: t(
+                "Manage SSH, WSL, and paired remote runtimes",
+                "管理 SSH、WSL 与配对的远端运行时",
+                "管理 SSH、WSL 與配對的遠端執行階段",
+            ),
+            keywords: &[
+                "ssh",
+                "wsl",
+                "remote",
+                "connections",
+                "pair",
+                "bootstrap",
+                "远端",
+                "连接",
+            ],
+        },
+        // Operator Access
+        SettingsSearchCandidate {
+            section: SettingsSection::OperatorAccess,
+            title: t("Operator access", "运维接入", "維運存取"),
+            description: t(
+                "External MCP/HTTP listener, access tokens, scopes, audit",
+                "外部 MCP/HTTP 监听、访问令牌、权限矩阵与审计日志",
+                "外部 MCP/HTTP 監聽、存取權杖、權限矩陣與稽核日誌",
+            ),
+            keywords: &[
+                "operator", "token", "mcp", "listener", "api", "audit", "令牌", "运维",
+            ],
+        },
+        // Data
+        SettingsSearchCandidate {
+            section: SettingsSection::Data,
+            title: t("Storage & data cleanup", "存储与数据清理", "儲存與資料清理"),
+            description: t(
+                "Inspect disk usage, clear sessions/terminals/diagnostics",
+                "查看磁盘占用、清理会话/终端/诊断数据与导入 RC",
+                "查看磁碟佔用、清理工作階段/終端機/診斷資料與匯入 RC",
+            ),
+            keywords: &[
+                "storage",
+                "data",
+                "disk",
+                "cleanup",
+                "diagnostics",
+                "usage",
+                "存储",
+                "清理",
+                "诊断",
+            ],
+        },
+        // Developer
+        SettingsSearchCandidate {
+            section: SettingsSection::Developer,
+            title: t("FPS monitor", "FPS 帧率监视器", "FPS 幀率監視器"),
+            description: t(
+                "Show real-time frame rate overlay on the workbench",
+                "在工作台界面叠加显示实时帧率",
+                "在工作台介面疊加顯示即時幀率",
+            ),
+            keywords: &["fps", "performance", "developer", "hud", "帧率", "开发者"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Developer,
+            title: t("Experimental features", "实验性功能", "實驗性功能"),
+            description: t(
+                "IM channels (beta) and Vibex Bot (beta) switches",
+                "IM 渠道 (Beta) 与 Vibex Bot (Beta) 开关",
+                "IM 頻道 (Beta) 與 Vibex Bot (Beta) 開關",
+            ),
+            keywords: &[
+                "beta",
+                "experimental",
+                "bot",
+                "im",
+                "channels",
+                "实验",
+                "开发者",
+            ],
+        },
+        // About
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Software update", "软件更新", "軟體更新"),
+            description: t(
+                "Check for updates, release notes, and update channel",
+                "检查更新、查看发行说明与更新通道",
+                "檢查更新、查看發行說明與更新通道",
+            ),
+            keywords: &[
+                "update",
+                "version",
+                "release notes",
+                "nightly",
+                "stable",
+                "更新",
+                "版本",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Automatic updates", "自动更新", "自動更新"),
+            description: t(
+                "Check for new Vibex versions in the background",
+                "在后台自动检查 Vibex 新版本",
+                "在背景自動檢查 Vibex 新版本",
+            ),
+            keywords: &["update", "auto", "automatic", "自动更新", "更新"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Update prompts", "更新提示", "更新提示"),
+            description: t(
+                "Show a notification when a new release is ready",
+                "发现新版本时在工作台内提示更新",
+                "發現新版本時在工作台內提示更新",
+            ),
+            keywords: &["update", "prompt", "notify", "更新提示", "提醒"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Issues & feedback", "问题与反馈", "問題與意見回饋"),
+            description: t(
+                "Report bugs or request features on GitHub",
+                "在 GitHub 上报告问题或提出建议",
+                "在 GitHub 上回報問題或提出建議",
+            ),
+            keywords: &["issues", "feedback", "bug", "github", "反馈", "问题"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Contact us", "联系我们", "聯絡我們"),
+            description: t(
+                "Reach Vibex community discussions, website, and docs",
+                "访问 Vibex 社区讨论、官网与文档",
+                "造訪 Vibex 社群討論、官網與文件",
+            ),
+            keywords: &["contact", "discussions", "support", "docs", "联系", "社区"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("About & feedback", "关于与反馈", "關於與回饋"),
+            description: t(
+                "Version info, environment summary, issues, and license",
+                "版本信息、环境摘要、问题反馈与开源协议",
+                "版本資訊、環境摘要、問題回饋與開源授權",
+            ),
+            keywords: &[
+                "about", "feedback", "issues", "license", "github", "关于", "反馈",
+            ],
+        },
+    ];
+
+    if im_channels_visible {
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::Channels,
+            title: t("IM channels", "IM 渠道", "IM 頻道"),
+            description: t(
+                "Connect Telegram bots, pair identities, and bind sessions",
+                "配置 Telegram 机器人、身份配对与会话绑定",
+                "設定 Telegram 機器人、身分配對與工作階段綁定",
+            ),
+            keywords: &["im", "telegram", "channels", "bot", "pair", "渠道", "消息"],
+        });
+    }
+
+    out
+}
+
+/// Filters the catalog by bidirectional case-insensitive substring matching,
+/// capped at [`SETTINGS_SEARCH_MAX_RESULTS`].
+pub fn search_candidates_for_query(
+    query: &str,
+    locale: SettingsLocale,
+    im_channels_visible: bool,
+) -> Vec<SettingsSearchCandidate> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    settings_search_candidates(locale, im_channels_visible)
+        .into_iter()
+        .filter(|c| {
+            let section_label = c.section.label(locale).to_lowercase();
+            let title_l = c.title.to_lowercase();
+            let desc_l = c.description.to_lowercase();
+            tokens.iter().all(|tok| {
+                title_l.contains(tok)
+                    || desc_l.contains(tok)
+                    || section_label.contains(tok)
+                    || c.keywords.iter().any(|kw| kw.to_lowercase().contains(tok))
+            })
+        })
+        .take(SETTINGS_SEARCH_MAX_RESULTS)
+        .collect()
+}
+
+/// Returns the highest-ranked section for a search query, if any.
+pub fn section_for_query(
+    query: &str,
+    locale: SettingsLocale,
+    im_channels_visible: bool,
+) -> Option<SettingsSection> {
+    search_candidates_for_query(query, locale, im_channels_visible)
+        .first()
+        .map(|c| c.section)
+}
+
+/// Wraps Up/Down keyboard navigation index across `len` search results.
+pub fn wrap_search_selection(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    ((current as isize + delta).rem_euclid(len as isize)) as usize
+}

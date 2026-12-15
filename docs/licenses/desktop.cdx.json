@@ -35117,6 +35117,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-settings-ui@0.1.15:d2e39f08f9c13975",
+      "name": "vibex-settings-ui",
+      "version": "0.1.15",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-settings-ui@0.1.15",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-settings-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-terminal@0.1.15:73363de7836b4dd0",
       "name": "vibex-terminal",
       "version": "0.1.15",
@@ -50743,6 +50779,7 @@
         "cargo:vibex-forge-ui@0.1.15:09f4cde5616a5327",
         "cargo:vibex-phone@0.1.15:450e50912b64b981",
         "cargo:vibex-remote-client@0.1.15:fbf177affd133cad",
+        "cargo:vibex-settings-ui@0.1.15:d2e39f08f9c13975",
         "cargo:vibex-terminal@0.1.15:73363de7836b4dd0",
         "cargo:vibex-topbar-ui@0.1.15:f0a0a6159d244649",
         "cargo:vibex-tui@0.1.15:97b7354da06442ef",
@@ -50995,6 +51032,20 @@
         "cargo:vibex-relay@0.1.15:0c0a0267098c7864",
         "cargo:vibex-terminal@0.1.15:73363de7836b4dd0",
         "cargo:x25519-dalek@2.0.1:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-settings-ui@0.1.15:d2e39f08f9c13975",
+      "dependsOn": [
+        "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.9.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.9.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.15:a1f32ad3e304847a",
+        "cargo:vibex-desktop-model@0.1.15:3eccb8226f5ee757",
+        "cargo:vibex-ui@0.1.15:5b03b27578a01810"
       ]
     },
     {

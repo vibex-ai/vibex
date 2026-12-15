@@ -88,6 +88,7 @@ All 39 workspace crates grouped by architectural domain:
 | `crates/vibex-bot-ui` | Native Shell (`nsh`) Bot Space UI embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `BotSpaceBridge` |
 | `crates/vibex-usage-ui` | Native Shell (`nsh`) Usage Statistics dashboard & GPU canvas charts embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `UsageBridge` |
 | `crates/vibex-topbar-ui` | Native Shell (`nsh`) Desktop Topbar surfaces (Global Search / Command Palette, Remote Instances Manager, and Mobile Device Pairing) embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` |
+| `crates/vibex-settings-ui` | Native Shell (`nsh`) Desktop Settings workbench (17 sections, localized search, borderless tonal color-block controls, and inline modal overlays) embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `SettingsBridge` |
 | `crates/vibex-tui` | Character-grid (`ratatui`) client library over `vibex-backend` traits and `vibex-ui` (`default-features = false`); no GPUI, DB, or runtime dependencies |
 | `crates/vibex-brands` | Shared Agent and model brand marks (with optional `raster` feature for terminal image protocols) |
 | `crates/vibex-locale` | Shipped locales (`en`, `zh-CN`, `zh-TW`) and platform-neutral product copy tables |

@@ -49,7 +49,7 @@ pub(crate) fn reward_key(agent_id: &str) -> Option<&'static str> {
     combat::Guardian::from_agent(agent_id).map(combat::Guardian::key)
 }
 
-use crate::{locale::text, motion};
+use crate::motion;
 use combat::{Arena, Controls, Guardian, Phase, STEP, Vec2};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, Entity,
@@ -68,16 +68,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) fn setting_title() -> &'static str {
-    text("Home mini-game", "首页小游戏", "首頁小遊戲")
-}
-pub(crate) fn setting_description() -> &'static str {
-    text(
-        "Awaken AI Souls. Switch Agent, then click the guardian to challenge it; a win permanently unlocks that Agent's effect, which rides above its session's input box.",
-        "唤醒 AI 之魂，切换 Agent 后点击守卫即可挑战；挑战成功即永久解锁该 Agent 的特效，它会出现在其会话输入框上方",
-        "喚醒 AI 之魂，切換 Agent 後點擊守衛即可挑戰；挑戰成功即永久解鎖該 Agent 的特效，它會出現在其會話輸入框上方",
-    )
-}
 actions!(unbound, [Roll, TogglePause, Retry, Advance, Exit]);
 struct Bindings;
 impl Global for Bindings {}
