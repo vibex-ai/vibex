@@ -570,6 +570,8 @@ pub struct BotSpaceSnapshot {
     pub direct_predicted_input: Option<BotPredictedInput>,
     /// Staged composer attachments keyed by scope (`"bot:{id}"` / `"room:{id}"`).
     pub composer_attachments: HashMap<String, Vec<MessageAttachment>>,
+    /// Per-scope composer text drafts keyed by scope (`"bot:{id}"` / `"room:{id}"`).
+    pub composer_drafts: HashMap<String, String>,
     /// Pre-send queued messages keyed by scope (`"bot:{id}"` / `"room:{id}"`).
     pub composer_queue: HashMap<String, Vec<BotComposerQueueItem>>,
     /// Scope keys whose pre-send queue auto-drain is currently paused (after Stop).
@@ -626,6 +628,13 @@ impl BotSpaceSnapshot {
             .get(scope_key)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub fn composer_draft_for(&self, scope_key: &str) -> &str {
+        self.composer_drafts
+            .get(scope_key)
+            .map(String::as_str)
+            .unwrap_or("")
     }
 
     pub fn queued_messages_for(&self, scope_key: &str) -> &[BotComposerQueueItem] {
@@ -717,6 +726,10 @@ pub enum BotSpaceCommand {
     RestoreComposerAttachments {
         scope_key: String,
         attachments: Vec<MessageAttachment>,
+    },
+    SetComposerDraft {
+        scope_key: String,
+        text: String,
     },
     EnqueueComposerMessage {
         scope_key: String,
@@ -951,6 +964,7 @@ pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
+    active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
     reduced_motion: AtomicBool,
@@ -965,6 +979,7 @@ impl BotSpaceBridge {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             dismiss_subs: Mutex::new(Vec::new()),
+            active_bubble_selection: Mutex::new(None),
             command_tx,
             animations_paused: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(initial_reduced_motion),
@@ -1002,6 +1017,56 @@ impl BotSpaceBridge {
         }
         if let Ok(mut subs) = self.snapshot_subs.lock() {
             subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+        }
+    }
+
+    /// Updates a per-scope composer draft in the latest cached snapshot without
+    /// broadcasting a full snapshot push to NSH subscribers (avoiding input
+    /// re-renders and cursor jumps while typing).
+    pub fn update_latest_composer_draft(&self, scope_key: &str, text: &str) {
+        if let Ok(mut guard) = self.latest.lock() {
+            if text.is_empty() {
+                guard.composer_drafts.remove(scope_key);
+            } else {
+                guard
+                    .composer_drafts
+                    .insert(scope_key.to_string(), text.to_string());
+            }
+        }
+    }
+
+    /// Records or clears the active text selection inside a chat bubble.
+    /// Clearing only removes the stored selection when `bubble_key` matches the
+    /// currently recorded bubble so clearing another bubble does not erase a
+    /// live selection elsewhere.
+    pub fn set_active_bubble_selection(&self, bubble_key: &str, text: &str) {
+        if let Ok(mut guard) = self.active_bubble_selection.lock() {
+            if text.is_empty() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(active_key, _)| active_key == bubble_key)
+                {
+                    *guard = None;
+                }
+            } else {
+                *guard = Some((bubble_key.to_string(), text.to_string()));
+            }
+        }
+    }
+
+    /// Returns the currently selected non-empty text inside a chat bubble, if any.
+    pub fn active_bubble_selection(&self) -> Option<String> {
+        self.active_bubble_selection
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(_, text)| text.clone()))
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Clears any recorded chat bubble selection (e.g. on stage switch).
+    pub fn clear_active_bubble_selection(&self) {
+        if let Ok(mut guard) = self.active_bubble_selection.lock() {
+            *guard = None;
         }
     }
 
@@ -1111,6 +1176,41 @@ mod tests {
 
         bridge.set_reduced_motion(true);
         assert!(bridge.reduced_motion());
+    }
+
+    #[test]
+    fn bridge_tracks_active_bubble_selection_and_per_scope_drafts() {
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        assert_eq!(bridge.active_bubble_selection(), None);
+
+        bridge.set_active_bubble_selection("bubble-1", "hello world");
+        assert_eq!(
+            bridge.active_bubble_selection().as_deref(),
+            Some("hello world")
+        );
+        // Clearing an unrelated bubble does not erase the active bubble's selection.
+        bridge.set_active_bubble_selection("bubble-2", "");
+        assert_eq!(
+            bridge.active_bubble_selection().as_deref(),
+            Some("hello world")
+        );
+        // Clearing the active bubble clears it.
+        bridge.set_active_bubble_selection("bubble-1", "");
+        assert_eq!(bridge.active_bubble_selection(), None);
+
+        bridge.set_active_bubble_selection("bubble-3", "room text");
+        bridge.clear_active_bubble_selection();
+        assert_eq!(bridge.active_bubble_selection(), None);
+
+        bridge.update_latest_composer_draft("bot:a", "draft for a");
+        bridge.update_latest_composer_draft("room:r1", "draft for room");
+        let snap = bridge.latest_snapshot();
+        assert_eq!(snap.composer_draft_for("bot:a"), "draft for a");
+        assert_eq!(snap.composer_draft_for("room:r1"), "draft for room");
+        assert_eq!(snap.composer_draft_for("bot:b"), "");
+
+        bridge.update_latest_composer_draft("bot:a", "");
+        assert_eq!(bridge.latest_snapshot().composer_draft_for("bot:a"), "");
     }
 
     #[test]

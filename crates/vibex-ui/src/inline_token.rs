@@ -745,28 +745,30 @@ pub fn annotate_markdown_inline_tokens(
     if markdown.is_empty() {
         return String::new();
     }
-    // Fast path: if the document has none of the trigger characters, avoid
-    // allocating a transformed copy.
+    let normalized = crate::markdown::normalize_emphasized_autolinks(markdown, streaming);
+    // Fast path: if the original document has none of the inline-token trigger
+    // characters, avoid scanning for inline tokens.
     if !markdown.contains('@')
         && !markdown.contains('[')
         && !markdown.contains('$')
         && !markdown.contains("vibex://")
     {
-        return markdown.to_string();
+        return normalized;
     }
 
+    let source = normalized.as_str();
     let options = InlineScanOptions::assistant_markdown(streaming);
-    let mut out = String::with_capacity(markdown.len());
+    let mut out = String::with_capacity(source.len());
     let mut modified = false;
     let mut in_fence: Option<(u8, usize)> = None;
     let mut line_start = 0usize;
 
-    while line_start < markdown.len() {
-        let line_end = markdown[line_start..]
+    while line_start < source.len() {
+        let line_end = source[line_start..]
             .find('\n')
             .map(|rel| line_start + rel + 1)
-            .unwrap_or(markdown.len());
-        let line = &markdown[line_start..line_end];
+            .unwrap_or(source.len());
+        let line = &source[line_start..line_end];
         let trimmed_start = line.trim_start_matches([' ', '\t']);
 
         if let Some((fence_ch, fence_len)) = in_fence {
@@ -791,7 +793,7 @@ pub fn annotate_markdown_inline_tokens(
         line_start = line_end;
     }
 
-    if modified { out } else { markdown.to_string() }
+    if modified { out } else { normalized }
 }
 
 fn push_markdown_token_link(out: &mut String, token: &InlineToken) {
@@ -1669,5 +1671,36 @@ mod tests {
         assert_eq!(uri_spans.len(), 1, "unexpected uri spans: {uri_spans:?}");
         assert_eq!(uri_spans[0].token.kind, InlineTokenKind::Session);
         assert_eq!(uri_spans[0].token.label, message);
+    }
+
+    #[test]
+    fn annotate_markdown_normalizes_bold_autolinks_even_on_fast_path() {
+        let plain_bold = "**https://example.com/a?x=1**后续中文";
+        let annotated = annotate_markdown_inline_tokens(plain_bold, &[], false);
+        assert_eq!(
+            crate::markdown::resources(&annotated)
+                .into_iter()
+                .map(|r| r.url)
+                .collect::<Vec<_>>(),
+            vec!["https://example.com/a?x=1"]
+        );
+        assert_eq!(
+            crate::markdown::plain_text(&annotated),
+            "https://example.com/a?x=1后续中文"
+        );
+
+        let known = vec![KnownInlineEntity::bot("助手", "bot_1")];
+        let mixed = "请 @助手 查看 ***https://example.com/a*** (说明)";
+        let mixed_annotated = annotate_markdown_inline_tokens(mixed, &known, false);
+        let urls: Vec<_> = crate::markdown::resources(&mixed_annotated)
+            .into_iter()
+            .map(|r| r.url)
+            .collect();
+        assert!(urls.iter().any(|u| u.starts_with("vibex-token://bot")));
+        assert!(urls.iter().any(|u| u == "https://example.com/a"));
+        assert_eq!(
+            crate::markdown::plain_text(&mixed_annotated),
+            "请 助手 查看 https://example.com/a (说明)"
+        );
     }
 }

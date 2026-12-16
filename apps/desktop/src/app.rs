@@ -55652,6 +55652,7 @@ impl VibexWorkbench {
         let (prepared_source, prepared_edits) = crate::markdown::prepare_markdown_source(source);
         let state = cx.new(|cx| {
             TextViewState::markdown(&prepared_source, cx)
+                .hit_testable(true)
                 .motion(crate::markdown::timeline_text_motion(streaming))
         });
         let key = id.to_string();
@@ -92738,6 +92739,65 @@ impl VibexWorkbench {
         })
     }
 
+    /// Returns the regular Markdown link destination under `point` for a row, if any.
+    fn markdown_link_at_point_for_row(
+        &self,
+        point: Point<Pixels>,
+        child_session: Option<&str>,
+        prefixes: &[String],
+        cx: &App,
+    ) -> Option<String> {
+        let table = match child_session {
+            Some(session_id) => self.child_agent_markdown_states.get(session_id),
+            None => Some(&self.markdown_text_states),
+        }?;
+        for (id, entry) in table {
+            if !markdown_surface_matches(id, prefixes) {
+                continue;
+            }
+            let state = entry.state.read(cx);
+            let Some(hit) = state.source_offset_for_point(point) else {
+                continue;
+            };
+            // Inline tokens and embedded images render their own context menus.
+            if hit.atom().is_some() {
+                continue;
+            }
+            let offset = hit.offset();
+            let Some(span) = crate::markdown::link_spans(&entry.prepared_source)
+                .into_iter()
+                .find(|span| {
+                    span.visible_range.start <= offset && offset <= span.visible_range.end
+                })
+            else {
+                continue;
+            };
+            // Reject clicks in blank whitespace outside the hit glyph's line or
+            // beyond the link's leading/trailing edge.
+            if let Some(caret) = state.bounds_for_source_offset(offset, hit.affinity()) {
+                let tolerance = px(2.0);
+                if point.y < caret.top() - tolerance || point.y > caret.bottom() + tolerance {
+                    continue;
+                }
+                if offset == span.visible_range.start && point.x < caret.left() - tolerance {
+                    continue;
+                }
+                if offset == span.visible_range.end && point.x > caret.right() + tolerance {
+                    continue;
+                }
+            }
+            if span
+                .url
+                .starts_with(vibex_ui::inline_token::INLINE_TOKEN_URL_PREFIX)
+                || span.url.starts_with("vibex-attachment:")
+            {
+                continue;
+            }
+            return Some(span.url);
+        }
+        None
+    }
+
     /// The shared readable detail projection behind an activity row.
     fn activity_details(&self, row: &TimelineRow) -> Vec<vibex_ui::tool_detail::Detail> {
         let payload = self.timeline_row_latest_item(row).map(|item| &item.payload);
@@ -93123,6 +93183,37 @@ impl VibexWorkbench {
             .max_w(px(320.0))
             .item(PopupMenuItem::label(header))
             .separator();
+
+        if let Some(link_url) = self.markdown_link_at_point_for_row(
+            window.mouse_position(),
+            context.child_session.as_deref(),
+            &prefixes,
+            cx,
+        ) {
+            let is_local = matches!(
+                crate::markdown::markdown_link_kind(&link_url),
+                crate::markdown::MarkdownLinkKind::Local
+            );
+            let copy_value = if is_local {
+                crate::markdown::normalize_local_file_path(&link_url)
+            } else {
+                link_url
+            };
+            if !copy_value.is_empty() {
+                let label = if is_local {
+                    locale::text("Copy File Path", "复制文件路径", "複製檔案路徑")
+                } else {
+                    locale::text("Copy Link Address", "复制链接地址", "複製連結位址")
+                };
+                menu = menu
+                    .item(PopupMenuItem::new(label).icon(IconName::Copy).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
+                        },
+                    ))
+                    .separator();
+            }
+        }
 
         if has_body {
             let copy_body = context.row.body.clone();
@@ -123665,6 +123756,21 @@ impl Render for VibexWorkbench {
                     return;
                 }
                 let modifiers = event.keystroke.modifiers;
+                let is_copy_shortcut = event.keystroke.key.eq_ignore_ascii_case("c")
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && if cfg!(target_os = "macos") {
+                        modifiers.platform && !modifiers.control
+                    } else {
+                        modifiers.control && !modifiers.platform
+                    };
+                if is_copy_shortcut
+                    && this.bot_shell.bot_mode
+                    && this.copy_active_bot_bubble_selection(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key.eq_ignore_ascii_case("f")
                     && (modifiers.control || modifiers.platform)
                     && !modifiers.alt
@@ -125833,7 +125939,15 @@ fn markdown_text_view(
     if let Some(style) = text_view_style(presentation, cx) {
         view = view.style(style);
     }
-    view.on_link_click(on_link_click)
+    view.on_link_click(move |url, event, window, cx| {
+        if matches!(
+            event,
+            ClickEvent::Mouse(mouse) if mouse.up.button == MouseButton::Right
+        ) {
+            return;
+        }
+        on_link_click(url, event, window, cx);
+    })
 }
 
 /// A session Markdown view that claims workspace image embeds and inline

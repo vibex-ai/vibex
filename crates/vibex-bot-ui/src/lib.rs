@@ -20,7 +20,7 @@ pub mod sidebar;
 pub mod studio;
 pub mod theme;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use futures_util::StreamExt as _;
 use nsh_core::prelude::*;
@@ -171,6 +171,14 @@ fn resolve_main_stage_key(snap: &BotSpaceSnapshot) -> MainStageKey {
     }
 }
 
+fn scope_key_for_stage(key: &MainStageKey) -> Option<String> {
+    match key {
+        MainStageKey::DirectChat(bot_id) => Some(BotSpaceSnapshot::bot_scope_key(bot_id)),
+        MainStageKey::RoomChat(room_id) => Some(BotSpaceSnapshot::room_scope_key(room_id)),
+        _ => None,
+    }
+}
+
 /// Embedded Native Shell main workspace root mounted inside the desktop's
 /// center stage when `Bots` tab is active (no duplicate left sidebar).
 #[component]
@@ -227,7 +235,17 @@ pub fn BotMainRoot() -> impl IntoElement {
             }),
     );
 
-    let composer_text = signal(String::new());
+    let initial_stage_key = snapshot.with_untracked(resolve_main_stage_key);
+    let initial_draft_scope = scope_key_for_stage(&initial_stage_key);
+    let initial_composer_text = initial_draft_scope
+        .as_deref()
+        .map(|scope| snapshot.with_untracked(|s| s.composer_draft_for(scope).to_string()))
+        .unwrap_or_default();
+    let initial_draft_cache: HashMap<String, String> =
+        snapshot.with_untracked(|s| s.composer_drafts.clone());
+    let composer_text = signal(initial_composer_text);
+    let active_draft_scope = stored(initial_draft_scope);
+    let draft_cache = stored(initial_draft_cache);
     let reply_quote = signal(Option::<(String, String)>::None);
     let bubble_context_menu = signal(Option::<chat::BubbleContextMenuState>::None);
     let main_stage_size = signal((960.0_f32, 720.0_f32));
@@ -282,8 +300,10 @@ pub fn BotMainRoot() -> impl IntoElement {
         }
     });
 
-    // Reset transient composer overlays when switching between Bot/Group stages,
-    // and clear Create Bot wizard state after a successful creation finishes.
+    // Reset transient composer overlays, swap per-scope drafts, and clear stale
+    // bubble selection when switching between Bot/Group stages; also clear
+    // Create Bot wizard state after a successful creation finishes.
+    let bridge_stage_switch = bridge.clone();
     effect(move || {
         let next_key = stage_key.get();
         let prev_key = last_stage_key.with(|slot| slot.replace(next_key.clone()));
@@ -294,6 +314,51 @@ pub fn BotMainRoot() -> impl IntoElement {
                 create_signals.reset();
             }
             if prev_key.is_some() {
+                bridge_stage_switch.clear_active_bubble_selection();
+
+                let prev_scope = active_draft_scope.with(|slot| slot.clone());
+                let next_scope = scope_key_for_stage(&next_key);
+                if prev_scope != next_scope {
+                    let current_text = composer_text.get_untracked();
+                    if let Some(prev_scope_key) = prev_scope {
+                        let changed = draft_cache.with(|cache| {
+                            let prev_saved =
+                                cache.get(&prev_scope_key).map(String::as_str).unwrap_or("");
+                            if prev_saved == current_text {
+                                false
+                            } else {
+                                if current_text.is_empty() {
+                                    cache.remove(&prev_scope_key);
+                                } else {
+                                    cache.insert(prev_scope_key.clone(), current_text.clone());
+                                }
+                                true
+                            }
+                        });
+                        if changed {
+                            bridge_stage_switch.send(BotSpaceCommand::SetComposerDraft {
+                                scope_key: prev_scope_key,
+                                text: current_text,
+                            });
+                        }
+                    }
+                    active_draft_scope.with(|slot| *slot = next_scope.clone());
+                    let next_text = next_scope
+                        .as_deref()
+                        .map(|scope| {
+                            draft_cache.with(|cache| {
+                                cache.get(scope).cloned().unwrap_or_else(|| {
+                                    snapshot
+                                        .with_untracked(|s| s.composer_draft_for(scope).to_string())
+                                })
+                            })
+                        })
+                        .unwrap_or_default();
+                    if composer_text.get_untracked() != next_text {
+                        composer_text.set(next_text);
+                    }
+                }
+
                 reply_quote.set(None);
                 bubble_context_menu.set(None);
                 quick_menu_open.set(false);
@@ -303,6 +368,32 @@ pub fn BotMainRoot() -> impl IntoElement {
                 inspector_resizing.set(false);
                 new_group_title_focused.set(false);
             }
+        }
+    });
+
+    // Persist live composer edits to the host under the active scope so drafts
+    // survive Bot/Room switches and leaving the Bots tab.
+    let bridge_draft_sync = bridge.clone();
+    effect(move || {
+        let text = composer_text.get();
+        let Some(scope_key) = active_draft_scope.with(|slot| slot.clone()) else {
+            return;
+        };
+        let changed = draft_cache.with(|cache| {
+            let prev = cache.get(&scope_key).map(String::as_str).unwrap_or("");
+            if prev == text {
+                false
+            } else {
+                if text.is_empty() {
+                    cache.remove(&scope_key);
+                } else {
+                    cache.insert(scope_key.clone(), text.clone());
+                }
+                true
+            }
+        });
+        if changed {
+            bridge_draft_sync.send(BotSpaceCommand::SetComposerDraft { scope_key, text });
         }
     });
 
