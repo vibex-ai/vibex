@@ -202,7 +202,10 @@ pub fn marked_document(document: Document, query: &str, color: &str) -> Document
 /// The document `source` reads, with its matches marked.
 #[cfg(test)]
 fn marked_markdown(source: &str, query: &str, color: &str, options: MarkdownOptions) -> Document {
-    let document = Parser::new().options(options).markdown(source);
+    let prepared = vibex_ui::markdown::prepare_cjk_emphasis(source);
+    let document = Parser::new()
+        .options(options)
+        .markdown(prepared.text.as_ref());
     marked_document(document, query, color)
 }
 
@@ -257,6 +260,10 @@ fn parse_incremental_markdown(
     source: String,
     is_streaming: bool,
 ) -> Document {
+    let prepared = match vibex_ui::markdown::prepare_cjk_emphasis(&source).text {
+        std::borrow::Cow::Borrowed(_) => source,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
+    };
     let mut slot = cache.borrow_mut();
     let stream = match slot.as_mut() {
         Some((cached_streaming, stream)) if *cached_streaming == is_streaming => stream,
@@ -272,7 +279,7 @@ fn parse_incremental_markdown(
             stream
         }
     };
-    stream.update(source)
+    stream.update(prepared)
 }
 
 /// A Markdown document whose matched runs carry the find's tint.
@@ -719,5 +726,84 @@ mod tests {
                 _ => 0,
             })
             .sum()
+    }
+
+    #[test]
+    fn cjk_bold_beside_punctuation_parses_as_strong_with_nested_code() {
+        let document = marked_markdown(
+            "你截图里看到的是**默认分支（`main`）**下的状态",
+            "",
+            "#FDE047",
+            MarkdownOptions::default(),
+        );
+        assert_eq!(
+            document.plain_text(),
+            "你截图里看到的是默认分支（main）下的状态"
+        );
+        let Block::Paragraph { content, .. } = &document.blocks[0] else {
+            panic!("expected paragraph, got {:?}", document.blocks[0]);
+        };
+        assert_eq!(content.len(), 3, "got {content:?}");
+        assert!(matches!(&content[0], Inline::Text { text } if text == "你截图里看到的是"));
+        let Inline::Strong {
+            content: strong_content,
+        } = &content[1]
+        else {
+            panic!("expected Inline::Strong, got {:?}", content[1]);
+        };
+        assert_eq!(strong_content.len(), 3, "got {strong_content:?}");
+        assert!(matches!(&strong_content[0], Inline::Text { text } if text == "默认分支（"));
+        assert!(matches!(&strong_content[1], Inline::Code { code } if code == "main"));
+        assert!(matches!(&strong_content[2], Inline::Text { text } if text == "）"));
+        assert!(matches!(&content[2], Inline::Text { text } if text == "下的状态"));
+    }
+
+    #[test]
+    fn incremental_markdown_handles_cjk_emphasis_across_streaming_updates() {
+        let cache = RefCell::new(None);
+        let partial = parse_incremental_markdown(
+            &cache,
+            "你截图里看到的是**默认分支（`main`）".to_string(),
+            true,
+        );
+        assert!(partial.plain_text().contains("默认分支（main）"));
+
+        let closed = parse_incremental_markdown(
+            &cache,
+            "你截图里看到的是**默认分支（`main`）**下的状态".to_string(),
+            true,
+        );
+        assert_eq!(
+            closed.plain_text(),
+            "你截图里看到的是默认分支（main）下的状态"
+        );
+        let Block::Paragraph { content, .. } = &closed.blocks[0] else {
+            panic!("expected paragraph, got {:?}", closed.blocks[0]);
+        };
+        assert!(
+            content
+                .iter()
+                .any(|inline| matches!(inline, Inline::Strong { .. })),
+            "expected Inline::Strong once closing ** arrives, got {content:?}"
+        );
+
+        let settled = parse_incremental_markdown(
+            &cache,
+            "你截图里看到的是**默认分支（`main`）**下的状态，后续".to_string(),
+            false,
+        );
+        assert_eq!(
+            settled.plain_text(),
+            "你截图里看到的是默认分支（main）下的状态，后续"
+        );
+        let Block::Paragraph { content, .. } = &settled.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            content
+                .iter()
+                .any(|inline| matches!(inline, Inline::Strong { .. })),
+            "expected Inline::Strong in settled document, got {content:?}"
+        );
     }
 }

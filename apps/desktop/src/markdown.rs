@@ -48,10 +48,23 @@ pub(crate) fn timeline_text_motion(streaming: bool) -> gpui_base::text::TextView
     gpui_base::text::TextViewMotion::default().with_stream_fade(fade)
 }
 pub use vibex_ui::markdown::{
-    MarkdownLinkKind, MarkdownResource, base_path_for_file, escape_markdown_literal, is_file_url,
-    is_windows_drive_path, local_file_path, markdown_link_kind, plain_text, resolve_workspace_path,
-    resources, utf8_prefix,
+    MarkdownLinkKind, MarkdownResource, MarkdownSourceEdit, PreparedMarkdown, base_path_for_file,
+    escape_markdown_literal, is_file_url, is_windows_drive_path, local_file_path,
+    map_prepared_source_range, markdown_link_kind, plain_text, prepare_cjk_emphasis,
+    resolve_workspace_path, resources, utf8_prefix,
 };
+
+/// Prepare a Markdown document for `gpui-base`'s `TextView`, keeping the
+/// caller's `Arc<str>` allocation untouched when no CJK emphasis rewrites apply.
+pub(crate) fn prepare_markdown_source(
+    source: &std::sync::Arc<str>,
+) -> (std::sync::Arc<str>, Vec<MarkdownSourceEdit>) {
+    let prepared = prepare_cjk_emphasis(source);
+    match prepared.text {
+        std::borrow::Cow::Borrowed(_) => (source.clone(), prepared.edits),
+        std::borrow::Cow::Owned(rewritten) => (std::sync::Arc::from(rewritten), prepared.edits),
+    }
+}
 
 /// The largest embedded image a preview decodes, matching the previous
 /// renderer's budget.
@@ -282,6 +295,95 @@ mod tests {
         cx.run_until_parked();
         state.read_with(cx, |state, _| {
             assert_eq!(state.rendered_text().as_str().trim(), "修订后的内容")
+        });
+    }
+
+    #[gpui::test]
+    fn cjk_bold_beside_punctuation_renders_without_literal_asterisks(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let partial: std::sync::Arc<str> =
+            std::sync::Arc::from("你截图里看到的是**默认分支（`main`）");
+        let (prepared_partial, _) = prepare_markdown_source(&partial);
+        let state = cx.update(|cx| {
+            cx.new(|cx| TextViewState::markdown(&prepared_partial, cx).selectable(true))
+        });
+        cx.run_until_parked();
+
+        let closed: std::sync::Arc<str> =
+            std::sync::Arc::from("你截图里看到的是**默认分支（`main`）**下的状态");
+        let (prepared_closed, edits) = prepare_markdown_source(&closed);
+        assert!(!edits.is_empty());
+        state.update(cx, |state, cx| {
+            update_timeline_text(state, &prepared_partial, &prepared_closed, true, cx)
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let rendered = state.rendered_text();
+            assert_eq!(
+                rendered.as_str().trim(),
+                "你截图里看到的是默认分支（main）下的状态"
+            );
+            assert!(!rendered.as_str().contains("**"));
+            assert!(!rendered.as_str().contains("<strong>"));
+        });
+
+        let extended: std::sync::Arc<str> =
+            std::sync::Arc::from("你截图里看到的是**默认分支（`main`）**下的状态，后续");
+        let (prepared_extended, _) = prepare_markdown_source(&extended);
+        state.update(cx, |state, cx| {
+            update_timeline_text(state, &prepared_closed, &prepared_extended, false, cx)
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            assert_eq!(
+                state.rendered_text().as_str().trim(),
+                "你截图里看到的是默认分支（main）下的状态，后续"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn cjk_emphasis_works_across_blocks_styles_and_source_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let source: std::sync::Arc<str> = std::sync::Arc::from(concat!(
+            "**涨幅：**5%\n\n",
+            "- **注意：**这里\n",
+            "- 这是*「斜体」*和~~删除：~~了以及***「重点」***中\n\n",
+            "| 列 |\n",
+            "| --- |\n",
+            "| **默认分支（`main`）**下的状态 |",
+        ));
+        let (prepared, edits) = prepare_markdown_source(&source);
+        assert!(!edits.is_empty());
+        let state =
+            cx.update(|cx| cx.new(|cx| TextViewState::markdown(&prepared, cx).selectable(true)));
+        cx.run_until_parked();
+        state.update(cx, |state, cx| state.select_all(cx));
+        state.read_with(cx, |state, _| {
+            let rendered = state.rendered_text();
+            let text = rendered.as_str();
+            assert!(text.contains("涨幅：5%"), "got: {text:?}");
+            assert!(text.contains("注意：这里"), "got: {text:?}");
+            assert!(
+                text.contains("这是「斜体」和删除：了以及「重点」中"),
+                "got: {text:?}"
+            );
+            assert!(text.contains("默认分支（main）下的状态"), "got: {text:?}");
+            assert!(!text.contains("**"), "got: {text:?}");
+            assert!(!text.contains("~~"), "got: {text:?}");
+            assert!(!text.contains("<strong>"), "got: {text:?}");
+            assert!(!text.contains("<em>"), "got: {text:?}");
+            assert!(!text.contains("<del>"), "got: {text:?}");
+
+            if let Some(range) = state.selected_source_range() {
+                let mapped = map_prepared_source_range(&edits, range);
+                let slice = &source[mapped];
+                assert!(
+                    slice.contains("**默认分支（`main`）**下的状态"),
+                    "mapped selection should recover original Markdown, got: {slice:?}"
+                );
+                assert!(!slice.contains("<strong>"));
+            }
         });
     }
 }

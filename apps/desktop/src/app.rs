@@ -4763,6 +4763,12 @@ struct MarkdownTextState {
     /// Keeps the parse observer alive; dropping it stops the highlight refresh.
     _observed: Subscription,
     source: Arc<str>,
+    /// The prepared Markdown handed to `TextViewState` (shares `source` when no
+    /// CJK emphasis rewrite was needed).
+    prepared_source: Arc<str>,
+    /// Delimiter edits applied to produce `prepared_source`, used to map
+    /// selection source ranges back to `source`.
+    prepared_edits: Vec<crate::markdown::MarkdownSourceEdit>,
     streaming: bool,
     query: Option<Arc<str>>,
     active: bool,
@@ -55469,16 +55475,26 @@ impl VibexWorkbench {
             let unchanged =
                 entry.source.len() == source.len() && Arc::ptr_eq(&entry.source, source);
             if !unchanged || entry.streaming != streaming {
+                let (prepared_source, prepared_edits) = if unchanged {
+                    (entry.prepared_source.clone(), None)
+                } else {
+                    let (prepared, edits) = crate::markdown::prepare_markdown_source(source);
+                    (prepared, Some(edits))
+                };
                 state.update(cx, |state, cx| {
                     crate::markdown::update_timeline_text(
                         state,
-                        &entry.source,
-                        source,
+                        &entry.prepared_source,
+                        &prepared_source,
                         streaming,
                         cx,
                     )
                 });
                 entry.source = source.clone();
+                entry.prepared_source = prepared_source;
+                if let Some(edits) = prepared_edits {
+                    entry.prepared_edits = edits;
+                }
                 entry.streaming = streaming;
             }
             if query_changed || !unchanged {
@@ -55490,8 +55506,9 @@ impl VibexWorkbench {
             return state;
         }
 
+        let (prepared_source, prepared_edits) = crate::markdown::prepare_markdown_source(source);
         let state = cx.new(|cx| {
-            TextViewState::markdown(source, cx)
+            TextViewState::markdown(&prepared_source, cx)
                 .motion(crate::markdown::timeline_text_motion(streaming))
         });
         let key = id.to_string();
@@ -55521,6 +55538,8 @@ impl VibexWorkbench {
                 state: state.clone(),
                 _observed: observed,
                 source: source.clone(),
+                prepared_source,
+                prepared_edits,
                 streaming,
                 query,
                 active,
@@ -92431,7 +92450,9 @@ impl VibexWorkbench {
                 continue;
             }
             if let Some(range) = range
-                && let Some(text) = entry.source.get(range)
+                && let Some(text) = entry.source.get(
+                    crate::markdown::map_prepared_source_range(&entry.prepared_edits, range),
+                )
             {
                 source = Some(text.to_string());
             }
@@ -129999,6 +130020,8 @@ mod tests {
                     state: state.clone(),
                     _observed: observed,
                     source: Arc::from("alpha beta"),
+                    prepared_source: Arc::from("alpha beta"),
+                    prepared_edits: Vec::new(),
                     streaming: false,
                     // The close already dropped both the query and the search
                     // bookkeeping; the surface itself still paints the hits.

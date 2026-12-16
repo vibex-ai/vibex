@@ -2121,4 +2121,33 @@ Second paragraph that arrives later.
         assert!(text.contains("# not a heading"));
         assert!(text.contains("**not bold**"));
     }
+
+    #[test]
+    fn cjk_bold_beside_punctuation_renders_with_bold_modifier() {
+        let rendered = render("你截图里看到的是**默认分支（`main`）**下的状态", 80);
+        let text = rendered.text();
+        assert!(
+            text.contains("你截图里看到的是默认分支（main）下的状态"),
+            "got: {text:?}"
+        );
+        assert!(!text.contains("**"), "got: {text:?}");
+
+        let spans = rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        assert!(
+            spans.iter().any(|span| span.content.contains("默认分支（")
+                && span.style.add_modifier.contains(Modifier::BOLD)),
+            "expected bold modifier on CJK strong span, got: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.content.contains("你截图里看到的是")
+                    && !span.style.add_modifier.contains(Modifier::BOLD)),
+            "expected plain prefix without bold modifier, got: {spans:?}"
+        );
+    }
 }

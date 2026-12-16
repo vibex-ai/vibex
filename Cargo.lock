@@ -11430,6 +11430,7 @@ dependencies = [
  "unicode-width",
  "vibex-brands",
  "vibex-locale",
+ "vibex-ui",
 ]
 
 [[package]]
@@ -11739,6 +11740,7 @@ dependencies = [
  "gpui-fast",
  "markdown",
  "percent-encoding",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

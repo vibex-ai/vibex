@@ -5,9 +5,163 @@
 //! projection for previews and labels, the resource destinations it names, and
 //! the workspace-path resolution a click on one of them needs.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use ::markdown::mdast;
+use regex::Regex;
+
+/// Noncharacter inserted beside CJK-blocked `*` or `~` delimiter runs before
+/// running a strict CommonMark parser so it classifies the boundary like the
+/// CJK-friendly CommonMark amendment (`commonmark-spec#650`).
+pub const CJK_EMPHASIS_MARK: char = '\u{FDD0}';
+
+/// A single delimiter replacement made by [`prepare_cjk_emphasis`], recording
+/// both its original byte span and its rewritten byte span so source ranges
+/// from a renderer can be mapped back to the raw Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownSourceEdit {
+    pub original: Range<usize>,
+    pub rewritten: Range<usize>,
+}
+
+/// Markdown prepared for strict CommonMark renderers (such as `gpui-base`'s
+/// `TextView`) that do not implement the CJK-friendly emphasis amendment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedMarkdown<'a> {
+    pub text: Cow<'a, str>,
+    pub edits: Vec<MarkdownSourceEdit>,
+}
+
+/// Insert [`CJK_EMPHASIS_MARK`] beside `*` and `~` delimiter runs that the
+/// CJK-friendly CommonMark amendment allows to open or close where strict
+/// CommonMark does not, returning the marked text and the sorted byte offsets
+/// in `source` where each mark was inserted.
+pub fn mark_cjk_emphasis(source: &str) -> (Cow<'_, str>, Vec<usize>) {
+    let (marked, marks, _) = mark_cjk_emphasis_runs(source);
+    (marked, marks)
+}
+
+/// Map a byte offset in a string returned by [`mark_cjk_emphasis`] back to its
+/// corresponding byte offset in the original source.
+pub fn unmap_cjk_marked_offset(marks: &[usize], marked_offset: usize) -> usize {
+    if marks.is_empty() {
+        return marked_offset;
+    }
+    let mark_len = CJK_EMPHASIS_MARK.len_utf8();
+    let mut lo = 0usize;
+    let mut hi = marks.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mark_start = marks[mid] + mid * mark_len;
+        if mark_start <= marked_offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return marked_offset;
+    }
+    let prev = lo - 1;
+    let prev_start = marks[prev] + prev * mark_len;
+    let prev_end = prev_start + mark_len;
+    if marked_offset < prev_end {
+        marks[prev]
+    } else {
+        marked_offset - lo * mark_len
+    }
+}
+
+/// Rewrite only the `*`, `**`, `~`, and `~~` spans blocked by CommonMark's
+/// strict flanking rule beside CJK text or punctuation into equivalent inline
+/// HTML formatting tags (`<em>`, `<strong>`, `<del>`).
+///
+/// Code spans, fenced code blocks, links, escaped delimiters, and text without
+/// CJK-blocked runs are left untouched and returned borrowed with zero edits.
+pub fn prepare_cjk_emphasis(source: &str) -> PreparedMarkdown<'_> {
+    let (marked, marks, marked_runs) = mark_cjk_emphasis_runs(source);
+    if marks.is_empty() {
+        return PreparedMarkdown {
+            text: Cow::Borrowed(source),
+            edits: Vec::new(),
+        };
+    }
+
+    let Some(Ok(root)) = parse_gfm_mdast(&marked) else {
+        return PreparedMarkdown {
+            text: Cow::Borrowed(source),
+            edits: Vec::new(),
+        };
+    };
+
+    let mut replacements = Vec::new();
+    collect_cjk_delimiter_replacements(&root, source, &marks, &marked_runs, &mut replacements);
+    if replacements.is_empty() {
+        return PreparedMarkdown {
+            text: Cow::Borrowed(source),
+            edits: Vec::new(),
+        };
+    }
+
+    replacements.sort_by_key(|(range, _)| (range.start, range.end));
+
+    let extra_bytes: usize = replacements
+        .iter()
+        .map(|(range, tag)| tag.len().saturating_sub(range.len()))
+        .sum();
+    let mut out = String::with_capacity(source.len() + extra_bytes);
+    let mut edits = Vec::with_capacity(replacements.len());
+    let mut cursor = 0usize;
+
+    for (range, tag) in replacements {
+        if range.start < cursor
+            || range.end > source.len()
+            || !source.is_char_boundary(range.start)
+            || !source.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        out.push_str(&source[cursor..range.start]);
+        let rewritten_start = out.len();
+        out.push_str(tag);
+        let rewritten_end = out.len();
+        edits.push(MarkdownSourceEdit {
+            original: range.clone(),
+            rewritten: rewritten_start..rewritten_end,
+        });
+        cursor = range.end;
+    }
+
+    if edits.is_empty() {
+        return PreparedMarkdown {
+            text: Cow::Borrowed(source),
+            edits,
+        };
+    }
+
+    out.push_str(&source[cursor..]);
+    PreparedMarkdown {
+        text: Cow::Owned(out),
+        edits,
+    }
+}
+
+/// Map a byte range in text returned by [`prepare_cjk_emphasis`] back to the
+/// corresponding byte range in the original Markdown source.
+pub fn map_prepared_source_range(
+    edits: &[MarkdownSourceEdit],
+    range: Range<usize>,
+) -> Range<usize> {
+    if edits.is_empty() {
+        return range;
+    }
+    let start = map_prepared_offset(edits, range.start, false);
+    let end = map_prepared_offset(edits, range.end, true).max(start);
+    start..end
+}
 
 /// The longest prefix of `value` that fits in `max_bytes` without splitting a
 /// character.
@@ -56,11 +210,15 @@ pub fn escape_markdown_literal(text: &str) -> String {
 /// This is the projection the timeline wants for previews, labels and search
 /// excerpts: block text in reading order, one line per block, markup removed.
 pub fn plain_text(source: &str) -> String {
+    let (marked, marks) = mark_cjk_emphasis(source);
     let mut output = String::new();
-    match ::markdown::to_mdast(source, &::markdown::ParseOptions::gfm()) {
-        Ok(root) => append_plain(&root, &mut output),
+    match parse_gfm_mdast(&marked) {
+        Some(Ok(root)) => append_plain(&root, &mut output),
         // A source the parser rejects is still text the reader typed.
-        Err(_) => output.push_str(source),
+        _ => output.push_str(source),
+    }
+    if !marks.is_empty() && output.contains(CJK_EMPHASIS_MARK) {
+        output = output.replace(CJK_EMPHASIS_MARK, "");
     }
     output.trim_end().to_string()
 }
@@ -425,6 +583,398 @@ fn normalize_identifier(identifier: &str) -> String {
         .to_lowercase()
 }
 
+fn parse_gfm_mdast(source: &str) -> Option<Result<mdast::Node, String>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ::markdown::to_mdast(source, &::markdown::ParseOptions::gfm())
+    }))
+    .ok()
+    .map(|result| result.map_err(|err| err.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CjkMarkSide {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimiterNeighborClass {
+    Whitespace,
+    Punctuation,
+    Other,
+}
+
+fn delimiter_neighbor_class(c: Option<char>) -> DelimiterNeighborClass {
+    match c {
+        None => DelimiterNeighborClass::Whitespace,
+        Some(c) if c.is_whitespace() => DelimiterNeighborClass::Whitespace,
+        Some(c) if is_commonmark_punctuation(c) => DelimiterNeighborClass::Punctuation,
+        Some(_) => DelimiterNeighborClass::Other,
+    }
+}
+
+fn mark_cjk_emphasis_runs(source: &str) -> (Cow<'_, str>, Vec<usize>, Vec<Range<usize>>) {
+    if source.is_ascii() || !source.contains(['*', '~']) {
+        return (Cow::Borrowed(source), Vec::new(), Vec::new());
+    }
+    let bytes = source.as_bytes();
+    let mut out: Option<String> = None;
+    let mut marks = Vec::new();
+    let mut runs = Vec::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let marker = bytes[i];
+        if marker != b'*' && marker != b'~' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] == marker {
+            i += 1;
+        }
+        if is_escaped(bytes, start) {
+            continue;
+        }
+        let before = source[..start].chars().next_back();
+        let after = source[i..].chars().next();
+        let at = match cjk_flank_side(&source[..start], before, after) {
+            Some(CjkMarkSide::Before) => start,
+            Some(CjkMarkSide::After) => i,
+            None => continue,
+        };
+        let out = out.get_or_insert_with(|| String::with_capacity(source.len() + 12));
+        out.push_str(&source[copied..at]);
+        out.push(CJK_EMPHASIS_MARK);
+        marks.push(at);
+        runs.push(start..i);
+        copied = at;
+    }
+    let marked = match out {
+        Some(mut out) => {
+            out.push_str(&source[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(source),
+    };
+    (marked, marks, runs)
+}
+
+fn cjk_flank_side(line: &str, before: Option<char>, after: Option<char>) -> Option<CjkMarkSide> {
+    let is_delimiter = |c: Option<char>| matches!(c, Some('*' | '_' | '~'));
+    if is_delimiter(before) || is_delimiter(after) {
+        return None;
+    }
+    match (
+        delimiter_neighbor_class(before),
+        delimiter_neighbor_class(after),
+    ) {
+        (DelimiterNeighborClass::Other, DelimiterNeighborClass::Punctuation)
+            if after.is_some_and(is_cjk)
+                || before.is_some_and(|c| cjk_before_delimiter(line, c)) =>
+        {
+            Some(CjkMarkSide::After)
+        }
+        (DelimiterNeighborClass::Punctuation, DelimiterNeighborClass::Other)
+            if (before.is_some_and(is_cjk) || after.is_some_and(is_cjk))
+                && !starts_quote_line(line) =>
+        {
+            Some(CjkMarkSide::Before)
+        }
+        _ => None,
+    }
+}
+
+fn cjk_before_delimiter(line: &str, c: char) -> bool {
+    match c {
+        '\u{E0100}'..='\u{E01EF}' => true,
+        '\u{FE00}'..='\u{FE0E}' => {
+            let mut chars = line.chars();
+            chars.next_back();
+            chars.next_back().is_some_and(is_cjk)
+        }
+        c => is_cjk(c),
+    }
+}
+
+fn starts_quote_line(line: &str) -> bool {
+    let start = line.rfind('\n').map_or(0, |idx| idx + 1);
+    line[start..]
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'>'))
+}
+
+fn is_escaped(bytes: &[u8], at: usize) -> bool {
+    bytes[..at]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn is_commonmark_punctuation(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_punctuation();
+    }
+    static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
+    let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid regex"));
+    regex.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Whether `c` counts as CJK under the CJK-friendly CommonMark amendment
+/// (East Asian Width wide/fullwidth/halfwidth non-emoji and Hangul).
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11ff
+            | 0x20a9
+            | 0x2329..=0x232a
+            | 0x2630..=0x2637
+            | 0x268a..=0x268f
+            | 0x2e80..=0x2e99
+            | 0x2e9b..=0x2ef3
+            | 0x2f00..=0x2fd5
+            | 0x2ff0..=0x303e
+            | 0x3041..=0x3096
+            | 0x3099..=0x30ff
+            | 0x3105..=0x312f
+            | 0x3131..=0x318e
+            | 0x3190..=0x31e5
+            | 0x31ef..=0x321e
+            | 0x3220..=0x3247
+            | 0x3250..=0xa48c
+            | 0xa490..=0xa4c6
+            | 0xa960..=0xa97c
+            | 0xac00..=0xd7a3
+            | 0xd7b0..=0xd7c6
+            | 0xd7cb..=0xd7fb
+            | 0xf900..=0xfaff
+            | 0xfe10..=0xfe19
+            | 0xfe30..=0xfe52
+            | 0xfe54..=0xfe66
+            | 0xfe68..=0xfe6b
+            | 0xff01..=0xffbe
+            | 0xffc2..=0xffc7
+            | 0xffca..=0xffcf
+            | 0xffd2..=0xffd7
+            | 0xffda..=0xffdc
+            | 0xffe0..=0xffe6
+            | 0xffe8..=0xffee
+            | 0x16fe0..=0x16fe4
+            | 0x16ff0..=0x16ff6
+            | 0x17000..=0x18cda
+            | 0x18cff..=0x18d20
+            | 0x18d80..=0x18df2
+            | 0x18e00..=0x19191
+            | 0x191a0..=0x191d2
+            | 0x1aff0..=0x1aff3
+            | 0x1aff5..=0x1affb
+            | 0x1affd..=0x1affe
+            | 0x1b000..=0x1b128
+            | 0x1b132
+            | 0x1b150..=0x1b152
+            | 0x1b155
+            | 0x1b164..=0x1b168
+            | 0x1b170..=0x1b2fb
+            | 0x1d300..=0x1d356
+            | 0x1d360..=0x1d376
+            | 0x1f1ae
+            | 0x1f200
+            | 0x1f202
+            | 0x1f210..=0x1f219
+            | 0x1f21b..=0x1f22e
+            | 0x1f230..=0x1f231
+            | 0x1f237
+            | 0x1f23b
+            | 0x1f240..=0x1f248
+            | 0x1f260..=0x1f265
+            | 0x1f7da
+            | 0x20000..=0x3fffd
+    )
+}
+
+fn overlaps_marked_run(marked_runs: &[Range<usize>], span: &Range<usize>) -> bool {
+    marked_runs
+        .iter()
+        .any(|run| span.start < run.end && run.start < span.end)
+}
+
+fn contains_tag_ascii_case_insensitive(haystack: &str, tag_name: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = tag_name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            if j + needle.len() <= bytes.len()
+                && bytes[j..j + needle.len()].eq_ignore_ascii_case(needle)
+            {
+                let next = bytes.get(j + needle.len()).copied();
+                if matches!(
+                    next,
+                    None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                ) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn choose_inline_tags(
+    inner: &str,
+    primary_name: &str,
+    primary: (&'static str, &'static str),
+    fallback_name: &str,
+    fallback: (&'static str, &'static str),
+) -> Option<(&'static str, &'static str)> {
+    if !contains_tag_ascii_case_insensitive(inner, primary_name) {
+        Some(primary)
+    } else if !contains_tag_ascii_case_insensitive(inner, fallback_name) {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn collect_cjk_delimiter_replacements(
+    node: &mdast::Node,
+    source: &str,
+    marks: &[usize],
+    marked_runs: &[Range<usize>],
+    replacements: &mut Vec<(Range<usize>, &'static str)>,
+) {
+    if let Some(position) = node.position() {
+        let orig_start = unmap_cjk_marked_offset(marks, position.start.offset);
+        let orig_end = unmap_cjk_marked_offset(marks, position.end.offset);
+        let bytes = source.as_bytes();
+
+        match node {
+            mdast::Node::Strong(_) => {
+                if orig_end >= orig_start + 4
+                    && bytes.get(orig_start..orig_start + 2) == Some(b"**")
+                    && bytes.get(orig_end - 2..orig_end) == Some(b"**")
+                {
+                    let open = orig_start..orig_start + 2;
+                    let close = orig_end - 2..orig_end;
+                    if (overlaps_marked_run(marked_runs, &open)
+                        || overlaps_marked_run(marked_runs, &close))
+                        && let Some(inner) = source.get(open.end..close.start)
+                        && let Some((open_tag, close_tag)) = choose_inline_tags(
+                            inner,
+                            "strong",
+                            ("<strong>", "</strong>"),
+                            "b",
+                            ("<b>", "</b>"),
+                        )
+                    {
+                        replacements.push((open, open_tag));
+                        replacements.push((close, close_tag));
+                    }
+                }
+            }
+            mdast::Node::Emphasis(_) => {
+                if orig_end >= orig_start + 2
+                    && bytes.get(orig_start) == Some(&b'*')
+                    && bytes.get(orig_end - 1) == Some(&b'*')
+                {
+                    let open = orig_start..orig_start + 1;
+                    let close = orig_end - 1..orig_end;
+                    if (overlaps_marked_run(marked_runs, &open)
+                        || overlaps_marked_run(marked_runs, &close))
+                        && let Some(inner) = source.get(open.end..close.start)
+                        && let Some((open_tag, close_tag)) =
+                            choose_inline_tags(inner, "em", ("<em>", "</em>"), "i", ("<i>", "</i>"))
+                    {
+                        replacements.push((open, open_tag));
+                        replacements.push((close, close_tag));
+                    }
+                }
+            }
+            mdast::Node::Delete(delete) => {
+                let open_len = delete
+                    .children
+                    .first()
+                    .and_then(|child| child.position())
+                    .map(|pos| {
+                        unmap_cjk_marked_offset(marks, pos.start.offset).saturating_sub(orig_start)
+                    })
+                    .unwrap_or(0);
+                let close_len = delete
+                    .children
+                    .last()
+                    .and_then(|child| child.position())
+                    .map(|pos| {
+                        orig_end.saturating_sub(unmap_cjk_marked_offset(marks, pos.end.offset))
+                    })
+                    .unwrap_or(0);
+                if matches!(open_len, 1 | 2)
+                    && open_len == close_len
+                    && orig_end >= orig_start + open_len + close_len
+                    && bytes
+                        .get(orig_start..orig_start + open_len)
+                        .is_some_and(|slice| slice.iter().all(|&b| b == b'~'))
+                    && bytes
+                        .get(orig_end - close_len..orig_end)
+                        .is_some_and(|slice| slice.iter().all(|&b| b == b'~'))
+                {
+                    let open = orig_start..orig_start + open_len;
+                    let close = orig_end - close_len..orig_end;
+                    if (overlaps_marked_run(marked_runs, &open)
+                        || overlaps_marked_run(marked_runs, &close))
+                        && let Some(inner) = source.get(open.end..close.start)
+                        && let Some((open_tag, close_tag)) = choose_inline_tags(
+                            inner,
+                            "del",
+                            ("<del>", "</del>"),
+                            "s",
+                            ("<s>", "</s>"),
+                        )
+                    {
+                        replacements.push((open, open_tag));
+                        replacements.push((close, close_tag));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for child in node.children().into_iter().flatten() {
+        collect_cjk_delimiter_replacements(child, source, marks, marked_runs, replacements);
+    }
+}
+
+fn map_prepared_offset(edits: &[MarkdownSourceEdit], offset: usize, is_end: bool) -> usize {
+    let mut delta: isize = 0;
+    for edit in edits {
+        if is_end {
+            if offset <= edit.rewritten.start {
+                break;
+            }
+            if offset <= edit.rewritten.end {
+                return edit.original.end;
+            }
+        } else {
+            if offset < edit.rewritten.start {
+                break;
+            }
+            if offset < edit.rewritten.end {
+                return edit.original.start;
+            }
+        }
+        delta += edit.rewritten.len() as isize - edit.original.len() as isize;
+    }
+    (offset as isize - delta).max(0) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +1117,136 @@ mod tests {
         assert_eq!(
             plain_text(&escaped),
             "first line\nsecond line\nindented text"
+        );
+    }
+
+    #[test]
+    fn cjk_emphasis_rewrites_screenshot_and_common_cjk_cases() {
+        // Exact failing case from the screenshot: closing `**` after fullwidth `）` before `下`.
+        let screenshot = "你截图里看到的是**默认分支（`main`）**下的状态";
+        let prepared = prepare_cjk_emphasis(screenshot);
+        assert_eq!(
+            prepared.text,
+            "你截图里看到的是<strong>默认分支（`main`）</strong>下的状态"
+        );
+        assert_eq!(
+            plain_text(screenshot),
+            "你截图里看到的是默认分支（main）下的状态"
+        );
+
+        // Opening and closing beside CJK punctuation.
+        assert_eq!(
+            prepare_cjk_emphasis("这是**「重点」**吗").text,
+            "这是<strong>「重点」</strong>吗"
+        );
+        assert_eq!(
+            prepare_cjk_emphasis("中**“引号”**中").text,
+            "中<strong>“引号”</strong>中"
+        );
+        // Closing after fullwidth colon before ASCII digit/letter.
+        assert_eq!(
+            prepare_cjk_emphasis("**涨幅：**5%").text,
+            "<strong>涨幅：</strong>5%"
+        );
+        assert_eq!(
+            prepare_cjk_emphasis("**注意：**这里").text,
+            "<strong>注意：</strong>这里"
+        );
+        // Inline code wrapped directly in bold between CJK characters.
+        assert_eq!(
+            prepare_cjk_emphasis("请修改**`Cargo.toml`**文件").text,
+            "请修改<strong>`Cargo.toml`</strong>文件"
+        );
+        // Italic and strikethrough beside CJK punctuation.
+        assert_eq!(
+            prepare_cjk_emphasis("这是*「斜体」*吗").text,
+            "这是<em>「斜体」</em>吗"
+        );
+        assert_eq!(
+            prepare_cjk_emphasis("~~删除：~~了").text,
+            "<del>删除：</del>了"
+        );
+        // Nested bold+italic sharing a single `***` run.
+        assert_eq!(
+            prepare_cjk_emphasis("中***「重点」***中").text,
+            "中<em><strong>「重点」</strong></em>中"
+        );
+        // Table cell with CJK bold.
+        assert_eq!(
+            prepare_cjk_emphasis("| **默认分支（`main`）**下的状态 |\n| --- |\n| ok |").text,
+            "| <strong>默认分支（`main`）</strong>下的状态 |\n| --- |\n| ok |"
+        );
+    }
+
+    #[test]
+    fn cjk_emphasis_leaves_code_escaped_and_ordinary_markdown_untouched() {
+        for unchanged in [
+            "**bold** and *italic*",
+            "中**文**字",
+            "naïve**“q”**x",
+            "`**默认分支（main）**下的状态`",
+            "```markdown\n**默认分支（`main`）**下的状态\n```",
+            "\\**涨幅：\\**5%",
+            "> **中文**",
+            ">**中文**",
+            "- 列表 * 项",
+            "你截图里看到的是**默认分支（`main`）",
+        ] {
+            let prepared = prepare_cjk_emphasis(unchanged);
+            assert!(
+                matches!(prepared.text, Cow::Borrowed(_)),
+                "expected borrowed output for {unchanged:?}, got {:?}",
+                prepared.text
+            );
+            assert!(
+                prepared.edits.is_empty(),
+                "unexpected edits for {unchanged:?}"
+            );
+        }
+        assert_eq!(
+            plain_text("`**默认分支（main）**下的状态`"),
+            "**默认分支（main）**下的状态"
+        );
+    }
+
+    #[test]
+    fn cjk_emphasis_source_ranges_map_back_to_original_markdown() {
+        let source = "是**默认分支（`main`）**下";
+        let prepared = prepare_cjk_emphasis(source);
+        assert_eq!(prepared.text, "是<strong>默认分支（`main`）</strong>下");
+
+        // Selecting the full prepared text maps back to the full original source.
+        assert_eq!(
+            &source[map_prepared_source_range(&prepared.edits, 0..prepared.text.len())],
+            source
+        );
+
+        // Selecting the inner text between `<strong>` and `</strong>` maps to the inner raw slice.
+        let inner = "默认分支（`main`）";
+        let inner_start = prepared.text.find(inner).expect("inner in prepared");
+        let inner_end = inner_start + inner.len();
+        assert_eq!(
+            &source[map_prepared_source_range(&prepared.edits, inner_start..inner_end)],
+            inner
+        );
+
+        // Selecting across the opening and closing tags maps to the raw `**...**` slice.
+        let tag_start = prepared.text.find("<strong>").expect("open tag");
+        let tag_end = prepared.text.find("</strong>").expect("close tag") + "</strong>".len();
+        assert_eq!(
+            &source[map_prepared_source_range(&prepared.edits, tag_start..tag_end)],
+            "**默认分支（`main`）**"
+        );
+
+        // Selecting text strictly before or after the rewritten span maps cleanly.
+        assert_eq!(
+            &source[map_prepared_source_range(&prepared.edits, 0.."是".len())],
+            "是"
+        );
+        let tail_start = prepared.text.len() - "下".len();
+        assert_eq!(
+            &source[map_prepared_source_range(&prepared.edits, tail_start..prepared.text.len())],
+            "下"
         );
     }
 }

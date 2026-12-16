@@ -192,18 +192,20 @@ pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
 /// Filters a persisted interface-font selection against the families available
 /// on the current platform.
 ///
-/// On Windows, DirectWrite rejects the bundled WOFF2 `Inter Variable` faces.
-/// When persisted state from an earlier install (or a Linux headless runtime)
-/// still names `"Inter Variable"` and no family by that name is installed,
-/// treat the selection as `None` (System UI) rather than letting GPUI's
-/// missing-font cascade hijack the UI onto `Lilex`.
+/// DirectWrite on Windows and `fontdb` (`ttf-parser`) on Linux reject the
+/// bundled WOFF2 `Inter Variable` faces. When persisted state from an earlier
+/// install still names `"Inter Variable"` and no family by that name is
+/// installed, treat the selection as `None` (System UI) rather than letting
+/// GPUI's missing-font cascade fall back to `DejaVu Sans` at Regular weight
+/// (which collapses all bold/semibold Latin and CJK runs) or hijack the UI
+/// onto `Lilex`.
 pub fn effective_interface_font_selection<'a>(
     configured: Option<&'a str>,
     available_families: &[String],
 ) -> Option<&'a str> {
     effective_interface_font_selection_with(
         configured,
-        cfg!(target_os = "windows"),
+        cfg!(any(target_os = "windows", target_os = "linux")),
         available_families,
     )
 }
@@ -250,7 +252,9 @@ fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::Sh
     else {
         return SYSTEM_UI_FONT_FAMILY.into();
     };
-    if cfg!(target_os = "windows") && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family) {
+    if cfg!(any(target_os = "windows", target_os = "linux"))
+        && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family)
+    {
         let available = cx.text_system().all_font_names();
         return resolve_interface_font_family_with(Some(family), true, &available);
     }

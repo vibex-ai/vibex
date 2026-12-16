@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag,
+    TagEnd,
 };
+use vibex_ui::markdown::{CJK_EMPHASIS_MARK, mark_cjk_emphasis, unmap_cjk_marked_offset};
 
 use crate::markdown::html::{HtmlParseResult, parse_html_fragment};
 use crate::markdown::limits::{MarkdownLimits, bounded_text, utf8_prefix};
@@ -168,8 +170,22 @@ impl ParserState {
             | Options::ENABLE_SUPERSCRIPT
             | Options::ENABLE_SUBSCRIPT;
         let source = self.source.clone();
-        for (event, offset) in Parser::new_ext(&source, options).into_offset_iter() {
-            let range = SourceRange::from(offset);
+        let (marked, marks) = mark_cjk_emphasis(&source);
+        let strip_marks = !marks.is_empty();
+        for (event, offset) in Parser::new_ext(&marked, options).into_offset_iter() {
+            let range = if strip_marks {
+                SourceRange::new(
+                    unmap_cjk_marked_offset(&marks, offset.start),
+                    unmap_cjk_marked_offset(&marks, offset.end),
+                )
+            } else {
+                SourceRange::from(offset)
+            };
+            let event = if strip_marks {
+                strip_cjk_emphasis_marks_from_event(event)
+            } else {
+                event
+            };
             if self.handle_inline_html_capture(&event, range) {
                 continue;
             }
@@ -1199,6 +1215,55 @@ fn is_void_inline_tag(token: &str, tag: &str) -> bool {
     matches!(tag, "br" | "img") || token.trim_end().ends_with("/>")
 }
 
+fn strip_cjk_marks_cow(value: CowStr<'_>) -> CowStr<'_> {
+    if value.contains(CJK_EMPHASIS_MARK) {
+        CowStr::Boxed(value.replace(CJK_EMPHASIS_MARK, "").into_boxed_str())
+    } else {
+        value
+    }
+}
+
+fn strip_cjk_emphasis_marks_from_event(event: Event<'_>) -> Event<'_> {
+    match event {
+        Event::Text(text) => Event::Text(strip_cjk_marks_cow(text)),
+        Event::Code(code) => Event::Code(strip_cjk_marks_cow(code)),
+        Event::InlineMath(math) => Event::InlineMath(strip_cjk_marks_cow(math)),
+        Event::DisplayMath(math) => Event::DisplayMath(strip_cjk_marks_cow(math)),
+        Event::Html(html) => Event::Html(strip_cjk_marks_cow(html)),
+        Event::InlineHtml(html) => Event::InlineHtml(strip_cjk_marks_cow(html)),
+        Event::FootnoteReference(label) => Event::FootnoteReference(strip_cjk_marks_cow(label)),
+        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => Event::Start(Tag::CodeBlock(
+            CodeBlockKind::Fenced(strip_cjk_marks_cow(info)),
+        )),
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: strip_cjk_marks_cow(dest_url),
+            title: strip_cjk_marks_cow(title),
+            id: strip_cjk_marks_cow(id),
+        }),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Image {
+            link_type,
+            dest_url: strip_cjk_marks_cow(dest_url),
+            title: strip_cjk_marks_cow(title),
+            id: strip_cjk_marks_cow(id),
+        }),
+        Event::Start(Tag::FootnoteDefinition(label)) => {
+            Event::Start(Tag::FootnoteDefinition(strip_cjk_marks_cow(label)))
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,5 +1722,68 @@ A -> B: hi
             diagnostic.code,
             "markdown_node_limit" | "markdown_html_limit"
         )));
+    }
+
+    #[test]
+    fn cjk_emphasis_beside_punctuation_parses_strong_and_preserves_inline_code() {
+        let document = parse_markdown(input("你截图里看到的是**默认分支（`main`）**下的状态", 17));
+
+        let Block::Paragraph(inlines) = &document.blocks[0].kind else {
+            panic!("expected paragraph, got {:?}", document.blocks[0].kind);
+        };
+        assert_eq!(
+            document.plain_text(),
+            "你截图里看到的是默认分支（main）下的状态"
+        );
+        assert!(!document.plain_text().contains(CJK_EMPHASIS_MARK));
+        assert_eq!(inlines.len(), 3, "got {inlines:?}");
+        assert!(matches!(&inlines[0].kind, Inline::Text(text) if text == "你截图里看到的是"));
+        let Inline::Strong(strong_children) = &inlines[1].kind else {
+            panic!("expected Inline::Strong, got {:?}", inlines[1].kind);
+        };
+        assert_eq!(strong_children.len(), 3, "got {strong_children:?}");
+        assert!(matches!(&strong_children[0].kind, Inline::Text(text) if text == "默认分支（"));
+        assert!(matches!(&strong_children[1].kind, Inline::Code(code) if code == "main"));
+        assert!(matches!(&strong_children[2].kind, Inline::Text(text) if text == "）"));
+        assert!(matches!(&inlines[2].kind, Inline::Text(text) if text == "下的状态"));
+    }
+
+    #[test]
+    fn cjk_emphasis_supports_italic_strikethrough_and_leaves_code_untouched() {
+        let document = parse_markdown(input(
+            "**涨幅：**5%，*「斜体」*、~~删除：~~了，代码 `**默认分支（a）**`",
+            18,
+        ));
+
+        let Block::Paragraph(inlines) = &document.blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            inlines.iter().any(|node| matches!(
+                &node.kind,
+                Inline::Strong(children) if children.iter().any(|child| matches!(&child.kind, Inline::Text(text) if text == "涨幅："))
+            )),
+            "expected Strong(涨幅：), got {inlines:?}"
+        );
+        assert!(
+            inlines.iter().any(|node| matches!(
+                &node.kind,
+                Inline::Emphasis(children) if children.iter().any(|child| matches!(&child.kind, Inline::Text(text) if text == "「斜体」"))
+            )),
+            "expected Emphasis(「斜体」), got {inlines:?}"
+        );
+        assert!(
+            inlines.iter().any(|node| matches!(
+                &node.kind,
+                Inline::Deletion(children) if children.iter().any(|child| matches!(&child.kind, Inline::Text(text) if text == "删除："))
+            )),
+            "expected Deletion(删除：), got {inlines:?}"
+        );
+        assert!(
+            inlines.iter().any(
+                |node| matches!(&node.kind, Inline::Code(code) if code == "**默认分支（a）**")
+            ),
+            "inline code should stay literal without CJK marks, got {inlines:?}"
+        );
     }
 }

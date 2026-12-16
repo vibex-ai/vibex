@@ -685,10 +685,13 @@ struct PendingWorkspace {
 #[derive(Clone)]
 struct MarkdownPreviewState {
     state: Entity<TextViewState>,
-    /// The source the state was last handed, so a reloaded file replaces the
+    /// The raw source the state was last handed, so a reloaded file replaces the
     /// document and an unchanged one costs nothing.
     source: Arc<str>,
-    /// How many bytes of `source` the view has been handed so far.
+    /// The prepared Markdown handed to the text view (shares `source` when no
+    /// CJK emphasis normalization was needed).
+    rendered_source: Arc<str>,
+    /// How many bytes of `rendered_source` the view has been handed so far.
     fed_bytes: usize,
     /// The block count the view reported when the last chunk was pushed, so the
     /// next chunk waits for that one to land. `None` before the first push.
@@ -17015,7 +17018,6 @@ impl CodeWorkbench {
         source: &Arc<str>,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
-        let first_chunk = markdown_preview_chunk_end(source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
         if let Some(entry) = self.markdown_previews.get_mut(path) {
             let state = entry.state.clone();
             // The pointer answers for the frame-by-frame path; the scan behind a
@@ -17025,16 +17027,25 @@ impl CodeWorkbench {
             let unchanged = entry.source.len() == source.len()
                 && (Arc::ptr_eq(&entry.source, source) || entry.source == *source);
             if !unchanged {
+                let (rendered_source, _) = crate::markdown::prepare_markdown_source(source);
+                let first_chunk =
+                    markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
                 entry.source = source.clone();
+                entry.rendered_source = rendered_source.clone();
                 entry.fed_bytes = first_chunk;
                 entry.blocks_last_pushed = None;
                 entry.frames_waited = 0;
-                state.update(cx, |state, cx| state.set_text(&source[..first_chunk], cx));
+                state.update(cx, |state, cx| {
+                    state.set_text(&rendered_source[..first_chunk], cx)
+                });
             }
             return state;
         }
 
-        let state = cx.new(|cx| TextViewState::markdown(&source[..first_chunk], cx));
+        let (rendered_source, _) = crate::markdown::prepare_markdown_source(source);
+        let first_chunk =
+            markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
+        let state = cx.new(|cx| TextViewState::markdown(&rendered_source[..first_chunk], cx));
         if self.markdown_previews.len() >= MARKDOWN_PREVIEW_STATE_LIMIT
             && let Some(evicted) = self
                 .markdown_previews
@@ -17051,6 +17062,7 @@ impl CodeWorkbench {
             MarkdownPreviewState {
                 state: state.clone(),
                 source: source.clone(),
+                rendered_source,
                 fed_bytes: first_chunk,
                 blocks_last_pushed: None,
                 frames_waited: 0,
@@ -17071,7 +17083,7 @@ impl CodeWorkbench {
         let Some(entry) = self.markdown_previews.get_mut(path) else {
             return;
         };
-        let source = entry.source.clone();
+        let source = entry.rendered_source.clone();
         if entry.fed_bytes >= source.len() {
             return;
         }

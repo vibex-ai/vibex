@@ -1102,6 +1102,11 @@ fn file_viewer(
             let body = match preview.kind {
                 FilePreviewKindView::Markdown if !force_source => {
                     let selection = session::track_text_selection();
+                    let prepared_body =
+                        match vibex_ui::markdown::prepare_cjk_emphasis(&preview.body).text {
+                            std::borrow::Cow::Borrowed(_) => preview.body,
+                            std::borrow::Cow::Owned(rewritten) => rewritten,
+                        };
                     scroll()
                         .flex_1()
                         .child(
@@ -1110,7 +1115,7 @@ fn file_viewer(
                                 .py(px(theme::SPACING_SM))
                                 .child(
                                     text_view()
-                                        .markdown(Some(SharedString::from(preview.body)))
+                                        .markdown(Some(SharedString::from(prepared_body)))
                                         .options(MarkdownOptions::default)
                                         .selectable(true)
                                         .on_selection_change(
