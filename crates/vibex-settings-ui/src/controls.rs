@@ -49,17 +49,17 @@ pub fn begin_page_render(section_scope: u32, reveal_highlighted: bool) {
     PENDING_HIGHLIGHT_REVEAL.with(|r| r.set(reveal_highlighted));
 }
 
-fn next_control_key(prefix: &str, salt: &str) -> Arc<str> {
+fn next_control_key(prefix: &str, suffix: &str) -> Arc<str> {
     let scope = CONTROL_KEY_SCOPE.with(Cell::get);
     let seq = CONTROL_KEY_SEQ.with(|n| {
         let cur = n.get();
         n.set(cur.wrapping_add(1));
         cur
     });
-    if salt.is_empty() {
+    if suffix.is_empty() {
         Arc::from(format!("settings:s{scope}:{prefix}:{seq}"))
     } else {
-        Arc::from(format!("settings:s{scope}:{prefix}:{seq}:{salt}"))
+        Arc::from(format!("settings:s{scope}:{prefix}:{seq}:{suffix}"))
     }
 }
 
@@ -775,7 +775,7 @@ pub fn text_field(
     value: impl IntoReactive<String>,
     placeholder: impl Into<String>,
     monospace: bool,
-    password: bool,
+    masked: bool,
     on_elevated: bool,
     width_px: Option<f32>,
     theme: SettingsTheme,
@@ -793,7 +793,7 @@ pub fn text_field(
     if monospace {
         inp = inp.font_family(SharedString::from("monospace"));
     }
-    if password {
+    if masked {
         inp = inp.masked(true);
     }
 
@@ -822,7 +822,7 @@ pub fn text_field_interactive(
     value: impl IntoReactive<String>,
     placeholder: impl Into<String>,
     monospace: bool,
-    password: bool,
+    masked: bool,
     on_elevated: bool,
     width_px: Option<f32>,
     auto_focus: bool,
@@ -844,7 +844,7 @@ pub fn text_field_interactive(
     if monospace {
         inp = inp.font_family(SharedString::from("monospace"));
     }
-    if password {
+    if masked {
         inp = inp.masked(true);
     }
     if auto_focus {
@@ -1402,15 +1402,15 @@ pub fn modal_dialog(
     }
 
     let scrim_motion = motion().entering(
-        MotionSpec::new(KeyframeTiming::new(150.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
             .values(MotionChannel::Opacity, [0.0, 1.0]),
     );
     let card_motion = motion().entering(
-        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+        MotionSpec::new(KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
             .values(MotionChannel::Opacity, [0.0, 1.0])
-            .values(MotionChannel::ScaleX, [0.97, 1.0])
-            .values(MotionChannel::ScaleY, [0.97, 1.0])
-            .values(MotionChannel::TranslateY, [6.0, 0.0]),
+            .values(MotionChannel::ScaleX, [0.98, 1.0])
+            .values(MotionChannel::ScaleY, [0.98, 1.0])
+            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
     );
 
     let card = view()

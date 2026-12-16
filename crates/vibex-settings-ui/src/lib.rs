@@ -1884,8 +1884,8 @@ mod tests {
         let controls_src = include_str!("controls.rs");
         assert!(
             controls_src.contains("inp = inp.masked(true);")
-                && !controls_src.contains("let _ = password;"),
-            "text_field must wire password masking via .masked(true)"
+                && !controls_src.contains("let _ = masked;"),
+            "text_field must wire input masking via .masked(true)"
         );
 
         let modals_src = include_str!("modals.rs");

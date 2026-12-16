@@ -515,8 +515,9 @@ mod tests {
     fn claim_request(
         offer: &RemoteCreatePairingOfferResponse,
         key_byte: u8,
-        nonce: &str,
     ) -> RemoteClaimPairingOfferRequest {
+        let mut random_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut random_bytes);
         RemoteClaimPairingOfferRequest {
             offer_id: offer.offer.summary.offer_id.clone(),
             one_time_challenge: offer.offer.one_time_challenge.clone(),
@@ -528,7 +529,7 @@ mod tests {
                 .clone(),
             display_name: format!("Phone {key_byte}"),
             device_identity_public_key: URL_SAFE_NO_PAD.encode([key_byte; 32]),
-            claim_nonce: nonce.to_string(),
+            claim_nonce: URL_SAFE_NO_PAD.encode(random_bytes),
         }
     }
 
@@ -574,11 +575,8 @@ mod tests {
         )
         .unwrap();
         assert!(canceled.canceled);
-        let error = RemoteTrustService::claim_pairing_offer(
-            &conn,
-            claim_request(&created, 3, "claim-nonce-canceled"),
-        )
-        .unwrap_err();
+        let error =
+            RemoteTrustService::claim_pairing_offer(&conn, claim_request(&created, 3)).unwrap_err();
         assert_eq!(error.code, "remote_pairing_offer_canceled");
         let audits = RemoteAuditRepository::list(
             &conn,
@@ -608,7 +606,7 @@ mod tests {
         apply_migrations(&mut conn).unwrap();
 
         let created = create_offer(&conn, &identity);
-        let mut wrong_identity = claim_request(&created, 4, "claim-nonce-wrong-identity");
+        let mut wrong_identity = claim_request(&created, 4);
         wrong_identity.expected_server_id = "server-wrong".to_string();
         assert_eq!(
             RemoteTrustService::claim_pairing_offer(&conn, wrong_identity)
@@ -616,7 +614,7 @@ mod tests {
                 .code,
             "remote_pairing_server_identity_mismatch"
         );
-        let mut tampered = claim_request(&created, 4, "claim-nonce-tampered");
+        let mut tampered = claim_request(&created, 4);
         tampered.one_time_challenge = secure_secret("pair");
         assert_eq!(
             RemoteTrustService::claim_pairing_offer(&conn, tampered)
@@ -625,22 +623,16 @@ mod tests {
             "remote_pairing_offer_challenge_invalid"
         );
 
-        let claimed = RemoteTrustService::claim_pairing_offer(
-            &conn,
-            claim_request(&created, 4, "claim-nonce-success"),
-        )
-        .unwrap();
+        let claimed =
+            RemoteTrustService::claim_pairing_offer(&conn, claim_request(&created, 4)).unwrap();
         assert_eq!(
             claimed.device.permission_level,
             RemoteDevicePermissionLevel::FullControl
         );
         assert_eq!(
-            RemoteTrustService::claim_pairing_offer(
-                &conn,
-                claim_request(&created, 4, "claim-nonce-replay"),
-            )
-            .unwrap_err()
-            .code,
+            RemoteTrustService::claim_pairing_offer(&conn, claim_request(&created, 4))
+                .unwrap_err()
+                .code,
             "remote_pairing_offer_already_claimed"
         );
 
@@ -654,12 +646,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            RemoteTrustService::claim_pairing_offer(
-                &conn,
-                claim_request(&expired, 5, "claim-nonce-expired"),
-            )
-            .unwrap_err()
-            .code,
+            RemoteTrustService::claim_pairing_offer(&conn, claim_request(&expired, 5))
+                .unwrap_err()
+                .code,
             "remote_pairing_offer_expired"
         );
     }
@@ -676,10 +665,10 @@ mod tests {
 
         let barrier = Arc::new(Barrier::new(3));
         let mut threads = Vec::new();
-        for (key, nonce) in [(7, "claim-nonce-race-a"), (8, "claim-nonce-race-b")] {
+        for key in [7, 8] {
             let database_path = database_path.clone();
             let barrier = barrier.clone();
-            let request = claim_request(&offer, key, nonce);
+            let request = claim_request(&offer, key);
             threads.push(std::thread::spawn(move || {
                 let conn = open_database(&database_path).unwrap();
                 barrier.wait();
@@ -707,7 +696,7 @@ mod tests {
 
         let first = RemoteTrustService::claim_pairing_offer(
             &conn,
-            claim_request(&create_offer(&conn, &identity), 11, "claim-nonce-first"),
+            claim_request(&create_offer(&conn, &identity), 11),
         )
         .unwrap();
         assert_eq!(first.device.grant_revision, 1);
@@ -715,8 +704,7 @@ mod tests {
 
         // The same phone pairs again: a new offer, the same long-lived device
         // identity. The trust store keeps one row for the client.
-        let mut second_request =
-            claim_request(&create_offer(&conn, &identity), 11, "claim-nonce-second");
+        let mut second_request = claim_request(&create_offer(&conn, &identity), 11);
         second_request.display_name = "Vibex Mobile".to_string();
         let second = RemoteTrustService::claim_pairing_offer(&conn, second_request).unwrap();
 
@@ -763,7 +751,7 @@ mod tests {
 
         let paired = RemoteTrustService::claim_pairing_offer(
             &conn,
-            claim_request(&create_offer(&conn, &identity), 12, "claim-nonce-revoke"),
+            claim_request(&create_offer(&conn, &identity), 12),
         )
         .unwrap();
         RemoteTrustService::revoke_device(
@@ -777,7 +765,7 @@ mod tests {
 
         let re_paired = RemoteTrustService::claim_pairing_offer(
             &conn,
-            claim_request(&create_offer(&conn, &identity), 12, "claim-nonce-again"),
+            claim_request(&create_offer(&conn, &identity), 12),
         )
         .unwrap();
         assert_eq!(re_paired.device.device_id, paired.device.device_id);
@@ -795,7 +783,7 @@ mod tests {
 
         let paired = RemoteTrustService::claim_pairing_offer(
             &conn,
-            claim_request(&create_offer(&conn, &identity), 14, "claim-nonce-first"),
+            claim_request(&create_offer(&conn, &identity), 14),
         )
         .unwrap();
         let proof = vibex_core::RemoteAuthProof {
@@ -812,7 +800,7 @@ mod tests {
 
         let re_paired = RemoteTrustService::claim_pairing_offer(
             &conn,
-            claim_request(&create_offer(&conn, &identity), 14, "claim-nonce-second"),
+            claim_request(&create_offer(&conn, &identity), 14),
         )
         .unwrap();
         assert_eq!(re_paired.device.device_id, proof.device_id);
@@ -849,11 +837,8 @@ mod tests {
         // row keeps its role, its grant, and its device id, and the offer
         // stays claimable.
         let offer = create_offer(&conn, &identity);
-        let error = RemoteTrustService::claim_pairing_offer(
-            &conn,
-            claim_request(&offer, 13, "claim-nonce-worker"),
-        )
-        .unwrap_err();
+        let error =
+            RemoteTrustService::claim_pairing_offer(&conn, claim_request(&offer, 13)).unwrap_err();
         assert_eq!(error.code, "remote_pairing_role_mismatch");
         let devices = RemoteDeviceRepository::list(&conn).unwrap();
         assert_eq!(devices.len(), 1);
@@ -877,10 +862,7 @@ mod tests {
                 .claimed_at_ms
                 .is_none()
         );
-        RemoteTrustService::claim_pairing_offer(
-            &conn,
-            claim_request(&offer, 14, "claim-nonce-phone"),
-        )
-        .expect("the refused claim left the offer claimable");
+        RemoteTrustService::claim_pairing_offer(&conn, claim_request(&offer, 14))
+            .expect("the refused claim left the offer claimable");
     }
 }
