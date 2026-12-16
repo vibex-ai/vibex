@@ -61,7 +61,6 @@ use crate::controls::{begin_page_render, ghost_btn, icon_btn};
 use crate::state::{ActiveSettingsModal, OperatorListenerDraft, SettingsUiSignals};
 use crate::theme::{mix_hsla, with_alpha};
 
-const SETTINGS_DIALOG_RADIUS: f32 = 14.0;
 const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
 const SETTINGS_NAVIGATION_WIDTH: f32 = 236.0;
 const SETTINGS_NAVIGATION_SEARCH_HEIGHT: f32 = 32.0;
@@ -223,6 +222,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let page_motion = motion();
     let page_scroll_ref = element_ref();
     let last_animated_section = signal(effective_section_for(&initial));
+    let suppress_page_motion_for_reopen = signal(false);
     let last_consumed_reveal_seq = signal(0_u64);
 
     let last_open_seq = signal(initial.open_seq);
@@ -420,6 +420,17 @@ pub fn SettingsRoot() -> impl IntoElement {
             let next_section = effective_section_for(&snap);
             if reopened || next_section != last_snap_section.get_untracked() {
                 last_snap_section.set(next_section);
+                if reopened {
+                    suppress_page_motion_for_reopen.set(true);
+                    if next_section == active_section_sig.get_untracked() {
+                        let reveal_pending = signals.highlight_reveal_seq.get_untracked()
+                            != last_consumed_reveal_seq.get_untracked();
+                        if !reveal_pending {
+                            page_scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
+                        }
+                        suppress_page_motion_for_reopen.set(false);
+                    }
+                }
                 if next_section != active_section_sig.get_untracked() {
                     active_section_sig.set(next_section);
                 }
@@ -435,7 +446,11 @@ pub fn SettingsRoot() -> impl IntoElement {
                 if !reveal_pending {
                     page_scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
                 }
-                page_motion.play(page_enter_motion_spec());
+                if suppress_page_motion_for_reopen.get_untracked() {
+                    suppress_page_motion_for_reopen.set(false);
+                } else {
+                    page_motion.play(page_enter_motion_spec());
+                }
             }
         });
     }
@@ -532,7 +547,7 @@ pub fn SettingsRoot() -> impl IntoElement {
             row.into_element()
         });
 
-        let mut content_header = view()
+        let content_header = view()
             .w_full()
             .h(px(SETTINGS_HEADER_HEIGHT))
             .px(px(24.0))
@@ -541,7 +556,6 @@ pub fn SettingsRoot() -> impl IntoElement {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .bg(theme.canvas_bg)
             .child(
                 view()
                     .flex_row()
@@ -569,14 +583,6 @@ pub fn SettingsRoot() -> impl IntoElement {
                     ),
             )
             .child(header_right);
-
-        if wide_layout {
-            content_header = content_header.rounded_tr(px(SETTINGS_DIALOG_RADIUS));
-        } else {
-            content_header = content_header
-                .rounded_tl(px(SETTINGS_DIALOG_RADIUS))
-                .rounded_tr(px(SETTINGS_DIALOG_RADIUS));
-        }
 
         // Main page body with smooth section-switch entrance transition
         let wide_channels_sig = computed(move || {
@@ -782,19 +788,7 @@ pub fn SettingsRoot() -> impl IntoElement {
             })
         };
 
-        let mut viewport = view()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .bg(theme.canvas_bg)
-            .overflow_hidden();
-        if wide_layout {
-            viewport = viewport.rounded_br(px(SETTINGS_DIALOG_RADIUS));
-        } else {
-            viewport = viewport
-                .rounded_bl(px(SETTINGS_DIALOG_RADIUS))
-                .rounded_br(px(SETTINGS_DIALOG_RADIUS));
-        }
+        let viewport = view().w_full().flex_1().min_h(px(0.0)).overflow_hidden();
 
         let is_channels_sig =
             signal(active_section_sig.get_untracked() == SettingsSection::Channels);
@@ -841,18 +835,14 @@ pub fn SettingsRoot() -> impl IntoElement {
             );
             view()
                 .size_full()
-                .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .overflow_hidden()
                 .flex_row()
-                .bg(theme.canvas_bg)
                 .child(sidebar)
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
                         .h_full()
-                        .rounded_tr(px(SETTINGS_DIALOG_RADIUS))
-                        .rounded_br(px(SETTINGS_DIALOG_RADIUS))
                         .overflow_hidden()
                         .flex_col()
                         .bg(theme.canvas_bg)
@@ -871,7 +861,6 @@ pub fn SettingsRoot() -> impl IntoElement {
             );
             view()
                 .size_full()
-                .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .overflow_hidden()
                 .flex_col()
                 .bg(theme.canvas_bg)
@@ -923,7 +912,6 @@ pub fn SettingsRoot() -> impl IntoElement {
                 .size_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .overflow_hidden()
                 .bg(rgba(0x00000000))
                 .on_layout(move |b: &Bounds<Points>| {
@@ -1109,8 +1097,6 @@ fn render_wide_sidebar(
         .h_full()
         .flex_shrink_0()
         .overflow_hidden()
-        .rounded_tl(px(SETTINGS_DIALOG_RADIUS))
-        .rounded_bl(px(SETTINGS_DIALOG_RADIUS))
         .flex_col()
         .bg(theme.sidebar_bg)
         .child(
@@ -2016,6 +2002,23 @@ mod tests {
                 .count()
                 >= 2,
             "both SSH and WSL progress modals must clamp Ready display_step to total_steps"
+        );
+    }
+
+    #[test]
+    fn shell_uses_single_background_layer_and_suppresses_reopen_page_flash() {
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+        assert!(
+            !prod_src.contains("SETTINGS_DIALOG_RADIUS"),
+            "SettingsRoot must leave outer dialog corner clipping to the desktop host so sidebar and canvas paint as clean solid blocks"
+        );
+        assert!(
+            prod_src.contains("suppress_page_motion_for_reopen"),
+            "reopening Settings must not trigger a delayed nested page fade-in during the dialog entrance"
         );
     }
 }

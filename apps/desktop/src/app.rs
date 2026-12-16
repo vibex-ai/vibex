@@ -70237,9 +70237,11 @@ impl VibexWorkbench {
         }
         self.settings_open = false;
         self.settings_snapshot = None;
-        self.settings_view.update(cx, |settings, cx| {
+        self.settings_view.update(cx, |settings, _cx| {
+            // Freeze NSH snapshot pushes while the dialog's exit animation
+            // finishes so clearing undo/notes never flashes the fading surface.
+            settings.closing_dialog = true;
             settings.shortcut_note = None;
-            cx.notify();
         });
         cx.notify();
     }
@@ -70305,7 +70307,6 @@ impl VibexWorkbench {
             }
             let on_close = workbench.clone();
             let is_dark = cx.theme().is_dark();
-            let popover = theme::semantic_color("popover", is_dark);
             let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
             let settings_for_content = settings.clone();
             let window_paddings = gpui_component::window_paddings(window);
@@ -70323,11 +70324,13 @@ impl VibexWorkbench {
                 .max_w(px(dialog_width))
                 .h(px(dialog_height))
                 .centered()
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .p_0()
                 .rounded(px(SETTINGS_DIALOG_RADIUS))
-                .bg(popover)
+                .bg(gpui::transparent_black())
                 .text_color(popover_foreground)
                 .border_0()
+                .border_color(gpui::transparent_black())
                 .close_button(false)
                 .overlay(true)
                 .overlay_closable(true)
@@ -70336,13 +70339,7 @@ impl VibexWorkbench {
                         this.finish_settings_close(cx);
                     });
                 })
-                .content(move |content, _, _| {
-                    content
-                        .min_h_0()
-                        .rounded(px(SETTINGS_DIALOG_RADIUS))
-                        .overflow_hidden()
-                        .child(settings_for_content.clone())
-                })
+                .content(move |content, _, _| content.min_h_0().child(settings_for_content.clone()))
         });
         cx.notify();
     }
@@ -117904,6 +117901,7 @@ struct FoundationSettings {
     available_shells: Arc<[(String, String)]>,
     theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     nsh_host: Option<SettingsNshHostState>,
+    closing_dialog: bool,
     open_seq: u64,
     focus_search_seq: u64,
     scroll_to_target: Option<(u64, String)>,
@@ -118093,6 +118091,7 @@ impl FoundationSettings {
             available_shells: shells,
             theme_palette_cards,
             nsh_host: None,
+            closing_dialog: false,
             open_seq: 0,
             focus_search_seq: 0,
             scroll_to_target: None,
@@ -118159,6 +118158,7 @@ impl FoundationSettings {
     }
 
     fn prepare_for_open(&mut self, cx: &mut Context<Self>) {
+        self.closing_dialog = false;
         self.open_seq = self.open_seq.wrapping_add(1);
         self.shortcut_note = None;
         self.scroll_to_target = None;
@@ -120529,6 +120529,7 @@ impl FoundationSettings {
     }
 
     fn close_settings_and_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing_dialog = true;
         self.archived_preview = None;
         let _ = self.workbench.update(cx, |wb, cx| {
             wb.settings_open = false;
@@ -121913,6 +121914,11 @@ impl FoundationSettings {
     // -----------------------------------------------------------------------
 
     fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep the exiting dialog visually frozen while Dialog's fade-out animation plays.
+        if self.closing_dialog && self.nsh_host.is_some() {
+            return;
+        }
+
         let text_system_font_count = cx.text_system().all_font_names().len();
         if self
             .nsh_host
@@ -121946,8 +121952,9 @@ impl FoundationSettings {
 
             let options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.settings".to_owned(),
-                appearance: nsh_appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
@@ -121955,6 +121962,7 @@ impl FoundationSettings {
             let locale_init = nsh_locale;
             let nsh_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(options, window, cx);
+                view.set_appearance(nsh_appearance, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<SettingsRoot>().app_id("ai.vibex.settings");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
@@ -152607,6 +152615,10 @@ mod tests {
             "open_settings must compute dialog dimensions from the live viewport inside the builder"
         );
         assert!(inside_open_dialog.contains(".centered()"));
+        assert!(
+            open_settings.contains(".entrance(gpui_component::dialog::DialogEntrance::FadeSlide)")
+        );
+        assert!(open_settings.contains(".bg(gpui::transparent_black())"));
         assert!(open_settings.contains(".h(px(dialog_height))"));
         assert!(open_settings.contains(".close_button(false)"));
         assert!(open_settings.contains(".border_0()"));
@@ -152615,6 +152627,16 @@ mod tests {
         assert!(open_settings.contains(".child(settings_for_content.clone())"));
         assert!(open_settings.contains(".rounded(px(SETTINGS_DIALOG_RADIUS))"));
         assert!(!open_settings.contains("\n                .child(settings.clone())"));
+
+        let ensure_nsh_host = source
+            .split_once("    fn ensure_nsh_host(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn handle_nsh_command("))
+            .map(|(body, _)| body)
+            .expect("ensure_nsh_host should remain inspectable");
+        assert!(ensure_nsh_host.contains("if self.closing_dialog && self.nsh_host.is_some()"));
+        assert!(ensure_nsh_host.contains("transparent: true,"));
+        assert!(ensure_nsh_host.contains("appearance: nsh_platform_gpui::Appearance::System,"));
+        assert!(ensure_nsh_host.contains("view.set_appearance(nsh_appearance, cx);"));
 
         let settings = source
             .split_once("impl Render for FoundationSettings")
