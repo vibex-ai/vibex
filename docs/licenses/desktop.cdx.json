@@ -50745,6 +50745,7 @@
         "cargo:pdfium-render@0.9.3:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:qrcode@0.14.1:c19b7c6f923b580a",
+        "cargo:raw-window-handle@0.6.2:c19b7c6f923b580a",
         "cargo:regex@1.12.4:c19b7c6f923b580a",
         "cargo:reqwest@0.13.4:c19b7c6f923b580a",
         "cargo:resvg@0.46.0:c19b7c6f923b580a",
@@ -51043,6 +51044,7 @@
         "cargo:nsh-core@0.9.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:vibex-brands@0.1.15:ce284250f9f249a9",
         "cargo:vibex-core@0.1.15:a1f32ad3e304847a",
         "cargo:vibex-desktop-model@0.1.15:3eccb8226f5ee757",
         "cargo:vibex-ui@0.1.15:5b03b27578a01810"
@@ -51123,6 +51125,7 @@
         "cargo:gpui-fast@0.1.22:c19b7c6f923b580a",
         "cargo:markdown@1.0.0:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
+        "cargo:regex@1.12.4:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",

@@ -1313,8 +1313,13 @@ mod tests {
         cx.run_until_parked();
     }
 
+    // `nsh_platform_gpui::rt::init` binds a single process-wide `OnceLock` job
+    // channel to the first `TestScheduler` that mounts an `AppView`. Keep all
+    // `UsageView` GPUI tests in one `#[gpui::test]` so every `AppView` runs on
+    // the same `TestAppContext` thread instead of waking a scheduler on another
+    // test thread.
     #[gpui::test]
-    fn usage_view_mounts_nsh_host_and_skips_redundant_snapshot_pushes(cx: &mut TestAppContext) {
+    fn usage_view_mounts_nsh_host_handles_commands_and_pushes_updates(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|_, _| UsageView::new());
 
@@ -1338,15 +1343,37 @@ mod tests {
             rev_after_second_draw, 1,
             "unchanged GPUI repaints must not push redundant NSH snapshots"
         );
-    }
 
-    #[gpui::test]
-    fn usage_view_handles_nsh_commands_for_range_dimension_filters_and_sort(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|_, _| UsageView::new());
+        // State changes push an updated snapshot and DismissError clears the error.
+        view.update(cx, |this, cx| {
+            this.statistics = Some(Arc::new(empty_statistics()));
+            this.error = Some(("err".to_string(), "boom".to_string()));
+            this.mark_dirty();
+            cx.notify();
+        });
 
+        draw_window(cx);
+
+        view.read_with(cx, |this, _| {
+            let host = this.nsh_host.as_ref().unwrap();
+            assert_eq!(host.revision, 2);
+            let snap = host.bridge.latest_snapshot();
+            assert!(snap.statistics.is_some());
+            assert_eq!(snap.error, Some(("err".to_string(), "boom".to_string())));
+        });
+
+        view.update(cx, |this, cx| {
+            this.handle_nsh_command(UsageCommand::DismissError, cx);
+        });
+        draw_window(cx);
+
+        view.read_with(cx, |this, _| {
+            let host = this.nsh_host.as_ref().unwrap();
+            assert_eq!(host.revision, 3);
+            assert!(host.bridge.latest_snapshot().error.is_none());
+        });
+
+        // NSH commands update range, dimension, filters, and sort state.
         view.update(cx, |this, cx| {
             this.handle_nsh_command(
                 UsageCommand::ChooseCustomRange {
@@ -1410,42 +1437,6 @@ mod tests {
                 this.request.sort_direction,
                 AgentUsageSortDirection::Ascending
             );
-        });
-    }
-
-    #[gpui::test]
-    fn usage_view_pushes_updated_statistics_snapshot_when_state_changes(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|_, _| UsageView::new());
-
-        draw_window(cx);
-
-        view.update(cx, |this, cx| {
-            this.statistics = Some(Arc::new(empty_statistics()));
-            this.error = Some(("err".to_string(), "boom".to_string()));
-            this.mark_dirty();
-            cx.notify();
-        });
-
-        draw_window(cx);
-
-        view.read_with(cx, |this, _| {
-            let host = this.nsh_host.as_ref().unwrap();
-            assert_eq!(host.revision, 2);
-            let snap = host.bridge.latest_snapshot();
-            assert!(snap.statistics.is_some());
-            assert_eq!(snap.error, Some(("err".to_string(), "boom".to_string())));
-        });
-
-        view.update(cx, |this, cx| {
-            this.handle_nsh_command(UsageCommand::DismissError, cx);
-        });
-        draw_window(cx);
-
-        view.read_with(cx, |this, _| {
-            let host = this.nsh_host.as_ref().unwrap();
-            assert_eq!(host.revision, 3);
-            assert!(host.bridge.latest_snapshot().error.is_none());
         });
     }
 

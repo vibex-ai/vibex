@@ -750,6 +750,27 @@ impl TuiTheme {
         };
         // Body copy, so a markdown-only colour never has to reach for `roles`.
         let body_rgb = token("muted-foreground", foreground_rgb);
+        let code = syntax
+            .code
+            .unwrap_or_else(|| color(token("chart-category-3", 0x4bbf9a)));
+        let link = color(token("chart-category-2", 0x5aa6d8));
+        // Numbers and paths are the two other things a sentence is full of
+        // once it mentions code, and one colour for all three is what makes
+        // a technical paragraph read as one grey block.
+        let code_number = syntax
+            .number
+            .filter(|colour| *colour != code && *colour != link)
+            .unwrap_or_else(|| color(token("chart-category-4", 0xd8a94a)));
+        let code_path = syntax
+            .attribute
+            .filter(|colour| *colour != code && *colour != code_number)
+            .unwrap_or_else(|| color(token("chart-category-2", 0x5aa6d8)));
+        // A theme may paint a type name and a literal the same colour; the
+        // palette cannot, or a keycap stops being findable in a sentence.
+        let special = syntax
+            .type_name
+            .filter(|colour| *colour != code && *colour != link)
+            .unwrap_or_else(|| color(token("chart-category-9", 0x99a6f0)));
         let markdown = MarkdownPalette {
             heading: [
                 // Three hues, then the greys: a document that nests deeper than
@@ -761,26 +782,12 @@ impl TuiTheme {
                 color(body_rgb),
                 color(mix_rgb(body_rgb, background_rgb, 0.45)),
             ],
-            code: syntax
-                .code
-                .unwrap_or_else(|| color(token("chart-category-3", 0x4bbf9a))),
-            // Numbers and paths are the two other things a sentence is full of
-            // once it mentions code, and one colour for all three is what makes
-            // a technical paragraph read as one grey block.
-            code_number: syntax
-                .number
-                .unwrap_or_else(|| color(token("chart-category-4", 0xd8a94a))),
-            code_path: syntax
-                .attribute
-                .unwrap_or_else(|| color(token("chart-category-2", 0x5aa6d8))),
-            // A theme may paint a type name and a literal the same colour; the
-            // palette cannot, or a keycap stops being findable in a sentence.
-            special: syntax
-                .type_name
-                .filter(|colour| Some(*colour) != syntax.code)
-                .unwrap_or_else(|| color(token("chart-category-9", 0x99a6f0))),
+            code,
+            code_number,
+            code_path,
+            special,
             code_language: color(mix_rgb(body_rgb, background_rgb, 0.3)),
-            link: color(token("chart-category-2", 0x5aa6d8)),
+            link,
             link_target: color(mix_rgb(body_rgb, background_rgb, 0.3)),
             marker: color(body_rgb),
             task_done: color(token("chart-2", 0x2e9e5b)),

@@ -36,9 +36,13 @@ mod tests {
     #[test]
     fn placeholders_are_gated_on_an_empty_first_load() {
         let app = include_str!("app.rs");
-        // The command palette's session group indexes in the background; the
-        // placeholder stands in only while there is nothing to show yet.
-        assert!(app.contains("results.is_empty() && index_loading"));
+        // Global search indexes sessions in the background; the placeholder
+        // stands in only while there are no matching sections to show yet.
+        let topbar_search =
+            include_str!("../../../crates/vibex-topbar-ui/src/search.rs").replace('\r', "");
+        assert!(topbar_search.contains(
+            "if filtered_sections.is_empty() {\n            if snap.index_loading {\n                return render_search_skeleton(theme).into_element();"
+        ));
         assert!(app.contains("skeleton_conversation(content_max_width, strings, cx)"));
         assert!(app.contains("if self.agent_loading {"));
         assert!(app.contains("loading && rows.is_empty()"));

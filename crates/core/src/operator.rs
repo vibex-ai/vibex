@@ -7923,7 +7923,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 151);
+        assert_eq!(registry.len(), 168);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();

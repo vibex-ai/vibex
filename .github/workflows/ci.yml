@@ -91,7 +91,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang g++ gcc pkg-config libssl-dev
       - name: Run the embedded browser smoke
-        run: cargo test -p vibex-browser --locked --test page_tabs --test panel_tools -- --nocapture
+        run: cargo test -p vibex-browser --locked --test page_tabs --test panel_tools -- --test-threads=1 --nocapture
 
   smoke-placeholders:
     name: Scripted smoke entrypoints
