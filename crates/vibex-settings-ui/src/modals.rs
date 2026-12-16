@@ -1,12 +1,12 @@
 //! Borderless tonal modals rendered natively inside the NSH Settings root.
 //!
-//! Covers:
-//! - Snapshot-driven overlays: SSH provisioning progress, WSL provisioning progress,
-//!   and Archived session read-only conversation preview (with older-turn pagination).
-//! - Local UI modals: all destructive confirmations, Browser profile import,
-//!   Custom shell path, Shortcut keybind editor, Add SSH host, Bootstrap SSH,
-//!   Add WSL distro, and Pair link / pairing code.
+//! Every modal mounts its `modal_dialog` shell once per modal identity and
+//! scopes snapshot/draft updates to inner `dynamic` nodes and reactive text
+//! inputs so background snapshot ticks, list selections, progress ticks, and
+//! keystrokes never replay the entrance animation, jump modal height, reset
+//! scroll offsets, or drop text input focus.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use nsh_base::button;
@@ -15,11 +15,11 @@ use nsh_core::prelude::*;
 use crate::bridge::{
     ArchivedPreviewRole, ArchivedSessionPreviewSnapshot, BrowserProfileSourcesSnapshot,
     ConnectionsProbeSnapshot, ProvisioningPhase, SettingsBridge, SettingsCommand, SettingsLocale,
-    SettingsSnapshot, SshProvisioningDialogSnapshot, WslProvisioningDialogSnapshot,
+    SettingsSnapshot,
 };
 use crate::controls::{
     callout_banner, danger_btn, format_bytes, ghost_btn, modal_dialog, muted_pill, primary_btn,
-    secondary_btn, status_badge, text_field, toggle_switch,
+    secondary_btn, status_badge, text_field, text_field_interactive, toggle_switch,
 };
 use crate::icons;
 use crate::state::{ActiveSettingsModal, SettingsUiSignals};
@@ -27,20 +27,20 @@ use crate::theme::{SettingsTheme, mix_hsla};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotModalKey {
-    SshProgress,
-    WslProgress,
+    SshProgress(String),
+    WslProgress(String),
     ArchivedPreview(String),
 }
 
 pub fn active_snapshot_modal_key(snap: &SettingsSnapshot) -> Option<SnapshotModalKey> {
     if snap.connections.ssh_progress_dialog_open
-        && snap.connections.active_ssh_provisioning.is_some()
+        && let Some(prov) = &snap.connections.active_ssh_provisioning
     {
-        Some(SnapshotModalKey::SshProgress)
+        Some(SnapshotModalKey::SshProgress(prov.profile_id.clone()))
     } else if snap.connections.wsl_progress_dialog_open
-        && snap.connections.active_wsl_provisioning.is_some()
+        && let Some(prov) = &snap.connections.active_wsl_provisioning
     {
-        Some(SnapshotModalKey::WslProgress)
+        Some(SnapshotModalKey::WslProgress(prov.distro.clone()))
     } else {
         snap.archived
             .preview
@@ -49,48 +49,53 @@ pub fn active_snapshot_modal_key(snap: &SettingsSnapshot) -> Option<SnapshotModa
     }
 }
 
-pub fn render_active_modal(
-    snap: &SettingsSnapshot,
+#[allow(clippy::too_many_arguments)]
+pub fn render_active_modal_live(
+    snapshot_key: Option<SnapshotModalKey>,
+    local_modal: Option<ActiveSettingsModal>,
+    snap_sig: Signal<SettingsSnapshot>,
+    archived_preview_sig: Signal<Option<ArchivedSessionPreviewSnapshot>>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> Option<AnyElement> {
-    // 1. Snapshot-driven progress / preview dialogs take precedence when open
-    if snap.connections.ssh_progress_dialog_open
-        && let Some(prov) = &snap.connections.active_ssh_provisioning
-    {
-        return Some(render_ssh_progress_modal(prov, snap, bridge, theme));
-    }
-
-    if snap.connections.wsl_progress_dialog_open
-        && let Some(prov) = &snap.connections.active_wsl_provisioning
-    {
-        return Some(render_wsl_progress_modal(prov, snap.locale, bridge, theme));
-    }
-
-    if let Some(preview) = &snap.archived.preview {
-        return Some(render_archived_preview_modal(
-            preview,
-            snap.locale,
-            signals,
-            bridge,
-            theme,
-        ));
+    // 1. Snapshot-driven progress / preview dialogs take precedence when open.
+    if let Some(key) = snapshot_key {
+        return match key {
+            SnapshotModalKey::SshProgress(_) => {
+                render_ssh_progress_modal(snap_sig, loc, bridge, theme)
+            }
+            SnapshotModalKey::WslProgress(_) => {
+                render_wsl_progress_modal(snap_sig, loc, bridge, theme)
+            }
+            SnapshotModalKey::ArchivedPreview(_) => render_archived_preview_modal_live(
+                archived_preview_sig,
+                loc,
+                signals,
+                bridge,
+                theme,
+            ),
+        };
     }
 
     // 2. Local active_modal
-    let modal = signals.active_modal.get()?;
+    let modal = local_modal?;
     Some(match modal {
         ActiveSettingsModal::ConfirmClearSessionsAndAttachments => render_confirm_modal(
-            snap.locale.tr("Clear sessions & attachments", "清理会话与附件", "清除工作階段與附件"),
-            snap.locale.tr(
+            loc.tr(
+                "Clear sessions & attachments",
+                "清理会话与附件",
+                "清除工作階段與附件",
+            ),
+            loc.tr(
                 "This permanently deletes local session history and uploaded attachments on this device. This cannot be undone.",
                 "此操作将永久删除本机保存的会话历史与上传附件，且无法撤销。",
                 "此操作將永久刪除本機儲存的工作階段歷史與上傳附件，且無法復原。",
             ),
-            snap.locale.tr("Clear data", "确认清理", "確認清除"),
+            loc.tr("Clear data", "确认清理", "確認清除"),
             true,
-            snap.locale,
+            loc,
             signals,
             theme,
             {
@@ -99,15 +104,15 @@ pub fn render_active_modal(
             },
         ),
         ActiveSettingsModal::ConfirmClearTerminalData => render_confirm_modal(
-            snap.locale.tr("Clear terminal data", "清理终端数据", "清除終端機資料"),
-            snap.locale.tr(
+            loc.tr("Clear terminal data", "清理终端数据", "清除終端機資料"),
+            loc.tr(
                 "Remove all persisted terminal scrollback logs and saved terminal buffers?",
                 "确定清除所有已持久化的终端回滚日志与终端缓存吗？",
                 "確定清除所有已持久化的終端機捲動日誌與終端機快取嗎？",
             ),
-            snap.locale.tr("Clear terminal data", "确认清理", "確認清除"),
+            loc.tr("Clear terminal data", "确认清理", "確認清除"),
             true,
-            snap.locale,
+            loc,
             signals,
             theme,
             {
@@ -116,15 +121,15 @@ pub fn render_active_modal(
             },
         ),
         ActiveSettingsModal::ConfirmClearDiagnosticData => render_confirm_modal(
-            snap.locale.tr("Clear diagnostic data", "清理诊断数据", "清除診斷資料"),
-            snap.locale.tr(
+            loc.tr("Clear diagnostic data", "清理诊断数据", "清除診斷資料"),
+            loc.tr(
                 "Delete crash dumps, diagnostic bundles, and rotated log files from this device?",
                 "确定删除本机上的崩溃转储、诊断包和历史日志文件吗？",
                 "確定刪除本機上的當機傾印、診斷套件與歷史日誌檔案嗎？",
             ),
-            snap.locale.tr("Clear diagnostics", "确认清理", "確認清除"),
+            loc.tr("Clear diagnostics", "确认清理", "確認清除"),
             true,
-            snap.locale,
+            loc,
             signals,
             theme,
             {
@@ -133,15 +138,15 @@ pub fn render_active_modal(
             },
         ),
         ActiveSettingsModal::ConfirmImportRcData => render_confirm_modal(
-            snap.locale.tr("Import RC data", "导入 RC 版本数据", "匯入 RC 版本資料"),
-            snap.locale.tr(
+            loc.tr("Import RC data", "导入 RC 版本数据", "匯入 RC 版本資料"),
+            loc.tr(
                 "Import sessions, settings, and workspaces from the detected Vibex RC installation? RC and Stable may have different database schemas; if migration fails, the current data is restored automatically.",
                 "确定从检测到的 Vibex RC 安装目录导入会话、设置和工作区吗？RC 与正式版可能使用不同的数据库结构；若迁移失败，当前数据会自动恢复。",
                 "確定從偵測到的 Vibex RC 安裝目錄匯入工作階段、設定與工作區嗎？RC 與正式版可能使用不同的資料庫結構；若移轉失敗，目前資料會自動恢復。",
             ),
-            snap.locale.tr("Import", "开始导入", "開始匯入"),
+            loc.tr("Import", "开始导入", "開始匯入"),
             false,
-            snap.locale,
+            loc,
             signals,
             theme,
             {
@@ -150,15 +155,15 @@ pub fn render_active_modal(
             },
         ),
         ActiveSettingsModal::ConfirmClearBrowserData => render_confirm_modal(
-            snap.locale.tr("Clear browser data", "清理浏览器数据", "清除瀏覽器資料"),
-            snap.locale.tr(
+            loc.tr("Clear browser data", "清理浏览器数据", "清除瀏覽器資料"),
+            loc.tr(
                 "Remove cookies, local storage, cache, and saved logins from the embedded Vibex browser profile?",
                 "确定清除内置浏览器配置文件中的 Cookie、本地存储、缓存和已保存的登录状态吗？",
                 "確定清除內建瀏覽器設定檔中的 Cookie、本機儲存、快取與已儲存的登入狀態嗎？",
             ),
-            snap.locale.tr("Clear browser data", "确认清理", "確認清除"),
+            loc.tr("Clear browser data", "确认清理", "確認清除"),
             true,
-            snap.locale,
+            loc,
             signals,
             theme,
             {
@@ -167,10 +172,10 @@ pub fn render_active_modal(
             },
         ),
         ActiveSettingsModal::BrowserProfileImport => {
-            render_browser_import_modal(snap, signals, bridge, theme)
+            render_browser_import_modal(snap_sig, loc, signals, bridge, theme)
         }
         ActiveSettingsModal::CustomShell => {
-            render_custom_shell_modal(snap.locale, signals, bridge, theme)
+            render_custom_shell_modal(loc, signals, bridge, theme)
         }
         ActiveSettingsModal::EditShortcut {
             action,
@@ -180,29 +185,30 @@ pub fn render_active_modal(
             &action,
             &label,
             &default_binding,
-            snap,
+            snap_sig,
+            loc,
             signals,
             bridge,
             theme,
         ),
         ActiveSettingsModal::ConnectionsAddSsh => {
-            render_connections_add_ssh_modal(snap, signals, bridge, theme)
+            render_connections_add_ssh_modal(snap_sig, loc, signals, bridge, theme)
         }
         ActiveSettingsModal::ConnectionsBootstrapSsh => {
-            render_connections_bootstrap_ssh_modal(snap, signals, bridge, theme)
+            render_connections_bootstrap_ssh_modal(snap_sig, loc, signals, bridge, theme)
         }
         ActiveSettingsModal::ConnectionsAddWsl => {
-            render_connections_add_wsl_modal(snap, signals, bridge, theme)
+            render_connections_add_wsl_modal(snap_sig, loc, signals, bridge, theme)
         }
         ActiveSettingsModal::ConnectionsPairLink => {
-            render_connections_pair_link_modal(snap, signals, bridge, theme)
+            render_connections_pair_link_modal(snap_sig, loc, signals, bridge, theme)
         }
         ActiveSettingsModal::ConnectionsConfirmRemove {
             id,
             name,
             transport,
         } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Remove connection \"{name}\"? You can add it again later.",
                 "确定移除连接「{name}」吗？你可以随时重新添加。",
                 "確定移除連線「{name}」嗎？你可以隨時重新新增。",
@@ -210,11 +216,11 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Remove connection", "移除连接", "移除連線"),
+                loc.tr("Remove connection", "移除连接", "移除連線"),
                 msg,
-                snap.locale.tr("Remove", "移除", "移除"),
+                loc.tr("Remove", "移除", "移除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || {
@@ -233,13 +239,13 @@ pub fn render_active_modal(
             &profile_id,
             &name,
             uses_adopted_home,
-            snap.locale,
+            loc,
             signals,
             bridge,
             theme,
         ),
         ActiveSettingsModal::ArchivedConfirmDeleteSession { id, title } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Permanently delete archived session \"{title}\"? This cannot be undone.",
                 "确定永久删除已归档会话「{title}」吗？此操作无法撤销。",
                 "確定永久刪除已封存工作階段「{title}」嗎？此操作無法復原。",
@@ -247,11 +253,15 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Delete archived session", "删除已归档会话", "刪除已封存工作階段"),
+                loc.tr(
+                    "Delete archived session",
+                    "删除已归档会话",
+                    "刪除已封存工作階段",
+                ),
                 msg,
-                snap.locale.tr("Delete", "永久删除", "永久刪除"),
+                loc.tr("Delete", "永久删除", "永久刪除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || b.send(SettingsCommand::DeleteArchivedSession(id.clone())),
@@ -262,7 +272,7 @@ pub fn render_active_modal(
             name,
             session_count,
         } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Permanently delete archived folder \"{name}\" and its {count} session(s)?",
                 "确定永久删除已归档文件夹「{name}」及其中的 {count} 个会话吗？",
                 "確定永久刪除已封存資料夾「{name}」及其中的 {count} 個工作階段嗎？",
@@ -270,11 +280,15 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Delete archived folder", "删除已归档文件夹", "刪除已封存資料夾"),
+                loc.tr(
+                    "Delete archived folder",
+                    "删除已归档文件夹",
+                    "刪除已封存資料夾",
+                ),
                 msg,
-                snap.locale.tr("Delete", "永久删除", "永久刪除"),
+                loc.tr("Delete", "永久删除", "永久刪除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || b.send(SettingsCommand::DeleteArchivedFolder(id.clone())),
@@ -285,7 +299,7 @@ pub fn render_active_modal(
             name,
             session_count,
         } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Permanently delete archived group \"{name}\" and its {count} session(s)?",
                 "确定永久删除已归档分组「{name}」及其中的 {count} 个会话吗？",
                 "確定永久刪除已封存群組「{name}」及其中的 {count} 個工作階段嗎？",
@@ -293,18 +307,18 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Delete archived group", "删除已归档分组", "刪除已封存群組"),
+                loc.tr("Delete archived group", "删除已归档分组", "刪除已封存群組"),
                 msg,
-                snap.locale.tr("Delete", "永久删除", "永久刪除"),
+                loc.tr("Delete", "永久删除", "永久刪除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || b.send(SettingsCommand::DeleteArchivedGroup(id.clone())),
             )
         }
         ActiveSettingsModal::ArchivedConfirmDeleteSelected { count } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Permanently delete {count} selected archived item(s)? This cannot be undone.",
                 "确定永久删除已选中的 {count} 个归档项目吗？此操作无法撤销。",
                 "確定永久刪除已選取的 {count} 個封存項目嗎？此操作無法復原。",
@@ -312,15 +326,15 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Delete selected items", "删除选中归档", "刪除選取項目"),
+                loc.tr("Delete selected items", "删除选中归档", "刪除選取項目"),
                 msg,
-                snap.locale.tr("Delete selected", "永久删除", "永久刪除"),
+                loc.tr("Delete selected", "永久删除", "永久刪除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || {
-                    let keys: Vec<_> = signals.archived_selected.get().into_iter().collect();
+                    let keys: Vec<_> = signals.archived_selected.get_untracked().into_iter().collect();
                     signals.archived_selected.set(Default::default());
                     b.send(SettingsCommand::DeleteSelectedArchived(keys));
                 },
@@ -330,7 +344,7 @@ pub fn render_active_modal(
             session_count,
             container_count,
         } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Permanently delete ALL archived items ({sessions} session(s), {containers} folder/group container(s))? This cannot be undone.",
                 "确定清空全部已归档内容（共 {sessions} 个会话、{containers} 个文件夹/分组）吗？此操作无法撤销。",
                 "確定清空全部已封存內容（共 {sessions} 個工作階段、{containers} 個資料夾/群組）嗎？此操作無法復原。",
@@ -341,11 +355,11 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Delete all archived items", "清空全部归档", "清空全部封存"),
+                loc.tr("Delete all archived items", "清空全部归档", "清空全部封存"),
                 msg,
-                snap.locale.tr("Delete all", "全部删除", "全部刪除"),
+                loc.tr("Delete all", "全部删除", "全部刪除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || {
@@ -355,7 +369,7 @@ pub fn render_active_modal(
             )
         }
         ActiveSettingsModal::ImChannelConfirmDelete { channel_id, name } => {
-            let msg = snap.locale.tr_fmt(
+            let msg = loc.tr_fmt(
                 "Delete IM channel \"{name}\"? All paired identities and session bindings for this channel will be removed.",
                 "确定删除消息渠道「{name}」吗？该渠道下所有配对用户与会话绑定都将被移除。",
                 "確定刪除訊息管道「{name}」嗎？此管道下所有配對使用者與工作階段綁定都將被移除。",
@@ -363,11 +377,11 @@ pub fn render_active_modal(
             );
             let b = bridge.clone();
             render_confirm_modal(
-                snap.locale.tr("Delete IM channel", "删除消息渠道", "刪除訊息管道"),
+                loc.tr("Delete IM channel", "删除消息渠道", "刪除訊息管道"),
                 msg,
-                snap.locale.tr("Delete", "删除", "刪除"),
+                loc.tr("Delete", "删除", "刪除"),
                 true,
-                snap.locale,
+                loc,
                 signals,
                 theme,
                 move || b.send(SettingsCommand::ImChannelsDelete(channel_id.clone())),
@@ -427,127 +441,150 @@ fn render_confirm_modal(
 }
 
 fn render_browser_import_modal(
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let choice = signals.browser_import_choice.get();
-    let importing = snap.browser_meta.importing;
-
-    let body = match &snap.browser_meta.profile_sources {
-        BrowserProfileSourcesSnapshot::Unloaded | BrowserProfileSourcesSnapshot::Loading => {
-            text(loc.tr(
-                "Scanning installed browser profiles on this machine…",
-                "正在扫描本机已安装的浏览器配置文件…",
-                "正在掃描本機已安裝的瀏覽器設定檔…",
-            ))
-            .text_size(px(12.5))
-            .text_color(theme.fg_muted)
-            .into_element()
-        }
-        BrowserProfileSourcesSnapshot::Unavailable(err) => callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ),
-        BrowserProfileSourcesSnapshot::Ready(sources) if sources.is_empty() => text(loc.tr(
-            "No importable Chromium browser profiles were detected.",
-            "未检测到可导入的 Chromium 浏览器配置文件。",
-            "未偵測到可匯入的 Chromium 瀏覽器設定檔。",
-        ))
-        .text_size(px(12.5))
-        .text_color(theme.fg_muted)
-        .into_element(),
-        BrowserProfileSourcesSnapshot::Ready(sources) => {
-            let mut list = view().w_full().flex_col().gap(px(6.0));
-            for src in sources {
-                let selected = choice
-                    .as_ref()
-                    .is_some_and(|(b, p)| b == &src.browser_id && p == &src.profile_dir);
-                let bid = src.browser_id.clone();
-                let pdir = src.profile_dir.clone();
-                let bg = if selected {
-                    theme.tinted_surface(theme.primary)
-                } else {
-                    theme.surface_card
-                };
-                let hov = mix_hsla(bg, theme.fg, 0.05);
-                list = list.child(
-                    button()
-                        .on_press(move || {
-                            signals
-                                .browser_import_choice
-                                .set(Some((bid.clone(), pdir.clone())));
-                        })
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .rounded(px(9.0))
-                        .bg(bg)
-                        .hover(move |s| s.bg(hov))
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .items_start()
-                                .gap(px(2.0))
-                                .child(
-                                    text(format!("{} · {}", src.browser_name, src.profile_name))
+    // Fixed-height scrollable container stays mounted across scanning -> ready
+    // and selection changes so the modal neither jumps in height nor resets scroll.
+    let body_content = dynamic(move || {
+        let snap = snap_sig.get();
+        let choice = signals.browser_import_choice.get();
+        match &snap.browser_meta.profile_sources {
+            BrowserProfileSourcesSnapshot::Unloaded | BrowserProfileSourcesSnapshot::Loading => {
+                view()
+                    .w_full()
+                    .min_h(px(260.0))
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(loc.tr(
+                            "Scanning installed browser profiles on this machine…",
+                            "正在扫描本机已安装的浏览器配置文件…",
+                            "正在掃描本機已安裝的瀏覽器設定檔…",
+                        ))
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_muted),
+                    )
+                    .into_element()
+            }
+            BrowserProfileSourcesSnapshot::Unavailable(err) => callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
+                theme,
+            ),
+            BrowserProfileSourcesSnapshot::Ready(sources) if sources.is_empty() => view()
+                .w_full()
+                .min_h(px(260.0))
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(loc.tr(
+                        "No importable Chromium browser profiles were detected.",
+                        "未检测到可导入的 Chromium 浏览器配置文件。",
+                        "未偵測到可匯入的 Chromium 瀏覽器設定檔。",
+                    ))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted),
+                )
+                .into_element(),
+            BrowserProfileSourcesSnapshot::Ready(sources) => {
+                let mut list = view().w_full().flex_col().gap(px(6.0));
+                for src in sources {
+                    let selected = choice
+                        .as_ref()
+                        .is_some_and(|(b, p)| b == &src.browser_id && p == &src.profile_dir);
+                    let bid = src.browser_id.clone();
+                    let pdir = src.profile_dir.clone();
+                    let bg = if selected {
+                        theme.tinted_surface(theme.primary)
+                    } else {
+                        theme.surface_card
+                    };
+                    let hov = mix_hsla(bg, theme.fg, 0.05);
+                    list = list.child(
+                        button()
+                            .on_press(move || {
+                                signals
+                                    .browser_import_choice
+                                    .set(Some((bid.clone(), pdir.clone())));
+                            })
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(bg)
+                            .hover(move |s| s.bg(hov))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(format!(
+                                            "{} · {}",
+                                            src.browser_name, src.profile_name
+                                        ))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg),
-                                )
-                                .child(
-                                    text(format!(
-                                        "{} cookies · {} origins · {}",
-                                        src.cookie_count,
-                                        src.origin_count,
-                                        format_bytes(src.size_bytes)
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted),
-                                ),
-                        )
-                        .child(if selected {
-                            svg(icons::check())
-                                .size(px(14.0))
-                                .flex_shrink_0()
-                                .text_color(theme.primary)
-                                .into_element()
-                        } else {
-                            view().size(px(14.0)).into_element()
-                        }),
-                );
+                                    )
+                                    .child(
+                                        text(format!(
+                                            "{} cookies · {} origins · {}",
+                                            src.cookie_count,
+                                            src.origin_count,
+                                            format_bytes(src.size_bytes)
+                                        ))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.fg_muted),
+                                    ),
+                            )
+                            .child(if selected {
+                                svg(icons::check())
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.primary)
+                                    .into_element()
+                            } else {
+                                view().size(px(14.0)).into_element()
+                            }),
+                    );
+                }
+                list.into_element()
             }
-            scroll()
-                .w_full()
-                .max_h(px(300.0))
-                .child(list)
-                .into_element()
         }
-    };
+    });
 
-    let b_scan = bridge.clone();
-    let b_imp = bridge.clone();
-    let can_import = choice.is_some() && !importing;
+    let body = view()
+        .w_full()
+        .h(px(280.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(scroll().size_full().child(body_content))
+        .into_element();
 
-    modal_dialog(
-        loc.tr(
-            "Import browser profile",
-            "导入浏览器登录态与配置",
-            "匯入瀏覽器登入狀態與設定檔",
-        ),
-        520.0,
-        body,
-        vec![
-            ghost_btn(
+    let b_footer = bridge.clone();
+    let footer_live = dynamic(move || {
+        let importing = snap_sig.get().browser_meta.importing;
+        let can_import = signals.browser_import_choice.get().is_some() && !importing;
+        let b_scan = b_footer.clone();
+        let b_imp = b_footer.clone();
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(ghost_btn(
                 loc.tr("Rescan", "重新扫描", "重新掃描"),
                 Some(icons::refresh()),
                 false,
@@ -555,8 +592,8 @@ fn render_browser_import_modal(
                 30.0,
                 theme,
                 move || b_scan.send(SettingsCommand::ScanBrowserProfiles),
-            ),
-            secondary_btn(
+            ))
+            .child(secondary_btn(
                 loc.tr("Cancel", "取消", "取消"),
                 None,
                 importing,
@@ -564,8 +601,8 @@ fn render_browser_import_modal(
                 30.0,
                 theme,
                 move || signals.active_modal.set(None),
-            ),
-            primary_btn(
+            ))
+            .child(primary_btn(
                 if importing {
                     loc.tr("Importing", "导入中", "匯入中")
                 } else {
@@ -576,15 +613,29 @@ fn render_browser_import_modal(
                 30.0,
                 theme,
                 move || {
-                    if let Some((browser_id, profile_dir)) = signals.browser_import_choice.get() {
+                    if let Some((browser_id, profile_dir)) =
+                        signals.browser_import_choice.get_untracked()
+                    {
                         b_imp.send(SettingsCommand::ImportBrowserProfile {
                             browser_id,
                             profile_dir,
                         });
                     }
                 },
-            ),
-        ],
+            ))
+            .into_element()
+    })
+    .into_element();
+
+    modal_dialog(
+        loc.tr(
+            "Import browser profile",
+            "导入浏览器登录态与配置",
+            "匯入瀏覽器登入狀態與設定檔",
+        ),
+        520.0,
+        body,
+        vec![footer_live],
         theme,
         move || signals.active_modal.set(None),
     )
@@ -596,55 +647,77 @@ fn render_custom_shell_modal(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let draft = signals.custom_shell_draft.get();
-    let err = signals.custom_shell_error.get();
-    let mut body = view()
+    let err_missing = loc
+        .tr(
+            "Shell path does not exist.",
+            "Shell 路径不存在。",
+            "Shell 路徑不存在。",
+        )
+        .to_string();
+
+    let submit_fn = Arc::new({
+        let b_save = bridge.clone();
+        let err_missing = err_missing.clone();
+        move |raw: String| {
+            let path = raw.trim().to_string();
+            if path.is_empty() {
+                signals.custom_shell_error.set(None);
+                b_save.send(SettingsCommand::SetTerminalShell(None));
+                signals.active_modal.set(None);
+                return;
+            }
+            if !Path::new(&path).is_file() {
+                signals.custom_shell_error.set(Some(err_missing.clone()));
+                return;
+            }
+            signals.custom_shell_error.set(None);
+            b_save.send(SettingsCommand::SetTerminalShell(Some(path)));
+            signals.active_modal.set(None);
+        }
+    });
+
+    let on_enter = submit_fn.clone();
+    let body = view()
         .w_full()
         .flex_col()
         .gap(px(10.0))
         .child(
             text(loc.tr(
-                "Enter the full path to the shell executable (for example /bin/zsh or C:\\Program Files\\PowerShell\\7\\pwsh.exe).",
-                "输入终端 Shell 可执行文件的完整路径（例如 /bin/zsh 或 /usr/bin/fish）。",
-                "輸入終端機 Shell 執行檔的完整路徑（例如 /bin/zsh 或 /usr/bin/fish）。",
+                "Enter the full path to the shell executable (for example /bin/zsh or C:\\Program Files\\PowerShell\\7\\pwsh.exe). Leave empty to use the system default.",
+                "输入终端 Shell 可执行文件的完整路径（例如 /bin/zsh 或 /usr/bin/fish），留空则恢复系统默认。",
+                "輸入終端機 Shell 執行檔的完整路徑（例如 /bin/zsh 或 /usr/bin/fish），留空則恢復系統預設。",
             ))
             .text_size(px(12.0))
             .line_height(px(17.5))
             .text_color(theme.fg_muted),
         )
-        .child(text_field(
-            draft,
+        .child(text_field_interactive(
+            move || signals.custom_shell_draft.get(),
             "/bin/zsh",
             true,
             false,
             true,
             None,
+            true,
+            true,
             theme,
             move |v| {
                 signals.custom_shell_draft.set(v);
-                signals.custom_shell_error.set(None);
+                if signals.custom_shell_error.get_untracked().is_some() {
+                    signals.custom_shell_error.set(None);
+                }
             },
-        ));
+            move |v| on_enter(v),
+        ))
+        .child(dynamic(move || {
+            if let Some(e) = signals.custom_shell_error.get() {
+                callout_banner(icons::alert_triangle(), e, theme.danger, None, theme)
+            } else {
+                view().size(px(0.0)).into_element()
+            }
+        }));
 
-    if let Some(e) = err {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            e,
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
-    let b_save = bridge.clone();
-    let err_empty = loc
-        .tr(
-            "Shell path cannot be empty.",
-            "Shell 路径不能为空。",
-            "Shell 路徑不能為空。",
-        )
-        .to_string();
-
+    let on_save = submit_fn;
     modal_dialog(
         loc.tr("Custom shell path", "自定义 Shell 路径", "自訂 Shell 路徑"),
         480.0,
@@ -665,15 +738,7 @@ fn render_custom_shell_modal(
                 false,
                 30.0,
                 theme,
-                move || {
-                    let path = signals.custom_shell_draft.get().trim().to_string();
-                    if path.is_empty() {
-                        signals.custom_shell_error.set(Some(err_empty.clone()));
-                        return;
-                    }
-                    b_save.send(SettingsCommand::SetTerminalShell(Some(path)));
-                    signals.active_modal.set(None);
-                },
+                move || on_save(signals.custom_shell_draft.get_untracked()),
             ),
         ],
         theme,
@@ -686,15 +751,17 @@ fn render_edit_shortcut_modal(
     action: &str,
     label: &str,
     default_binding: &str,
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let draft = signals.shortcut_draft.get();
     let b_clear = bridge.clone();
-    let mut body = view()
+    let action_submit = action.to_string();
+    let b_submit = bridge.clone();
+
+    let body = view()
         .w_full()
         .flex_col()
         .gap(px(10.0))
@@ -728,29 +795,44 @@ fn render_edit_shortcut_modal(
             .text_size(px(11.5))
             .text_color(theme.fg_muted),
         )
-        .child(text_field(
-            draft.clone(),
+        .child(text_field_interactive(
+            move || signals.shortcut_draft.get(),
             default_binding,
             true,
             false,
             true,
             None,
+            true,
+            true,
             theme,
             move |v| {
                 signals.shortcut_draft.set(v);
                 b_clear.send(SettingsCommand::ClearShortcutValidationError);
             },
-        ));
-
-    if let Some(err) = &snap.shortcuts.validation_error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
+            move |v| {
+                let trimmed = v.trim().to_string();
+                if !trimmed.is_empty() {
+                    b_submit.send(SettingsCommand::SaveShortcut {
+                        action: action_submit.clone(),
+                        binding: trimmed,
+                    });
+                }
+            },
+        ))
+        .child(dynamic(move || {
+            let snap = snap_sig.get();
+            if let Some(err) = &snap.shortcuts.validation_error {
+                callout_banner(
+                    icons::alert_triangle(),
+                    err.clone(),
+                    theme.danger,
+                    None,
+                    theme,
+                )
+            } else {
+                view().size(px(0.0)).into_element()
+            }
+        }));
 
     let action_save = action.to_string();
     let b_save = bridge.clone();
@@ -758,6 +840,26 @@ fn render_edit_shortcut_modal(
     let b_reset = bridge.clone();
     let b_close = bridge.clone();
     let b_close2 = bridge.clone();
+
+    let save_btn_live = dynamic(move || {
+        let disabled = signals.shortcut_draft.get().trim().is_empty();
+        let action_save = action_save.clone();
+        let b_save = b_save.clone();
+        primary_btn(
+            loc.tr("Save", "保存", "儲存"),
+            None,
+            disabled,
+            30.0,
+            theme,
+            move || {
+                b_save.send(SettingsCommand::SaveShortcut {
+                    action: action_save.clone(),
+                    binding: signals.shortcut_draft.get_untracked().trim().to_string(),
+                });
+            },
+        )
+    })
+    .into_element();
 
     modal_dialog(
         loc.tr("Edit keyboard shortcut", "编辑快捷键", "編輯快捷鍵"),
@@ -788,19 +890,7 @@ fn render_edit_shortcut_modal(
                     signals.active_modal.set(None);
                 },
             ),
-            primary_btn(
-                loc.tr("Save", "保存", "儲存"),
-                None,
-                draft.trim().is_empty(),
-                30.0,
-                theme,
-                move || {
-                    b_save.send(SettingsCommand::SaveShortcut {
-                        action: action_save.clone(),
-                        binding: signals.shortcut_draft.get().trim().to_string(),
-                    });
-                },
-            ),
+            save_btn_live,
         ],
         theme,
         move || {
@@ -811,118 +901,97 @@ fn render_edit_shortcut_modal(
 }
 
 fn render_connections_add_ssh_modal(
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let conn = &snap.connections;
-    let manual = signals.conn_manual_host.get();
-    let selected_host = signals.conn_selected_host.get();
-    let probing = matches!(conn.probe_state, ConnectionsProbeSnapshot::Probing(_));
+    let b_enter = bridge.clone();
+    let b_refresh = bridge.clone();
 
-    let effective_target = if !manual.trim().is_empty() {
-        manual.trim().to_string()
-    } else {
-        selected_host.clone().unwrap_or_default()
-    };
-
-    let mut body = view().w_full().flex_col().gap(px(12.0)).child(
-        view()
-            .w_full()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                text(loc.tr(
-                    "SSH host or user@host[:port]",
-                    "SSH 主机别名或 user@host[:port]",
-                    "SSH 主機別名或 user@host[:port]",
-                ))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_secondary),
-            )
-            .child(text_field(
-                manual,
-                "devbox or ubuntu@10.0.0.12:22",
-                true,
-                false,
-                true,
+    let probe_banners = dynamic(move || {
+        let snap = snap_sig.get();
+        let conn = &snap.connections;
+        let mut col = view().w_full().flex_col().gap(px(8.0));
+        let mut any = false;
+        if let ConnectionsProbeSnapshot::Probing(msg) = &conn.probe_state {
+            any = true;
+            col = col.child(callout_banner(
+                icons::network(),
+                msg.clone(),
+                theme.primary,
                 None,
                 theme,
-                move |v| signals.conn_manual_host.set(v),
-            )),
-    );
-
-    if let ConnectionsProbeSnapshot::Probing(msg) = &conn.probe_state {
-        body = body.child(callout_banner(
-            icons::network(),
-            msg.clone(),
-            theme.primary,
-            None,
-            theme,
-        ));
-    } else if let ConnectionsProbeSnapshot::Added(msg) = &conn.probe_state {
-        body = body.child(callout_banner(
-            icons::check_circle(),
-            msg.clone(),
-            theme.success,
-            None,
-            theme,
-        ));
-    }
-
-    for warn in &conn.host_warnings {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            warn.clone(),
-            theme.warning,
-            None,
-            theme,
-        ));
-    }
-
-    // Discovered ~/.ssh/config hosts
-    let b_refresh = bridge.clone();
-    body = body.child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                text(loc.tr(
-                    "Discovered from ~/.ssh/config",
-                    "从 ~/.ssh/config 发现的主机",
-                    "從 ~/.ssh/config 探索到的主機",
-                ))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_muted),
-            )
-            .child(ghost_btn(
-                loc.tr("Refresh", "刷新", "重新整理"),
-                Some(icons::refresh()),
-                false,
-                probing,
-                24.0,
+            ));
+        } else if let ConnectionsProbeSnapshot::Added(msg) = &conn.probe_state {
+            any = true;
+            col = col.child(callout_banner(
+                icons::check_circle(),
+                msg.clone(),
+                theme.success,
+                None,
                 theme,
-                move || b_refresh.send(SettingsCommand::ConnectionsRefreshDiscovery),
-            )),
-    );
+            ));
+        }
+        for warn in &conn.host_warnings {
+            any = true;
+            col = col.child(callout_banner(
+                icons::alert_triangle(),
+                warn.clone(),
+                theme.warning,
+                None,
+                theme,
+            ));
+        }
+        if any {
+            col.into_element()
+        } else {
+            view().size(px(0.0)).into_element()
+        }
+    });
 
-    if conn.discovered_hosts.is_empty() {
-        body = body.child(
-            text(loc.tr(
-                "No host aliases found in ~/.ssh/config.",
-                "~/.ssh/config 中未找到主机别名。",
-                "~/.ssh/config 中未找到主機別名。",
-            ))
-            .text_size(px(12.0))
-            .text_color(theme.fg_muted),
+    let refresh_btn_live = dynamic(move || {
+        let probing = matches!(
+            snap_sig.get().connections.probe_state,
+            ConnectionsProbeSnapshot::Probing(_)
         );
-    } else {
+        let b_refresh = b_refresh.clone();
+        ghost_btn(
+            loc.tr("Refresh", "刷新", "重新整理"),
+            Some(icons::refresh()),
+            false,
+            probing,
+            24.0,
+            theme,
+            move || b_refresh.send(SettingsCommand::ConnectionsRefreshDiscovery),
+        )
+    });
+
+    // Fixed-height scrollable host list avoids "small box -> big box" jumps and
+    // preserves scroll position when selecting hosts or refreshing discovery.
+    let host_list_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let conn = &snap.connections;
+        let selected_host = signals.conn_selected_host.get();
+        if conn.discovered_hosts.is_empty() {
+            return view()
+                .w_full()
+                .min_h(px(190.0))
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(loc.tr(
+                        "No host aliases found in ~/.ssh/config.",
+                        "~/.ssh/config 中未找到主机别名。",
+                        "~/.ssh/config 中未找到主機別名。",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
+                )
+                .into_element();
+        }
         let mut host_list = view().w_full().flex_col().gap(px(5.0));
         for h in &conn.discovered_hosts {
             let is_sel = selected_host.as_deref() == Some(h.alias.as_str());
@@ -978,11 +1047,117 @@ fn render_connections_add_ssh_modal(
                     }),
             );
         }
-        body = body.child(scroll().w_full().max_h(px(210.0)).child(host_list));
-    }
+        host_list.into_element()
+    });
+
+    let body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    text(loc.tr(
+                        "SSH host or user@host[:port]",
+                        "SSH 主机别名或 user@host[:port]",
+                        "SSH 主機別名或 user@host[:port]",
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+                )
+                .child(text_field_interactive(
+                    move || signals.conn_manual_host.get(),
+                    "devbox or ubuntu@10.0.0.12:22",
+                    true,
+                    false,
+                    true,
+                    None,
+                    true,
+                    false,
+                    theme,
+                    move |v| signals.conn_manual_host.set(v),
+                    move |v| {
+                        let target = if !v.trim().is_empty() {
+                            v.trim().to_string()
+                        } else {
+                            signals
+                                .conn_selected_host
+                                .get_untracked()
+                                .unwrap_or_default()
+                        };
+                        if !target.is_empty() {
+                            signals.active_modal.set(None);
+                            b_enter.send(SettingsCommand::ConnectionsProbeAndAddSsh(target));
+                        }
+                    },
+                )),
+        )
+        .child(probe_banners)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(loc.tr(
+                        "Discovered from ~/.ssh/config",
+                        "从 ~/.ssh/config 发现的主机",
+                        "從 ~/.ssh/config 探索到的主機",
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+                )
+                .child(refresh_btn_live),
+        )
+        .child(
+            view()
+                .w_full()
+                .h(px(210.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(scroll().size_full().child(host_list_live)),
+        );
 
     let b_probe = bridge.clone();
-    let target_submit = effective_target.clone();
+    let probe_btn_live = dynamic(move || {
+        let probing = matches!(
+            snap_sig.get().connections.probe_state,
+            ConnectionsProbeSnapshot::Probing(_)
+        );
+        let manual = signals.conn_manual_host.get();
+        let selected_host = signals.conn_selected_host.get();
+        let effective_target = if !manual.trim().is_empty() {
+            manual.trim().to_string()
+        } else {
+            selected_host.unwrap_or_default()
+        };
+        let b_probe = b_probe.clone();
+        primary_btn(
+            if probing {
+                loc.tr("Probing", "探测中", "探測中")
+            } else {
+                loc.tr("Probe & add", "探测并添加", "探測並新增")
+            },
+            None,
+            effective_target.is_empty() || probing,
+            30.0,
+            theme,
+            move || {
+                signals.active_modal.set(None);
+                b_probe.send(SettingsCommand::ConnectionsProbeAndAddSsh(
+                    effective_target.clone(),
+                ));
+            },
+        )
+    })
+    .into_element();
+
     modal_dialog(
         loc.tr("Add SSH host", "添加 SSH 主机", "新增 SSH 主機"),
         520.0,
@@ -997,22 +1172,7 @@ fn render_connections_add_ssh_modal(
                 theme,
                 move || signals.active_modal.set(None),
             ),
-            primary_btn(
-                if probing {
-                    loc.tr("Probing", "探测中", "探測中")
-                } else {
-                    loc.tr("Probe & add", "探测并添加", "探測並新增")
-                },
-                None,
-                effective_target.is_empty() || probing,
-                30.0,
-                theme,
-                move || {
-                    b_probe.send(SettingsCommand::ConnectionsProbeAndAddSsh(
-                        target_submit.clone(),
-                    ));
-                },
-            ),
+            probe_btn_live,
         ],
         theme,
         move || signals.active_modal.set(None),
@@ -1020,18 +1180,99 @@ fn render_connections_add_ssh_modal(
 }
 
 fn render_connections_bootstrap_ssh_modal(
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let conn = &snap.connections;
-    let user_draft = signals.conn_bootstrap_user.get();
-
     let b_gen = bridge.clone();
-    let u_gen = user_draft.clone();
-    let mut body = view()
+    let b_enter = bridge.clone();
+    let b_output = bridge.clone();
+
+    let output_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let conn = &snap.connections;
+        let mut col = view().w_full().flex_col().gap(px(10.0));
+        if let Some(err) = &conn.bootstrap_error {
+            col = col.child(callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
+                theme,
+            ));
+        }
+        if let Some(cmd) = &conn.bootstrap_command {
+            let b_copy = b_output.clone();
+            let cmd_copy = cmd.clone();
+            let notice = loc
+                .tr("Command copied", "已复制命令", "已複製指令")
+                .to_string();
+            col = col
+                .child(
+                    scroll()
+                        .w_full()
+                        .max_h(px(160.0))
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(theme.field_bg(true))
+                        .child(
+                            text(cmd.clone())
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(theme.fg),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(secondary_btn(
+                            loc.tr("Copy command", "复制命令", "複製指令"),
+                            Some(icons::copy()),
+                            false,
+                            true,
+                            28.0,
+                            theme,
+                            move || {
+                                b_copy.send(SettingsCommand::CopyToClipboard {
+                                    text: cmd_copy.clone(),
+                                    notice: Some(notice.clone()),
+                                });
+                            },
+                        )),
+                );
+        } else if conn.bootstrap_error.is_none() {
+            col = col.child(
+                view()
+                    .w_full()
+                    .h(px(120.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_card)
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .px(px(16.0))
+                    .child(
+                        text(loc.tr(
+                            "Enter the target Linux username and click Generate to create the setup command.",
+                            "输入目标 Linux 用户名并点击“生成命令”以获取初始化脚本。",
+                            "輸入目標 Linux 使用者名稱並點擊「產生指令」以取得初始化腳本。",
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+        col.into_element()
+    });
+
+    let body = view()
         .w_full()
         .flex_col()
         .gap(px(12.0))
@@ -1051,18 +1292,25 @@ fn render_connections_bootstrap_ssh_modal(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    view().flex_1().child(text_field(
-                        user_draft,
-                        loc.tr("Linux username (e.g. ubuntu)", "Linux 用户名（例如 ubuntu）", "Linux 使用者名稱（例如 ubuntu）"),
-                        true,
-                        false,
-                        true,
-                        None,
-                        theme,
-                        move |v| signals.conn_bootstrap_user.set(v),
-                    )),
-                )
+                .child(view().flex_1().child(text_field_interactive(
+                    move || signals.conn_bootstrap_user.get(),
+                    loc.tr(
+                        "Linux username (e.g. ubuntu)",
+                        "Linux 用户名（例如 ubuntu）",
+                        "Linux 使用者名稱（例如 ubuntu）",
+                    ),
+                    true,
+                    false,
+                    true,
+                    None,
+                    true,
+                    false,
+                    theme,
+                    move |v| signals.conn_bootstrap_user.set(v),
+                    move |v| {
+                        b_enter.send(SettingsCommand::ConnectionsGenerateBootstrap(v));
+                    },
+                )))
                 .child(primary_btn(
                     loc.tr("Generate", "生成命令", "產生指令"),
                     None,
@@ -1070,66 +1318,13 @@ fn render_connections_bootstrap_ssh_modal(
                     32.0,
                     theme,
                     move || {
-                        b_gen.send(SettingsCommand::ConnectionsGenerateBootstrap(u_gen.clone()));
+                        b_gen.send(SettingsCommand::ConnectionsGenerateBootstrap(
+                            signals.conn_bootstrap_user.get_untracked(),
+                        ));
                     },
                 )),
-        );
-
-    if let Some(err) = &conn.bootstrap_error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
-    if let Some(cmd) = &conn.bootstrap_command {
-        let b_copy = bridge.clone();
-        let cmd_copy = cmd.clone();
-        let notice = loc
-            .tr("Command copied", "已复制命令", "已複製指令")
-            .to_string();
-        body = body
-            .child(
-                scroll()
-                    .w_full()
-                    .max_h(px(160.0))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(theme.field_bg(true))
-                    .child(
-                        text(cmd.clone())
-                            .text_size(px(11.0))
-                            .line_height(px(16.0))
-                            .font_family(SharedString::from("monospace"))
-                            .text_color(theme.fg),
-                    ),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(secondary_btn(
-                        loc.tr("Copy command", "复制命令", "複製指令"),
-                        Some(icons::copy()),
-                        false,
-                        true,
-                        28.0,
-                        theme,
-                        move || {
-                            b_copy.send(SettingsCommand::CopyToClipboard {
-                                text: cmd_copy.clone(),
-                                notice: Some(notice.clone()),
-                            });
-                        },
-                    )),
-            );
-    }
+        )
+        .child(view().w_full().min_h(px(130.0)).child(output_live));
 
     let b_recheck = bridge.clone();
     modal_dialog(
@@ -1171,59 +1366,76 @@ fn render_connections_bootstrap_ssh_modal(
 }
 
 fn render_connections_add_wsl_modal(
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let conn = &snap.connections;
-    let selected = signals
-        .conn_wsl_selected
-        .get()
-        .or_else(|| conn.wsl_distros.first().cloned());
-    let port_raw = signals.conn_wsl_port.get();
+    let b_retry_outer = bridge.clone();
+    let distros_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let conn = &snap.connections;
+        let selected = signals
+            .conn_wsl_selected
+            .get()
+            .or_else(|| conn.wsl_distros.first().cloned());
 
-    let mut body = view().w_full().flex_col().gap(px(12.0));
-
-    if conn.wsl_loading {
-        body = body.child(
-            text(loc.tr(
-                "Loading WSL distributions…",
-                "正在加载 WSL 发行版…",
-                "正在載入 WSL 發行版…",
-            ))
-            .text_size(px(12.5))
-            .text_color(theme.fg_muted),
-        );
-    } else if let Some(err) = &conn.wsl_error {
-        let b_retry = bridge.clone();
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            Some(secondary_btn(
-                loc.tr("Retry", "重试", "重試"),
-                Some(icons::refresh()),
-                false,
-                true,
-                26.0,
+        if conn.wsl_loading {
+            return view()
+                .w_full()
+                .min_h(px(180.0))
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(loc.tr(
+                        "Loading WSL distributions…",
+                        "正在加载 WSL 发行版…",
+                        "正在載入 WSL 發行版…",
+                    ))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted),
+                )
+                .into_element();
+        }
+        if let Some(err) = &conn.wsl_error {
+            let b_retry = b_retry_outer.clone();
+            return callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                Some(secondary_btn(
+                    loc.tr("Retry", "重试", "重試"),
+                    Some(icons::refresh()),
+                    false,
+                    true,
+                    26.0,
+                    theme,
+                    move || b_retry.send(SettingsCommand::ConnectionsLoadWslDistros),
+                )),
                 theme,
-                move || b_retry.send(SettingsCommand::ConnectionsLoadWslDistros),
-            )),
-            theme,
-        ));
-    } else if conn.wsl_distros.is_empty() {
-        body = body.child(
-            text(loc.tr(
-                "No WSL distributions detected on this machine.",
-                "本机未检测到 WSL 发行版。",
-                "本機未偵測到 WSL 發行版。",
-            ))
-            .text_size(px(12.5))
-            .text_color(theme.fg_muted),
-        );
-    } else {
+            );
+        }
+        if conn.wsl_distros.is_empty() {
+            return view()
+                .w_full()
+                .min_h(px(180.0))
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(loc.tr(
+                        "No WSL distributions detected on this machine.",
+                        "本机未检测到 WSL 发行版。",
+                        "本機未偵測到 WSL 發行版。",
+                    ))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted),
+                )
+                .into_element();
+        }
+
         let mut list = view().w_full().flex_col().gap(px(5.0));
         for distro in &conn.wsl_distros {
             let is_sel = selected.as_deref() == Some(distro.as_str());
@@ -1263,53 +1475,77 @@ fn render_connections_add_wsl_modal(
                     }),
             );
         }
-        body = body.child(scroll().w_full().max_h(px(200.0)).child(list));
-    }
+        list.into_element()
+    });
 
-    body = body.child(
-        view()
-            .w_full()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                text(loc.tr("Server port", "服务端端口", "伺服器連接埠"))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_secondary),
-            )
-            .child(text_field(
-                port_raw,
-                "8765",
-                true,
-                false,
-                true,
-                Some(160.0),
+    let check_error_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let conn = &snap.connections;
+        if let Some(err) = &conn.wsl_check_error {
+            callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
                 theme,
-                move |v| signals.conn_wsl_port.set(v),
-            )),
-    );
+            )
+        } else {
+            view().size(px(0.0)).into_element()
+        }
+    });
 
-    if let Some(err) = &conn.wsl_check_error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
+    let body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .h(px(200.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(scroll().size_full().child(distros_live)),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    text(loc.tr("Server port", "服务端端口", "伺服器連接埠"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(text_field(
+                    move || signals.conn_wsl_port.get(),
+                    "8765",
+                    true,
+                    false,
+                    true,
+                    Some(160.0),
+                    theme,
+                    move |v| signals.conn_wsl_port.set(v),
+                )),
+        )
+        .child(check_error_live);
 
-    let b_close = bridge.clone();
-    let b_close2 = bridge.clone();
-    let b_connect = bridge.clone();
-    let can_connect = selected.is_some() && !conn.wsl_checking;
-
-    modal_dialog(
-        loc.tr("Add WSL distribution", "添加 WSL 发行版", "新增 WSL 發行版"),
-        480.0,
-        body.into_element(),
-        vec![
-            secondary_btn(
+    let b_footer = bridge.clone();
+    let footer_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let conn = &snap.connections;
+        let selected = signals
+            .conn_wsl_selected
+            .get()
+            .or_else(|| conn.wsl_distros.first().cloned());
+        let can_connect = selected.is_some() && !conn.wsl_checking;
+        let b_close = b_footer.clone();
+        let b_connect = b_footer.clone();
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(secondary_btn(
                 loc.tr("Cancel", "取消", "取消"),
                 None,
                 conn.wsl_checking,
@@ -1320,8 +1556,8 @@ fn render_connections_add_wsl_modal(
                     b_close.send(SettingsCommand::ConnectionsCloseWslDialog);
                     signals.active_modal.set(None);
                 },
-            ),
-            primary_btn(
+            ))
+            .child(primary_btn(
                 if conn.wsl_checking {
                     loc.tr("Checking", "检查中", "檢查中")
                 } else {
@@ -1335,12 +1571,21 @@ fn render_connections_add_wsl_modal(
                     if let Some(distro) = selected.clone() {
                         b_connect.send(SettingsCommand::ConnectionsConnectWsl {
                             distro,
-                            port_raw: signals.conn_wsl_port.get(),
+                            port_raw: signals.conn_wsl_port.get_untracked(),
                         });
                     }
                 },
-            ),
-        ],
+            ))
+            .into_element()
+    })
+    .into_element();
+
+    let b_close2 = bridge.clone();
+    modal_dialog(
+        loc.tr("Add WSL distribution", "添加 WSL 发行版", "新增 WSL 發行版"),
+        480.0,
+        body.into_element(),
+        vec![footer_live],
         theme,
         move || {
             b_close2.send(SettingsCommand::ConnectionsCloseWslDialog);
@@ -1350,24 +1595,76 @@ fn render_connections_add_wsl_modal(
 }
 
 fn render_connections_pair_link_modal(
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let loc = snap.locale;
-    let conn = &snap.connections;
-    let entry = signals.conn_pair_entry.get();
-    let server = signals.conn_pair_server.get();
+    let needs_server_memo = computed(move || {
+        let entry = signals.conn_pair_entry.get();
+        let trimmed = entry.trim();
+        !trimmed.is_empty()
+            && !trimmed.contains("://")
+            && !trimmed.starts_with("vibex:")
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('{')
+    });
 
-    let trimmed = entry.trim();
-    let needs_server_addr = !trimmed.is_empty()
-        && !trimmed.contains("://")
-        && !trimmed.starts_with("vibex:")
-        && !trimmed.starts_with('#')
-        && !trimmed.starts_with('{');
+    let b_enter1 = bridge.clone();
+    let b_enter2 = bridge.clone();
+    let server_row_live = dynamic(move || {
+        if !needs_server_memo.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        let b_enter2 = b_enter2.clone();
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                text(loc.tr("Server address", "服务端地址", "伺服器位址"))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_secondary),
+            )
+            .child(text_field_interactive(
+                move || signals.conn_pair_server.get(),
+                "http://192.168.1.20:8765",
+                true,
+                false,
+                true,
+                None,
+                false,
+                false,
+                theme,
+                move |v| signals.conn_pair_server.set(v),
+                move |server_url| {
+                    let entry = signals.conn_pair_entry.get_untracked();
+                    if !entry.trim().is_empty() {
+                        b_enter2
+                            .send(SettingsCommand::ConnectionsSubmitPairing { entry, server_url });
+                    }
+                },
+            ))
+            .into_element()
+    });
 
-    let mut body = view()
+    let error_live = dynamic(move || {
+        let snap = snap_sig.get();
+        if let Some(err) = &snap.connections.pairing_error {
+            callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
+                theme,
+            )
+        } else {
+            view().size(px(0.0)).into_element()
+        }
+    });
+
+    let body = view()
         .w_full()
         .flex_col()
         .gap(px(10.0))
@@ -1387,70 +1684,52 @@ fn render_connections_pair_link_modal(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    text(loc.tr("Pairing link or code", "配对链接或配对码", "配對連結或配對碼"))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_secondary),
+                    text(loc.tr(
+                        "Pairing link or code",
+                        "配对链接或配对码",
+                        "配對連結或配對碼",
+                    ))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_secondary),
                 )
-                .child(text_field(
-                    entry.clone(),
+                .child(text_field_interactive(
+                    move || signals.conn_pair_entry.get(),
                     "vibex://pair?... or ABCD-1234",
                     true,
                     false,
                     true,
                     None,
-                    theme,
-                    move |v| signals.conn_pair_entry.set(v),
-                )),
-        );
-
-    if needs_server_addr {
-        body = body.child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text(loc.tr("Server address", "服务端地址", "伺服器位址"))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_secondary),
-                )
-                .child(text_field(
-                    server,
-                    "http://192.168.1.20:8765",
                     true,
                     false,
-                    true,
-                    None,
                     theme,
-                    move |v| signals.conn_pair_server.set(v),
+                    move |v| signals.conn_pair_entry.set(v),
+                    move |entry| {
+                        if !entry.trim().is_empty() {
+                            b_enter1.send(SettingsCommand::ConnectionsSubmitPairing {
+                                entry,
+                                server_url: signals.conn_pair_server.get_untracked(),
+                            });
+                        }
+                    },
                 )),
-        );
-    }
+        )
+        .child(server_row_live)
+        .child(error_live);
 
-    if let Some(err) = &conn.pairing_error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
-    let b_close = bridge.clone();
-    let b_close2 = bridge.clone();
-    let b_submit = bridge.clone();
-    let can_submit = !trimmed.is_empty() && !conn.pairing_busy;
-
-    modal_dialog(
-        loc.tr("Pair remote runtime", "配对远程运行时", "配對遠端執行階段"),
-        500.0,
-        body.into_element(),
-        vec![
-            secondary_btn(
+    let b_footer = bridge.clone();
+    let footer_live = dynamic(move || {
+        let busy = snap_sig.get().connections.pairing_busy;
+        let can_submit = !signals.conn_pair_entry.get().trim().is_empty() && !busy;
+        let b_close = b_footer.clone();
+        let b_submit = b_footer.clone();
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(secondary_btn(
                 loc.tr("Cancel", "取消", "取消"),
                 None,
-                conn.pairing_busy,
+                busy,
                 true,
                 30.0,
                 theme,
@@ -1458,9 +1737,9 @@ fn render_connections_pair_link_modal(
                     b_close.send(SettingsCommand::ConnectionsClosePairingDialog);
                     signals.active_modal.set(None);
                 },
-            ),
-            primary_btn(
-                if conn.pairing_busy {
+            ))
+            .child(primary_btn(
+                if busy {
                     loc.tr("Pairing", "配对中", "配對中")
                 } else {
                     loc.tr("Pair", "立即配对", "立即配對")
@@ -1471,12 +1750,21 @@ fn render_connections_pair_link_modal(
                 theme,
                 move || {
                     b_submit.send(SettingsCommand::ConnectionsSubmitPairing {
-                        entry: signals.conn_pair_entry.get(),
-                        server_url: signals.conn_pair_server.get(),
+                        entry: signals.conn_pair_entry.get_untracked(),
+                        server_url: signals.conn_pair_server.get_untracked(),
                     });
                 },
-            ),
-        ],
+            ))
+            .into_element()
+    })
+    .into_element();
+
+    let b_close2 = bridge.clone();
+    modal_dialog(
+        loc.tr("Pair remote runtime", "配对远程运行时", "配對遠端執行階段"),
+        500.0,
+        body.into_element(),
+        vec![footer_live],
         theme,
         move || {
             b_close2.send(SettingsCommand::ConnectionsClosePairingDialog);
@@ -1494,7 +1782,6 @@ fn render_connections_uninstall_modal(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let remove_home = signals.conn_uninstall_remove_home.get();
     let msg = loc.tr_fmt(
         "Stop and remove the remote Vibex runtime on \"{name}\"?",
         "确定停止并卸载「{name}」上的远程 Vibex 运行时吗？",
@@ -1527,10 +1814,14 @@ fn render_connections_uninstall_modal(
                         .gap(px(2.0))
                         .flex_1()
                         .child(
-                            text(loc.tr("Also delete remote ~/.vibex data", "同时删除远程 ~/.vibex 数据目录", "同時刪除遠端 ~/.vibex 資料目錄"))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg),
+                            text(loc.tr(
+                                "Also delete remote ~/.vibex data",
+                                "同时删除远程 ~/.vibex 数据目录",
+                                "同時刪除遠端 ~/.vibex 資料目錄",
+                            ))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
                         )
                         .child(
                             text(loc.tr(
@@ -1542,8 +1833,11 @@ fn render_connections_uninstall_modal(
                             .text_color(theme.fg_muted),
                         ),
                 )
-                .child(toggle_switch(remove_home, false, theme, move || {
-                    signals.conn_uninstall_remove_home.set(!remove_home);
+                .child(dynamic(move || {
+                    let remove_home = signals.conn_uninstall_remove_home.get();
+                    toggle_switch(remove_home, false, theme, move || {
+                        signals.conn_uninstall_remove_home.set(!remove_home);
+                    })
                 })),
         );
     }
@@ -1576,7 +1870,8 @@ fn render_connections_uninstall_modal(
                 30.0,
                 theme,
                 move || {
-                    let rm_home = !uses_adopted_home && signals.conn_uninstall_remove_home.get();
+                    let rm_home =
+                        !uses_adopted_home && signals.conn_uninstall_remove_home.get_untracked();
                     signals.active_modal.set(None);
                     b_un.send(SettingsCommand::ConnectionsUninstallSshRuntime {
                         profile_id: pid.clone(),
@@ -1591,141 +1886,181 @@ fn render_connections_uninstall_modal(
 }
 
 fn render_ssh_progress_modal(
-    prov: &SshProvisioningDialogSnapshot,
-    snap: &SettingsSnapshot,
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
-) -> AnyElement {
-    let loc = snap.locale;
-    let ratio = if prov.total_steps == 0 {
-        0.0
-    } else {
-        (prov.step_index as f32 / prov.total_steps as f32).clamp(0.0, 1.0)
-    };
-    let (phase_label, phase_color) = match prov.status {
-        ProvisioningPhase::Pending => (loc.tr("Pending", "准备中", "準備中"), theme.fg_muted),
-        ProvisioningPhase::Running => (loc.tr("Provisioning", "部署中", "部署中"), theme.primary),
-        ProvisioningPhase::Cancelling => (loc.tr("Cancelling", "取消中", "取消中"), theme.warning),
-        ProvisioningPhase::Ready => (loc.tr("Ready", "已完成", "已完成"), theme.success),
-        ProvisioningPhase::Failed => (loc.tr("Failed", "失败", "失敗"), theme.danger),
-        ProvisioningPhase::Cancelled => (loc.tr("Cancelled", "已取消", "已取消"), theme.warning),
-    };
+) -> Option<AnyElement> {
+    let initial_snap = snap_sig.get_untracked();
+    let initial = initial_snap.connections.active_ssh_provisioning.as_ref()?;
+    let profile_id = initial.profile_id.clone();
+    let profile_name = initial.profile_name.clone();
 
-    let mut body = view()
-        .w_full()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(format!(
-                        "{}/{} · {}",
-                        prov.step_index.min(prov.total_steps),
-                        prov.total_steps.max(1),
-                        prov.step_label
-                    ))
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-                )
-                .child(status_badge(phase_label, phase_color)),
-        )
-        .child(
-            view()
-                .w_full()
-                .h(px(6.0))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(theme.segmented_track(true))
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative(ratio))
-                        .rounded_full()
-                        .bg(phase_color),
-                ),
-        );
+    let b_diag = bridge.clone();
+    let progress_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let Some(prov) = &snap.connections.active_ssh_provisioning else {
+            return view().w_full().into_element();
+        };
+        let ratio = if prov.total_steps == 0 {
+            0.0
+        } else {
+            (prov.step_index as f32 / prov.total_steps as f32).clamp(0.0, 1.0)
+        };
+        let (phase_label, phase_color) = match prov.status {
+            ProvisioningPhase::Pending => (loc.tr("Pending", "准备中", "準備中"), theme.fg_muted),
+            ProvisioningPhase::Running => {
+                (loc.tr("Provisioning", "部署中", "部署中"), theme.primary)
+            }
+            ProvisioningPhase::Cancelling => {
+                (loc.tr("Cancelling", "取消中", "取消中"), theme.warning)
+            }
+            ProvisioningPhase::Ready => (loc.tr("Ready", "已完成", "已完成"), theme.success),
+            ProvisioningPhase::Failed => (loc.tr("Failed", "失败", "失敗"), theme.danger),
+            ProvisioningPhase::Cancelled => {
+                (loc.tr("Cancelled", "已取消", "已取消"), theme.warning)
+            }
+        };
 
-    if let Some(detail) = &prov.detail {
-        body = body.child(
-            text(detail.clone())
-                .text_size(px(12.0))
-                .text_color(theme.fg_secondary),
-        );
-    }
-
-    if let Some(err) = &prov.error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
-    if let Some(diag) = &prov.diagnostic_summary {
-        let mut diag_card = view()
+        let mut col = view()
             .w_full()
-            .p(px(10.0))
-            .rounded(px(9.0))
-            .bg(theme.surface_card)
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(12.0))
             .child(
-                text(diag.clone())
-                    .text_size(px(11.5))
-                    .line_height(px(16.5))
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(format!(
+                            "{}/{} · {}",
+                            prov.step_index.min(prov.total_steps),
+                            prov.total_steps.max(1),
+                            prov.step_label
+                        ))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                    )
+                    .child(status_badge(phase_label, phase_color)),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .h(px(6.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(theme.segmented_track(true))
+                    .child(
+                        view()
+                            .h_full()
+                            .w(relative(ratio))
+                            .rounded_full()
+                            .bg(phase_color),
+                    ),
+            );
+
+        if let Some(detail) = &prov.detail {
+            col = col.child(
+                text(detail.clone())
+                    .text_size(px(12.0))
                     .text_color(theme.fg_secondary),
             );
-        if let Some(cmd) = &prov.diagnostic_log_command {
-            diag_card = diag_card.child(
-                text(cmd.clone())
-                    .text_size(px(11.0))
-                    .font_family(SharedString::from("monospace"))
-                    .text_color(theme.fg_muted),
-            );
         }
-        if let Some(copy_text) = &prov.log_copy_text {
-            let b_copy = bridge.clone();
-            let c = copy_text.clone();
-            diag_card = diag_card.child(view().w_full().flex_row().justify_end().child(
-                secondary_btn(
-                    loc.tr("Copy diagnostics", "复制诊断信息", "複製診斷資訊"),
-                    Some(icons::copy()),
-                    false,
-                    true,
-                    26.0,
-                    theme,
-                    move || {
-                        b_copy.send(SettingsCommand::CopyToClipboard {
-                            text: c.clone(),
-                            notice: None,
-                        });
-                    },
-                ),
+
+        if let Some(err) = &prov.error {
+            col = col.child(callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
+                theme,
             ));
         }
-        body = body.child(diag_card);
-    }
 
-    // Inline server.log viewer when fetched
-    if let Some(log) = &snap.connections.ssh_log
-        && log.profile_id == prov.profile_id
-    {
-        body = body.child(
-            scroll()
+        if let Some(diag) = &prov.diagnostic_summary {
+            let mut diag_card = view()
                 .w_full()
-                .max_h(px(180.0))
                 .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme.field_bg(true))
-                .child(if log.loading {
+                .rounded(px(9.0))
+                .bg(theme.surface_card)
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(diag.clone())
+                        .text_size(px(11.5))
+                        .line_height(px(16.5))
+                        .text_color(theme.fg_secondary),
+                );
+            if let Some(cmd) = &prov.diagnostic_log_command {
+                diag_card = diag_card.child(
+                    text(cmd.clone())
+                        .text_size(px(11.0))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            if let Some(copy_text) = &prov.log_copy_text {
+                let b_copy = b_diag.clone();
+                let c = copy_text.clone();
+                diag_card = diag_card.child(view().w_full().flex_row().justify_end().child(
+                    secondary_btn(
+                        loc.tr("Copy diagnostics", "复制诊断信息", "複製診斷資訊"),
+                        Some(icons::copy()),
+                        false,
+                        true,
+                        26.0,
+                        theme,
+                        move || {
+                            b_copy.send(SettingsCommand::CopyToClipboard {
+                                text: c.clone(),
+                                notice: None,
+                            });
+                        },
+                    ),
+                ));
+            }
+            col = col.child(diag_card);
+        }
+
+        col.into_element()
+    });
+
+    // Separate log visibility memo + persistent scroll container so server.log
+    // streaming ticks update text in-place without resetting scroll offset.
+    let pid_has_log = profile_id.clone();
+    let has_log_memo = computed(move || {
+        snap_sig
+            .get()
+            .connections
+            .ssh_log
+            .as_ref()
+            .is_some_and(|log| log.profile_id == pid_has_log)
+    });
+    let pid_log_body = profile_id.clone();
+    let log_section = dynamic(move || {
+        if !has_log_memo.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        let pid_inner = pid_log_body.clone();
+        view()
+            .w_full()
+            .h(px(180.0))
+            .min_h(px(0.0))
+            .rounded(px(8.0))
+            .bg(theme.field_bg(true))
+            .overflow_hidden()
+            .child(scroll().size_full().p(px(10.0)).child(dynamic(move || {
+                let snap = snap_sig.get();
+                let Some(log) = &snap.connections.ssh_log else {
+                    return view().size(px(0.0)).into_element();
+                };
+                if log.profile_id != pid_inner {
+                    return view().size(px(0.0)).into_element();
+                }
+                if log.loading {
                     text(loc.tr(
                         "Loading server.log…",
                         "正在加载 server.log…",
@@ -1733,230 +2068,269 @@ fn render_ssh_progress_modal(
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted)
+                    .into_element()
                 } else if let Some(err) = &log.error {
                     text(err.clone())
                         .text_size(px(11.5))
                         .text_color(theme.danger)
+                        .into_element()
                 } else {
                     text(log.text.clone())
                         .text_size(px(11.0))
                         .line_height(px(15.5))
                         .font_family(SharedString::from("monospace"))
                         .text_color(theme.fg_secondary)
-                }),
-        );
-    }
+                        .into_element()
+                }
+            })))
+            .into_element()
+    });
 
-    let mut footer: Vec<AnyElement> = Vec::new();
-    {
-        let b_log = bridge.clone();
-        let pid = prov.profile_id.clone();
-        footer.push(ghost_btn(
-            loc.tr("View server.log", "查看 server.log", "檢視 server.log"),
-            Some(icons::square_terminal()),
-            false,
-            false,
-            30.0,
-            theme,
-            move || b_log.send(SettingsCommand::ConnectionsRequestSshLog(pid.clone())),
-        ));
-    }
+    let body = view()
+        .w_full()
+        .min_h(px(120.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(progress_live)
+        .child(log_section);
 
-    match prov.status {
-        ProvisioningPhase::Pending | ProvisioningPhase::Running => {
-            let b_cancel = bridge.clone();
-            footer.push(danger_btn(
-                loc.tr("Cancel setup", "取消部署", "取消部署"),
-                None,
+    let b_log = bridge.clone();
+    let pid_log = profile_id.clone();
+    let b_footer = bridge.clone();
+    let pid_retry = profile_id;
+    let action_btn_live = dynamic(move || {
+        let status = snap_sig
+            .get()
+            .connections
+            .active_ssh_provisioning
+            .as_ref()
+            .map(|p| p.status);
+        match status {
+            Some(ProvisioningPhase::Pending | ProvisioningPhase::Running) => {
+                let b_cancel = b_footer.clone();
+                danger_btn(
+                    loc.tr("Cancel setup", "取消部署", "取消部署"),
+                    None,
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || b_cancel.send(SettingsCommand::ConnectionsCancelSshProvisioning),
+                )
+            }
+            Some(ProvisioningPhase::Failed | ProvisioningPhase::Cancelled) => {
+                let b_retry = b_footer.clone();
+                let pid = pid_retry.clone();
+                primary_btn(
+                    loc.tr("Retry", "重试", "重試"),
+                    Some(icons::refresh()),
+                    false,
+                    30.0,
+                    theme,
+                    move || {
+                        b_retry.send(SettingsCommand::ConnectionsRetrySshProvisioning(
+                            pid.clone(),
+                        ))
+                    },
+                )
+            }
+            _ => view().size(px(0.0)).into_element(),
+        }
+    })
+    .into_element();
+
+    let b_close = bridge.clone();
+    let b_close2 = bridge.clone();
+
+    Some(modal_dialog(
+        format!(
+            "{} — {}",
+            loc.tr("SSH setup", "SSH 部署进度", "SSH 部署進度"),
+            profile_name
+        ),
+        580.0,
+        body.into_element(),
+        vec![
+            ghost_btn(
+                loc.tr("View server.log", "查看 server.log", "檢視 server.log"),
+                Some(icons::square_terminal()),
                 false,
                 false,
                 30.0,
                 theme,
-                move || b_cancel.send(SettingsCommand::ConnectionsCancelSshProvisioning),
+                move || b_log.send(SettingsCommand::ConnectionsRequestSshLog(pid_log.clone())),
+            ),
+            action_btn_live,
+            secondary_btn(
+                loc.tr("Close", "关闭", "關閉"),
+                None,
+                false,
+                true,
+                30.0,
+                theme,
+                move || b_close.send(SettingsCommand::ConnectionsCloseSshProgress),
+            ),
+        ],
+        theme,
+        move || b_close2.send(SettingsCommand::ConnectionsCloseSshProgress),
+    ))
+}
+
+fn render_wsl_progress_modal(
+    snap_sig: Signal<SettingsSnapshot>,
+    loc: SettingsLocale,
+    bridge: &Arc<SettingsBridge>,
+    theme: SettingsTheme,
+) -> Option<AnyElement> {
+    let initial_snap = snap_sig.get_untracked();
+    let initial = initial_snap.connections.active_wsl_provisioning.as_ref()?;
+    let distro_title = initial.distro.clone();
+    let port_title = initial.port;
+
+    let body = view().w_full().min_h(px(110.0)).child(dynamic(move || {
+        let snap = snap_sig.get();
+        let Some(prov) = &snap.connections.active_wsl_provisioning else {
+            return view().w_full().into_element();
+        };
+        let ratio = if prov.total_steps == 0 {
+            0.0
+        } else {
+            (prov.step_index as f32 / prov.total_steps as f32).clamp(0.0, 1.0)
+        };
+        let (phase_label, phase_color) = match prov.status {
+            ProvisioningPhase::Pending => (loc.tr("Pending", "准备中", "準備中"), theme.fg_muted),
+            ProvisioningPhase::Running => (loc.tr("Setting up", "配置中", "設定中"), theme.primary),
+            ProvisioningPhase::Cancelling => {
+                (loc.tr("Cancelling", "取消中", "取消中"), theme.warning)
+            }
+            ProvisioningPhase::Ready => (loc.tr("Ready", "已完成", "已完成"), theme.success),
+            ProvisioningPhase::Failed => (loc.tr("Failed", "失败", "失敗"), theme.danger),
+            ProvisioningPhase::Cancelled => {
+                (loc.tr("Cancelled", "已取消", "已取消"), theme.warning)
+            }
+        };
+
+        let mut col = view()
+            .w_full()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(format!(
+                            "{}/{} · {}",
+                            prov.step_index.min(prov.total_steps),
+                            prov.total_steps.max(1),
+                            prov.step_label
+                        ))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                    )
+                    .child(status_badge(phase_label, phase_color)),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .h(px(6.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(theme.segmented_track(true))
+                    .child(
+                        view()
+                            .h_full()
+                            .w(relative(ratio))
+                            .rounded_full()
+                            .bg(phase_color),
+                    ),
+            );
+
+        if let Some(detail) = &prov.detail {
+            col = col.child(
+                text(detail.clone())
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_secondary),
+            );
+        }
+
+        if let Some(err) = &prov.error {
+            col = col.child(callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
+                theme,
             ));
         }
-        ProvisioningPhase::Failed | ProvisioningPhase::Cancelled => {
-            let b_retry = bridge.clone();
-            let pid = prov.profile_id.clone();
-            footer.push(primary_btn(
+
+        col.into_element()
+    }));
+
+    let b_retry_outer = bridge.clone();
+    let retry_live = dynamic(move || {
+        let snap = snap_sig.get();
+        let Some(prov) = &snap.connections.active_wsl_provisioning else {
+            return view().size(px(0.0)).into_element();
+        };
+        if matches!(
+            prov.status,
+            ProvisioningPhase::Failed | ProvisioningPhase::Cancelled
+        ) {
+            let b_retry = b_retry_outer.clone();
+            let distro = prov.distro.clone();
+            let port = prov.port;
+            primary_btn(
                 loc.tr("Retry", "重试", "重試"),
                 Some(icons::refresh()),
                 false,
                 30.0,
                 theme,
                 move || {
-                    b_retry.send(SettingsCommand::ConnectionsRetrySshProvisioning(
-                        pid.clone(),
-                    ))
+                    b_retry.send(SettingsCommand::ConnectionsRetryWslProvisioning {
+                        distro: distro.clone(),
+                        port,
+                    });
                 },
-            ));
+            )
+        } else {
+            view().size(px(0.0)).into_element()
         }
-        ProvisioningPhase::Cancelling | ProvisioningPhase::Ready => {}
-    }
+    })
+    .into_element();
 
     let b_close = bridge.clone();
     let b_close2 = bridge.clone();
-    footer.push(secondary_btn(
-        loc.tr("Close", "关闭", "關閉"),
-        None,
-        false,
-        true,
-        30.0,
-        theme,
-        move || b_close.send(SettingsCommand::ConnectionsCloseSshProgress),
-    ));
-
-    modal_dialog(
-        format!(
-            "{} — {}",
-            loc.tr("SSH setup", "SSH 部署进度", "SSH 部署進度"),
-            prov.profile_name
-        ),
-        580.0,
-        body.into_element(),
-        footer,
-        theme,
-        move || b_close2.send(SettingsCommand::ConnectionsCloseSshProgress),
-    )
-}
-
-fn render_wsl_progress_modal(
-    prov: &WslProvisioningDialogSnapshot,
-    loc: SettingsLocale,
-    bridge: &Arc<SettingsBridge>,
-    theme: SettingsTheme,
-) -> AnyElement {
-    let ratio = if prov.total_steps == 0 {
-        0.0
-    } else {
-        (prov.step_index as f32 / prov.total_steps as f32).clamp(0.0, 1.0)
-    };
-    let (phase_label, phase_color) = match prov.status {
-        ProvisioningPhase::Pending => (loc.tr("Pending", "准备中", "準備中"), theme.fg_muted),
-        ProvisioningPhase::Running => (loc.tr("Setting up", "配置中", "設定中"), theme.primary),
-        ProvisioningPhase::Cancelling => (loc.tr("Cancelling", "取消中", "取消中"), theme.warning),
-        ProvisioningPhase::Ready => (loc.tr("Ready", "已完成", "已完成"), theme.success),
-        ProvisioningPhase::Failed => (loc.tr("Failed", "失败", "失敗"), theme.danger),
-        ProvisioningPhase::Cancelled => (loc.tr("Cancelled", "已取消", "已取消"), theme.warning),
-    };
-
-    let mut body = view()
-        .w_full()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(format!(
-                        "{}/{} · {}",
-                        prov.step_index.min(prov.total_steps),
-                        prov.total_steps.max(1),
-                        prov.step_label
-                    ))
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-                )
-                .child(status_badge(phase_label, phase_color)),
-        )
-        .child(
-            view()
-                .w_full()
-                .h(px(6.0))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(theme.segmented_track(true))
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative(ratio))
-                        .rounded_full()
-                        .bg(phase_color),
-                ),
-        );
-
-    if let Some(detail) = &prov.detail {
-        body = body.child(
-            text(detail.clone())
-                .text_size(px(12.0))
-                .text_color(theme.fg_secondary),
-        );
-    }
-
-    if let Some(err) = &prov.error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
-    let mut footer: Vec<AnyElement> = Vec::new();
-    if matches!(
-        prov.status,
-        ProvisioningPhase::Failed | ProvisioningPhase::Cancelled
-    ) {
-        let b_retry = bridge.clone();
-        let distro = prov.distro.clone();
-        let port = prov.port;
-        footer.push(primary_btn(
-            loc.tr("Retry", "重试", "重試"),
-            Some(icons::refresh()),
-            false,
-            30.0,
-            theme,
-            move || {
-                b_retry.send(SettingsCommand::ConnectionsRetryWslProvisioning {
-                    distro: distro.clone(),
-                    port,
-                });
-            },
-        ));
-    }
-    let b_close = bridge.clone();
-    let b_close2 = bridge.clone();
-    footer.push(secondary_btn(
-        loc.tr("Close", "关闭", "關閉"),
-        None,
-        false,
-        true,
-        30.0,
-        theme,
-        move || b_close.send(SettingsCommand::ConnectionsCloseWslProgress),
-    ));
-
-    modal_dialog(
-        format!("WSL — {} (:{})", prov.distro, prov.port),
+    Some(modal_dialog(
+        format!("WSL — {distro_title} (:{port_title})"),
         520.0,
         body.into_element(),
-        footer,
+        vec![
+            retry_live,
+            secondary_btn(
+                loc.tr("Close", "关闭", "關閉"),
+                None,
+                false,
+                true,
+                30.0,
+                theme,
+                move || b_close.send(SettingsCommand::ConnectionsCloseWslProgress),
+            ),
+        ],
         theme,
         move || b_close2.send(SettingsCommand::ConnectionsCloseWslProgress),
-    )
+    ))
 }
 
-fn render_archived_preview_modal(
-    preview: &ArchivedSessionPreviewSnapshot,
-    loc: SettingsLocale,
-    signals: SettingsUiSignals,
-    bridge: &Arc<SettingsBridge>,
-    theme: SettingsTheme,
-) -> AnyElement {
-    let viewport = render_archived_preview_viewport(preview, loc, bridge, theme);
-    render_archived_preview_shell(preview, viewport, loc, signals, bridge, theme)
-}
-
-/// Mounts the archived session preview modal shell once for the active session
-/// and updates only the inner fixed-height viewport when `preview_sig` updates
-/// (e.g. `loading: true -> false` or loading earlier turns). This prevents both
-/// the initial small-window height jump and replaying the modal entrance flash.
+/// Mounts the archived session preview modal shell and its scroll container
+/// once for the active session, updating only the inner message column when
+/// `preview_sig` updates (e.g. `loading: true -> false` or loading earlier
+/// turns). This prevents the initial height jump, entrance flash, and scroll
+/// position reset when older messages are prepended.
 pub fn render_archived_preview_modal_live(
     preview_sig: Signal<Option<ArchivedSessionPreviewSnapshot>>,
     loc: SettingsLocale,
@@ -1966,13 +2340,15 @@ pub fn render_archived_preview_modal_live(
 ) -> Option<AnyElement> {
     let initial = preview_sig.get_untracked()?;
     let b_body = bridge.clone();
-    let live_viewport = dynamic(move || {
-        let Some(preview) = preview_sig.get() else {
-            return view().size_full().into_element();
-        };
-        render_archived_preview_viewport(&preview, loc, &b_body, theme)
-    })
-    .into_element();
+    let live_viewport = scroll()
+        .size_full()
+        .child(dynamic(move || {
+            let Some(preview) = preview_sig.get() else {
+                return view().w_full().min_h(px(420.0)).into_element();
+            };
+            render_archived_preview_viewport_inner(&preview, loc, &b_body, theme)
+        }))
+        .into_element();
     Some(render_archived_preview_shell(
         &initial,
         live_viewport,
@@ -1983,7 +2359,7 @@ pub fn render_archived_preview_modal_live(
     ))
 }
 
-fn render_archived_preview_viewport(
+fn render_archived_preview_viewport_inner(
     preview: &ArchivedSessionPreviewSnapshot,
     loc: SettingsLocale,
     bridge: &Arc<SettingsBridge>,
@@ -1991,7 +2367,8 @@ fn render_archived_preview_viewport(
 ) -> AnyElement {
     if preview.loading {
         return view()
-            .size_full()
+            .w_full()
+            .min_h(px(420.0))
             .flex_col()
             .items_center()
             .justify_center()
@@ -2009,7 +2386,8 @@ fn render_archived_preview_viewport(
 
     if let Some(err) = &preview.error {
         return view()
-            .size_full()
+            .w_full()
+            .min_h(px(420.0))
             .flex_col()
             .child(callout_banner(
                 icons::alert_triangle(),
@@ -2023,7 +2401,8 @@ fn render_archived_preview_viewport(
 
     if !preview.has_older && preview.turns.is_empty() {
         return view()
-            .size_full()
+            .w_full()
+            .min_h(px(420.0))
             .flex_col()
             .items_center()
             .justify_center()
@@ -2095,7 +2474,7 @@ fn render_archived_preview_viewport(
         );
     }
 
-    scroll().size_full().child(turns_col).into_element()
+    turns_col.into_element()
 }
 
 fn render_archived_preview_shell(

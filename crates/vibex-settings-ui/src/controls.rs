@@ -772,7 +772,7 @@ pub fn segmented_control(
 
 #[allow(clippy::too_many_arguments)]
 pub fn text_field(
-    value: String,
+    value: impl IntoReactive<String>,
     placeholder: impl Into<String>,
     monospace: bool,
     password: bool,
@@ -793,7 +793,66 @@ pub fn text_field(
     if monospace {
         inp = inp.font_family(SharedString::from("monospace"));
     }
-    let _ = password;
+    if password {
+        inp = inp.masked(true);
+    }
+
+    let mut shell = view()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .bg(theme.field_bg(on_elevated))
+        .flex_row()
+        .items_center()
+        .child(inp);
+
+    if let Some(w) = width_px {
+        shell = shell.w(px(w)).flex_shrink_0();
+    } else {
+        shell = shell.w_full();
+    }
+
+    shell.into_element()
+}
+
+/// Interactive borderless text input with optional auto-focus, select-all on
+/// focus, and Enter-to-submit handler.
+#[allow(clippy::too_many_arguments)]
+pub fn text_field_interactive(
+    value: impl IntoReactive<String>,
+    placeholder: impl Into<String>,
+    monospace: bool,
+    password: bool,
+    on_elevated: bool,
+    width_px: Option<f32>,
+    auto_focus: bool,
+    select_text_on_focus: bool,
+    theme: SettingsTheme,
+    on_change: impl Fn(String) + 'static,
+    on_submit: impl Fn(String) + 'static,
+) -> AnyElement {
+    let mut inp = input()
+        .value(value)
+        .placeholder(placeholder.into())
+        .placeholder_color(theme.fg_muted)
+        .caret_color(theme.primary)
+        .text_size(px(12.5))
+        .text_color(theme.fg)
+        .w_full()
+        .on_change(move |v: &str| on_change(v.to_string()))
+        .on_submit(move |v: &str| on_submit(v.to_string()));
+    if monospace {
+        inp = inp.font_family(SharedString::from("monospace"));
+    }
+    if password {
+        inp = inp.masked(true);
+    }
+    if auto_focus {
+        inp = inp.auto_focus(true);
+    }
+    if select_text_on_focus {
+        inp = inp.select_text_on_focus(true);
+    }
 
     let mut shell = view()
         .h(px(32.0))
@@ -1081,18 +1140,13 @@ pub fn select_dropdown(
     theme: SettingsTheme,
     on_select: impl Fn(String) + 'static,
 ) -> AnyElement {
-    let is_open = open_dropdown.get().as_deref() == Some(id);
     let trigger_ref = element_ref();
-    let trigger_bg = if is_open {
-        theme.surface_active
-    } else {
-        theme.nested_tile_bg()
-    };
     let trigger_hover = mix_hsla(
         theme.nested_tile_bg(),
         theme.fg,
         if theme.dark { 0.09 } else { 0.05 },
     );
+    let selected_label = selected_label.into();
 
     let trigger = button()
         .element_ref(&trigger_ref)
@@ -1110,7 +1164,13 @@ pub fn select_dropdown(
         .h(px(32.0))
         .px(px(10.0))
         .rounded(px(8.0))
-        .bg(trigger_bg)
+        .bg(move || {
+            if open_dropdown.get().as_deref() == Some(id) {
+                theme.surface_active
+            } else {
+                theme.nested_tile_bg()
+            }
+        })
         .opacity(if disabled { 0.48 } else { 1.0 })
         .flex_row()
         .items_center()
@@ -1123,28 +1183,33 @@ pub fn select_dropdown(
         .hover(move |s| s.bg(trigger_hover))
         .active(|s| s.scale(0.98).opacity(0.90))
         .child(
-            text(selected_label.into())
+            text(selected_label)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg)
                 .truncate(),
         )
-        .child(
-            svg(if is_open {
+        .child(dynamic(move || {
+            svg(if open_dropdown.get().as_deref() == Some(id) {
                 icons::chevron_up()
             } else {
                 icons::chevron_down()
             })
             .size(px(12.0))
             .flex_shrink_0()
-            .text_color(theme.fg_muted),
-        );
+            .text_color(theme.fg_muted)
+            .into_element()
+        }));
 
-    let mut wrapper = view().flex_shrink_0().child(trigger);
-
-    if is_open {
-        let on_select = Arc::new(on_select);
-        let selected_value = selected_value.to_string();
+    let on_select = Arc::new(on_select);
+    let selected_value = selected_value.to_string();
+    let popover_layer = dynamic(move || {
+        if open_dropdown.get().as_deref() != Some(id) {
+            return view().size(px(0.0)).into_element();
+        }
+        let on_select = on_select.clone();
+        let selected_value = selected_value.clone();
+        let options = options.clone();
 
         let mut body = view().w(px(width_px.max(220.0))).flex_col().gap(px(4.0));
 
@@ -1284,7 +1349,7 @@ pub fn select_dropdown(
 
         body = body.child(scroll().w_full().max_h(px(240.0)).child(options_view));
 
-        wrapper = wrapper.child(anchored_menu_overlay(
+        anchored_menu_overlay(
             &trigger_ref,
             width_px.max(220.0),
             theme,
@@ -1293,10 +1358,14 @@ pub fn select_dropdown(
                 dropdown_search.set(String::new());
             },
             body.into_element(),
-        ));
-    }
+        )
+    });
 
-    wrapper.into_element()
+    view()
+        .flex_shrink_0()
+        .child(trigger)
+        .child(popover_layer)
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------

@@ -403,6 +403,25 @@ pub fn SettingsRoot() -> impl IntoElement {
         let next_key = modals::active_snapshot_modal_key(&snap);
         let next_has = next_key.is_some();
         if next_key != snapshot_modal_key_sig.get_untracked() {
+            match &next_key {
+                Some(modals::SnapshotModalKey::SshProgress(_)) => {
+                    if matches!(
+                        signals.active_modal.get_untracked(),
+                        Some(ActiveSettingsModal::ConnectionsAddSsh)
+                    ) {
+                        signals.active_modal.set(None);
+                    }
+                }
+                Some(modals::SnapshotModalKey::WslProgress(_)) => {
+                    if matches!(
+                        signals.active_modal.get_untracked(),
+                        Some(ActiveSettingsModal::ConnectionsAddWsl)
+                    ) {
+                        signals.active_modal.set(None);
+                    }
+                }
+                _ => {}
+            }
             snapshot_modal_key_sig.set(next_key);
         }
         if next_has != has_snapshot_modal_sig.get_untracked() {
@@ -756,23 +775,18 @@ pub fn SettingsRoot() -> impl IntoElement {
             return view().size(px(0.0)).into_element();
         }
         let theme = theme_sig.get();
-        if matches!(
+        let loc = locale_sig.get();
+        modals::render_active_modal_live(
             snapshot_key,
-            Some(modals::SnapshotModalKey::ArchivedPreview(_))
-        ) {
-            let loc = locale_sig.get();
-            return modals::render_archived_preview_modal_live(
-                archived_preview_sig,
-                loc,
-                signals,
-                &b_modal,
-                theme,
-            )
-            .unwrap_or_else(|| view().size(px(0.0)).into_element());
-        }
-        let snap = snap_sig.get();
-        modals::render_active_modal(&snap, signals, &b_modal, theme)
-            .unwrap_or_else(|| view().size(px(0.0)).into_element())
+            local_modal,
+            snap_sig,
+            archived_preview_sig,
+            loc,
+            signals,
+            &b_modal,
+            theme,
+        )
+        .unwrap_or_else(|| view().size(px(0.0)).into_element())
     });
 
     // Non-pressable focusable root wrapper: any pointer-down outside a text
@@ -1753,16 +1767,19 @@ mod tests {
             .map(|(body, _)| body)
             .expect("modal_layer should remain inspectable");
         assert!(
-            modal_layer_src.contains("modals::render_archived_preview_modal_live("),
-            "modal_layer must mount archived preview via render_archived_preview_modal_live"
+            modal_layer_src.contains("modals::render_active_modal_live("),
+            "modal_layer must mount all modals via render_active_modal_live"
         );
-        let live_pos = modal_layer_src
-            .find("modals::render_archived_preview_modal_live(")
-            .unwrap();
-        let snap_pos = modal_layer_src.find("snap_sig.get()").unwrap();
         assert!(
-            live_pos < snap_pos,
-            "archived preview path must return before subscribing the outer modal_layer to snap_sig"
+            !modal_layer_src.contains("snap_sig.get()"),
+            "modal_layer must never subscribe to snap_sig so background snapshot ticks never remount open modals"
+        );
+
+        let controls_src = include_str!("controls.rs");
+        assert!(
+            controls_src.contains("inp = inp.masked(true);")
+                && !controls_src.contains("let _ = password;"),
+            "text_field must wire password masking via .masked(true)"
         );
 
         let modals_src = include_str!("modals.rs");
