@@ -168,8 +168,9 @@ where
 
     let options = nsh_platform_gpui::AppOptions {
         inline_root: true,
+        transparent: true,
         app_id: app_id.to_owned(),
-        appearance: nsh_appearance,
+        appearance: nsh_platform_gpui::Appearance::System,
         context: nsh_core::element::EngineContext::default().with(bridge),
         ..Default::default()
     };
@@ -177,6 +178,7 @@ where
     let overrides_init = theme_overrides_json.clone();
     let nsh_view = cx.new(|cx| {
         let view = nsh_platform_gpui::AppView::new(options, window, cx);
+        view.set_appearance(nsh_appearance, cx);
         let mut root = nsh_platform_gpui::Root::of::<C>().app_id(app_id);
         if let Ok(tokens) = nsh_base::tokens_of(None) {
             root = root.tokens(tokens);
@@ -465,6 +467,7 @@ pub(crate) struct SshHomeConflictDialogView {
     spec: SshHomeConflictDialogSpec,
     focus_handle: FocusHandle,
     host: Option<SshHomeConflictHost>,
+    closing_dialog: bool,
     on_command: SshHomeConflictCommandHandler,
 }
 
@@ -478,14 +481,15 @@ impl SshHomeConflictDialogView {
             spec,
             focus_handle: cx.focus_handle(),
             host: None,
+            closing_dialog: false,
             on_command: Arc::new(on_command),
         }
     }
 
-    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = self.host.take() {
-            host.view.read(cx).stop();
-        }
+    pub(crate) fn dismiss(&mut self, _cx: &mut Context<Self>) {
+        // Keep the NSH host frozen while the dialog's exit fade plays;
+        // `AppView::drop` stops the NSH surface when the closed dialog drops us.
+        self.closing_dialog = true;
     }
 
     fn build_snapshot(&self, revision: u64, cx: &Context<Self>) -> SshHomeConflictSnapshot {
@@ -513,6 +517,12 @@ impl SshHomeConflictDialogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<nsh_platform_gpui::AppView> {
+        if self.closing_dialog
+            && let Some(host) = self.host.as_ref()
+        {
+            return host.view.clone();
+        }
+
         let needs_reset = self
             .host
             .as_ref()
@@ -534,8 +544,14 @@ impl SshHomeConflictDialogView {
             let on_command = self.on_command.clone();
             let command_task = cx.spawn_in(
                 window,
-                async move |_entity: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
                     while let Some(cmd) = cmd_rx.next().await {
+                        let closing = entity
+                            .read_with(cx, |this, _| this.closing_dialog)
+                            .unwrap_or(true);
+                        if closing {
+                            continue;
+                        }
                         let cb = on_command.clone();
                         let _ = cx.update(|window, cx| {
                             cb(cmd, window, cx);
@@ -585,6 +601,10 @@ impl Focusable for SshHomeConflictDialogView {
 impl Render for SshHomeConflictDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let nsh_view = self.ensure_host(window, cx);
-        div().size_full().child(nsh_view)
+        div()
+            .size_full()
+            .rounded(gpui::px(16.0))
+            .overflow_hidden()
+            .child(nsh_view)
     }
 }

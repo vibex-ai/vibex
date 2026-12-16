@@ -5063,6 +5063,7 @@ impl CodeWorkbench {
                 .unwrap_or_else(|_| div().into_any_element());
             let content_view = dialog_view.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title)
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
@@ -21963,6 +21964,7 @@ impl CodeRightRail {
             let query = query.clone();
             let replacement = replacement.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(locale::text(
                     "Replace across files?",
                     "跨文件批量替换？",
@@ -22787,6 +22789,7 @@ impl CodeRightRail {
                 }
             };
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title)
                 .child(body)
                 .footer(
@@ -22852,6 +22855,7 @@ impl CodeRightRail {
             let workbench = workbench.clone();
             let action = action.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .child(message.clone())
                 .footer(
@@ -29689,6 +29693,7 @@ fn open_diverged_pull_dialog(
         let workbench_rebase = workbench.clone();
         let summary_text = summary.clone();
         dialog
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .title(locale::text(
                 "Branch has diverged",
                 "本地与远端分支已分叉",

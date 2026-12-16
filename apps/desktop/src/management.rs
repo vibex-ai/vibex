@@ -5975,6 +5975,7 @@ impl ManagementCenter {
         window.open_dialog(cx, move |dialog, _, _| {
             let entity = entity.clone();
             dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .child(management_locale_text(
                     "Pending backend actions and errors remain visible; only the local form draft is discarded.",
@@ -9915,6 +9916,7 @@ impl ManagementCenter {
             let entity = entity.clone();
             let target = target.clone();
             dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .child(if uninstalling_agent {
                     management_locale_text_for(
@@ -14174,6 +14176,7 @@ impl ManagementCenter {
             let entity = entity.clone();
             let graph_id = graph_id.clone();
             dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text_for(
                     active_locale,
                     "Discard unsaved graph changes?",
@@ -14639,6 +14642,7 @@ impl ManagementCenter {
                 _ => format!("Archive automation graph {graph_title}?"),
             };
             dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(title)
                 .child(management_locale_text_for(
                     active_locale,
@@ -14856,6 +14860,7 @@ impl ManagementCenter {
             // selection cannot be submitted by Enter or by the button.
             let picked = confirm_center.read(cx).native_import_picked.len();
             let dialog = dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(if scoped {
                     management_locale_text(
                         "Import configuration for this Agent",
@@ -16561,6 +16566,7 @@ impl ManagementCenter {
             let entity = entity.clone();
             let provider_id = provider_id.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .description(management_locale_text_for(
                     active_locale,
@@ -16723,6 +16729,7 @@ impl ManagementCenter {
                 let agent_id = agent_id.clone();
                 let source = source.clone();
                 dialog
+                    .entrance(DialogEntrance::FadeSlide)
                     .title(title.clone())
                     .child(management_locale_text(
                         "This Agent will start new sessions on another source only after you choose one. The source record itself is not deleted.",
@@ -17162,6 +17169,7 @@ impl ManagementCenter {
             let entity = entity.clone();
             let preset = preset.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .description(management_locale_text_for(
                     active_locale,
@@ -19354,6 +19362,7 @@ impl ManagementCenter {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let entity = entity.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text(
                     "Turn off the gateway?",
                     "关闭网关？",
@@ -19834,6 +19843,7 @@ impl ManagementCenter {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let entity = entity.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text(
                     "Remove the token limit?",
                     "取消 token 上限？",
@@ -20022,6 +20032,7 @@ impl ManagementCenter {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let entity = entity.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text(
                     "Clear gateway request records?",
                     "清除网关请求记录？",
@@ -21069,6 +21080,7 @@ impl ManagementCenter {
             let profile = profile.clone();
             let credential = credential.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text(
                     "Remove the last key?",
                     "移除最后一个 Key？",
@@ -30276,6 +30288,7 @@ impl ManagementCenter {
             let route_id = route_id.clone();
             let label = label.clone();
             alert
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text_for(
                     active_locale,
                     "Delete this route group?",
@@ -35258,6 +35271,7 @@ impl ManagementCenter {
             let entity = entity.clone();
             let id = id.clone();
             dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text_for(
                     active_locale,
                     "Delete scheduled task?",
@@ -36126,6 +36140,7 @@ impl ManagementCenter {
         window.open_dialog(cx, move |dialog, _, _| {
             let entity = entity.clone();
             dialog
+                .entrance(DialogEntrance::FadeSlide)
                 .title(management_locale_text_for(
                     active_locale,
                     "Restore backup to a new database?",

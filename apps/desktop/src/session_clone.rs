@@ -2720,6 +2720,7 @@ impl SessionCloneDialog {
                 .unwrap_or_else(|_| div().into_any_element());
             let content_view = picker_view.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title)
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
@@ -4049,6 +4050,7 @@ impl VibexWorkbench {
                 .unwrap_or_else(|_| div().into_any_element());
             let content_view = dialog_view.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))

@@ -54,6 +54,7 @@ const QR_MIN_MODULE_SCALE: usize = 2;
 const QR_MAX_MODULE_SCALE: usize = 4;
 const QR_TARGET_MAX_SIZE_PX: usize = 340;
 const DIALOG_MAX_WIDTH: f32 = 760.0;
+const DIALOG_RADIUS: f32 = 16.0;
 /// The trust store clamps an audit read to this many records, so the count the
 /// dialog shows is a floor rather than a total once it is reached.
 const DEVICE_AUDIT_COUNT_LIMIT: u32 = 500;
@@ -831,6 +832,7 @@ pub(crate) struct RemoteAccessPairing {
     measured_content_height: Option<(RemoteAccessPage, f32)>,
     last_applied_dialog_height: f32,
     close_dialog_requested: bool,
+    closing_dialog: bool,
     refresh_task: Option<Task<()>>,
     official_relay_probe_task: Option<Task<()>>,
     devices_task: Option<Task<()>>,
@@ -859,6 +861,7 @@ impl RemoteAccessPairing {
             measured_content_height: None,
             last_applied_dialog_height: 0.0,
             close_dialog_requested: false,
+            closing_dialog: false,
             refresh_task: None,
             official_relay_probe_task: None,
             devices_task: None,
@@ -2100,6 +2103,10 @@ impl RemoteAccessPairing {
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.closing_dialog {
+            return;
+        }
+        self.closing_dialog = true;
         let offer_id = self
             .state
             .active_offer
@@ -2112,9 +2119,18 @@ impl RemoteAccessPairing {
         self.clear_lan_window();
         self.clear_zero_config_window();
         self.stop_presence_poll();
-        if let Some(host) = self.nsh_host.take() {
-            host.view.read(cx).stop();
-        }
+        // Drop in-flight background tasks so nothing mutates state while the
+        // dialog fades out. Keep `nsh_host` frozen rather than tearing it down
+        // immediately: `Render` still paints every exit frame, and `AppView`'s
+        // `Drop` stops the NSH surface as soon as the closed dialog drops us.
+        self.refresh_task = None;
+        self.official_relay_probe_task = None;
+        self.devices_task = None;
+        self.revoke_task = None;
+        self.restore_task = None;
+        self.delete_task = None;
+        self.rename_task = None;
+        self.mutation_task = None;
         if let Some(offer_id) = offer_id {
             let controller = self.controller.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
@@ -2612,6 +2628,9 @@ impl RemoteAccessPairing {
     }
 
     fn handle_nsh_command(&mut self, command: MobilePairingCommand, cx: &mut Context<Self>) {
+        if self.closing_dialog {
+            return;
+        }
         match command {
             MobilePairingCommand::OpenDocs => {
                 cx.open_url(DOCS_REMOTE_MOBILE_URL);
@@ -2790,6 +2809,9 @@ impl RemoteAccessPairing {
     }
 
     fn preferred_dialog_height(&self, dialog_width: f32) -> f32 {
+        if self.closing_dialog && self.last_applied_dialog_height > 0.0 {
+            return self.last_applied_dialog_height;
+        }
         if let Some((measured_page, height)) = self.measured_content_height
             && measured_page == self.state.page
         {
@@ -2842,6 +2864,13 @@ impl RemoteAccessPairing {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<nsh_platform_gpui::AppView> {
+        // Keep the exiting dialog visually frozen while Dialog's fade-out animation plays.
+        if self.closing_dialog
+            && let Some(host) = self.nsh_host.as_ref()
+        {
+            return host.view.clone();
+        }
+
         let needs_reset = self
             .nsh_host
             .as_ref()
@@ -3067,25 +3096,30 @@ impl Render for RemoteAccessPairingE2eDriver {
 
 impl Render for RemoteAccessPairing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.present_notice(window, cx);
-        let _safe_snapshot = self.state.safe_snapshot();
-        if self.close_dialog_requested {
-            self.close_dialog_requested = false;
-            window.defer(cx, |window, cx| {
-                window.close_dialog(cx);
-            });
-        }
-        let viewport = window.viewport_size();
-        let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
-        let target_height = pairing_dialog_height(
-            self.preferred_dialog_height(dialog_width),
-            f32::from(viewport.height),
-        );
-        if (self.last_applied_dialog_height - target_height).abs() >= 1.0 {
-            self.last_applied_dialog_height = target_height;
-            window.defer(cx, |window, _| {
-                window.refresh();
-            });
+        if !self.closing_dialog {
+            self.present_notice(window, cx);
+            let _safe_snapshot = self.state.safe_snapshot();
+            if self.close_dialog_requested {
+                self.close_dialog_requested = false;
+                window.defer(cx, |window, cx| {
+                    window.close_dialog(cx);
+                });
+            }
+            let viewport = window.viewport_size();
+            let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
+            let target_height = pairing_dialog_height(
+                self.preferred_dialog_height(dialog_width),
+                f32::from(viewport.height),
+            );
+            let previous_height = self.last_applied_dialog_height;
+            if (previous_height - target_height).abs() >= 1.0 {
+                self.last_applied_dialog_height = target_height;
+                if previous_height > 0.0 {
+                    window.defer(cx, |window, _| {
+                        window.refresh();
+                    });
+                }
+            }
         }
         let nsh_view = self.ensure_nsh_host(window, cx);
         div()
@@ -3094,6 +3128,7 @@ impl Render for RemoteAccessPairing {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .rounded(px(DIALOG_RADIUS))
             .overflow_hidden()
             .child(nsh_view)
     }
@@ -3116,31 +3151,32 @@ pub(crate) fn open_remote_access_pairing(
     let height_view = view.clone();
     window.open_dialog(cx, move |dialog, window, cx| {
         let close_view = close_view.clone();
+        let view_for_content = view.clone();
         let viewport = window.viewport_size();
         let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
         let dialog_max_height = pairing_dialog_max_height(f32::from(viewport.height));
         let preferred_height = height_view.read(cx).preferred_dialog_height(dialog_width);
         let dialog_height = pairing_dialog_height(preferred_height, f32::from(viewport.height));
         let is_dark = cx.theme().is_dark();
-        let popover = theme::semantic_color("popover", is_dark);
         let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
         dialog
             .centered()
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .p_0()
             .border_0()
+            .border_color(gpui::transparent_black())
             .close_button(false)
             .w(px(dialog_width))
             .max_w(px(dialog_width))
             .h(px(dialog_height))
             .max_h(px(dialog_max_height))
-            .rounded(px(16.0))
-            .overflow_hidden()
-            .bg(popover)
+            .rounded(px(DIALOG_RADIUS))
+            .bg(gpui::transparent_black())
             .text_color(popover_foreground)
             .overlay(true)
             .overlay_closable(true)
             .keyboard(true)
-            .child(view.clone())
+            .content(move |content, _, _| content.min_h_0().child(view_for_content.clone()))
             .on_close(move |_, _, cx| {
                 close_view.update(cx, |view, cx| view.dismiss(cx));
             })
@@ -4735,6 +4771,15 @@ mod tests {
             opener.contains(".p_0()") && opener.contains(".border_0()"),
             "the dialog carrier must be borderless and zero-padded for NSH"
         );
+        assert!(
+            opener.contains(".entrance(gpui_component::dialog::DialogEntrance::FadeSlide)"),
+            "the pairing dialog must use smooth FadeSlide open/close motion"
+        );
+        assert!(
+            opener.contains(".bg(gpui::transparent_black())")
+                && opener.contains(".border_color(gpui::transparent_black())"),
+            "the pairing dialog carrier must stay transparent so rounded corners never bleed a contrasting fringe"
+        );
 
         let renderer = source
             .split_once("impl Render for RemoteAccessPairing {")
@@ -4744,6 +4789,15 @@ mod tests {
         assert!(
             renderer.contains(".track_focus(&self.focus_handle)"),
             "the pairing body root must track the focus handle"
+        );
+        assert!(
+            renderer.contains(".rounded(px(DIALOG_RADIUS))")
+                && renderer.contains(".overflow_hidden()"),
+            "the pairing body root must clip its NSH surface once at the dialog radius"
+        );
+        assert!(
+            renderer.contains("if !self.closing_dialog"),
+            "the pairing body must stay frozen during exit fade instead of remounting NSH mid-close"
         );
     }
 

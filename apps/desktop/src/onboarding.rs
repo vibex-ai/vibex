@@ -6082,6 +6082,7 @@ pub(crate) fn open_onboarding_proxy_dialog(
         let content_view = dialog_view.clone();
 
         dialog
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .title(title)
             .w(px(dialog_width))
             .max_w(px(dialog_width))

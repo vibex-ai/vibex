@@ -3239,11 +3239,24 @@ fn render_confirm_modal_overlay(
 }
 
 fn modal_scrim(theme: TopbarTheme, on_dismiss: impl Fn() + 'static, card: View) -> View {
+    use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
+
     let scrim = if theme.dark {
         rgba(0x000000A6)
     } else {
         rgba(0x0F172A66)
     };
+    let scrim_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0]),
+    );
+    let card_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.98, 1.0])
+            .values(MotionChannel::ScaleY, [0.98, 1.0])
+            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
+    );
     view()
         .absolute()
         .inset(px(0.0))
@@ -3251,6 +3264,10 @@ fn modal_scrim(theme: TopbarTheme, on_dismiss: impl Fn() + 'static, card: View) 
         .items_center()
         .justify_center()
         .bg(scrim)
+        .bind_motion(&scrim_motion)
         .on_press(move |_: &PressEvent| on_dismiss())
-        .child(card.on_press(|_ev: &PressEvent| {}))
+        .child(
+            card.bind_motion(&card_motion)
+                .on_press(|_ev: &PressEvent| {}),
+        )
 }

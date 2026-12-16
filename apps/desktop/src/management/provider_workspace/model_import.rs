@@ -336,7 +336,7 @@ impl ManagementCenter {
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
                 .h(px(dialog_height))
-                .entrance(DialogEntrance::None)
+                .entrance(DialogEntrance::FadeSlide)
                 // `content`, not `child`: the kit's default body is one
                 // auto-height scroll region, which would make the whole page
                 // scroll and leave the panes sized by their rows instead of by

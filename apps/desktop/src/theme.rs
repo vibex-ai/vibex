@@ -704,6 +704,13 @@ pub fn apply_appearance(
         if backdrop.is_wallpaper() {
             vibex_ui::let_wallpaper_through(theme, is_dark);
         }
+        // Unified modal entrance & exit motion: calm 220ms quintic ease-out
+        // (quick start, long gentle settle, zero overshoot) with a subtle 6px
+        // vertical lift.
+        theme.motion.duration_normal = std::time::Duration::from_millis(220);
+        theme.motion.easing_enter = gpui_base::Easing::cubic_bezier(0.22, 1.0, 0.36, 1.0)
+            .expect("static dialog enter curve is valid");
+        theme.motion.distance_short = gpui::rems(0.375);
     });
     if backdrop.is_wallpaper() {
         restore_window_plate(cx);

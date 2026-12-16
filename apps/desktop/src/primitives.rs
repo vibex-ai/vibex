@@ -258,6 +258,7 @@ pub fn open_destructive_confirmation(
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let on_confirm = on_confirm.clone();
         dialog
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .title(title.clone())
             .description(description.clone())
             .button_props(

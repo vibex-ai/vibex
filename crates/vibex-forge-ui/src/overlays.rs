@@ -505,17 +505,10 @@ pub fn render_create_modal(
             .child(footer_right),
     );
 
-    view()
-        .absolute()
-        .inset(px(0.0))
-        .z_index(45)
-        .bg(theme.scrim)
-        .items_center()
-        .justify_center()
-        .p(px(24.0))
-        .on_press(move || b_close_bg.send(ForgeHubCommand::CloseCreateModal))
-        .child(modal)
-        .into_element()
+    modal_scrim(theme, modal, move || {
+        b_close_bg.send(ForgeHubCommand::CloseCreateModal)
+    })
+    .into_element()
 }
 
 /// Modal dialog for confirming PR merge with pinned `head_sha`, merge method, and delete-branch toggle.
@@ -730,16 +723,9 @@ pub fn render_merge_modal(
                 )),
         );
 
-    view()
-        .absolute()
-        .inset(px(0.0))
-        .z_index(45)
-        .bg(theme.scrim)
-        .items_center()
-        .justify_center()
-        .p(px(24.0))
-        .on_press(move || b_bg.send(ForgeHubCommand::CancelMergeModal))
-        .child(modal)
+    modal_scrim(theme, modal, move || {
+        b_bg.send(ForgeHubCommand::CancelMergeModal)
+    })
 }
 
 /// Security confirmation modal before checking out and running an untrusted external fork PR.
@@ -853,6 +839,26 @@ pub fn render_fork_preview_modal(
                 )),
         );
 
+    modal_scrim(theme, modal, move || {
+        b_bg.send(ForgeHubCommand::CancelForkPreviewModal)
+    })
+}
+
+fn modal_scrim(theme: ForgeTheme, modal: View, on_dismiss: impl Fn() + 'static) -> View {
+    use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
+
+    let scrim_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(180.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0]),
+    );
+    let card_motion = motion().entering(
+        MotionSpec::new(KeyframeTiming::new(220.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.98, 1.0])
+            .values(MotionChannel::ScaleY, [0.98, 1.0])
+            .values(MotionChannel::TranslateY, [-6.0, 0.0]),
+    );
+
     view()
         .absolute()
         .inset(px(0.0))
@@ -861,6 +867,7 @@ pub fn render_fork_preview_modal(
         .items_center()
         .justify_center()
         .p(px(24.0))
-        .on_press(move || b_bg.send(ForgeHubCommand::CancelForkPreviewModal))
-        .child(modal)
+        .bind_motion(&scrim_motion)
+        .on_press(on_dismiss)
+        .child(modal.bind_motion(&card_motion))
 }

@@ -237,6 +237,7 @@ impl ManagementCenter {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let entity = entity.clone();
             alert
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(match active_locale {
                     ResolvedLocale::En => format!("Delete {count} selected records?"),
                     ResolvedLocale::ZhCn => format!("删除选中的 {count} 条记录？"),

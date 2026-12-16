@@ -17868,6 +17868,7 @@ impl VibexWorkbench {
             let import_source = source_home.clone();
             let import_target = target_home.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(locale::text(
                     "RC data detected",
                     "检测到 RC 版本数据",
@@ -21684,6 +21685,7 @@ impl VibexWorkbench {
                 .child(advanced_section);
 
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(locale::text(
                     "Edit SSH connection",
                     "编辑 SSH 连接",
@@ -25362,11 +25364,11 @@ impl VibexWorkbench {
                     dialog_focus_handle.focus(window, cx);
                 }
                 let is_dark = cx.theme().is_dark();
-                let popover = theme::semantic_color("popover", is_dark);
                 let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
                 let view_for_content = dialog_view.clone();
                 let close_view = dialog_view.clone();
                 dialog
+                    .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                     .w(px(dialog_width))
                     .max_w(px(dialog_width))
                     .h(px(dialog_height))
@@ -25374,8 +25376,8 @@ impl VibexWorkbench {
                     .p_0()
                     .border_0()
                     .rounded(px(16.0))
-                    .overflow_hidden()
-                    .bg(popover)
+                    .bg(gpui::transparent_black())
+                    .border_color(gpui::transparent_black())
                     .text_color(popover_foreground)
                     .close_button(false)
                     .overlay(true)
@@ -42171,6 +42173,7 @@ impl VibexWorkbench {
             let entity = entity.clone();
             let group_id = group_id.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(sidebar_delete_sessions_title(locale, count))
                 .child(sidebar_delete_group_description(locale, count))
                 .footer(
@@ -56775,6 +56778,7 @@ impl VibexWorkbench {
             let terminal_id = terminal_id.clone();
             let default_title = terminal.title.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(rename_title)
                 .child(Input::new(&input))
                 .footer(
@@ -56882,6 +56886,7 @@ impl VibexWorkbench {
                 .unwrap_or_else(|_| div().into_any_element());
             let content_view = dialog_view.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
@@ -57057,6 +57062,7 @@ impl VibexWorkbench {
                 .unwrap_or_else(|_| div().into_any_element());
             let content_view = dialog_view.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title)
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
@@ -59863,6 +59869,7 @@ impl VibexWorkbench {
             let feature_id = feature_id.clone();
             let entity = entity.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .when_some(description.clone(), |dialog, description| {
                     dialog.child(
@@ -62821,6 +62828,7 @@ impl VibexWorkbench {
             let entity = entity.clone();
             let folder_id = folder_id.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title.clone())
                 .child(description)
                 .footer(
@@ -63302,6 +63310,7 @@ impl VibexWorkbench {
             let entity = entity.clone();
             let session_id = session_id.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(strings.sidebar_confirm_delete_session)
                 .child(sidebar_delete_session_description(locale, &session.title))
                 .footer(
@@ -63387,6 +63396,7 @@ impl VibexWorkbench {
             let entity = entity.clone();
             let session_ids = session_ids.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(sidebar_delete_sessions_title(locale, count))
                 .child(sidebar_delete_sessions_description(locale, count))
                 .footer(
@@ -63647,6 +63657,7 @@ impl VibexWorkbench {
             let entity = entity.clone();
             let project_id = project_id.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(strings.sidebar_confirm_delete_project)
                 .child(sidebar_delete_project_description(locale, &project_label))
                 .footer(
@@ -63723,6 +63734,7 @@ impl VibexWorkbench {
             let sync_git_name_for_switch = sync_git_name_for_switch.clone();
             let entity_for_submit = entity.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title)
                 .child(
                     v_flex()
@@ -63943,6 +63955,7 @@ impl VibexWorkbench {
             let remove_git_for_submit = remove_git.clone();
             let remove_git_for_switch = remove_git_for_switch.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(dialog_title)
                 .child(
                     v_flex()
@@ -65475,6 +65488,9 @@ impl VibexWorkbench {
         // index is built when the first query is typed, not here: opening the
         // palette to run a command must not read any session's history.
         self.ensure_session_search_results();
+        if let Some(old) = self.global_search_nsh.take() {
+            old.view.read(cx).stop();
+        }
         self.ensure_global_search_nsh(window, cx);
         if let Some(host) = self.global_search_nsh.as_ref() {
             host.view.read(cx).focus_handle(cx).focus(window, cx);
@@ -65487,9 +65503,6 @@ impl VibexWorkbench {
             return;
         }
         self.command_palette_open = false;
-        if let Some(host) = self.global_search_nsh.take() {
-            host.view.read(cx).stop();
-        }
         self.session_search_generation = self.session_search_generation.saturating_add(1);
         self.session_search_index_task = None;
         self.session_search_index_loading = false;
@@ -105968,6 +105981,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         use vibex_topbar_ui::GlobalSearchCommand;
+        if !self.command_palette_open {
+            return;
+        }
         match cmd {
             GlobalSearchCommand::QueryChanged(query) => {
                 self.on_command_palette_query_changed(query, cx);
@@ -105992,10 +106008,31 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.command_palette_open {
+        let (duration, easing, distance_short) = {
+            let motion = cx.theme().motion_tokens();
+            (
+                motion.duration_normal,
+                motion.easing_enter.clone(),
+                motion.distance_short,
+            )
+        };
+        let transition = gpui_base::motion::Transition::new(duration).easing(easing);
+        let sample = gpui_base::motion::Presence::new(
+            "command-palette-overlay-presence",
+            self.command_palette_open,
+        )
+        .transition(transition)
+        .sample(window, cx);
+
+        if !sample.should_render() {
+            if let Some(host) = self.global_search_nsh.take() {
+                host.view.read(cx).stop();
+            }
             return None;
         }
-        self.ensure_global_search_nsh(window, cx);
+        if self.command_palette_open {
+            self.ensure_global_search_nsh(window, cx);
+        }
         let nsh_view = self.global_search_nsh.as_ref()?.view.clone();
 
         let viewport = window.viewport_size();
@@ -106007,6 +106044,9 @@ impl VibexWorkbench {
             .clamp(300.0, COMMAND_PALETTE_DIALOG_MAX_HEIGHT);
 
         let backdrop_opacity = if cx.theme().is_dark() { 0.68 } else { 0.40 };
+        let travel = f32::from(distance_short.to_pixels(window.rem_size()));
+        let offset_y = -travel * (1.0 - sample.progress);
+        let interactive = self.command_palette_open;
         let palette = div()
             .id("command-palette-overlay")
             .absolute()
@@ -106015,12 +106055,13 @@ impl VibexWorkbench {
             .items_center()
             .justify_center()
             .p_4()
-            .bg(gpui::black().opacity(backdrop_opacity))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_command_palette(window, cx)),
-            )
+            .bg(gpui::black().opacity(backdrop_opacity * sample.progress))
+            .when(interactive, |overlay| {
+                overlay.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_command_palette(window, cx)),
+                )
+            })
             .child(
                 v_flex()
                     .id("command-palette-dialog")
@@ -106028,16 +106069,18 @@ impl VibexWorkbench {
                     .h(px(dialog_height))
                     .max_w_full()
                     .max_h_full()
+                    .top(px(offset_y))
+                    .opacity(sample.progress)
                     .overflow_hidden()
                     .rounded(px(COMMAND_PALETTE_DIALOG_RADIUS))
-                    .bg(cx.theme().popover)
+                    .bg(gpui::transparent_black())
                     .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(interactive, |panel| {
+                        panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .child(div().size_full().child(nsh_view)),
             );
-        // The overlay mounts once when opened — the one-shot entrance replays
-        // only on a fresh open.
-        Some(motion::overlay_in("command-palette-overlay-enter", palette).into_any_element())
+        Some(palette.into_any_element())
     }
 
     /// Toggle animation state for a docked right panel: the same width-clip
@@ -125100,6 +125143,7 @@ impl VibexWorkbench {
                 .unwrap_or_else(|_| div().into_any_element());
             let content_view = dialog_view.clone();
             dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title)
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
