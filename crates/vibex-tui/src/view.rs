@@ -2284,7 +2284,11 @@ fn session_status_column(
     let generating = state == AgentSessionState::Running;
     let failed = state == AgentSessionState::Error;
     let scheduled = app.next_scheduled_message_at(&session.id);
-    let unread = app.session_is_unread(&session.id);
+    let unread = !awaiting
+        && !generating
+        && state != AgentSessionState::Initializing
+        && !failed
+        && app.session_is_unread(&session.id);
     let paused = app.auto_continue.is_paused(&session.id);
     fn push(spans: &mut Vec<Span<'static>>, text: String, color: ratatui::style::Color) {
         if !spans.is_empty() {

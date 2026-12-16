@@ -1954,6 +1954,19 @@ fn project_sidebar_rows(
     locale: vibex_ui::locale::Locale,
 ) -> Vec<BotSidebarRowView> {
     let unread_set: HashSet<&str> = unread_sessions.iter().map(String::as_str).collect();
+    let active_state_session_ids: HashSet<&str> = sessions
+        .iter()
+        .filter(|session| {
+            matches!(
+                session.display_state(),
+                AgentSessionState::Running
+                    | AgentSessionState::Initializing
+                    | AgentSessionState::NeedsInput
+                    | AgentSessionState::Error
+            )
+        })
+        .map(|session| session.id.as_str())
+        .collect();
     statuses
         .iter()
         .map(|status| {
@@ -1963,6 +1976,7 @@ fn project_sidebar_rows(
             for (sid, owner) in session_to_bot {
                 if owner == &status.bot.id
                     && active_session_id != Some(sid.as_str())
+                    && !active_state_session_ids.contains(sid.as_str())
                     && unread_set.contains(sid.as_str())
                 {
                     desktop_unread_count += 1;
@@ -1978,9 +1992,11 @@ fn project_sidebar_rows(
                     .max(local_unread_count)
             };
             let any_session_running = sessions.iter().any(|session| {
-                session.state == AgentSessionState::Running
-                    && (session_to_bot.get(session.id.as_str()) == Some(&status.bot.id)
-                        || session.workspace_id == status.bot.home_workspace_id)
+                matches!(
+                    session.display_state(),
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                ) && (session_to_bot.get(session.id.as_str()) == Some(&status.bot.id)
+                    || session.workspace_id == status.bot.home_workspace_id)
             });
             let is_running = !status.bot.paused
                 && (status.expression == BotExpressionState::Working

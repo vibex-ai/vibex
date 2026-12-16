@@ -987,12 +987,28 @@ const TITLE_BAR_SESSION_MENU_WIDTH: f32 = 220.0;
 const UPDATE_PANEL_PRIORITY: usize = 3;
 // A dialog bands from `10 + layer`, so the panel's slot has to stay under it.
 const _: () = assert!(UPDATE_PANEL_PRIORITY < 10);
-/// The runtime manager rides one floating panel whose body swaps between the
-/// compact switcher list (`332px`) and the full detail stage (`400px`), so
-/// management never stacks overlays.
-const RUNTIME_MANAGER_SWITCHER_WIDTH: f32 = 332.0;
+/// The runtime manager rides one floating panel whose list stage follows the
+/// sidebar instance switcher trigger box width (with a safe minimum floor) and
+/// expands to at least `400px` for the detail stage, so management never stacks
+/// overlays.
+const RUNTIME_MANAGER_SWITCHER_MIN_WIDTH: f32 = 220.0;
 const RUNTIME_MANAGER_PANEL_WIDTH: f32 = 400.0;
 const RUNTIME_MANAGER_PANEL_MAX_HEIGHT: f32 = 520.0;
+
+fn runtime_manager_list_panel_width(
+    measured_trigger_width: Option<f32>,
+    sidebar_width: f32,
+    single_host: bool,
+) -> f32 {
+    if let Some(width) = measured_trigger_width.filter(|w| *w > 1.0) {
+        return width.max(RUNTIME_MANAGER_SWITCHER_MIN_WIDTH);
+    }
+    // Fallback before the first prepaint: subtract the 1px right border and
+    // `top_nav`'s horizontal padding (`px_4` = 16px per side), plus the 36px
+    // `+` button and 6px gap when only the local host is configured.
+    let inner = sidebar_width - 1.0 - 32.0 - if single_host { 42.0 } else { 0.0 };
+    inner.max(RUNTIME_MANAGER_SWITCHER_MIN_WIDTH)
+}
 
 #[cfg(test)]
 fn runtime_shortcut_target_id_for_ids<'a>(
@@ -14170,6 +14186,9 @@ pub struct VibexWorkbench {
     /// Timestamp when the instance switcher popover began playing its exit
     /// animation (`motion::MENU_OUT`). Keeps the popover mounted until elapsed.
     runtime_manager_closing_since: Option<Instant>,
+    /// Last measured pixel width of the sidebar instance switcher trigger box
+    /// so the anchored instance list popover matches its width dynamically.
+    runtime_manager_trigger_width: Option<f32>,
     /// Whether a session's capability panel is up.
     ///
     /// `Popover` keeps its child built and only paints it while this is true,
@@ -16653,6 +16672,7 @@ impl VibexWorkbench {
             wsl_runtime_labels,
             runtime_manager_open: false,
             runtime_manager_closing_since: None,
+            runtime_manager_trigger_width: None,
             session_capabilities_open: false,
             session_capabilities_session: None,
             runtime_manager_stage: RuntimeManagerStage::List,
@@ -18740,7 +18760,19 @@ impl VibexWorkbench {
                 .clone(),
             auto_continue_session_ids: self.auto_continue_session_ids.clone(),
             auto_continue_paused_session_ids: self.auto_continue_paused_session_ids.clone(),
-            unread_session_ids: self.unread_agent_completion_session_ids.clone(),
+            unread_session_ids: self
+                .unread_agent_completion_session_ids
+                .iter()
+                .filter(|session_id| {
+                    self.registered_session(session_id.as_str())
+                        .is_none_or(|session| {
+                            !session_display_state_suppresses_unread(
+                                self.sidebar_session_row_state(session),
+                            )
+                        })
+                })
+                .cloned()
+                .collect(),
             queued_sends: self.published_queued_sends(),
             paused_queue_session_ids: self.composer_queue_paused_session_ids.clone(),
             manual_queue_session_ids: self.composer_queue_manual_session_ids.clone(),
@@ -27488,8 +27520,33 @@ impl VibexWorkbench {
                     ),
             );
         let panel = self.render_runtime_manager_panel(window, cx);
+        let trigger_width_entity = cx.weak_entity();
         div()
             .w_full()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(measured) = bounds.first().map(|b| f32::from(b.size.width)) else {
+                    return;
+                };
+                if measured <= 1.0 {
+                    return;
+                }
+                let entity = trigger_width_entity.clone();
+                window.defer(cx, move |_window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        let changed = this
+                            .runtime_manager_trigger_width
+                            .is_none_or(|prev| (prev - measured).abs() >= 0.5);
+                        if changed {
+                            this.runtime_manager_trigger_width = Some(measured);
+                            if this.runtime_manager_open
+                                || this.runtime_manager_closing_since.is_some()
+                            {
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            })
             .child(
                 Popover::new("runtime-manager-popover")
                     .anchor(Anchor::TopLeft)
@@ -27533,9 +27590,23 @@ impl VibexWorkbench {
             return div().into_any_element();
         };
 
+        let sidebar_width = if self.last_visibility.sidebar_docked
+            && self.ui_state.workbench.sidebar_visible
+        {
+            self.sidebar_panel_width(self.last_visibility)
+        } else {
+            sidebar_floating_width(self.last_visibility.layout.viewport_width)
+        };
+        let single_host =
+            self.runtime_registry.runtimes.is_empty() && self.local_attached.is_none();
+        let list_width = runtime_manager_list_panel_width(
+            self.runtime_manager_trigger_width,
+            sidebar_width,
+            single_host,
+        );
         let panel_width = match self.runtime_manager_stage {
-            RuntimeManagerStage::List => RUNTIME_MANAGER_SWITCHER_WIDTH,
-            RuntimeManagerStage::Detail => RUNTIME_MANAGER_PANEL_WIDTH,
+            RuntimeManagerStage::List => list_width,
+            RuntimeManagerStage::Detail => list_width.max(RUNTIME_MANAGER_PANEL_WIDTH),
         };
         let panel_height = match self.runtime_manager_stage {
             RuntimeManagerStage::Detail => {
@@ -74120,9 +74191,10 @@ impl VibexWorkbench {
                 &self.pending_user_request_ids,
                 member_id.as_str(),
             );
-            has_unread_completion |= self
-                .unread_agent_completion_session_ids
-                .contains(member_id.as_str());
+            has_unread_completion |= !session_display_state_suppresses_unread(state)
+                && self
+                    .unread_agent_completion_session_ids
+                    .contains(member_id.as_str());
             turn_pending |= self.session_turn_pending(&session.id);
         }
         let status = sidebar_workspace_status(
@@ -75125,6 +75197,7 @@ impl VibexWorkbench {
                         .as_ref()
                         .map(VibexSessionId::as_str)
                         != Some(session_id.as_str())
+                        && !session_display_state_suppresses_unread(display_state)
                         && self
                             .unread_agent_completion_session_ids
                             .contains(session_id.as_str()),
@@ -78765,6 +78838,7 @@ impl VibexWorkbench {
         };
         let has_unread_completion = self.sessions.iter().any(|session| {
             session.deleted_at_ms.is_none()
+                && !session_display_state_suppresses_unread(session.display_state())
                 && self
                     .unread_agent_completion_session_ids
                     .contains(session.id.as_str())
@@ -79189,12 +79263,23 @@ impl VibexWorkbench {
     /// Total unseen final replies across non-Bot project sessions, backing the
     /// `Projects` sidebar mode tab unread pill.
     pub(super) fn projects_unread_count(&self) -> usize {
-        self.unread_agent_completion_session_ids
+        let focal_unread: usize = self
+            .unread_agent_completion_session_ids
             .iter()
             .filter(|session_id| {
-                VibexSessionId::parse(session_id.as_str())
-                    .ok()
-                    .is_none_or(|id| !self.is_bot_session(&id))
+                let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
+                    return true;
+                };
+                if self.is_bot_session(&id) {
+                    return false;
+                }
+                if let Some(session) = self.registered_session(id.as_str()) {
+                    return session_belongs_on_sidebar(session)
+                        && !session_display_state_suppresses_unread(
+                            self.sidebar_session_row_state(session),
+                        );
+                }
+                true
             })
             .map(|session_id| {
                 self.unread_agent_message_counts
@@ -79203,7 +79288,64 @@ impl VibexWorkbench {
                     .unwrap_or(1)
                     .max(1)
             })
-            .sum()
+            .sum();
+
+        let scope = &self.ui_state.sidebar.runtime_scope;
+        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
+            return focal_unread;
+        }
+
+        let active_id = self.runtime_registry.active_runtime_id();
+        let online_only = matches!(scope, SidebarRuntimeScope::Online);
+        let mut mirrored_unread = 0usize;
+
+        let mut count_mirror = |rt_id: &str| {
+            let Some(mirror) = self.sidebar_mirrors.get(rt_id) else {
+                return;
+            };
+            let Some(org) = mirror.organization.as_ref() else {
+                return;
+            };
+            if org.unread_session_ids.is_empty() {
+                return;
+            }
+            let unread_ids: std::collections::HashSet<&str> =
+                org.unread_session_ids.iter().map(String::as_str).collect();
+            mirrored_unread += mirror
+                .sessions
+                .iter()
+                .filter(|session| {
+                    session.is_visible_on_sidebar()
+                        && unread_ids.contains(session.id.as_str())
+                        && !session_display_state_suppresses_unread(parse_mirrored_session_state(
+                            &session.state,
+                            session.is_running,
+                            session.needs_attention,
+                        ))
+                })
+                .count();
+        };
+
+        if active_id != LOCAL_RUNTIME_ID {
+            count_mirror(LOCAL_RUNTIME_ID);
+        }
+        for rt in &self.runtime_registry.runtimes {
+            if rt.id == active_id {
+                continue;
+            }
+            if online_only
+                && !self.runtime_pool.has_online_client(&rt.id)
+                && !self
+                    .remote_client
+                    .as_ref()
+                    .is_some_and(|client| client.runtime_id == rt.id)
+            {
+                continue;
+            }
+            count_mirror(&rt.id);
+        }
+
+        focal_unread + mirrored_unread
     }
 
     /// Raises the unread mark for terminal turns that ended unseen.
@@ -79251,8 +79393,11 @@ impl VibexWorkbench {
                 .insert(session_id.clone(), completed_at_ms);
             // The reader was looking at the turn as it ended, so it is not
             // unread; the watermark still advances, which is what keeps the
-            // next snapshot from raising it.
-            if selected.as_ref() == Some(&session.id) {
+            // next snapshot from raising it. Also skip raising unread if the
+            // session has already moved into an active running/waiting/error state.
+            if selected.as_ref() == Some(&session.id)
+                || session_display_state_suppresses_unread(session.display_state())
+            {
                 continue;
             }
             self.unread_agent_completion_session_ids
@@ -115057,6 +115202,16 @@ fn sidebar_session_matches_filter(
     )
 }
 
+fn session_display_state_suppresses_unread(display_state: AgentSessionState) -> bool {
+    matches!(
+        display_state,
+        AgentSessionState::Running
+            | AgentSessionState::Initializing
+            | AgentSessionState::NeedsInput
+            | AgentSessionState::Error
+    )
+}
+
 fn sidebar_session_matches_filter_on_date(
     session: &AgentSession,
     filters: SidebarSessionFilters,
@@ -115085,6 +115240,7 @@ fn sidebar_session_matches_filter_on_date(
         || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
             && display_state == AgentSessionState::NeedsInput)
         || (posture_filters.contains(SidebarSessionFilter::Unread)
+            && !session_display_state_suppresses_unread(display_state)
             && unread.contains(session.id.as_str()))
         || (posture_filters.contains(SidebarSessionFilter::Failed)
             && display_state == AgentSessionState::Error)
@@ -157998,6 +158154,63 @@ Intro paragraph.
             status_column.contains("let has_unread_completion = has_unread_completion"),
             "live running/initializing/needs-input/error states must take precedence over stale unread completion dots"
         );
+    }
+
+    #[test]
+    fn instance_list_popover_width_tracks_trigger_box_and_unread_counts_sync_with_live_state() {
+        assert_eq!(runtime_manager_list_panel_width(Some(368.0), 400.0, false), 368.0);
+        assert_eq!(runtime_manager_list_panel_width(Some(248.0), 280.0, false), 248.0);
+        assert_eq!(
+            runtime_manager_list_panel_width(Some(180.0), 256.0, true),
+            RUNTIME_MANAGER_SWITCHER_MIN_WIDTH
+        );
+        assert_eq!(runtime_manager_list_panel_width(None, 360.0, false), 327.0);
+        assert_eq!(runtime_manager_list_panel_width(None, 360.0, true), 285.0);
+
+        let source = include_str!("app.rs");
+        let trigger = source
+            .split_once("    fn render_runtime_manager_trigger(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_panel("))
+            .map(|(body, _)| body)
+            .expect("render_runtime_manager_trigger should remain inspectable");
+        assert!(
+            trigger.contains(".on_children_prepainted("),
+            "trigger wrapper must measure the trigger box width so the instance list popover stays aligned"
+        );
+        assert!(
+            trigger.contains("runtime_manager_trigger_width"),
+            "trigger prepaint must store the measured trigger width"
+        );
+
+        let panel = source
+            .split_once("    fn render_runtime_manager_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_runtime_manager_snapshot("))
+            .map(|(body, _)| body)
+            .expect("render_runtime_manager_panel should remain inspectable");
+        assert!(
+            panel.contains("runtime_manager_list_panel_width("),
+            "runtime manager panel width must follow the sidebar trigger box width"
+        );
+
+        let unread_count = source
+            .split_once("    pub(super) fn projects_unread_count(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Raises the unread mark"))
+            .map(|(body, _)| body)
+            .expect("projects_unread_count should remain inspectable");
+        assert!(
+            unread_count.contains("session_display_state_suppresses_unread("),
+            "projects_unread_count must exclude sessions that are actively running, waiting, or failed"
+        );
+        assert!(
+            unread_count.contains("self.sidebar_mirrors.get("),
+            "projects_unread_count must include visible mirrored runtimes in multi-instance scopes"
+        );
+
+        assert!(session_display_state_suppresses_unread(AgentSessionState::Running));
+        assert!(session_display_state_suppresses_unread(AgentSessionState::Initializing));
+        assert!(session_display_state_suppresses_unread(AgentSessionState::NeedsInput));
+        assert!(session_display_state_suppresses_unread(AgentSessionState::Error));
+        assert!(!session_display_state_suppresses_unread(AgentSessionState::Idle));
     }
 
     /// The SSH remote home-in-use dialog rides borderless NSH, remembers the

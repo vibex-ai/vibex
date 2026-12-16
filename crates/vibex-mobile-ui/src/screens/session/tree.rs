@@ -1246,7 +1246,12 @@ fn row_metadata(row: &SidebarRowView, clock: ActivityClock) -> impl IntoElement 
         ),
         _ => row_view,
     };
-    if row.unread {
+    if row.unread
+        && !matches!(
+            state,
+            Some(SessionState::Running | SessionState::Waiting | SessionState::Failed)
+        )
+    {
         // The desktop's unread dot is the primary accent, not a hue of its
         // own: it is the same blue the working mark takes, so "new" and
         // "running" belong to one family.

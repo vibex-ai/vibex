@@ -492,6 +492,7 @@ pub fn session_matches_filters_on_date(
         || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
             && display_state == AgentSessionState::NeedsInput)
         || (posture_filters.contains(SidebarSessionFilter::Unread)
+            && !session_state_suppresses_unread(display_state)
             && view.unread_session_ids.contains(session.id.as_str()))
         || (posture_filters.contains(SidebarSessionFilter::Failed)
             && display_state == AgentSessionState::Error)
@@ -591,9 +592,13 @@ fn workspace_status(
     let needs_input = sessions
         .iter()
         .any(|session| session.display_state() == AgentSessionState::NeedsInput);
-    let unread = sessions
-        .iter()
-        .any(|session| view.unread_session_ids.contains(session.id.as_str()));
+    let unread = !needs_input
+        && !error
+        && !running
+        && sessions.iter().any(|session| {
+            !session_state_suppresses_unread(session.display_state())
+                && view.unread_session_ids.contains(session.id.as_str())
+        });
     // The call to action outranks the spinner: a worktree with both a running
     // session and one waiting on approval reports the approval, exactly as the
     // desktop's aggregate does.
@@ -1398,11 +1403,7 @@ fn push_group_rows(
             .is_some_and(|selected| members.iter().any(|session| session.id == *selected)),
         state: group_status(&members, ctx.input.view),
         session_id: None,
-        unread: ctx.input.view.unread_session_ids.iter().any(|session_id| {
-            members
-                .iter()
-                .any(|session| session.id.as_str() == session_id)
-        }),
+        unread: workspace_status(&members, ctx.input.view, None).1,
         auto_continue: ctx
             .input
             .view
@@ -1437,6 +1438,16 @@ fn session_working(state: AgentSessionState) -> bool {
     matches!(
         state,
         AgentSessionState::Running | AgentSessionState::Initializing
+    )
+}
+
+fn session_state_suppresses_unread(state: AgentSessionState) -> bool {
+    matches!(
+        state,
+        AgentSessionState::Running
+            | AgentSessionState::Initializing
+            | AgentSessionState::NeedsInput
+            | AgentSessionState::Error
     )
 }
 
@@ -1499,6 +1510,10 @@ fn session_row(
     indent: f32,
 ) -> SidebarRow {
     let session_id = session.id.as_str().to_string();
+    let display_state = session.display_state();
+    let selected = input
+        .selected_session_id
+        .is_some_and(|selected| selected.as_str() == session_id);
     SidebarRow {
         item: SidebarOrganizationItem::Session(session_id.clone()),
         kind: SidebarRowKind::Session,
@@ -1512,14 +1527,14 @@ fn session_row(
         lifecycle: None,
         collapsed: false,
         pinned: input.view.pinned_session_ids.contains(&session_id),
-        selected: input
-            .selected_session_id
-            .is_some_and(|selected| selected.as_str() == session_id),
+        selected,
         // The tree row reports what its Agent is doing; for a terminal session
         // that is the PTY observation, not whether the session row is open.
-        state: Some(session.display_state()),
+        state: Some(display_state),
         session_id: Some(session.id.clone()),
-        unread: input.view.unread_session_ids.contains(session_id.as_str()),
+        unread: !selected
+            && !session_state_suppresses_unread(display_state)
+            && input.view.unread_session_ids.contains(session_id.as_str()),
         auto_continue: input
             .view
             .auto_continue_session_enabled(session_id.as_str(), project_id),
@@ -1942,6 +1957,16 @@ mod tests {
             group_status(&[&idle], &unread),
             Some(AgentSessionState::Idle),
             "a completed group reports the unread completion it hides"
+        );
+
+        let stale_working_unread = SidebarOrganizationView {
+            unread_session_ids: [working.id.as_str().to_string()].into_iter().collect(),
+            ..SidebarOrganizationView::default()
+        };
+        assert_eq!(
+            workspace_status(&[&working], &stale_working_unread, None),
+            (Some(AgentSessionState::Running), false),
+            "a running session with a stale unread id must not report unread"
         );
     }
 
