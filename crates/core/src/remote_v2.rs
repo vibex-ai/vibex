@@ -826,6 +826,12 @@ pub const REMOTE_DEVICE_RPC_EXEC_PREFIX: &str = "device.exec.";
 /// Worker identity, platform and capacity; see `ComputeExecStatusResponse`.
 pub const REMOTE_DEVICE_RPC_EXEC_STATUS: &str = "device.exec.status";
 
+/// The worker runs jobs (`device.exec.submit` and the rest of the job
+/// methods). A Phase 1 worker advertises only `compute_exec.v1` and is never
+/// sent a job method; a worker that cannot run jobs on its platform (native
+/// Windows, for now) does not advertise it either.
+pub const REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1: &str = "compute_exec.jobs.v1";
+
 /// How strongly a device RPC method needs a capability on the connection that
 /// carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -843,8 +849,16 @@ pub fn remote_device_rpc_capability_requirement(
     method: &str,
 ) -> Option<RemoteDeviceRpcCapabilityRequirement> {
     if method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
+        // Job methods need a worker that says it runs jobs; status and any
+        // method a newer runtime adds need only the base capability.
+        let jobs = crate::compute_exec::ComputeExecMethod::parse(method)
+            .is_some_and(crate::compute_exec::ComputeExecMethod::needs_jobs_capability);
         Some(RemoteDeviceRpcCapabilityRequirement {
-            capability: REMOTE_CAPABILITY_COMPUTE_EXEC_V1,
+            capability: if jobs {
+                REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1
+            } else {
+                REMOTE_CAPABILITY_COMPUTE_EXEC_V1
+            },
             required: true,
         })
     } else if method.starts_with(REMOTE_DEVICE_RPC_PHONE_PREFIX) {
@@ -3503,6 +3517,41 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    /// Job methods reach only a worker that says it runs jobs, so a Phase 1
+    /// worker (status only) is never sent one; status and unknown future
+    /// exec methods need only the base capability. A client advertising the
+    /// jobs capability has it stripped like every compute capability.
+    #[test]
+    fn job_methods_need_the_jobs_capability() {
+        for method in crate::ComputeExecMethod::ALL {
+            let requirement = remote_device_rpc_capability_requirement(method.name()).unwrap();
+            assert!(requirement.required, "{}", method.name());
+            assert_eq!(
+                requirement.capability,
+                if method == crate::ComputeExecMethod::Status {
+                    REMOTE_CAPABILITY_COMPUTE_EXEC_V1
+                } else {
+                    REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1
+                },
+                "{}",
+                method.name()
+            );
+        }
+        assert_eq!(
+            remote_device_rpc_capability_requirement("device.exec.lease_open")
+                .unwrap()
+                .capability,
+            REMOTE_CAPABILITY_COMPUTE_EXEC_V1
+        );
+        assert!(
+            remote_device_capabilities_for_role(
+                RemoteDeviceRole::Client,
+                vec![REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1.to_string()]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

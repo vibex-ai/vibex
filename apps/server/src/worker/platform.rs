@@ -2,9 +2,9 @@
 //!
 //! The protocol and the job manifest name no OS primitive; everything that
 //! differs between a Linux, macOS, or (later) Windows worker sits behind
-//! [`WorkerPlatform`]. Phase 1 only needs what `device.exec.status` reports.
-//! Process-tree spawn and teardown, private job directories, and verified wipe
-//! join the trait with the job engine.
+//! [`WorkerPlatform`] and the `process`/`jobfs` modules. Process-tree spawn
+//! and teardown exist for Unix only: a native Windows worker answers status
+//! but refuses jobs (`compute_platform_unsupported`) until Phase 4.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,11 @@ pub trait WorkerPlatform: Send + Sync {
     fn shells(&self) -> Vec<String>;
     /// Logical CPUs, when the host reports them.
     fn cpus(&self) -> Option<u32>;
+    /// Why this host cannot run jobs, if it cannot. Jobs need Unix process
+    /// groups; native Windows workers come later (run the worker under WSL2).
+    fn jobs_unsupported_reason(&self) -> Option<String> {
+        (!cfg!(unix)).then(|| vibex_core::compute_codes::PLATFORM_UNSUPPORTED.to_string())
+    }
 }
 
 /// The platform this process is running on.
