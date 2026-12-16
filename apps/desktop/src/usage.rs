@@ -1314,13 +1314,15 @@ mod tests {
     }
 
     // `nsh_platform_gpui::rt::init` binds a single process-wide `OnceLock` job
-    // channel to the first `TestScheduler` that mounts an `AppView`. Keep all
-    // `UsageView` GPUI tests in one `#[gpui::test]` so every `AppView` runs on
-    // the same `TestAppContext` thread instead of waking a scheduler on another
-    // test thread.
+    // channel to the first `TestScheduler` that mounts an `AppView`, and
+    // `nsh_engine` drives mounts from a real background `"nsh-engine"` OS
+    // thread. Keep all `UsageView` GPUI tests in one `#[gpui::test]` with
+    // `allow_parking()` enabled so background mount wakes never trip
+    // `TestScheduler`'s single-thread determinism assert and abort the suite.
     #[gpui::test]
     fn usage_view_mounts_nsh_host_handles_commands_and_pushes_updates(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
+        cx.executor().allow_parking();
         let (view, cx) = cx.add_window_view(|_, _| UsageView::new());
 
         draw_window(cx);

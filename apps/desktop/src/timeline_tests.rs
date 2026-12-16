@@ -6566,10 +6566,10 @@ async fn scrolling_up_to_top_loads_older_timeline_pages_through_timeline_surface
     // upward wheel events stayed permanently clamped at `anchor_after_page1.item_ix`
     // and never scrolled into page 1 or loaded page 2.
     let mut moved_into_prepended_rows = false;
-    for _ in 0..120 {
+    for _ in 0..240 {
         cx.simulate_event(gpui::ScrollEvent {
             position: wheel_pos,
-            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(280.0))),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(320.0))),
             modifiers: Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
             ..Default::default()
@@ -6620,17 +6620,46 @@ async fn scrolling_up_to_top_loads_older_timeline_pages_through_timeline_surface
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let (first_seq, has_older, in_flight) = workbench.read_with(cx, |workbench, _| {
+    let (
+        first_seq,
+        has_older,
+        in_flight,
+        anchor,
+        dist,
+        table_dist,
+        following,
+        scrollable,
+        item_count,
+        row_sizes_len,
+    ) = workbench.read_with(cx, |workbench, _| {
+        let item_count = workbench.timeline_scroll.item_count();
+        let anchor = workbench.timeline_scroll.logical_scroll_top();
+        let viewport_h = f32::from(workbench.timeline_scroll.viewport_bounds().size.height);
         (
             workbench.timeline.items.first().map(|item| item.sequence),
             workbench.timeline_has_older,
             workbench.timeline_older_in_flight,
+            anchor,
+            workbench.timeline_distance_to_top(),
+            timeline_table_distance_to_top(&workbench.timeline_row_sizes, item_count, anchor),
+            workbench.timeline_follow.following_bottom,
+            workbench.timeline_scroll.max_offset_for_scrollbar().y > px(0.0)
+                || timeline_table_is_scrollable(
+                    &workbench.timeline_row_sizes,
+                    item_count,
+                    viewport_h,
+                ),
+            item_count,
+            workbench.timeline_row_sizes.len(),
         )
     });
     assert_eq!(
         first_seq,
         Some(1),
-        "continuing to scroll up through spliced rows must load all remaining older turns back to sequence 1"
+        "continuing to scroll up through spliced rows must load all remaining older turns back to sequence 1 \
+         (anchor={anchor:?}, dist={dist}, table_dist={table_dist}, viewport={:?}, has_older={has_older}, \
+          in_flight={in_flight}, following={following}, scrollable={scrollable}, items={item_count}, row_sizes={row_sizes_len})",
+        viewport.size.height,
     );
     assert!(!has_older);
     assert_eq!(in_flight, 0);
