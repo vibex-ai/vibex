@@ -17,9 +17,10 @@ use vibex_core::{
     BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
     BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
     BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
-    PlanStepPayload, PlanStepStatus, ProjectId, TimelineItem, TimelinePayload, ToolCallStatus,
-    UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply,
-    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
+    PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem,
+    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
+    split_bot_message_bubbles, split_bot_message_bubbles_streaming,
 };
 
 use vibex_ui::{
@@ -365,6 +366,40 @@ fn user_bubble_max_w_length(appearance: &BotSpaceAppearance) -> Length {
     }
 }
 
+/// Composer layout geometry constants aligned with the desktop project session
+/// composer (`apps/desktop/src/app.rs`).
+const BOT_COMPOSER_SLIM_HORIZONTAL_PADDING: f32 = 10.0;
+const BOT_COMPOSER_SURFACE_BORDER: f32 = 2.0;
+const BOT_COMPOSER_SLIM_ROW_GAP: f32 = 6.0;
+const BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT: f32 = 32.0;
+const BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT: f32 = 34.0;
+const BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT: f32 = 80.0;
+const BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT: f32 = 220.0;
+const BOT_COMPOSER_INPUT_HORIZONTAL_PADDING: f32 = 6.0;
+/// Horizontal text inset subtracted from the `input()` frame width before
+/// measuring single-line fit: left + right padding (`2 * 6px`) plus a 2px
+/// caret and subpixel rounding safety margin.
+const BOT_COMPOSER_INPUT_TEXT_INSET: f32 = 2.0 * BOT_COMPOSER_INPUT_HORIZONTAL_PADDING + 2.0;
+const BOT_COMPOSER_INPUT_FONT_SIZE: f32 = 13.5;
+const BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH: f32 = 60.0;
+const BOT_COMPOSER_SLIM_ROOM_LEADING_WIDTH: f32 = 28.0;
+const BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH: f32 = 260.0;
+const BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH: f32 = 32.0;
+const BOT_COMPOSER_SLIM_DUAL_ACTION_WIDTH: f32 = 65.0;
+const BOT_COMPOSER_SLIM_STATUS_BADGE_WIDTH: f32 = 96.0;
+const BOT_COMPOSER_SLIM_TAB_PILL_WIDTH: f32 = 36.0;
+
+/// How much room a Bot chat composer gives itself (mirrors desktop project
+/// session `ComposerDensity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotComposerDensity {
+    /// Single-row pill for a draft (and predicted placeholder) that fits on one line.
+    Slim,
+    /// Expanded multi-row card with bottom toolbar once content wraps past one
+    /// line, contains a newline, or carries attachments / a reply quote.
+    Full,
+}
+
 /// User override for Bot chat composer density (mirrors desktop session Slim/Full modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(dead_code)]
@@ -375,14 +410,138 @@ enum BotComposerDensityPref {
     ForceFull,
 }
 
+/// Measured composer surface and Slim-bar input widths for one Bot chat stage.
+///
+/// Mirrors `apps/desktop/src/app.rs`: only measurements taken while `input()`
+/// was actually laid out in Slim mode feed `slim_input_width`, so switching to
+/// the wider Full card never feeds a wider width back into the density probe
+/// and causes `Slim <-> Full` oscillation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BotComposerGeometry {
+    surface_width: f32,
+    /// `(surface_width, input_width)` recorded while `input()` was laid out in Slim mode.
+    slim_input_width: Option<(f32, f32)>,
+    /// Slim input width observed before the first `surface_width` arrived.
+    pending_slim_input_width: Option<f32>,
+}
+
+impl BotComposerGeometry {
+    fn record_surface_width(&mut self, width: f32) -> bool {
+        if width <= 1.0 || (self.surface_width - width).abs() <= 0.5 {
+            return false;
+        }
+        let was_unmeasured = self.surface_width <= 1.0;
+        self.surface_width = width;
+        if was_unmeasured && let Some(pending) = self.pending_slim_input_width.take() {
+            self.slim_input_width = Some((width, pending));
+        } else {
+            self.pending_slim_input_width = None;
+        }
+        true
+    }
+
+    fn record_slim_input_width(&mut self, input_width: f32) -> bool {
+        if input_width <= 1.0 {
+            return false;
+        }
+        if self.surface_width <= 1.0 {
+            self.pending_slim_input_width = Some(input_width);
+            return false;
+        }
+        self.pending_slim_input_width = None;
+        let next = (self.surface_width, input_width);
+        if let Some((prev_surface, prev_input)) = self.slim_input_width
+            && (prev_surface - next.0).abs() <= 0.5
+            && (prev_input - next.1).abs() <= 0.5
+        {
+            return false;
+        }
+        self.slim_input_width = Some(next);
+        true
+    }
+}
+
+/// The width the Slim pill gives its `input()` slot.
+///
+/// Mirrors `composer_slim_input_width` in `apps/desktop/src/app.rs`:
+/// 1. Prefers the exact width `input()` painted while in Slim mode, provided
+///    the surface width has not changed since that measurement.
+/// 2. Otherwise falls back to a conservative estimate assuming variable-width
+///    controls (such as the runtime chip) at their widest so a draft that wraps
+///    on the real Slim bar never bounces between densities.
+fn bot_composer_slim_input_width(
+    surface_width: f32,
+    leading_control_width: f32,
+    trailing_control_width: f32,
+    measured: Option<(f32, f32)>,
+) -> f32 {
+    if let Some((measured_surface_width, input_width)) = measured
+        && input_width > 0.0
+        && (measured_surface_width - surface_width).abs() <= 0.5
+    {
+        return input_width;
+    }
+    (surface_width
+        - 2.0 * BOT_COMPOSER_SLIM_HORIZONTAL_PADDING
+        - BOT_COMPOSER_SURFACE_BORDER
+        - 2.0 * BOT_COMPOSER_SLIM_ROW_GAP
+        - leading_control_width
+        - trailing_control_width)
+        .max(120.0)
+}
+
+/// Counts whether `text` occupies one row or wraps past one row at `wrap_width`
+/// (in points) using the single-line advance measurer `measure_line`.
+///
+/// Matches `nsh-platform-gpui`'s `text_input::layout::wrap` and desktop's
+/// `composer_draft_wrapped_rows`:
+/// - Empty text occupies 1 row.
+/// - Any explicit `\n` occupies `text.split('\n').count()` (>= 2) rows.
+/// - A single paragraph with no `\n` wraps past 1 row iff its visible prefix
+///   (stripping trailing whitespace, which hangs past the line edge) has at
+///   least 2 characters and measures wider than `wrap_width`.
+fn bot_composer_wrapped_rows_with(
+    text: &str,
+    wrap_width: f32,
+    measure_line: impl Fn(&str) -> f32,
+) -> usize {
+    if text.is_empty() {
+        return 1;
+    }
+    let explicit_lines = text.split('\n').count();
+    if explicit_lines > 1 {
+        return explicit_lines;
+    }
+    let visible = text.trim_end_matches(|ch: char| ch.is_whitespace());
+    if visible.is_empty() || visible.chars().nth(1).is_none() {
+        return 1;
+    }
+    if measure_line(visible) > wrap_width.max(1.0) + 0.01 {
+        2
+    } else {
+        1
+    }
+}
+
 /// Evaluates whether the Bot chat composer should render in single-row Slim pill
-/// mode (`true`) or expanded multi-line Full card mode (`false`).
-fn bot_composer_is_slim(text: &str, has_quote: bool, pref: BotComposerDensityPref) -> bool {
+/// mode or expanded multi-row Full card mode, mirroring `composer_density` in
+/// `apps/desktop/src/app.rs`.
+fn bot_composer_density(
+    wrapped_rows: usize,
+    draft_empty: bool,
+    has_inline_chrome: bool,
+    pref: BotComposerDensityPref,
+) -> BotComposerDensity {
     match pref {
-        BotComposerDensityPref::ForceFull => false,
-        BotComposerDensityPref::ForceSlim => true,
+        BotComposerDensityPref::ForceFull => BotComposerDensity::Full,
+        BotComposerDensityPref::ForceSlim => BotComposerDensity::Slim,
         BotComposerDensityPref::Auto => {
-            !has_quote && !text.contains('\n') && text.chars().count() <= 48
+            let one_line = draft_empty || wrapped_rows <= 1;
+            if one_line && !has_inline_chrome {
+                BotComposerDensity::Slim
+            } else {
+                BotComposerDensity::Full
+            }
         }
     }
 }
@@ -2550,6 +2709,8 @@ pub fn render_direct_chat_stage(
     let bubble_selections = stored(HashMap::<String, String>::new());
     let composer_focused = signal(false);
     let composer_height = signal(72.0f32);
+    let composer_geometry = signal(BotComposerGeometry::default());
+    let composer_composing_text = signal(String::new());
     let elicitation_drafts = signal(HashMap::<String, ElicitationFormDraft>::new());
     let elicitation_errors = signal(HashMap::<String, String>::new());
     let ui_surface_forms = signal(HashMap::<String, UiSurfaceFormState>::new());
@@ -4895,6 +5056,7 @@ pub fn render_direct_chat_stage(
     let predicted_active_memo = computed(move || {
         composer_focused.get()
             && composer_text.with(|t| t.is_empty())
+            && composer_composing_text.with(|c| c.is_empty())
             && predicted_input_memo.with(|p| p.is_some())
     });
     let active_popover_memo = {
@@ -4925,13 +5087,70 @@ pub fn render_direct_chat_stage(
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
         let has_attachments = !staged_attachments_memo.with(|a| a.is_empty());
-        composer_text.with(|t| {
-            bot_composer_is_slim(
-                t,
-                has_quote || has_attachments,
-                BotComposerDensityPref::Auto,
+        let (font_weight, has_runtime_status) = snapshot.with(|snap| {
+            (
+                snap.appearance.clamped_interface_font_weight(),
+                snap.active_bot_runtime_state
+                    .as_ref()
+                    .is_some_and(|st| st.status != SessionRuntimeSelectionStatus::Ready),
             )
-        })
+        });
+        let predicted = predicted_input_memo.get();
+        let is_generating = is_generating_memo.get();
+        let geometry = composer_geometry.get();
+
+        let (draft_is_empty, draft_rows, predicted_rows) = composer_text.with(|draft| {
+            composer_composing_text.with(|composing| {
+                let draft_is_empty = draft.is_empty() && composing.is_empty();
+                let has_draft_for_action =
+                    !draft.trim().is_empty() || !composing.trim().is_empty() || has_attachments;
+                let trailing_width = BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
+                    + 4.0
+                    + if is_generating && has_draft_for_action {
+                        BOT_COMPOSER_SLIM_DUAL_ACTION_WIDTH
+                    } else {
+                        BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH
+                    }
+                    + if has_runtime_status {
+                        BOT_COMPOSER_SLIM_STATUS_BADGE_WIDTH
+                    } else {
+                        0.0
+                    }
+                    + if draft_is_empty && predicted.is_some() {
+                        BOT_COMPOSER_SLIM_TAB_PILL_WIDTH
+                    } else {
+                        0.0
+                    };
+                let slim_width = bot_composer_slim_input_width(
+                    geometry.surface_width,
+                    BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH,
+                    trailing_width,
+                    geometry.slim_input_width,
+                );
+                let wrap_width = (slim_width - BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+                let font_spec = format!("{font_weight} {BOT_COMPOSER_INPUT_FONT_SIZE}px system-ui");
+                let measure = |s: &str| measure_text(&font_spec, s).0;
+                let draft_rows = if composing.is_empty() {
+                    bot_composer_wrapped_rows_with(draft, wrap_width, measure)
+                } else {
+                    let combined = format!("{draft}{composing}");
+                    bot_composer_wrapped_rows_with(&combined, wrap_width, measure)
+                };
+                let predicted_rows = if draft_is_empty && let Some(pred) = predicted.as_ref() {
+                    bot_composer_wrapped_rows_with(&pred.text, wrap_width, measure)
+                } else {
+                    1
+                };
+                (draft_is_empty, draft_rows, predicted_rows)
+            })
+        });
+
+        bot_composer_density(
+            draft_rows.max(predicted_rows),
+            draft_is_empty && predicted_rows <= 1,
+            has_quote || has_attachments,
+            BotComposerDensityPref::Auto,
+        ) == BotComposerDensity::Slim
     });
     let content_max_w_memo =
         computed(move || snapshot.with(|s| content_max_w_length(&s.appearance)));
@@ -5167,7 +5386,16 @@ pub fn render_direct_chat_stage(
                 return view().into_element();
             }
             let theme = theme_memo.get();
-            render_staged_attachments_strip(&scope_key, &atts, theme, bridge.clone()).into_element()
+            view()
+                .w_full()
+                .pb(px(8.0))
+                .child(render_staged_attachments_strip(
+                    &scope_key,
+                    &atts,
+                    theme,
+                    bridge.clone(),
+                ))
+                .into_element()
         })
     };
 
@@ -5243,13 +5471,15 @@ pub fn render_direct_chat_stage(
         }
         let style = composer_style_memo.get();
         let theme = style.theme;
-        let (rt_chip, runtime_status) = build_runtime_chip_top(&style, 260.0);
+        let (rt_chip, runtime_status) =
+            build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
         let dispatch = dispatch_btn_top.clone();
         let stop_fn = stop_btn_top.clone();
         let is_generating = is_generating_memo.get();
         let has_draft = has_draft_memo.get();
         let predicted = predicted_input_memo.get();
-        let empty_draft = composer_text.with(|t| t.is_empty());
+        let empty_draft =
+            composer_text.with(|t| t.is_empty()) && composer_composing_text.with(|c| c.is_empty());
 
         let mut row = view()
             .flex_shrink_0()
@@ -5323,6 +5553,9 @@ pub fn render_direct_chat_stage(
             let stop_fn = stop_btn_bottom.clone();
             let is_generating = is_generating_memo.get();
             let has_draft = has_draft_memo.get();
+            let predicted = predicted_input_memo.get();
+            let empty_draft = composer_text.with(|t| t.is_empty())
+                && composer_composing_text.with(|c| c.is_empty());
             let b_attach = bridge.clone();
             let sk_attach = scope_key.clone();
 
@@ -5332,6 +5565,30 @@ pub fn render_direct_chat_stage(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0));
+            if empty_draft && let Some(pred) = predicted {
+                let pred_text = pred.text.clone();
+                right_cluster = right_cluster.child(
+                    button()
+                        .on_press(move || {
+                            composer_text.set(pred_text.clone());
+                        })
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.5))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text("Tab")
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        ),
+                );
+            }
             if let Some((status_txt, status_bg, status_fg)) = runtime_status {
                 right_cluster = right_cluster.child(
                     view()
@@ -5357,6 +5614,7 @@ pub fn render_direct_chat_stage(
             view()
                 .w_full()
                 .min_w(px(0.0))
+                .pt(px(8.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -5417,9 +5675,21 @@ pub fn render_direct_chat_stage(
         .w_full()
         .min_w(px(0.0))
         .max_w(move || content_max_w_memo.get())
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            let changed = composer_geometry.with_untracked(|g| {
+                let mut probe = *g;
+                probe.record_surface_width(w)
+            });
+            if changed {
+                composer_geometry.update(|g| {
+                    g.record_surface_width(w);
+                });
+            }
+        })
         .px(move || {
             if is_slim_memo.get() {
-                px(10.0)
+                px(BOT_COMPOSER_SLIM_HORIZONTAL_PADDING)
             } else {
                 px(14.0)
             }
@@ -5454,7 +5724,6 @@ pub fn render_direct_chat_stage(
         .ease_out()
         .shadow_md()
         .flex_col()
-        .gap(move || if is_slim_memo.get() { px(0.0) } else { px(8.0) })
         // [0]: Permanently mounted staged attachments slot (zero-size when empty).
         .child(staged_attachments_slot)
         // [1]: Input row (`input()` permanently at [1, 1]).
@@ -5463,8 +5732,20 @@ pub fn render_direct_chat_stage(
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
-                .items_start()
-                .gap(move || if is_slim_memo.get() { px(6.0) } else { px(0.0) })
+                .style_with(move |s| {
+                    if is_slim_memo.get() {
+                        s.items_center()
+                    } else {
+                        s.items_start()
+                    }
+                })
+                .gap(move || {
+                    if is_slim_memo.get() {
+                        px(BOT_COMPOSER_SLIM_ROW_GAP)
+                    } else {
+                        px(0.0)
+                    }
+                })
                 // [1, 0]: Leading `+` & attachment button in Slim mode.
                 .child(top_leading_slot)
                 // [1, 1]: Permanently mounted `input()` across Slim <-> Full transitions.
@@ -5474,21 +5755,41 @@ pub fn render_direct_chat_stage(
                         .min_w(px(0.0))
                         .min_h(move || {
                             if is_slim_memo.get() {
-                                px(32.0)
+                                px(BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT)
                             } else {
-                                px(72.0)
+                                px(BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT)
                             }
                         })
                         .max_h(move || {
                             if is_slim_memo.get() {
-                                px(34.0)
+                                px(BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT)
                             } else {
-                                px(220.0)
+                                px(BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT)
                             }
                         })
                         .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
-                        .px(px(6.0))
+                        .px(px(BOT_COMPOSER_INPUT_HORIZONTAL_PADDING))
                         .multiline(true)
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            // Only measurements painted while the input is in Slim mode
+                            // (`min_h 32..max_h 34`) feed `slim_input_width`; Full mode
+                            // (`min_h 80`) is ignored so the probe never oscillates.
+                            let laid_out_as_slim = bounds.size.height.0 > 0.0
+                                && bounds.size.height.0 <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
+                            if !laid_out_as_slim {
+                                return;
+                            }
+                            let w = bounds.size.width.0;
+                            let changed = composer_geometry.with_untracked(|g| {
+                                let mut probe = *g;
+                                probe.record_slim_input_width(w)
+                            });
+                            if changed {
+                                composer_geometry.update(|g| {
+                                    g.record_slim_input_width(w);
+                                });
+                            }
+                        })
                         .submit_behavior(move || {
                             if command_enter_memo.get() {
                                 SubmitBehavior::Newline
@@ -5511,10 +5812,21 @@ pub fn render_direct_chat_stage(
                         })
                         .placeholder_color(move || theme_memo.get().fg_muted)
                         .caret_color(move || theme_memo.get().fg)
-                        .text_size(px(13.5))
+                        .text_size(px(BOT_COMPOSER_INPUT_FONT_SIZE))
                         .text_color(move || theme_memo.get().fg)
                         .on_focus(move || composer_focused.set(true))
-                        .on_blur(move || composer_focused.set(false))
+                        .on_blur(move || {
+                            composer_focused.set(false);
+                            if composer_composing_text.with_untracked(|cur| !cur.is_empty()) {
+                                composer_composing_text.set(String::new());
+                            }
+                        })
+                        .on_composition_change(move |ev: &Composition| {
+                            let next = if ev.composing { ev.text.as_str() } else { "" };
+                            if composer_composing_text.with_untracked(|cur| cur.as_str() != next) {
+                                composer_composing_text.set(next.to_string());
+                            }
+                        })
                         .on_change(move |v: &str| {
                             composer_history.with(|h| h.reset_cursor());
                             popover_selected_idx.set(0);
@@ -6141,6 +6453,8 @@ pub fn render_room_chat_stage(
     let bubble_selections = stored(HashMap::<String, String>::new());
     let composer_focused = signal(false);
     let composer_height = signal(72.0f32);
+    let composer_geometry = signal(BotComposerGeometry::default());
+    let composer_composing_text = signal(String::new());
     let composer_history = stored(ComposerHistoryState::default());
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
@@ -7041,13 +7355,45 @@ pub fn render_room_chat_stage(
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
         let has_attachments = !staged_attachments_memo.with(|a| a.is_empty());
-        composer_text.with(|text| {
-            bot_composer_is_slim(
-                text,
-                has_quote || has_attachments,
-                BotComposerDensityPref::Auto,
-            )
-        })
+        let font_weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
+        let is_generating = is_generating_memo.get();
+        let geometry = composer_geometry.get();
+
+        let (draft_is_empty, draft_rows) = composer_text.with(|draft| {
+            composer_composing_text.with(|composing| {
+                let draft_is_empty = draft.is_empty() && composing.is_empty();
+                let has_draft_for_action =
+                    !draft.trim().is_empty() || !composing.trim().is_empty() || has_attachments;
+                let trailing_width = if is_generating && has_draft_for_action {
+                    BOT_COMPOSER_SLIM_DUAL_ACTION_WIDTH
+                } else {
+                    BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH
+                };
+                let slim_width = bot_composer_slim_input_width(
+                    geometry.surface_width,
+                    BOT_COMPOSER_SLIM_ROOM_LEADING_WIDTH,
+                    trailing_width,
+                    geometry.slim_input_width,
+                );
+                let wrap_width = (slim_width - BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+                let font_spec = format!("{font_weight} {BOT_COMPOSER_INPUT_FONT_SIZE}px system-ui");
+                let measure = |s: &str| measure_text(&font_spec, s).0;
+                let draft_rows = if composing.is_empty() {
+                    bot_composer_wrapped_rows_with(draft, wrap_width, measure)
+                } else {
+                    let combined = format!("{draft}{composing}");
+                    bot_composer_wrapped_rows_with(&combined, wrap_width, measure)
+                };
+                (draft_is_empty, draft_rows)
+            })
+        });
+
+        bot_composer_density(
+            draft_rows,
+            draft_is_empty,
+            has_quote || has_attachments,
+            BotComposerDensityPref::Auto,
+        ) == BotComposerDensity::Slim
     });
     let content_max_w_memo =
         computed(move || snapshot.with(|s| content_max_w_length(&s.appearance)));
@@ -7179,7 +7525,16 @@ pub fn render_room_chat_stage(
                 return view().into_element();
             }
             let theme = theme_memo.get();
-            render_staged_attachments_strip(&scope_key, &atts, theme, bridge.clone()).into_element()
+            view()
+                .w_full()
+                .pb(px(8.0))
+                .child(render_staged_attachments_strip(
+                    &scope_key,
+                    &atts,
+                    theme,
+                    bridge.clone(),
+                ))
+                .into_element()
         })
     };
 
@@ -7264,6 +7619,7 @@ pub fn render_room_chat_stage(
             view()
                 .w_full()
                 .min_w(px(0.0))
+                .pt(px(8.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -7301,9 +7657,21 @@ pub fn render_room_chat_stage(
         .w_full()
         .min_w(px(0.0))
         .max_w(move || content_max_w_memo.get())
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            let changed = composer_geometry.with_untracked(|g| {
+                let mut probe = *g;
+                probe.record_surface_width(w)
+            });
+            if changed {
+                composer_geometry.update(|g| {
+                    g.record_surface_width(w);
+                });
+            }
+        })
         .px(move || {
             if is_slim_memo.get() {
-                px(10.0)
+                px(BOT_COMPOSER_SLIM_HORIZONTAL_PADDING)
             } else {
                 px(14.0)
             }
@@ -7338,8 +7706,7 @@ pub fn render_room_chat_stage(
         .ease_out()
         .shadow_md()
         .flex_col()
-        .gap(move || if is_slim_memo.get() { px(0.0) } else { px(8.0) })
-        // [0]: Permanently mounted staged attachments slot.
+        // [0]: Permanently mounted staged attachments slot (zero-size when empty).
         .child(staged_attachments_slot)
         // [1]: Input row (`input()` permanently at [1, 1]).
         .child(
@@ -7347,8 +7714,20 @@ pub fn render_room_chat_stage(
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
-                .items_start()
-                .gap(px(6.0))
+                .style_with(move |s| {
+                    if is_slim_memo.get() {
+                        s.items_center()
+                    } else {
+                        s.items_start()
+                    }
+                })
+                .gap(move || {
+                    if is_slim_memo.get() {
+                        px(BOT_COMPOSER_SLIM_ROW_GAP)
+                    } else {
+                        px(0.0)
+                    }
+                })
                 .child(top_leading_slot)
                 .child(
                     input()
@@ -7356,21 +7735,41 @@ pub fn render_room_chat_stage(
                         .min_w(px(0.0))
                         .min_h(move || {
                             if is_slim_memo.get() {
-                                px(32.0)
+                                px(BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT)
                             } else {
-                                px(72.0)
+                                px(BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT)
                             }
                         })
                         .max_h(move || {
                             if is_slim_memo.get() {
-                                px(34.0)
+                                px(BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT)
                             } else {
-                                px(220.0)
+                                px(BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT)
                             }
                         })
                         .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
-                        .px(px(6.0))
+                        .px(px(BOT_COMPOSER_INPUT_HORIZONTAL_PADDING))
                         .multiline(true)
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            // Only measurements painted while the input is in Slim mode
+                            // (`min_h 32..max_h 34`) feed `slim_input_width`; Full mode
+                            // (`min_h 80`) is ignored so the probe never oscillates.
+                            let laid_out_as_slim = bounds.size.height.0 > 0.0
+                                && bounds.size.height.0 <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
+                            if !laid_out_as_slim {
+                                return;
+                            }
+                            let w = bounds.size.width.0;
+                            let changed = composer_geometry.with_untracked(|g| {
+                                let mut probe = *g;
+                                probe.record_slim_input_width(w)
+                            });
+                            if changed {
+                                composer_geometry.update(|g| {
+                                    g.record_slim_input_width(w);
+                                });
+                            }
+                        })
                         .submit_behavior(move || {
                             if command_enter_memo.get() {
                                 SubmitBehavior::Newline
@@ -7391,10 +7790,21 @@ pub fn render_room_chat_stage(
                         })
                         .placeholder_color(move || theme_memo.get().fg_muted)
                         .caret_color(move || theme_memo.get().fg)
-                        .text_size(px(13.5))
+                        .text_size(px(BOT_COMPOSER_INPUT_FONT_SIZE))
                         .text_color(move || theme_memo.get().fg)
                         .on_focus(move || composer_focused.set(true))
-                        .on_blur(move || composer_focused.set(false))
+                        .on_blur(move || {
+                            composer_focused.set(false);
+                            if composer_composing_text.with_untracked(|cur| !cur.is_empty()) {
+                                composer_composing_text.set(String::new());
+                            }
+                        })
+                        .on_composition_change(move |ev: &Composition| {
+                            let next = if ev.composing { ev.text.as_str() } else { "" };
+                            if composer_composing_text.with_untracked(|cur| cur.as_str() != next) {
+                                composer_composing_text.set(next.to_string());
+                            }
+                        })
                         .on_change(move |v: &str| {
                             composer_history.with(|h| h.reset_cursor());
                             popover_selected_idx.set(0);
@@ -9023,8 +9433,10 @@ mod tests {
     };
 
     use super::{
-        BotComposerDensityPref, DirectEntryKind, DirectRenderEntry, bot_composer_is_slim,
-        collect_direct_chat_entries, compose_with_quote, make_quote_excerpt,
+        BotComposerDensity, BotComposerDensityPref, BotComposerGeometry, DirectEntryKind,
+        DirectRenderEntry, bot_composer_density, bot_composer_slim_input_width,
+        bot_composer_wrapped_rows_with, collect_direct_chat_entries, compose_with_quote,
+        make_quote_excerpt,
     };
 
     fn make_item(seq: i64, ts_ms: i64, payload: TimelinePayload) -> TimelineItem {
@@ -10207,52 +10619,684 @@ mod tests {
     }
 
     #[test]
-    fn bot_composer_is_slim_switches_between_slim_and_full_modes() {
-        // Auto mode stays Slim for empty or short single-line input without reply quote.
-        assert!(bot_composer_is_slim(
-            "",
-            false,
-            BotComposerDensityPref::Auto
-        ));
-        assert!(bot_composer_is_slim(
-            "hello world",
-            false,
-            BotComposerDensityPref::Auto
-        ));
-        assert!(bot_composer_is_slim(
-            &"a".repeat(48),
-            false,
-            BotComposerDensityPref::Auto
-        ));
+    fn bot_composer_density_matches_desktop_rules() {
+        // Auto mode stays Slim for empty or single-row draft without inline chrome.
+        assert_eq!(
+            bot_composer_density(1, true, false, BotComposerDensityPref::Auto),
+            BotComposerDensity::Slim
+        );
+        assert_eq!(
+            bot_composer_density(1, false, false, BotComposerDensityPref::Auto),
+            BotComposerDensity::Slim
+        );
+        // Empty draft ignores stale wrapped_rows > 1 unless predicted input already
+        // cleared `draft_empty` (mirrors desktop `composer_density`).
+        assert_eq!(
+            bot_composer_density(3, true, false, BotComposerDensityPref::Auto),
+            BotComposerDensity::Slim
+        );
 
-        // Auto mode expands to Full on multiline, > 48 chars, or active reply quote.
-        assert!(!bot_composer_is_slim(
-            "line 1\nline 2",
-            false,
-            BotComposerDensityPref::Auto
-        ));
-        assert!(!bot_composer_is_slim(
-            &"a".repeat(49),
-            false,
-            BotComposerDensityPref::Auto
-        ));
-        assert!(!bot_composer_is_slim(
-            "short",
-            true,
-            BotComposerDensityPref::Auto
-        ));
+        // Auto mode expands to Full when wrapped >= 2 rows or inline chrome is present.
+        assert_eq!(
+            bot_composer_density(2, false, false, BotComposerDensityPref::Auto),
+            BotComposerDensity::Full
+        );
+        assert_eq!(
+            bot_composer_density(1, true, true, BotComposerDensityPref::Auto),
+            BotComposerDensity::Full
+        );
+        assert_eq!(
+            bot_composer_density(1, false, true, BotComposerDensityPref::Auto),
+            BotComposerDensity::Full
+        );
 
         // Explicit user overrides always win.
-        assert!(!bot_composer_is_slim(
-            "",
-            false,
-            BotComposerDensityPref::ForceFull
-        ));
-        assert!(bot_composer_is_slim(
-            "line 1\nline 2\nline 3",
-            true,
-            BotComposerDensityPref::ForceSlim
-        ));
+        assert_eq!(
+            bot_composer_density(1, true, false, BotComposerDensityPref::ForceFull),
+            BotComposerDensity::Full
+        );
+        assert_eq!(
+            bot_composer_density(4, false, true, BotComposerDensityPref::ForceSlim),
+            BotComposerDensity::Slim
+        );
+    }
+
+    #[test]
+    fn bot_composer_slim_input_width_prefers_measured_and_invalidates_on_resize() {
+        // Prefers measured Slim input width when surface width matches within 0.5pt,
+        // even when narrower than the 120pt fallback floor.
+        assert_eq!(
+            bot_composer_slim_input_width(520.0, 60.0, 296.0, Some((520.2, 92.0))),
+            92.0
+        );
+
+        // Ignores stale measurement after surface resize and falls back to conservative estimate.
+        let fallback = bot_composer_slim_input_width(760.0, 60.0, 296.0, Some((520.0, 92.0)));
+        assert_eq!(fallback, 760.0 - 20.0 - 2.0 - 12.0 - 60.0 - 296.0);
+
+        // Fallback clamps narrow unmeasured surfaces to 120pt minimum.
+        assert_eq!(
+            bot_composer_slim_input_width(300.0, 60.0, 296.0, None),
+            120.0
+        );
+    }
+
+    #[test]
+    fn bot_composer_wrapped_rows_matches_single_line_wrapping() {
+        let fixed_char = |s: &str| (s.chars().count() as f32) * 8.0;
+
+        assert_eq!(bot_composer_wrapped_rows_with("", 160.0, fixed_char), 1);
+        assert_eq!(bot_composer_wrapped_rows_with("a", 4.0, fixed_char), 1);
+        assert_eq!(
+            bot_composer_wrapped_rows_with("line 1\nline 2", 400.0, fixed_char),
+            2
+        );
+        // Trailing whitespace hangs past the line edge without forcing a wrap.
+        assert_eq!(
+            bot_composer_wrapped_rows_with("hello     ", 40.0, fixed_char),
+            1
+        );
+        // Text shorter than 48 chars still wraps when it exceeds Slim input width.
+        let short_wrapped = "a".repeat(25); // 200pt > 160pt
+        assert_eq!(
+            bot_composer_wrapped_rows_with(&short_wrapped, 160.0, fixed_char),
+            2
+        );
+        // Text longer than 48 chars stays 1 row when Slim input width is wide enough.
+        let long_single_line = "a".repeat(60); // 480pt <= 520pt
+        assert_eq!(
+            bot_composer_wrapped_rows_with(&long_single_line, 520.0, fixed_char),
+            1
+        );
+    }
+
+    #[test]
+    fn bot_composer_geometry_records_initial_and_resize_widths_without_stale_pairing() {
+        let mut g = BotComposerGeometry::default();
+        // Child layout arriving before parent surface layout is held until first surface width.
+        assert!(!g.record_slim_input_width(210.0));
+        assert!(g.record_surface_width(600.0));
+        assert_eq!(g.slim_input_width, Some((600.0, 210.0)));
+
+        // Small sub-0.5pt jitter is ignored.
+        assert!(!g.record_surface_width(600.2));
+        assert!(!g.record_slim_input_width(210.3));
+
+        // Subsequent Slim input width updates under the same surface width.
+        assert!(g.record_slim_input_width(240.0));
+        assert_eq!(g.slim_input_width, Some((600.0, 240.0)));
+
+        // Surface resize updates surface_width without overwriting the old pair with mismatched width.
+        assert!(g.record_surface_width(780.0));
+        assert_eq!(g.surface_width, 780.0);
+        assert_eq!(g.slim_input_width, Some((600.0, 240.0)));
+    }
+
+    #[test]
+    fn direct_chat_composer_auto_switches_slim_to_full_without_oscillation() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Points,
+            Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotPredictedInput, BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        use nsh_core::element::JsEvent;
+
+        fn build_direct_stage(predicted_text: Option<String>) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-composer".into(),
+                name: "ComposerBot".into(),
+                description: "Test Bot".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            if let Some(pred) = predicted_text {
+                snap.direct_predicted_input = Some(BotPredictedInput {
+                    item_id: "pred-1".into(),
+                    text: pred,
+                });
+            }
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    signal(None),
+                    quick_menu_open,
+                    runtime_menu_open,
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn DirectStageEmpty() -> impl IntoElement {
+            build_direct_stage(None)
+        }
+
+        #[component]
+        fn DirectStageLongPredicted() -> impl IntoElement {
+            build_direct_stage(Some("a".repeat(42)))
+        }
+
+        fn settle_and_track_input(
+            core: &mut Core<FixedWidthTextEngine>,
+            input_id: &mut Option<NodeId>,
+            input_frame: &mut Option<Bounds<Points>>,
+        ) -> usize {
+            let mut commits = 0;
+            for _ in 0..8 {
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                let had_events = !events.is_empty();
+                for ev in events {
+                    match ev {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        JsEvent::Event(id, kind, payload) => {
+                            core.component_event(id, kind, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(batch) = core.commit() {
+                    commits += 1;
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create {
+                                id,
+                                kind: ViewKind::Input,
+                            } => {
+                                if let Some(existing) = *input_id {
+                                    assert_eq!(
+                                        id, existing,
+                                        "Input node must remain mounted across Slim <-> Full transitions"
+                                    );
+                                }
+                                *input_id = Some(id);
+                            }
+                            MountItem::Frame { id, frame } if Some(id) == *input_id => {
+                                *input_frame = Some(frame);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !had_events {
+                    break;
+                }
+            }
+            commits
+        }
+
+        // Narrow stage (540pt) where Slim input slot is well under 48 * 8pt = 384pt.
+        let mut core = Core::new(
+            FixedWidthTextEngine,
+            Size {
+                width: Points(540.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<DirectStageEmpty>(|| ());
+        core.mount_root(&root);
+        let mut input_id = None;
+        let mut input_frame = None;
+        settle_and_track_input(&mut core, &mut input_id, &mut input_frame);
+
+        let id = input_id.expect("composer input mounted");
+        let slim_frame = input_frame.expect("initial slim input frame");
+        assert!(
+            slim_frame.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5,
+            "empty draft should mount in Slim mode, got height {}",
+            slim_frame.size.height.0
+        );
+
+        // Compute text shorter than 48 chars that exceeds Slim input's measured wrap width.
+        let wrap_w = (slim_frame.size.width.0 - super::BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+        let chars_to_wrap = ((wrap_w / 8.0).floor() as usize) + 2;
+        assert!(
+            chars_to_wrap < 48,
+            "expected narrow Slim slot to wrap before 48 chars, got {chars_to_wrap} (slim_w={})",
+            slim_frame.size.width.0
+        );
+        let wrapping_draft = "a".repeat(chars_to_wrap);
+
+        // 1. Typing text that wraps past 1 Slim line switches immediately to Full.
+        core.component_event(
+            id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: wrapping_draft,
+                count: 1,
+            },
+        );
+        let commits_after_wrap = settle_and_track_input(&mut core, &mut input_id, &mut input_frame);
+        let full_frame = input_frame.expect("full input frame");
+        assert!(
+            full_frame.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5,
+            "wrapping draft ({chars_to_wrap} chars) must expand to Full mode, got height {}",
+            full_frame.size.height.0
+        );
+        assert!(
+            full_frame.size.width.0 > slim_frame.size.width.0 + 20.0,
+            "Full input should span wider than Slim input ({} vs {})",
+            full_frame.size.width.0,
+            slim_frame.size.width.0
+        );
+        assert!(
+            commits_after_wrap <= 3,
+            "Slim -> Full transition must settle without oscillating, took {commits_after_wrap} commits"
+        );
+
+        // 2. Deleting back down to a short single-line draft collapses back to Slim.
+        core.component_event(
+            id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "hi".into(),
+                count: 2,
+            },
+        );
+        settle_and_track_input(&mut core, &mut input_id, &mut input_frame);
+        let collapsed_frame = input_frame.expect("collapsed slim frame");
+        assert!(
+            collapsed_frame.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5,
+            "short draft must collapse back to Slim mode, got height {}",
+            collapsed_frame.size.height.0
+        );
+
+        // 3. Active IME composition that wraps past 1 Slim line expands to Full immediately.
+        core.component_event(
+            id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str("中".repeat(chars_to_wrap))),
+            ]),
+        );
+        settle_and_track_input(&mut core, &mut input_id, &mut input_frame);
+        let composing_frame = input_frame.expect("composing full frame");
+        assert!(
+            composing_frame.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5,
+            "wrapping IME composition must expand to Full mode, got height {}",
+            composing_frame.size.height.0
+        );
+
+        // Ending IME composition without committing collapses back to Slim.
+        core.component_event(
+            id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        );
+        settle_and_track_input(&mut core, &mut input_id, &mut input_frame);
+        let ended_frame = input_frame.expect("post-composition slim frame");
+        assert!(
+            ended_frame.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5,
+            "clearing IME composition must return to Slim mode, got height {}",
+            ended_frame.size.height.0
+        );
+
+        // 4. Empty draft with a predicted follow-up that wraps past 1 Slim line opens in Full.
+        let mut pred_core = Core::new(
+            FixedWidthTextEngine,
+            Size {
+                width: Points(540.0),
+                height: Points(680.0),
+            },
+        );
+        let pred_root = Root::new::<DirectStageLongPredicted>(|| ());
+        pred_core.mount_root(&pred_root);
+        let mut pred_input_id = None;
+        let mut pred_input_frame = None;
+        settle_and_track_input(&mut pred_core, &mut pred_input_id, &mut pred_input_frame);
+        let pred_frame = pred_input_frame.expect("predicted input frame");
+        assert!(
+            pred_frame.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5,
+            "long predicted input on empty draft must expand to Full mode, got height {}",
+            pred_frame.size.height.0
+        );
+    }
+
+    #[test]
+    fn room_chat_composer_auto_switches_slim_to_full_without_oscillation() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotStatusSnapshot, SessionToolSettings,
+            WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn RoomComposerStage() -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-room-member".into(),
+                name: "RoomBot".into(),
+                description: "Test Room Bot".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let room_id = "room-composer-test".to_string();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.rooms.push(BotRoomRecord {
+                id: room_id.clone(),
+                group_id: None,
+                title: "Test Room".into(),
+                member_bot_ids: vec![bot_id.clone()],
+                lead_bot_id: bot_id,
+                reply_mode: BotRoomReplyMode::default(),
+                last_addressed_bot_id: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            });
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_room_chat_stage(
+                    room_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    signal(None),
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        use nsh_core::element::JsEvent;
+
+        let mut core = Core::new(
+            FixedWidthTextEngine,
+            Size {
+                width: Points(360.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<RoomComposerStage>(|| ());
+        core.mount_root(&root);
+
+        let settle = |core: &mut Core<FixedWidthTextEngine>,
+                      input_id: &mut Option<NodeId>,
+                      input_frame: &mut Option<Bounds<Points>>| {
+            let mut commits = 0;
+            for _ in 0..8 {
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                let had_events = !events.is_empty();
+                for ev in events {
+                    match ev {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        JsEvent::Event(id, kind, payload) => {
+                            core.component_event(id, kind, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(batch) = core.commit() {
+                    commits += 1;
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create {
+                                id,
+                                kind: ViewKind::Input,
+                            } => {
+                                if let Some(existing) = *input_id {
+                                    assert_eq!(id, existing);
+                                }
+                                *input_id = Some(id);
+                            }
+                            MountItem::Frame { id, frame } if Some(id) == *input_id => {
+                                *input_frame = Some(frame);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !had_events {
+                    break;
+                }
+            }
+            commits
+        };
+
+        let mut input_id = None;
+        let mut input_frame = None;
+        settle(&mut core, &mut input_id, &mut input_frame);
+
+        let id = input_id.expect("room composer input mounted");
+        let slim_frame = input_frame.expect("initial room slim frame");
+        assert!(slim_frame.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5);
+
+        let wrap_w = (slim_frame.size.width.0 - super::BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+        let chars_to_wrap = ((wrap_w / 8.0).floor() as usize) + 2;
+        assert!(chars_to_wrap < 48);
+
+        core.component_event(
+            id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "b".repeat(chars_to_wrap),
+                count: 1,
+            },
+        );
+        let commits = settle(&mut core, &mut input_id, &mut input_frame);
+        let full_frame = input_frame.expect("room full frame");
+        assert!(full_frame.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5);
+        assert!(commits <= 3);
+
+        core.component_event(
+            id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "ok".into(),
+                count: 2,
+            },
+        );
+        settle(&mut core, &mut input_id, &mut input_frame);
+        let collapsed_frame = input_frame.expect("room collapsed frame");
+        assert!(collapsed_frame.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5);
     }
 
     #[test]
