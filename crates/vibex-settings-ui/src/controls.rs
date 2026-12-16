@@ -5,12 +5,13 @@
 //! expressed purely through opaque tonal surface steps, spacing rhythm,
 //! generous radii, and soft elevation shadows on floating popovers/modals.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nsh_base::{button, input, text_view};
 use nsh_core::{
-    LayoutTransition, RevealOptions, ScrollAlignment,
+    RevealOptions, ScrollAlignment,
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
     element::{ImageSrc, overlay},
     geometry::{Point, Points},
@@ -28,16 +29,22 @@ use crate::{
 // Per-page deterministic animation keys & search-target reveal
 // ---------------------------------------------------------------------------
 
+const SWITCH_SLIDE_WINDOW: Duration = Duration::from_millis(500);
+
 thread_local! {
     static CONTROL_KEY_SCOPE: Cell<u32> = const { Cell::new(0) };
     static CONTROL_KEY_SEQ: Cell<u32> = const { Cell::new(0) };
     static PENDING_HIGHLIGHT_REVEAL: Cell<bool> = const { Cell::new(false) };
+    static LAST_TOGGLED_SWITCH: RefCell<Option<(Arc<str>, bool, Instant)>> = const { RefCell::new(None) };
 }
 
-/// Resets deterministic shared-element key generation for a Settings page render
+/// Resets deterministic control key generation for a Settings page render
 /// and optionally arms one-shot auto-scroll for the highlighted setting row.
 pub fn begin_page_render(section_scope: u32, reveal_highlighted: bool) {
-    CONTROL_KEY_SCOPE.with(|s| s.set(section_scope));
+    let prev_scope = CONTROL_KEY_SCOPE.with(|s| s.replace(section_scope));
+    if prev_scope != section_scope {
+        LAST_TOGGLED_SWITCH.with(|slot| *slot.borrow_mut() = None);
+    }
     CONTROL_KEY_SEQ.with(|n| n.set(0));
     PENDING_HIGHLIGHT_REVEAL.with(|r| r.set(reveal_highlighted));
 }
@@ -54,6 +61,28 @@ fn next_control_key(prefix: &str, salt: &str) -> Arc<str> {
     } else {
         Arc::from(format!("settings:s{scope}:{prefix}:{seq}:{salt}"))
     }
+}
+
+fn record_switch_toggle(key: Arc<str>, prev_checked: bool) {
+    LAST_TOGGLED_SWITCH.with(|slot| {
+        *slot.borrow_mut() = Some((key, prev_checked, Instant::now()));
+    });
+}
+
+fn take_switch_slide_delta(key: &str, checked: bool) -> Option<f32> {
+    LAST_TOGGLED_SWITCH.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let (recorded_key, prev_checked, at) = guard.as_ref()?;
+        if at.elapsed() > SWITCH_SLIDE_WINDOW {
+            *guard = None;
+            return None;
+        }
+        if recorded_key.as_ref() == key && *prev_checked != checked {
+            *guard = None;
+            return Some(if checked { -14.0 } else { 14.0 });
+        }
+        None
+    })
 }
 
 fn take_pending_reveal() -> bool {
@@ -577,6 +606,7 @@ pub fn toggle_switch(
     on_toggle: impl Fn() + 'static,
 ) -> AnyElement {
     let sw_key = next_control_key("sw", "");
+    let slide_delta_x = take_switch_slide_delta(&sw_key, checked);
     let track_bg = if checked {
         theme.primary
     } else {
@@ -596,9 +626,34 @@ pub fn toggle_switch(
     };
     let thumb_left = if checked { 14.0 } else { 0.0 };
 
+    let mut thumb = view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(thumb_left))
+        .size(px(16.0))
+        .rounded_full()
+        .bg(thumb_bg)
+        .shadow_xs();
+
+    if let Some(delta_x) = slide_delta_x
+        && !reduce_motion()
+    {
+        let thumb_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(150.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::TranslateX, [delta_x, 0.0]),
+        );
+        thumb = thumb.bind_motion(&thumb_motion);
+    }
+
+    let press_key = sw_key;
     button()
         .disabled(disabled)
-        .on_press(on_toggle)
+        .on_press(move || {
+            record_switch_toggle(press_key.clone(), checked);
+            on_toggle();
+        })
         .relative()
         .w(px(34.0))
         .h(px(20.0))
@@ -607,32 +662,16 @@ pub fn toggle_switch(
         .flex_shrink_0()
         .bg(track_bg)
         .opacity(if disabled { 0.45 } else { 1.0 })
-        .transition_all()
-        .duration(160.0)
-        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+        .transition_colors()
+        .duration(130.0)
+        .ease_out()
         .hover(move |s| s.bg(track_hover))
-        .active(|s| s.scale(0.95))
         .child(
             view()
                 .absolute()
                 .inset(px(2.0))
                 .pointer_events(PointerEvents::None)
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(thumb_left))
-                        .size(px(16.0))
-                        .rounded_full()
-                        .bg(thumb_bg)
-                        .shadow_xs()
-                        .shared_element(Some(sw_key))
-                        .shared_transition(move || {
-                            (!reduce_motion()).then_some(LayoutTransition::spring(
-                                Spring::new(210.0).damping_ratio(0.84),
-                            ))
-                        }),
-                ),
+                .child(thumb),
         )
         .into_element()
 }
@@ -665,42 +704,7 @@ pub fn segmented_control(
     let inner_h = (height_px - 4.0).max(18.0);
     let count = items.len();
     let active_idx = active_index.min(count.saturating_sub(1));
-
-    let salt = items
-        .iter()
-        .map(|it| it.label.as_str())
-        .collect::<Vec<_>>()
-        .join("|");
-    let thumb_key = next_control_key("seg", &salt);
-    let active_slot = element_ref();
-
     let inactive_hover = with_alpha(theme.fg, if theme.dark { 0.055 } else { 0.04 });
-
-    let mut thumb_layer = view()
-        .absolute()
-        .inset(px(2.0))
-        .pointer_events(PointerEvents::None)
-        .flex_row()
-        .items_center();
-
-    if count > 0 {
-        thumb_layer = thumb_layer.child(
-            view()
-                .absolute()
-                .top(px(0.0))
-                .h(px(inner_h))
-                .rounded(px(6.0))
-                .bg(theme.surface_tile)
-                .shadow_sm()
-                .follow(Some(active_slot))
-                .shared_element(Some(thumb_key))
-                .shared_transition(move || {
-                    (!reduce_motion()).then_some(LayoutTransition::spring(
-                        Spring::new(240.0).damping_ratio(0.86),
-                    ))
-                }),
-        );
-    }
 
     let mut labels_layer = view().flex_row().items_center().h(px(inner_h));
 
@@ -708,29 +712,6 @@ pub fn segmented_control(
         let selected = idx == active_idx;
         let on_select = on_select.clone();
         let fg = if selected { theme.fg } else { theme.fg_muted };
-
-        let mut mirror = view()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(5.0))
-            .h(px(inner_h))
-            .px(px(10.0))
-            .flex_shrink_0()
-            .opacity(0.0);
-        if selected {
-            mirror = mirror.element_ref(&active_slot);
-        }
-        if item.icon.is_some() {
-            mirror = mirror.child(view().size(px(14.0)).flex_shrink_0());
-        }
-        mirror = mirror.child(
-            text(item.label.clone())
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .truncate(),
-        );
-        thumb_layer = thumb_layer.child(mirror);
 
         let mut seg = button()
             .disabled(disabled)
@@ -743,14 +724,20 @@ pub fn segmented_control(
             .px(px(10.0))
             .rounded(px(6.0))
             .flex_shrink_0()
-            .bg(rgba(0x00000000))
-            .transition_all()
-            .duration(140.0)
-            .ease_bezier(0.22, 1.0, 0.36, 1.0)
-            .active(|s| s.scale(0.97));
+            .bg(if selected {
+                theme.surface_tile
+            } else {
+                rgba(0x00000000).into()
+            });
 
-        if !selected {
-            seg = seg.hover(move |s| s.bg(inactive_hover));
+        if selected {
+            seg = seg.shadow_sm();
+        } else {
+            seg = seg
+                .transition_colors()
+                .duration(90.0)
+                .ease_out()
+                .hover(move |s| s.bg(inactive_hover));
         }
         if let Some(ic) = item.icon {
             seg = seg.child(svg(ic).size(px(14.0)).flex_shrink_0().text_color(fg));
@@ -775,7 +762,6 @@ pub fn segmented_control(
         .rounded(px(8.0))
         .bg(theme.segmented_track(on_card))
         .opacity(if disabled { 0.48 } else { 1.0 })
-        .child(thumb_layer)
         .child(labels_layer)
         .into_element()
 }

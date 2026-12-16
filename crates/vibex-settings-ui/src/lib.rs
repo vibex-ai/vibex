@@ -1653,5 +1653,12 @@ mod tests {
         assert!(!prod_src.contains("hover_pill"));
         assert!(!prod_src.contains("active_pill"));
         assert!(!prod_src.contains(".active(|s| s.scale("));
+
+        // Controls inside dynamic-rebuilt pages must not use `shared_element`
+        // (which lifts z-index and computes window-space frames across component
+        // hosts, causing thumbs to jump to the top-left corner and spring back).
+        let controls_src = include_str!("controls.rs");
+        assert!(!controls_src.contains(".shared_element("));
+        assert!(!controls_src.contains(".shared_transition("));
     }
 }
