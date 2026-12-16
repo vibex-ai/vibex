@@ -49,9 +49,9 @@ pub(crate) fn timeline_text_motion(streaming: bool) -> gpui_base::text::TextView
 }
 pub use vibex_ui::markdown::{
     MarkdownLinkKind, MarkdownResource, MarkdownSourceEdit, PreparedMarkdown, base_path_for_file,
-    escape_markdown_literal, is_file_url, is_windows_drive_path, local_file_path,
-    map_prepared_source_range, markdown_link_kind, plain_text, prepare_cjk_emphasis,
-    resolve_workspace_path, resources, utf8_prefix,
+    escape_markdown_literal, is_file_url, is_windows_drive_path, link_spans, local_file_path,
+    map_prepared_source_range, markdown_link_kind, normalize_local_file_path, plain_text,
+    prepare_cjk_emphasis, resolve_workspace_path, resources, utf8_prefix,
 };
 
 /// Prepare a Markdown document for `gpui-base`'s `TextView`, keeping the

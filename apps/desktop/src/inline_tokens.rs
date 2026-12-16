@@ -16,17 +16,20 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Asset, ElementId, FontWeight, Hsla, ImageCacheError, InteractiveElement as _,
-    IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels, RenderImage, Rgba, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Asset, ClipboardItem, ElementId, FontWeight, Hsla, ImageCacheError,
+    InteractiveElement as _, IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels,
+    RenderImage, Rgba, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
     markdown_ast::Node as MarkdownAst,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, h_flex, input::InlineTokenContext, tooltip::Tooltip,
+    ActiveTheme as _, Icon, IconName, h_flex,
+    input::InlineTokenContext,
+    menu::{ContextMenuExt as _, PopupMenuItem},
+    tooltip::Tooltip,
 };
 use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState, FileEntryKind};
 use vibex_desktop_model::{FileIconKind, file_icon_descriptor};
@@ -843,6 +846,7 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         let hover_bg = color.opacity(0.13);
         let active_bg = color.opacity(0.22);
 
+        let locale = self.locale;
         let on_activate = self.on_activate.clone();
         let on_attachment_activate = self.on_attachment_activate.clone();
         let click_token = match parsed {
@@ -853,6 +857,13 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             ParsedInlineToken::Attachment { key, .. } => Some(key.clone()),
             ParsedInlineToken::Token(_) => None,
         };
+        let menu_copy = click_token.as_ref().and_then(inline_token_copy_target);
+        let menu_can_open = click_token.is_some()
+            || (click_attachment_key.is_some() && on_attachment_activate.is_some());
+        let menu_on_activate = on_activate.clone();
+        let menu_on_attachment_activate = on_attachment_activate.clone();
+        let menu_token = click_token.clone();
+        let menu_attachment_key = click_attachment_key.clone();
 
         let element = h_flex()
             .id(ElementId::Name(id))
@@ -907,7 +918,93 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             )
             .child(div().flex_none().child(label));
 
+        let element = if menu_copy.is_some() || menu_can_open {
+            element
+                .context_menu(move |mut menu, _, _| {
+                    if let Some((copy_kind, copy_value)) = menu_copy.clone() {
+                        let copy_label = match copy_kind {
+                            InlineTokenCopyKind::Path => {
+                                text_for(locale, "Copy Path", "复制路径", "複製路徑")
+                            }
+                            InlineTokenCopyKind::Link => {
+                                text_for(locale, "Copy Link", "复制链接", "複製連結")
+                            }
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(copy_label)
+                                .icon(IconName::Copy)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_value.clone(),
+                                    ));
+                                }),
+                        );
+                    }
+                    if menu_can_open {
+                        let open_token = menu_token.clone();
+                        let open_attachment_key = menu_attachment_key.clone();
+                        let on_activate = menu_on_activate.clone();
+                        let on_attachment_activate = menu_on_attachment_activate.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(text_for(locale, "Open", "打开", "開啟"))
+                                .icon(IconName::ExternalLink)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(key) = open_attachment_key.as_ref() {
+                                        if let Some(handler) = on_attachment_activate.as_ref() {
+                                            handler(key.clone(), window, cx);
+                                        }
+                                    } else if let Some(token) = open_token.as_ref() {
+                                        on_activate(token.clone(), window, cx);
+                                    }
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            element.into_any_element()
+        };
+
         Some(InlineElement::new(element).with_baseline(px(baseline)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineTokenCopyKind {
+    Path,
+    Link,
+}
+
+/// Returns the normalized copy target and menu label kind for an inline token's
+/// right-click menu.
+pub(crate) fn inline_token_copy_target(
+    token: &InlineToken,
+) -> Option<(InlineTokenCopyKind, String)> {
+    let target = token.target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    match token.kind {
+        InlineTokenKind::File | InlineTokenKind::Image => {
+            if matches!(
+                vibex_ui::markdown::markdown_link_kind(target),
+                vibex_ui::markdown::MarkdownLinkKind::Web
+            ) {
+                Some((InlineTokenCopyKind::Link, target.to_string()))
+            } else {
+                let normalized = vibex_ui::markdown::normalize_local_file_path(target);
+                (!normalized.is_empty()).then_some((InlineTokenCopyKind::Path, normalized))
+            }
+        }
+        InlineTokenKind::Session
+        | InlineTokenKind::Agent
+        | InlineTokenKind::Bot
+        | InlineTokenKind::Skill
+        | InlineTokenKind::Command
+        | InlineTokenKind::UiSurface
+        | InlineTokenKind::Task => Some((InlineTokenCopyKind::Link, target.to_string())),
+        InlineTokenKind::Paste => None,
     }
 }
 
@@ -1113,5 +1210,62 @@ mod tests {
             None
         );
         assert_eq!(resolve_file_icon_kind(Some("file:///"), None), None);
+    }
+
+    #[test]
+    fn inline_token_copy_target_normalizes_paths_and_preserves_links() {
+        let file_url = InlineToken {
+            kind: InlineTokenKind::File,
+            label: "测试.md".to_string(),
+            target: "file:///C:/Users/Alice/My%20Docs/%E6%B5%8B%E8%AF%95.md#L10-L20".to_string(),
+            raw: "测试.md".to_string(),
+            agent_identity: None,
+        };
+        assert_eq!(
+            inline_token_copy_target(&file_url),
+            Some((
+                InlineTokenCopyKind::Path,
+                "C:/Users/Alice/My Docs/测试.md".to_string()
+            ))
+        );
+
+        let relative_img = InlineToken {
+            kind: InlineTokenKind::Image,
+            label: "demo.png".to_string(),
+            target: "screenshots/demo.png".to_string(),
+            raw: "@screenshots/demo.png".to_string(),
+            agent_identity: None,
+        };
+        assert_eq!(
+            inline_token_copy_target(&relative_img),
+            Some((
+                InlineTokenCopyKind::Path,
+                "screenshots/demo.png".to_string()
+            ))
+        );
+
+        let session = InlineToken {
+            kind: InlineTokenKind::Session,
+            label: "Auth".to_string(),
+            target: "vibex://session/sess-1".to_string(),
+            raw: "vibex://session/sess-1".to_string(),
+            agent_identity: None,
+        };
+        assert_eq!(
+            inline_token_copy_target(&session),
+            Some((
+                InlineTokenCopyKind::Link,
+                "vibex://session/sess-1".to_string()
+            ))
+        );
+
+        let paste = InlineToken {
+            kind: InlineTokenKind::Paste,
+            label: "[Pasted: 5 lines]".to_string(),
+            target: "paste-1".to_string(),
+            raw: "[Pasted: 5 lines]".to_string(),
+            agent_identity: None,
+        };
+        assert_eq!(inline_token_copy_target(&paste), None);
     }
 }

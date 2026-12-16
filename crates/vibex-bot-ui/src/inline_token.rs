@@ -645,7 +645,8 @@ pub fn render_bot_markdown_with_tokens(
         streaming,
         ..MarkdownOptions::default()
     };
-    let parsed = Parser::new().options(options).markdown(markdown);
+    let normalized = vibex_ui::markdown::normalize_emphasized_autolinks(markdown, streaming);
+    let parsed = Parser::new().options(options).markdown(&normalized);
     let doc = transform_document_inline_tokens(parsed, known, streaming);
     let bots_owned = Arc::new(bots.to_vec());
     let b_custom = bridge.clone();
@@ -778,5 +779,32 @@ mod tests {
         assert_eq!(tokens[0].target, "vibex://bot/bot-1");
         assert_eq!(tokens[1].kind, InlineTokenKind::Session);
         assert_eq!(tokens[1].target, "vibex://session/sess-7");
+    }
+
+    #[test]
+    fn bot_markdown_bold_autolink_does_not_swallow_trailing_text() {
+        let normalized = vibex_ui::markdown::normalize_emphasized_autolinks(
+            "**https://example.com/a?x=1**后续中文",
+            false,
+        );
+        let parsed = Parser::new()
+            .options(MarkdownOptions::default())
+            .markdown(&normalized);
+        let transformed = transform_document_inline_tokens(parsed, &[], false);
+        let Block::Paragraph { content, .. } = &transformed.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let links: Vec<_> = content
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Link { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, vec!["https://example.com/a?x=1"]);
+        assert_eq!(
+            inlines_plain_text(content),
+            "https://example.com/a?x=1后续中文"
+        );
     }
 }

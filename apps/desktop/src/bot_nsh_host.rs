@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
-    Image, InteractiveElement as _, IntoElement as _, KeyDownEvent, ParentElement as _,
-    Styled as _, Task, Window, div,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
+    EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
+    KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_bot::redact_secrets;
@@ -371,8 +371,20 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let mods = &event.keystroke.modifiers;
+                let is_copy_shortcut = event.keystroke.key.eq_ignore_ascii_case("c")
+                    && !mods.alt
+                    && !mods.shift
+                    && if cfg!(target_os = "macos") {
+                        mods.platform && !mods.control
+                    } else {
+                        mods.control && !mods.platform
+                    };
+                if is_copy_shortcut && this.copy_active_bot_bubble_selection(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let primary_mod = mods.platform || mods.control;
                 if primary_mod
                     && !mods.alt
@@ -398,6 +410,48 @@ impl VibexWorkbench {
             }))
             .child(main_view)
             .into_any_element()
+    }
+
+    /// Copies the active Bot chat bubble text selection to the system clipboard
+    /// when no modal overlay is active and no NSH text input holds a non-empty
+    /// text selection of its own.
+    pub(super) fn copy_active_bot_bubble_selection(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.bot_shell.bot_mode
+            || self.settings_open
+            || self.runtime_manager_open
+            || self.conversation_find_open
+            || self.onboarding.open
+            || self.attachment_image_preview.is_some()
+            || self.bot_shell.nsh_idle_review_open
+        {
+            return false;
+        }
+        let Some(host) = self.bot_shell.nsh_host.as_ref() else {
+            return false;
+        };
+        let Some(selected) = host.bridge.active_bubble_selection() else {
+            return false;
+        };
+        let main_input_has_selection = host.main_view.update(cx, |view, cx| {
+            view.selected_text_range(false, window, cx)
+                .is_some_and(|sel| !sel.range.is_empty())
+        });
+        if main_input_has_selection {
+            return false;
+        }
+        let sidebar_input_has_selection = host.sidebar_view.update(cx, |view, cx| {
+            view.selected_text_range(false, window, cx)
+                .is_some_and(|sel| !sel.range.is_empty())
+        });
+        if sidebar_input_has_selection {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        true
     }
 
     fn default_new_bot_runtime_fallback(&self) -> Option<SessionRuntimeSelection> {
@@ -851,6 +905,7 @@ impl VibexWorkbench {
             mention_sessions,
             direct_predicted_input,
             composer_attachments: self.bot_shell.composer_attachments.clone(),
+            composer_drafts: self.bot_shell.composer_drafts.clone(),
             composer_queue: self.bot_shell.composer_queue.clone(),
             composer_queue_paused,
         }
@@ -1136,6 +1191,18 @@ impl VibexWorkbench {
                 }
                 cx.notify();
             }
+            BotSpaceCommand::SetComposerDraft { scope_key, text } => {
+                if text.is_empty() {
+                    self.bot_shell.composer_drafts.remove(&scope_key);
+                } else {
+                    self.bot_shell
+                        .composer_drafts
+                        .insert(scope_key.clone(), text.clone());
+                }
+                if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+                    host.bridge.update_latest_composer_draft(&scope_key, &text);
+                }
+            }
             BotSpaceCommand::EnqueueComposerMessage {
                 scope_key,
                 text,
@@ -1165,7 +1232,14 @@ impl VibexWorkbench {
             BotSpaceCommand::OpenExternalUrl(url) => {
                 let trimmed = url.trim();
                 if !trimmed.is_empty() {
-                    cx.open_url(trimmed);
+                    if matches!(
+                        vibex_ui::markdown::markdown_link_kind(trimmed),
+                        vibex_ui::markdown::MarkdownLinkKind::Local
+                    ) {
+                        self.open_bot_path_external(trimmed, cx);
+                    } else {
+                        cx.open_url(trimmed);
+                    }
                 }
             }
             BotSpaceCommand::OpenPathExternal(path) => {
@@ -1227,6 +1301,8 @@ impl VibexWorkbench {
                 self.pause_all_bots_from_ui(cx);
             }
             BotSpaceCommand::DeleteBot(bot_id) => {
+                let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+                self.clear_bot_composer_draft(&scope_key);
                 self.bot_shell.nsh_subview = None;
                 self.bot_shell.nsh_file_preview = None;
                 self.delete_single_bot_from_ui(bot_id, cx);
@@ -1397,6 +1473,8 @@ impl VibexWorkbench {
                 );
             }
             BotSpaceCommand::DeleteRoom(room_id) => {
+                let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
+                self.clear_bot_composer_draft(&scope_key);
                 self.delete_bot_room_from_ui(room_id, cx);
             }
             BotSpaceCommand::OpenIdleReview => {
@@ -1461,6 +1539,13 @@ impl VibexWorkbench {
         }
     }
 
+    fn clear_bot_composer_draft(&mut self, scope_key: &str) {
+        self.bot_shell.composer_drafts.remove(scope_key);
+        if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+            host.bridge.update_latest_composer_draft(scope_key, "");
+        }
+    }
+
     fn send_direct_bot_nsh_message(
         &mut self,
         bot_id: BotId,
@@ -1476,6 +1561,7 @@ impl VibexWorkbench {
         let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
         self.bot_shell.composer_attachments.remove(&scope_key);
         self.bot_shell.composer_queue_paused.remove(&scope_key);
+        self.clear_bot_composer_draft(&scope_key);
 
         if attachments.is_empty()
             && let Some(btw_question) = strip_btw_command(&trimmed)
@@ -1593,6 +1679,7 @@ impl VibexWorkbench {
         let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
         self.bot_shell.composer_attachments.remove(&scope_key);
         self.bot_shell.composer_queue_paused.remove(&scope_key);
+        self.clear_bot_composer_draft(&scope_key);
 
         let outgoing = format_room_message_with_attachments(&trimmed, &attachments);
         if outgoing.trim().is_empty() {
@@ -1916,6 +2003,7 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.composer_attachments.remove(&scope_key);
+        self.clear_bot_composer_draft(&scope_key);
         self.bot_shell.composer_queue_serial =
             self.bot_shell.composer_queue_serial.wrapping_add(1).max(1);
         let id = self.bot_shell.composer_queue_serial;
@@ -2166,19 +2254,22 @@ impl VibexWorkbench {
             return;
         }
 
-        if matches!(kind.as_str(), "file" | "image") || target_trimmed.starts_with("file://") {
-            let raw_path =
+        if matches!(kind.as_str(), "file" | "image")
+            || vibex_ui::markdown::is_file_url(target_trimmed)
+            || vibex_ui::markdown::is_windows_drive_path(target_trimmed)
+        {
+            let raw_input = if target_trimmed.is_empty() {
+                raw.trim()
+            } else {
                 target_trimmed
-                    .strip_prefix("file://")
-                    .unwrap_or(if target_trimmed.is_empty() {
-                        raw.trim()
-                    } else {
-                        target_trimmed
-                    });
-            let decoded_path = raw_path.replace("%20", " ");
+            };
             let active_bot_id = match &self.bot_shell.space_target {
                 Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
                 _ => self.bot_shell.selected_bot_id.clone(),
+            };
+            let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
+            let Some(resolved) = resolve_bot_local_path(raw_input, &search_roots) else {
+                return;
             };
             if kind == "file"
                 && let Some(bot_id) = active_bot_id
@@ -2188,41 +2279,105 @@ impl VibexWorkbench {
                     .as_ref()
                     .filter(|m| m.bot_id == bot_id)
                     .map(|m| m.home_dir.clone())
-                && let Some(confined) = confine_path_to_home(&home_dir, &decoded_path)
+                && let Some(confined) = confine_path_to_home(&home_dir, &resolved.to_string_lossy())
                 && confined.is_file()
             {
                 self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
                 return;
             }
-            self.open_bot_path_external(&decoded_path, cx);
+            self.open_bot_resolved_path(&resolved, cx);
+        }
+    }
+
+    fn bot_file_search_roots(&self, bot_id: Option<&BotId>) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !path.as_os_str().is_empty() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        };
+
+        if let Some(memory) = self.bot_shell.selected_memory.as_ref()
+            && bot_id.is_none_or(|id| &memory.bot_id == id)
+        {
+            push_unique(PathBuf::from(&memory.home_dir));
+        }
+        if !self.bot_shell.nsh_workspace_dir.trim().is_empty() {
+            push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
+        }
+
+        let mut relevant_bots: Vec<&BotRecord> = Vec::new();
+        if let Some(target_bot_id) = bot_id {
+            if let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == target_bot_id) {
+                relevant_bots.push(bot);
+            }
+        } else if let Some(BotSpaceTarget::Room(room_id)) = self.bot_shell.space_target.as_ref()
+            && let Some(room) = self.bot_shell.bot_rooms.iter().find(|r| &r.id == room_id)
+        {
+            for member_id in &room.member_bot_ids {
+                if let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == member_id) {
+                    relevant_bots.push(bot);
+                }
+            }
+        }
+
+        let all_projects = self.projects_for_bot_ui();
+        for bot in relevant_bots {
+            let direct_project_id = match &bot.execution_policy {
+                BotExecutionPolicy::DirectInWorkspace { project_id, .. } => Some(project_id),
+                _ => None,
+            };
+            for project_id in direct_project_id
+                .into_iter()
+                .chain(bot.allowed_project_ids.iter())
+            {
+                if let Some(project) = all_projects.iter().find(|p| &p.id == project_id) {
+                    push_unique(PathBuf::from(&project.root_path));
+                }
+                for (project, ws) in &self.workspaces {
+                    if &project.id == project_id
+                        && !self.is_bot_home_workspace_record(ws)
+                        && !self.bot_shell.bot_owned_workspace_ids.contains(&ws.id)
+                    {
+                        push_unique(PathBuf::from(&ws.root_path));
+                    }
+                }
+            }
+        }
+
+        roots
+    }
+
+    fn open_bot_resolved_path(&mut self, resolved: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = crate::platform::open_path_with_default_app(resolved) {
+            self.bot_shell.action_error = Some(err.to_string());
+            cx.notify();
         }
     }
 
     fn open_bot_path_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
-        let trimmed = raw_path
-            .trim()
-            .strip_prefix("file://")
-            .unwrap_or(raw_path.trim());
-        if trimmed.is_empty() {
+        let active_bot_id = match &self.bot_shell.space_target {
+            Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
+            _ => self.bot_shell.selected_bot_id.clone(),
+        };
+        let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
+        let Some(resolved) = resolve_bot_local_path(raw_path, &search_roots) else {
+            return;
+        };
+        if let Some(bot_id) = active_bot_id
+            && let Some(home_dir) = self
+                .bot_shell
+                .selected_memory
+                .as_ref()
+                .filter(|m| m.bot_id == bot_id)
+                .map(|m| m.home_dir.clone())
+            && let Some(confined) = confine_path_to_home(&home_dir, &resolved.to_string_lossy())
+            && confined.is_file()
+        {
+            self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
             return;
         }
-        let candidate = PathBuf::from(trimmed);
-        let resolved = if candidate.is_absolute() {
-            candidate
-        } else if let Some(home_dir) = self
-            .bot_shell
-            .selected_memory
-            .as_ref()
-            .map(|m| m.home_dir.as_str())
-        {
-            Path::new(home_dir).join(&candidate)
-        } else {
-            candidate
-        };
-        if let Err(err) = crate::platform::open_path_with_default_app(&resolved) {
-            self.bot_shell.action_error = Some(err.to_string());
-            cx.notify();
-        }
+        self.open_bot_resolved_path(&resolved, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3288,12 +3443,42 @@ impl VibexWorkbench {
 
 fn confine_path_to_home(home_dir: &str, candidate: &str) -> Option<PathBuf> {
     let root = std::fs::canonicalize(Path::new(home_dir)).ok()?;
-    let target = std::fs::canonicalize(Path::new(candidate)).ok()?;
+    let candidate_path = Path::new(candidate);
+    let joined = if candidate_path.is_absolute() {
+        candidate_path.to_path_buf()
+    } else {
+        root.join(candidate_path)
+    };
+    let target = std::fs::canonicalize(&joined).ok()?;
     if target.starts_with(&root) {
         Some(target)
     } else {
         None
     }
+}
+
+/// Resolves a file reference from a Bot message (`file:///C:/...#L10-L20`,
+/// percent-encoded paths, Windows/POSIX absolute paths, or relative paths)
+/// against `search_roots` (Bot home directory + authorized project workspaces).
+fn resolve_bot_local_path(raw: &str, search_roots: &[PathBuf]) -> Option<PathBuf> {
+    let normalized = vibex_ui::markdown::normalize_local_file_path(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(&normalized);
+    if candidate.is_absolute() || vibex_ui::markdown::is_windows_drive_path(&normalized) {
+        return Some(candidate);
+    }
+    for root in search_roots {
+        let joined = root.join(&candidate);
+        if joined.exists() {
+            return Some(joined);
+        }
+    }
+    search_roots
+        .first()
+        .map(|root| root.join(&candidate))
+        .or(Some(candidate))
 }
 
 fn list_nsh_workspace_dir(dir: &str) -> Vec<BotWorkspaceFileItem> {
@@ -3994,5 +4179,69 @@ mod tests {
                 "{mode:?}: user bubble color should adapt across themes"
             );
         }
+    }
+
+    #[test]
+    fn resolve_bot_local_path_handles_windows_file_urls_anchors_and_percent_encoding() {
+        let win_url = "file:///C:/Users/Alice/My%20Docs/%E6%B5%8B%E8%AF%95.md#L10-L20";
+        assert_eq!(
+            resolve_bot_local_path(win_url, &[]),
+            Some(PathBuf::from("C:/Users/Alice/My Docs/测试.md"))
+        );
+
+        let two_slash_win = "file://C:/Users/Alice/src/lib.rs:42:5";
+        assert_eq!(
+            resolve_bot_local_path(two_slash_win, &[]),
+            Some(PathBuf::from("C:/Users/Alice/src/lib.rs"))
+        );
+
+        let posix_url = "file:///tmp/my%20folder/%E6%96%87%E6%A1%A3.txt#L3";
+        assert_eq!(
+            resolve_bot_local_path(posix_url, &[]),
+            Some(PathBuf::from("/tmp/my folder/文档.txt"))
+        );
+    }
+
+    #[test]
+    fn resolve_bot_local_path_searches_bot_home_and_authorized_project_roots() {
+        let unique = format!(
+            "vibex-bot-path-test-{}-{}",
+            std::process::id(),
+            unix_timestamp_ms()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let home_dir = base.join("bot-home");
+        let project_dir = base.join("project-a");
+        std::fs::create_dir_all(home_dir.join("notes")).expect("create home notes dir");
+        std::fs::create_dir_all(project_dir.join("src")).expect("create project src dir");
+        let home_file = home_dir.join("notes").join("todo.md");
+        let project_file = project_dir.join("src").join("main.rs");
+        std::fs::write(&home_file, "# todo\n").expect("write home file");
+        std::fs::write(&project_file, "fn main() {}\n").expect("write project file");
+
+        let roots = vec![home_dir.clone(), project_dir.clone()];
+
+        // Relative file in Bot home with #L anchor resolves to Bot home.
+        assert_eq!(
+            resolve_bot_local_path("notes/todo.md#L1-L5", &roots),
+            Some(home_file.clone())
+        );
+        // Relative file in authorized project root resolves when absent from Bot home.
+        assert_eq!(
+            resolve_bot_local_path("src/main.rs:10:2", &roots),
+            Some(project_file.clone())
+        );
+        // confine_path_to_home accepts relative paths inside home_dir and rejects escapes.
+        let confined = confine_path_to_home(&home_dir.to_string_lossy(), "notes/todo.md")
+            .expect("relative path inside home_dir should confine");
+        assert_eq!(
+            confined,
+            std::fs::canonicalize(&home_file).expect("canonicalize home file")
+        );
+        assert!(
+            confine_path_to_home(&home_dir.to_string_lossy(), "../project-a/src/main.rs").is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

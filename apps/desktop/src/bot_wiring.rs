@@ -148,6 +148,8 @@ pub(super) struct BotShellState {
     pub room_send_tasks: HashMap<String, Task<()>>,
     /// Staged outgoing attachments keyed by `bot:{id}` or `room:{id}`.
     pub composer_attachments: HashMap<String, Vec<MessageAttachment>>,
+    /// Per-scope composer text drafts keyed by `bot:{id}` or `room:{id}`.
+    pub composer_drafts: HashMap<String, String>,
     /// Pre-send queued messages keyed by `bot:{id}` or `room:{id}`.
     pub composer_queue: HashMap<String, Vec<vibex_bot_ui::BotComposerQueueItem>>,
     pub composer_queue_serial: u64,

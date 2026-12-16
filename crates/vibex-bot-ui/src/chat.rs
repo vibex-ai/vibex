@@ -317,6 +317,7 @@ fn attach_bubble_context_menu(
     let sel_ref = element_ref();
     let key_sel = msg_key.clone();
     let key_ctx = msg_key;
+    let bridge_sel = bridge.clone();
     bubble
         .selectable(true)
         .element_ref(&sel_ref)
@@ -328,6 +329,7 @@ fn attach_bubble_context_menu(
                     map.insert(key_sel.clone(), ev.text.clone());
                 }
             });
+            bridge_sel.set_active_bubble_selection(&key_sel, &ev.text);
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
             bridge.dismiss_overlays(OverlayDismissScope::Sidebar);

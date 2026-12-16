@@ -246,6 +246,29 @@ pub fn resources(source: &str) -> Vec<MarkdownResource> {
     resources
 }
 
+/// One link in a Markdown document together with the source byte range of its
+/// visible label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownLinkSpan {
+    /// The resolved link destination.
+    pub url: String,
+    /// UTF-8 byte range in the Markdown source covering the link's visible text.
+    pub visible_range: std::ops::Range<usize>,
+}
+
+/// Every link in a Markdown source with the UTF-8 byte span of its visible text,
+/// in document order.
+pub fn link_spans(source: &str) -> Vec<MarkdownLinkSpan> {
+    let Ok(root) = ::markdown::to_mdast(source, &::markdown::ParseOptions::gfm()) else {
+        return Vec::new();
+    };
+    let mut definitions = BTreeMap::new();
+    collect_definitions(&root, &mut definitions);
+    let mut spans = Vec::new();
+    collect_link_spans(&root, &definitions, &mut spans);
+    spans
+}
+
 /// Normalize a workspace path written as a link destination.
 ///
 /// Returns the path relative to the workspace root, or `None` when the
@@ -354,6 +377,518 @@ pub fn local_file_path(destination: &str) -> String {
         path.trim_start_matches('/').to_string()
     } else {
         path.to_string()
+    }
+}
+
+/// Normalize a local file link or `file://` URI into a decoded filesystem path.
+///
+/// Handles:
+/// - `file:///C:/Users/...#L10-L20` and `file://C:/Users/...`
+/// - `file://localhost/C:/...` and POSIX `file:///path/...`
+/// - Percent-encoded spaces, CJK, and special UTF-8 bytes
+/// - Fragment anchors (`#L10`, `#L10-L20`), query strings (`?...`), and
+///   editor locations (`:12`, `:12:4`)
+/// - Leading `/` before a Windows drive letter (`/C:/...` -> `C:/...`)
+pub fn normalize_local_file_path(destination: &str) -> String {
+    let trimmed = destination.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let decoded = if is_file_url(trimmed) {
+        if let Ok(parsed) = url::Url::parse(trimmed)
+            && parsed.scheme().eq_ignore_ascii_case("file")
+        {
+            let host = parsed.host_str().unwrap_or_default();
+            let decoded_path = percent_encoding::percent_decode_str(parsed.path())
+                .decode_utf8_lossy()
+                .into_owned();
+            if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+                decoded_path
+            } else {
+                format!("//{host}{decoded_path}")
+            }
+        } else {
+            let without_scheme = trimmed.get(5..).unwrap_or_default();
+            let without_slashes = without_scheme.strip_prefix("//").unwrap_or(without_scheme);
+            let without_host = without_slashes
+                .strip_prefix("localhost/")
+                .or_else(|| without_slashes.strip_prefix("LOCALHOST/"))
+                .map(|rest| format!("/{rest}"))
+                .unwrap_or_else(|| without_slashes.to_string());
+            let before_fragment = without_host
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&without_host);
+            percent_encoding::percent_decode_str(before_fragment)
+                .decode_utf8_lossy()
+                .into_owned()
+        }
+    } else {
+        let before_fragment = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if before_fragment.contains('%') {
+            percent_encoding::percent_decode_str(before_fragment)
+                .decode_utf8_lossy()
+                .into_owned()
+        } else {
+            before_fragment.to_string()
+        }
+    };
+
+    let stripped = strip_editor_location(decoded.trim());
+    if is_windows_drive_path(stripped) {
+        stripped.trim_start_matches('/').to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Rewrite bare `http://` / `https://` URLs wrapped in emphasis delimiters
+/// (`**https://...**`, `***https://...***`, `__https://...__`, etc.) into
+/// explicit Markdown links so GFM autolink literals do not swallow the closing
+/// emphasis markers and any immediately following non-URL text (such as CJK
+/// prose or parenthetical notes).
+///
+/// Fenced code blocks, inline code spans, existing Markdown links/images, and
+/// `<https://...>` angle autolinks are left completely untouched. When
+/// `streaming` is true, an unclosed or half-closed trailing emphasis delimiter
+/// at the end of a line is left untouched until it closes.
+pub fn normalize_emphasized_autolinks(markdown: &str, streaming: bool) -> String {
+    if markdown.is_empty()
+        || (!markdown.contains("http://") && !markdown.contains("https://"))
+        || (!markdown.contains('*') && !markdown.contains('_'))
+    {
+        return markdown.to_string();
+    }
+
+    let mut out = String::with_capacity(markdown.len() + 32);
+    let mut modified = false;
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut line_start = 0usize;
+
+    while line_start < markdown.len() {
+        let line_end = markdown[line_start..]
+            .find('\n')
+            .map(|rel| line_start + rel + 1)
+            .unwrap_or(markdown.len());
+        let line = &markdown[line_start..line_end];
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push_str(line);
+            if is_closing_markdown_fence(trimmed_start, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            line_start = line_end;
+            continue;
+        }
+        if let Some(fence) = opening_markdown_fence(trimmed_start) {
+            in_fence = Some(fence);
+            out.push_str(line);
+            line_start = line_end;
+            continue;
+        }
+
+        let is_last_line = line_end == markdown.len();
+        if normalize_emphasized_autolinks_line(line, streaming && is_last_line, &mut out) {
+            modified = true;
+        }
+        line_start = line_end;
+    }
+
+    if modified { out } else { markdown.to_string() }
+}
+
+fn opening_markdown_fence(trimmed_start: &str) -> Option<(u8, usize)> {
+    let first = *trimmed_start.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed_start
+        .bytes()
+        .take_while(|&byte| byte == first)
+        .count();
+    if count < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed_start[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_markdown_fence(trimmed_start: &str, fence_ch: u8, fence_len: usize) -> bool {
+    let count = trimmed_start
+        .bytes()
+        .take_while(|&byte| byte == fence_ch)
+        .count();
+    count >= fence_len && trimmed_start[count..].trim().is_empty()
+}
+
+fn normalize_emphasized_autolinks_line(line: &str, streaming_tail: bool, out: &mut String) -> bool {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut modified = false;
+    let mut open_star = false;
+    let mut open_under = false;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' if pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_punctuation() => {
+                out.push_str(&line[pos..pos + 2]);
+                pos += 2;
+            }
+            b'`' => {
+                let tick_len = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+                let mut end = pos + tick_len;
+                let mut closed = false;
+                while end < bytes.len() {
+                    if bytes[end] == b'`' {
+                        let run = bytes[end..].iter().take_while(|&&b| b == b'`').count();
+                        if run == tick_len {
+                            end += run;
+                            closed = true;
+                            break;
+                        }
+                        end += run;
+                    } else {
+                        end += 1;
+                    }
+                }
+                if !closed {
+                    end = bytes.len();
+                }
+                out.push_str(&line[pos..end]);
+                pos = end;
+            }
+            b'!' if pos + 1 < bytes.len() && bytes[pos + 1] == b'[' => {
+                if let Some(end) = skip_existing_markdown_link(line, pos + 1) {
+                    out.push_str(&line[pos..end]);
+                    pos = end;
+                    continue;
+                }
+                out.push('!');
+                pos += 1;
+            }
+            b'[' => {
+                if let Some(end) = skip_existing_markdown_link(line, pos) {
+                    out.push_str(&line[pos..end]);
+                    pos = end;
+                    continue;
+                }
+                out.push('[');
+                pos += 1;
+            }
+            b'<' => {
+                if let Some(end) = skip_existing_angle_autolink(line, pos) {
+                    out.push_str(&line[pos..end]);
+                    pos = end;
+                    continue;
+                }
+                out.push('<');
+                pos += 1;
+            }
+            b'*' | b'_' => {
+                let delim = bytes[pos];
+                let run_len = bytes[pos..].iter().take_while(|&&b| b == delim).count();
+                let after_open = pos + run_len;
+                if let Some((url_end, close_run)) =
+                    match_wrapped_autolink(line, after_open, delim, run_len, streaming_tail)
+                {
+                    let matched_len = run_len.min(close_run);
+                    let url = &line[after_open..url_end];
+                    for _ in 0..(run_len - matched_len) {
+                        out.push(delim as char);
+                    }
+                    out.push('[');
+                    for _ in 0..matched_len {
+                        out.push(delim as char);
+                    }
+                    push_escaped_url_label(out, url);
+                    for _ in 0..matched_len {
+                        out.push(delim as char);
+                    }
+                    out.push_str("](");
+                    push_markdown_link_dest(out, url);
+                    out.push(')');
+                    if run_len > matched_len {
+                        if delim == b'*' {
+                            open_star = !open_star;
+                        } else {
+                            open_under = !open_under;
+                        }
+                    }
+                    pos = url_end + matched_len;
+                    modified = true;
+                    continue;
+                }
+                if delim == b'*' {
+                    open_star = !open_star;
+                } else {
+                    open_under = !open_under;
+                }
+                out.push_str(&line[pos..after_open]);
+                pos = after_open;
+            }
+            b'h' if starts_with_http_scheme(&line[pos..])
+                && (open_star || open_under)
+                && is_url_start_boundary(line, pos) =>
+            {
+                if let Some(url_end) = match_autolink_before_closing_emphasis(
+                    line,
+                    pos,
+                    open_star,
+                    open_under,
+                    streaming_tail,
+                ) {
+                    let url = &line[pos..url_end];
+                    out.push('[');
+                    push_escaped_url_label(out, url);
+                    out.push_str("](");
+                    push_markdown_link_dest(out, url);
+                    out.push(')');
+                    pos = url_end;
+                    modified = true;
+                    continue;
+                }
+                out.push('h');
+                pos += 1;
+            }
+            _ => {
+                let ch = line[pos..].chars().next().unwrap();
+                out.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+    }
+
+    modified
+}
+
+fn starts_with_http_scheme(slice: &str) -> bool {
+    slice.starts_with("https://") || slice.starts_with("http://")
+}
+
+fn is_url_start_boundary(line: &str, pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let Some(prev) = line[..pos].chars().next_back() else {
+        return true;
+    };
+    !prev.is_ascii_alphanumeric() && !matches!(prev, '/' | '-' | '_' | ':')
+}
+
+fn has_valid_http_host(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or_default();
+    let Some(first) = rest.bytes().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric() || first == b'['
+}
+
+fn is_non_url_delimiter_terminator(rest: &str) -> bool {
+    let Some(next) = rest.chars().next() else {
+        return true;
+    };
+    next.is_whitespace()
+        || !next.is_ascii()
+        || matches!(
+            next,
+            ')' | ']'
+                | '}'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '"'
+                | '\''
+                | '<'
+                | '>'
+                | '*'
+                | '_'
+        )
+}
+
+fn match_wrapped_autolink(
+    line: &str,
+    url_start: usize,
+    delim: u8,
+    open_run: usize,
+    streaming_tail: bool,
+) -> Option<(usize, usize)> {
+    if !starts_with_http_scheme(&line[url_start..]) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut scan = url_start;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if b == delim {
+            let close_run = bytes[scan..].iter().take_while(|&&c| c == delim).count();
+            let after_close = scan + close_run;
+            if streaming_tail && after_close == bytes.len() && close_run < open_run {
+                return None;
+            }
+            if close_run >= open_run || is_non_url_delimiter_terminator(&line[after_close..]) {
+                let url = &line[url_start..scan];
+                if has_valid_http_host(url) {
+                    return Some((scan, close_run));
+                }
+                return None;
+            }
+            scan = after_close;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'"' | b'`') {
+            return None;
+        }
+        let ch = line[scan..].chars().next()?;
+        if ch.is_whitespace() {
+            return None;
+        }
+        scan += ch.len_utf8();
+    }
+    None
+}
+
+fn match_autolink_before_closing_emphasis(
+    line: &str,
+    url_start: usize,
+    open_star: bool,
+    open_under: bool,
+    streaming_tail: bool,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut scan = url_start;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if (b == b'*' && open_star) || (b == b'_' && open_under) {
+            let close_run = bytes[scan..].iter().take_while(|&&c| c == b).count();
+            let after_close = scan + close_run;
+            if streaming_tail && after_close == bytes.len() && close_run == 1 {
+                return None;
+            }
+            if is_non_url_delimiter_terminator(&line[after_close..]) {
+                let url = &line[url_start..scan];
+                if has_valid_http_host(url) {
+                    return Some(scan);
+                }
+                return None;
+            }
+            scan = after_close;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'"' | b'`') {
+            return None;
+        }
+        let ch = line[scan..].chars().next()?;
+        if ch.is_whitespace() {
+            return None;
+        }
+        scan += ch.len_utf8();
+    }
+    None
+}
+
+fn skip_existing_markdown_link(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut depth = 1usize;
+    while pos < bytes.len() && depth > 0 {
+        match bytes[pos] {
+            b'\\' => pos += 2,
+            b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b']' => {
+                depth -= 1;
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    if depth != 0 || bytes.get(pos) != Some(&b'(') {
+        return None;
+    }
+    pos += 1;
+    let mut paren_depth = 1usize;
+    while pos < bytes.len() && paren_depth > 0 {
+        match bytes[pos] {
+            b'\\' => pos += 2,
+            b'(' => {
+                paren_depth += 1;
+                pos += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    (paren_depth == 0).then_some(pos)
+}
+
+fn skip_existing_angle_autolink(line: &str, start: usize) -> Option<usize> {
+    let rest = line.get(start + 1..)?;
+    let close = rest.find('>')?;
+    let inside = &rest[..close];
+    if inside.contains(char::is_whitespace) || inside.contains('<') {
+        return None;
+    }
+    if inside.contains("://") || inside.starts_with("mailto:") {
+        Some(start + 1 + close + 1)
+    } else {
+        None
+    }
+}
+
+fn push_escaped_url_label(out: &mut String, url: &str) {
+    for ch in url.chars() {
+        // Escape `:` as well so GFM autolink literals inside the explicit link
+        // label do not emit a second nested `Link` node in `markdown = 1.0.0`.
+        if matches!(ch, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | ':') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn push_markdown_link_dest(out: &mut String, url: &str) {
+    let mut paren_depth = 0i32;
+    let mut needs_angles = false;
+    for ch in url.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    needs_angles = true;
+                }
+            }
+            _ if ch.is_whitespace() => needs_angles = true,
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        needs_angles = true;
+    }
+    if needs_angles && !url.contains('<') && !url.contains('>') {
+        out.push('<');
+        out.push_str(url);
+        out.push('>');
+    } else {
+        out.push_str(url);
     }
 }
 
@@ -573,6 +1108,60 @@ fn collect_resources(
     for child in node.children().into_iter().flatten() {
         collect_resources(child, definitions, resources);
     }
+}
+
+fn collect_link_spans(
+    node: &mdast::Node,
+    definitions: &BTreeMap<String, String>,
+    spans: &mut Vec<MarkdownLinkSpan>,
+) {
+    match node {
+        mdast::Node::Link(link) => {
+            if let Some(visible_range) =
+                link_visible_byte_range(&link.children, link.position.as_ref())
+            {
+                spans.push(MarkdownLinkSpan {
+                    url: link.url.clone(),
+                    visible_range,
+                });
+            }
+        }
+        mdast::Node::LinkReference(link) => {
+            if let Some(url) = definitions.get(&normalize_identifier(&link.identifier))
+                && let Some(visible_range) =
+                    link_visible_byte_range(&link.children, link.position.as_ref())
+            {
+                spans.push(MarkdownLinkSpan {
+                    url: url.clone(),
+                    visible_range,
+                });
+            }
+        }
+        _ => {}
+    }
+    for child in node.children().into_iter().flatten() {
+        collect_link_spans(child, definitions, spans);
+    }
+}
+
+fn link_visible_byte_range(
+    children: &[mdast::Node],
+    fallback: Option<&::markdown::unist::Position>,
+) -> Option<std::ops::Range<usize>> {
+    let mut start = usize::MAX;
+    let mut end = 0usize;
+    for child in children {
+        if let Some(position) = child.position() {
+            start = start.min(position.start.offset);
+            end = end.max(position.end.offset);
+        }
+    }
+    if start < end {
+        return Some(start..end);
+    }
+    fallback
+        .filter(|position| position.start.offset < position.end.offset)
+        .map(|position| position.start.offset..position.end.offset)
 }
 
 fn normalize_identifier(identifier: &str) -> String {
@@ -1248,5 +1837,173 @@ mod tests {
             &source[map_prepared_source_range(&prepared.edits, tail_start..prepared.text.len())],
             "下"
         );
+    }
+
+    #[test]
+    fn normalize_local_file_path_decodes_windows_file_urls_anchors_and_utf8() {
+        assert_eq!(
+            normalize_local_file_path(
+                "file:///C:/Users/Alice/My%20Docs/%E6%B5%8B%E8%AF%95.md#L10-L20"
+            ),
+            "C:/Users/Alice/My Docs/测试.md"
+        );
+        assert_eq!(
+            normalize_local_file_path("file://C:/Users/Alice/report.rs:42:8"),
+            "C:/Users/Alice/report.rs"
+        );
+        assert_eq!(
+            normalize_local_file_path("file://localhost/C:/work/notes%201.txt#L5"),
+            "C:/work/notes 1.txt"
+        );
+        assert_eq!(
+            normalize_local_file_path("file:///Users/alice/My%20Folder/%E6%96%87%E6%A1%A3.md#L3"),
+            "/Users/alice/My Folder/文档.md"
+        );
+        assert_eq!(
+            normalize_local_file_path("/C:/work/file.rs:12:4"),
+            "C:/work/file.rs"
+        );
+        assert_eq!(
+            normalize_local_file_path("docs/guide.md#L10-L20"),
+            "docs/guide.md"
+        );
+    }
+
+    #[test]
+    fn link_spans_report_visible_label_ranges_for_inline_autolink_and_reference_links() {
+        let source = "Visit [Docs](https://example.com/docs) or https://example.com/raw and [Ref][r].\n\n[r]: docs/a.md\n";
+        let spans = link_spans(source);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].url, "https://example.com/docs");
+        assert_eq!(&source[spans[0].visible_range.clone()], "Docs");
+        assert_eq!(spans[1].url, "https://example.com/raw");
+        assert_eq!(
+            &source[spans[1].visible_range.clone()],
+            "https://example.com/raw"
+        );
+        assert_eq!(spans[2].url, "docs/a.md");
+        assert_eq!(&source[spans[2].visible_range.clone()], "Ref");
+    }
+
+    #[test]
+    fn normalize_emphasized_autolinks_keeps_bold_url_boundaries_clean_in_gfm_ast() {
+        let cases = [
+            (
+                "**https://example.com/a?x=1**后续中文",
+                "https://example.com/a?x=1",
+                "https://example.com/a?x=1后续中文",
+            ),
+            (
+                "**https://example.com/a** (说明)",
+                "https://example.com/a",
+                "https://example.com/a (说明)",
+            ),
+            (
+                "***https://example.com/a***后续",
+                "https://example.com/a",
+                "https://example.com/a后续",
+            ),
+            (
+                "__https://example.com/a/b__，继续",
+                "https://example.com/a/b",
+                "https://example.com/a/b，继续",
+            ),
+            (
+                "**查看 https://example.com/a** (说明)",
+                "https://example.com/a",
+                "查看 https://example.com/a (说明)",
+            ),
+        ];
+
+        for (input, expected_url, expected_plain) in cases {
+            let normalized = normalize_emphasized_autolinks(input, false);
+            let found = resources(&normalized);
+            assert_eq!(
+                found.len(),
+                1,
+                "expected 1 link for `{input}`, got `{normalized}` -> {found:?}"
+            );
+            assert_eq!(
+                found[0].url, expected_url,
+                "unexpected link URL for `{input}` (normalized: `{normalized}`)"
+            );
+            assert_eq!(
+                plain_text(&normalized),
+                expected_plain,
+                "closing markers leaked into plain text for `{input}` (normalized: `{normalized}`)"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_emphasized_autolinks_skips_code_existing_links_and_streaming_tails() {
+        let untouched = [
+            "`**https://example.com**`",
+            "```markdown\n**https://example.com/a**后续中文\n```",
+            "~~~\n***https://example.com/a***\n~~~",
+            "**[标题](https://example.com)**后续中文",
+            "**<https://example.com>**",
+            "![alt](https://example.com/a.png)",
+        ];
+        for sample in untouched {
+            assert_eq!(
+                normalize_emphasized_autolinks(sample, false),
+                sample,
+                "sample should not be rewritten: `{sample}`"
+            );
+        }
+
+        // Unclosed or half-closed emphasis while streaming must stay untouched.
+        assert_eq!(
+            normalize_emphasized_autolinks("**https://example.com/a", true),
+            "**https://example.com/a"
+        );
+        assert_eq!(
+            normalize_emphasized_autolinks("**https://example.com/a*", true),
+            "**https://example.com/a*"
+        );
+        // Once the closing ** arrives, streaming mode normalizes it immediately.
+        let closed = normalize_emphasized_autolinks("**https://example.com/a**", true);
+        assert_eq!(resources(&closed).len(), 1);
+        assert_eq!(resources(&closed)[0].url, "https://example.com/a");
+        assert_eq!(plain_text(&closed), "https://example.com/a");
+    }
+
+    #[test]
+    fn emphasized_autolinks_and_cjk_emphasis_compose_cleanly_with_link_spans() {
+        let combined = "你看到的是**默认分支（`main`）**下的 **https://example.com/a?x=1**后续中文，另见 [文档](https://example.com/docs)";
+        let normalized = normalize_emphasized_autolinks(combined, false);
+        let prepared = prepare_cjk_emphasis(&normalized);
+
+        assert!(
+            prepared
+                .text
+                .contains("<strong>默认分支（`main`）</strong>"),
+            "CJK emphasis should remain intact alongside bold URLs: {}",
+            prepared.text
+        );
+        assert_eq!(
+            plain_text(&normalized),
+            "你看到的是默认分支（main）下的 https://example.com/a?x=1后续中文，另见 文档"
+        );
+
+        let spans = link_spans(&prepared.text);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].url, "https://example.com/a?x=1");
+        assert_eq!(spans[1].url, "https://example.com/docs");
+        assert_eq!(&prepared.text[spans[1].visible_range.clone()], "文档");
+
+        // Bold prose ending with a bare URL followed immediately by CJK text.
+        let mixed = "**查看 https://example.com/a**后续中文";
+        let mixed_norm = normalize_emphasized_autolinks(mixed, false);
+        let mixed_prep = prepare_cjk_emphasis(&mixed_norm);
+        assert!(
+            mixed_prep.text.contains("<strong>查看 ")
+                && mixed_prep.text.contains("</strong>后续中文"),
+            "expected CJK emphasis to close cleanly after normalized URL link: {}",
+            mixed_prep.text
+        );
+        assert_eq!(resources(&mixed_prep.text).len(), 1);
+        assert_eq!(resources(&mixed_prep.text)[0].url, "https://example.com/a");
     }
 }
