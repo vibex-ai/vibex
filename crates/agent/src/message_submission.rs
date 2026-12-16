@@ -1014,9 +1014,11 @@ impl MessageSubmissionCoordinator {
             } else if state.status == SessionRuntimeSelectionStatus::FailedUsingPrevious
                 && state.pending_switch_id.is_none()
             {
+                let recovering_current = state.effective == current.desired_runtime_selection
+                    && state.current_binding_id.is_some();
+                let switching_to_new_desired = state.desired != current.desired_runtime_selection;
                 if !attempted_failed_current_recovery
-                    && state.effective == current.desired_runtime_selection
-                    && state.current_binding_id.is_some()
+                    && (recovering_current || switching_to_new_desired)
                 {
                     let result = self
                         .runtime_selection
@@ -3170,6 +3172,116 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "runtime_auth_source_refresh_failed");
         assert_eq!(runtime.set_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn failed_runtime_without_binding_self_heals_when_submission_targets_new_model() {
+        let db_path = temp_db_path("runtime-failed-new-target-heals");
+        let failed_target = selection("gemini-4-neon-medium");
+        let mut replacement = selection("gemini-4-neon");
+        replacement.reasoning_effort = Some("high".to_string());
+        let session_id = seed_session(
+            &db_path,
+            "runtime-failed-new-target-heals",
+            failed_target.clone(),
+        );
+        let (coordinator, runtime, dispatcher) =
+            harness(&db_path, &session_id, failed_target.clone(), false);
+        runtime.states.lock().unwrap().insert(
+            session_id.clone(),
+            AgentSessionRuntimeSelectionState {
+                desired: failed_target.clone(),
+                effective: failed_target,
+                status: SessionRuntimeSelectionStatus::FailedUsingPrevious,
+                session_revision: 0,
+                selection_revision: 1,
+                current_binding_id: None,
+                activation_generation: 0,
+                pending_switch_id: None,
+                actionable_error: Some(
+                    RuntimeSelectionActionableError::new(
+                        "runtime_switch_configuration_unavailable",
+                        "acp_session_config_response_mismatch",
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+
+        let items = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.submit(request(
+                &session_id,
+                "redelegate-new-target",
+                replacement.clone(),
+            )),
+        )
+        .await
+        .expect("re-delegating with a new valid target must self-heal")
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(runtime.set_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+        let settled = runtime
+            .states
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(settled.desired, replacement);
+        assert_eq!(settled.effective, replacement);
+        assert_eq!(settled.status, SessionRuntimeSelectionStatus::Ready);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn failed_runtime_switch_to_new_model_that_stays_failed_settles_without_looping() {
+        let db_path = temp_db_path("runtime-failed-new-target-stay-failed");
+        let failed_target = selection("gemini-4-neon-medium");
+        let replacement = selection("gemini-4-neon");
+        let session_id = seed_session(
+            &db_path,
+            "runtime-failed-new-target-stay-failed",
+            failed_target.clone(),
+        );
+        let (coordinator, runtime, dispatcher) =
+            harness(&db_path, &session_id, failed_target.clone(), false);
+        runtime.keep_failed_on_set.store(true, Ordering::SeqCst);
+        runtime.states.lock().unwrap().insert(
+            session_id.clone(),
+            AgentSessionRuntimeSelectionState {
+                desired: failed_target.clone(),
+                effective: failed_target,
+                status: SessionRuntimeSelectionStatus::FailedUsingPrevious,
+                session_revision: 0,
+                selection_revision: 1,
+                current_binding_id: None,
+                activation_generation: 0,
+                pending_switch_id: None,
+                actionable_error: Some(
+                    RuntimeSelectionActionableError::new(
+                        "runtime_switch_configuration_unavailable",
+                        "selected runtime could not be configured",
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.submit(request(&session_id, "redelegate-still-failed", replacement)),
+        )
+        .await
+        .expect("failed switch to new target must settle without looping")
+        .unwrap_err();
+        assert_eq!(error.code, "runtime_switch_configuration_unavailable");
+        assert_eq!(runtime.set_calls.load(Ordering::SeqCst), 1);
         assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
         cleanup_db(db_path);
     }

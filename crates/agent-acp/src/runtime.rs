@@ -18635,7 +18635,14 @@ fn runtime_config_value_is_advertised(
     };
     match field.kind {
         SessionConfigFieldKind::Model => {
-            state.model_ids.is_empty() || state.model_ids.iter().any(|model| model == value)
+            if state.model_ids.is_empty() {
+                true
+            } else {
+                let process = payload.process();
+                state.model_ids.iter().any(|model| {
+                    model == value || runtime_config_model_matches(process.as_ref(), value, model)
+                })
+            }
         }
         SessionConfigFieldKind::Mode => state
             .session_config_state
@@ -18810,6 +18817,30 @@ fn untouched_runtime_config_outcomes(
         .collect()
 }
 
+fn runtime_config_model_matches(process: &AcpProcess, target: &str, reported: &str) -> bool {
+    let expected = process.product_model_id(target);
+    let actual = process.product_model_id(reported);
+    if actual == expected {
+        return true;
+    }
+    if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && let (Some(expected_family), Some(actual_family)) = (
+            vibex_config_switch::antigravity_thinking_family(&expected),
+            vibex_config_switch::antigravity_thinking_family(&actual),
+        )
+        && expected_family == actual_family
+    {
+        return match (
+            antigravity_model_reasoning_effort(target),
+            antigravity_model_reasoning_effort(reported),
+        ) {
+            (Some(expected_effort), Some(actual_effort)) => expected_effort == actual_effort,
+            _ => true,
+        };
+    }
+    false
+}
+
 /// The Model an Agent reported instead of the one that was requested, when the
 /// Agent is known to substitute a Model its route no longer lists.
 ///
@@ -18833,9 +18864,9 @@ fn runtime_config_substituted_model(
         return None;
     }
     let target = field.value.as_deref()?;
-    let reported =
-        extract_current_model_id(response).map(|model| process.product_model_id(&model))?;
-    (reported != target).then_some(reported)
+    let reported = extract_current_model_id(response)?;
+    (!runtime_config_model_matches(process, target, &reported))
+        .then(|| process.product_model_id(&reported))
 }
 
 /// The Mode a Claude session answered with for a model-gated request.
@@ -18934,14 +18965,13 @@ fn runtime_config_response_conflict(
         }
     };
     explicit
-        .map(|value| {
+        .filter(|value| {
             if field.kind == SessionConfigFieldKind::Model {
-                process.product_model_id(&value)
+                !runtime_config_model_matches(process, target, value)
             } else {
-                value
+                value != target
             }
         })
-        .filter(|value| value != target)
         .map(|_| "acp_session_config_response_mismatch")
 }
 
@@ -26582,7 +26612,31 @@ mod tests {
         terminal_tools_enabled: bool,
         terminal_auth_enabled: bool,
     ) -> Arc<AcpProcess> {
-        let agent_id = AgentId::parse("opencode").unwrap();
+        test_process_with_agent_and_projection(
+            AgentId::parse("opencode").unwrap(),
+            AcpModelIdProjection::default(),
+            process_instance_id,
+            exit_reporter,
+            outbound,
+            child,
+            terminal_host,
+            terminal_tools_enabled,
+            terminal_auth_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_process_with_agent_and_projection(
+        agent_id: AgentId,
+        model_id_projection: AcpModelIdProjection,
+        process_instance_id: AcpProcessInstanceId,
+        exit_reporter: Option<ProcessExitReporter<AcpProcess>>,
+        outbound: Option<mpsc::UnboundedSender<String>>,
+        child: Option<AsyncGroupChild>,
+        terminal_host: Arc<dyn AcpTerminalHost>,
+        terminal_tools_enabled: bool,
+        terminal_auth_enabled: bool,
+    ) -> Arc<AcpProcess> {
         Arc::new(AcpProcess {
             process_instance_id,
             exit_reporter,
@@ -26631,13 +26685,199 @@ mod tests {
             process_strategy_requested: AcpProcessStrategy::PerSession,
             process_strategy_effective: AcpProcessStrategy::PerSession,
             pool_fallback_reason: None,
-            model_id_projection: AcpModelIdProjection::default(),
+            model_id_projection,
             opencode_error_bridge_enabled: false,
             attachment_router: Weak::new(),
             observability: Arc::new(RuntimeObservability::new()),
             log_context: RuntimeLogContext::new("test_process"),
             lifecycle_events: Mutex::new(Vec::new()),
         })
+    }
+
+    #[test]
+    fn runtime_config_response_conflict_normalizes_antigravity_thinking_suffix_models() {
+        let model_field = |value: &str| RuntimeConfigField {
+            key: CanonicalSessionConfigKey::parse("model").unwrap(),
+            kind: SessionConfigFieldKind::Model,
+            value: Some(value.to_string()),
+        };
+        let live_model_plan = SessionConfigPlan::Live {
+            operation: AcpOperation::SessionSetConfigOption,
+            encoding: AcpWireEncoding::Typed,
+            source: CapabilitySource::NegotiatedRuntime,
+            option_id: Some("model".to_string()),
+        };
+        let model_response = |reported: &str| {
+            json!({
+                "configOptions": [
+                    { "id": "model", "currentValue": reported }
+                ]
+            })
+        };
+
+        // 1. Projected Antigravity model (gemini-4-neon-medium -> gemini-4-neon):
+        //    both target and response must normalize consistently so neither
+        //    suffixed nor canonical responses trigger a false mismatch.
+        let projection = AcpModelIdProjection::new(vec![LegacyAgentProviderModelIdProjection {
+            product_model_id: "gemini-4-neon".to_string(),
+            runtime_model_id: "gemini-4-neon-medium".to_string(),
+            runtime_model_id_aliases: Vec::new(),
+        }])
+        .unwrap();
+        let projected_antigravity = test_process_with_agent_and_projection(
+            AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap(),
+            projection,
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(InteractiveAuthTerminalHost::default()),
+            false,
+            false,
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_antigravity,
+                &model_response("gemini-4-neon-medium"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_antigravity,
+                &model_response("gemini-4-neon"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_antigravity,
+                &model_response("gemini-4-carbon"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_antigravity,
+                &model_response("claude-sonnet"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
+
+        // 2. Unprojected Antigravity account mode: suffixed request vs base family
+        //    response (or vice versa) matches, while a conflicting explicit suffix
+        //    or different base family still reports a mismatch.
+        let account_antigravity = test_process_with_agent_and_projection(
+            AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap(),
+            AcpModelIdProjection::default(),
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(InteractiveAuthTerminalHost::default()),
+            false,
+            false,
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-4-neon"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-4-neon-medium"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-4-neon-high"),
+                &model_field("gemini-4-neon"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-4-neon-high"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-4-carbon"),
+                &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
+
+        // 3. Non-Antigravity projected models also normalize symmetrically.
+        let generic_projection =
+            AcpModelIdProjection::new(vec![LegacyAgentProviderModelIdProjection {
+                product_model_id: "deepseek-reasoner".to_string(),
+                runtime_model_id: "deepseek-r1-runtime".to_string(),
+                runtime_model_id_aliases: Vec::new(),
+            }])
+            .unwrap();
+        let projected_opencode = test_process_with_agent_and_projection(
+            AgentId::parse("opencode").unwrap(),
+            generic_projection,
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(InteractiveAuthTerminalHost::default()),
+            false,
+            false,
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_opencode,
+                &model_response("deepseek-r1-runtime"),
+                &model_field("deepseek-r1-runtime"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_opencode,
+                &model_response("deepseek-reasoner"),
+                &model_field("deepseek-r1-runtime"),
+                &live_model_plan,
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &projected_opencode,
+                &model_response("claude-sonnet"),
+                &model_field("deepseek-r1-runtime"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
     }
 
     #[test]
