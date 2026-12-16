@@ -179,11 +179,61 @@ pub struct LanPairingWindowSnapshot {
     pub expired: bool,
 }
 
-/// One paired mobile device row on the Devices page.
+/// Classified device form factor for a paired client row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairedDeviceKind {
+    #[default]
+    Phone,
+    Desktop,
+    Terminal,
+}
+
+impl PairedDeviceKind {
+    /// Classifies a paired device from live Android virtual-screen capability
+    /// and its display name. A live `vscreen_supported` signal always
+    /// identifies a phone even if the user renamed it.
+    pub fn classify(display_name: &str, vscreen_supported: bool) -> Self {
+        if vscreen_supported {
+            return Self::Phone;
+        }
+        let lower = display_name.to_ascii_lowercase();
+        let has_token = |needle: &str| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == needle)
+        };
+        if lower.contains("terminal")
+            || display_name.contains("终端")
+            || display_name.contains("終端")
+            || has_token("tui")
+            || has_token("cli")
+        {
+            Self::Terminal
+        } else if lower.contains("desktop")
+            || lower.contains("macbook")
+            || lower.contains("imac")
+            || lower.contains("macos")
+            || lower.contains("windows")
+            || lower.contains("linux")
+            || lower.contains("laptop")
+            || lower.contains("workstation")
+            || display_name.contains("桌面")
+            || has_token("mac")
+            || has_token("pc")
+        {
+            Self::Desktop
+        } else {
+            Self::Phone
+        }
+    }
+}
+
+/// One paired device row on the Devices page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedDeviceItem {
     pub device_id: String,
     pub name: String,
+    pub device_kind: PairedDeviceKind,
     pub permission_label: String,
     pub status_label: String,
     pub status_tone: PairingTone,
@@ -931,19 +981,11 @@ fn quiet_danger_icon_btn(
         .child(svg(icon).size(px(icon_px)).flex_shrink_0())
 }
 
-fn device_kind_icon(name: &str) -> ImageSrc {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("desktop")
-        || lower.contains("macbook")
-        || lower.contains("imac")
-        || lower.contains("windows")
-        || lower.contains("linux")
-    {
-        icons::monitor()
-    } else if lower.contains("tui") || lower.contains("cli") || lower.contains("terminal") {
-        icons::terminal()
-    } else {
-        icons::smartphone()
+fn device_kind_icon(kind: PairedDeviceKind) -> ImageSrc {
+    match kind {
+        PairedDeviceKind::Phone => icons::smartphone(),
+        PairedDeviceKind::Desktop => icons::monitor(),
+        PairedDeviceKind::Terminal => icons::terminal(),
     }
 }
 
@@ -2516,7 +2558,9 @@ fn render_paired_device_row(
                 .truncate(),
         );
 
-    if let Some((pill_text, pill_tone)) = dev.phone_vscreen_pill.as_ref() {
+    if dev.device_kind == PairedDeviceKind::Phone
+        && let Some((pill_text, pill_tone)) = dev.phone_vscreen_pill.as_ref()
+    {
         meta_line = meta_line.child(status_pill(
             pill_text.clone(),
             pill_tone.color(theme),
@@ -2532,7 +2576,7 @@ fn render_paired_device_row(
         .items_center()
         .gap(px(11.0))
         .child(
-            svg(device_kind_icon(&dev.name))
+            svg(device_kind_icon(dev.device_kind))
                 .size(px(16.0))
                 .flex_shrink_0()
                 .opacity(if dev.revoked { 0.55 } else { 1.0 })
@@ -2548,14 +2592,14 @@ fn render_paired_device_row(
                 .child(meta_line),
         );
 
-    // Trailing controls: inline Phone control switch + quiet Rename / Revoke-or-Restore / Delete
+    // Trailing controls: inline Phone control switch (phone-type devices only) + quiet Rename / Revoke-or-Restore / Delete
     let mut controls = view()
         .flex_row()
         .items_center()
         .gap(px(4.0))
         .flex_shrink_0();
 
-    if dev.phone_control_present {
+    if dev.device_kind == PairedDeviceKind::Phone && dev.phone_control_present {
         let did = dev.device_id.clone();
         let b_phone = bridge;
         controls = controls

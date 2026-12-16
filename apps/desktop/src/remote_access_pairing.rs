@@ -34,7 +34,7 @@ use vibex_topbar_ui::{
     ConnectionEntryItem, LanPairingRequestItem, LanPairingWindowSnapshot,
     MobileConnectionEntryKind, MobilePairingBridge, MobilePairingCommand, MobilePairingPage,
     MobilePairingPermission, MobilePairingRoot, MobilePairingSnapshot, PairedDeviceItem,
-    PairingOfferSnapshot, PairingOfferTransportOption, PairingTone, QrCodeMatrix,
+    PairedDeviceKind, PairingOfferSnapshot, PairingOfferTransportOption, PairingTone, QrCodeMatrix,
 };
 
 use crate::{
@@ -2349,52 +2349,54 @@ impl RemoteAccessPairing {
             });
 
         let mutation_busy = self.state.device_mutation_pending();
-        let devices = self
-            .state
-            .device_page_slice()
-            .iter()
-            .map(|device| {
-                let device_id = device.device_id.as_str().to_string();
-                let online = self.state.connected_devices.contains(&device_id);
-                let revoked = device.status == RemoteDeviceStatus::Revoked;
-                let phone_info = self.state.phone_devices.get(&device_id);
-                let phone_control_present = phone_info.is_some() && !revoked;
-                let phone_control_allowed = phone_info.is_some_and(|info| info.allowed_on_desktop);
-                let phone_vscreen_pill = phone_info
-                    .and_then(phone_vscreen_pill)
-                    .map(|(label, color)| (label.to_string(), color_name_to_pairing_tone(color)));
-                let (status_label, status_tone) = if online && !revoked {
-                    (
-                        locale::text("Online", "在线", "上線").to_string(),
-                        PairingTone::Success,
-                    )
-                } else {
-                    (
-                        device_status_label(device.status).to_string(),
-                        color_name_to_pairing_tone(device_status_color(device.status)),
-                    )
-                };
-                let activity_label = if online && !revoked {
-                    locale::text("Connected now", "当前在线", "目前上線").to_string()
-                } else {
-                    device_activity_label(device)
-                };
-                PairedDeviceItem {
-                    device_id,
-                    name: device.display_name.clone(),
-                    permission_label: permission_label(device.permission_level).to_string(),
-                    status_label,
-                    status_tone,
-                    activity_label,
-                    online,
-                    revoked,
-                    phone_control_present,
-                    phone_control_allowed,
-                    phone_vscreen_pill,
-                    mutation_busy,
-                }
-            })
-            .collect();
+        let devices =
+            self.state
+                .device_page_slice()
+                .iter()
+                .map(|device| {
+                    let device_id = device.device_id.as_str().to_string();
+                    let online = self.state.connected_devices.contains(&device_id);
+                    let revoked = device.status == RemoteDeviceStatus::Revoked;
+                    let phone_info = self.state.phone_devices.get(&device_id);
+                    let (
+                        device_kind,
+                        phone_control_present,
+                        phone_control_allowed,
+                        phone_vscreen_pill,
+                    ) = paired_device_phone_control(&device.display_name, revoked, phone_info);
+                    let (status_label, status_tone) = if online && !revoked {
+                        (
+                            locale::text("Online", "在线", "上線").to_string(),
+                            PairingTone::Success,
+                        )
+                    } else {
+                        (
+                            device_status_label(device.status).to_string(),
+                            color_name_to_pairing_tone(device_status_color(device.status)),
+                        )
+                    };
+                    let activity_label = if online && !revoked {
+                        locale::text("Connected now", "当前在线", "目前上線").to_string()
+                    } else {
+                        device_activity_label(device)
+                    };
+                    PairedDeviceItem {
+                        device_id,
+                        name: device.display_name.clone(),
+                        device_kind,
+                        permission_label: permission_label(device.permission_level).to_string(),
+                        status_label,
+                        status_tone,
+                        activity_label,
+                        online,
+                        revoked,
+                        phone_control_present,
+                        phone_control_allowed,
+                        phone_vscreen_pill,
+                        mutation_busy,
+                    }
+                })
+                .collect();
 
         let paired_count = self
             .state
@@ -3504,6 +3506,32 @@ fn phone_device_map(devices: Vec<PhoneDeviceInfo>) -> BTreeMap<String, PhoneDevi
         .into_iter()
         .map(|info| (info.device_id.clone(), info))
         .collect()
+}
+
+fn paired_device_phone_control(
+    display_name: &str,
+    revoked: bool,
+    phone_info: Option<&PhoneDeviceInfo>,
+) -> (PairedDeviceKind, bool, bool, Option<(String, PairingTone)>) {
+    let vscreen_supported = phone_info.is_some_and(|info| info.vscreen_supported);
+    let device_kind = PairedDeviceKind::classify(display_name, vscreen_supported);
+    let phone_control_present =
+        device_kind == PairedDeviceKind::Phone && phone_info.is_some() && !revoked;
+    let phone_control_allowed =
+        phone_control_present && phone_info.is_some_and(|info| info.allowed_on_desktop);
+    let phone_vscreen_pill = if phone_control_present {
+        phone_info
+            .and_then(phone_vscreen_pill)
+            .map(|(label, color)| (label.to_string(), color_name_to_pairing_tone(color)))
+    } else {
+        None
+    };
+    (
+        device_kind,
+        phone_control_present,
+        phone_control_allowed,
+        phone_vscreen_pill,
+    )
 }
 
 fn phone_vscreen_pill(info: &PhoneDeviceInfo) -> Option<(&'static str, ColorName)> {
@@ -4846,5 +4874,66 @@ mod tests {
                 "legacy GPUI-kit pairing symbol still present: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn phone_control_is_only_shown_for_phone_type_paired_devices() {
+        let sample_info = |name: &str, vscreen_supported: bool, allowed: bool| PhoneDeviceInfo {
+            device_id: "dev-1".to_string(),
+            display_name: name.to_string(),
+            online: true,
+            vscreen_supported,
+            enabled_on_phone: false,
+            allowed_on_desktop: allowed,
+            ready: false,
+            privilege: vibex_phone::PhonePrivilegeMode::None,
+            control_state: PhoneControlState::Idle,
+            active_session_id: None,
+            foreground_package: None,
+            foreground_app_label: None,
+        };
+
+        let phone = sample_info("PJD110", false, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("PJD110", false, Some(&phone));
+        assert_eq!(kind, PairedDeviceKind::Phone);
+        assert!(present);
+        assert!(allowed);
+        assert!(pill.is_some());
+
+        // Revoked phones must not show phone control.
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("PJD110", true, Some(&phone));
+        assert_eq!(kind, PairedDeviceKind::Phone);
+        assert!(!present);
+        assert!(!allowed);
+        assert!(pill.is_none());
+
+        // Desktop and TUI connections must not show phone control or vscreen pills
+        // even when present in the runtime's client snapshot with a stale allowlist flag.
+        let desktop = sample_info("Vibex Desktop", false, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("Vibex Desktop", false, Some(&desktop));
+        assert_eq!(kind, PairedDeviceKind::Desktop);
+        assert!(!present);
+        assert!(!allowed);
+        assert!(pill.is_none());
+
+        let tui = sample_info("Vibex TUI", false, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("Vibex TUI", false, Some(&tui));
+        assert_eq!(kind, PairedDeviceKind::Terminal);
+        assert!(!present);
+        assert!(!allowed);
+        assert!(pill.is_none());
+
+        // A renamed Android phone advertising live vscreen support remains a Phone.
+        let renamed_phone = sample_info("Vibex Desktop", true, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("Vibex Desktop", false, Some(&renamed_phone));
+        assert_eq!(kind, PairedDeviceKind::Phone);
+        assert!(present);
+        assert!(allowed);
+        assert!(pill.is_some());
     }
 }
