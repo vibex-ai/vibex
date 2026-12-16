@@ -15501,11 +15501,9 @@ impl CodeWorkbench {
         let git_entity = cx.weak_entity();
         let palette_entity = cx.weak_entity();
 
-        let mut card = theme::grouped_card(cx)
+        let mut actions = v_flex()
             .w_full()
-            .rounded(px(12.0))
-            .p_1p5()
-            .gap(px(2.0))
+            .gap_2()
             .child(Self::render_preview_empty_action_row(
                 format!("preview-empty-new-terminal:{pane_id}"),
                 Icon::new(IconName::SquareTerminal),
@@ -15564,7 +15562,7 @@ impl CodeWorkbench {
             ));
 
         if file_browser_available {
-            card = card.child(Self::render_preview_empty_action_row(
+            actions = actions.child(Self::render_preview_empty_action_row(
                 format!("preview-empty-open-file:{pane_id}"),
                 Icon::new(IconName::FolderOpen),
                 locale::text("Browse local file", "打开本地文件", "開啟本地檔案"),
@@ -15580,8 +15578,7 @@ impl CodeWorkbench {
         }
 
         if !is_detached {
-            card = card
-                .child(div().h(px(1.0)).mx_2().my_1().bg(cx.theme().border))
+            actions = actions
                 .child(Self::render_preview_empty_action_row(
                     format!("preview-empty-open-files:{pane_id}"),
                     Icon::new(IconName::Folder),
@@ -15682,20 +15679,9 @@ impl CodeWorkbench {
                                 "在编辑器里打开",
                                 "在編輯器中開啟",
                             )),
-                    )
-                    .description(
-                        EmptyDescription::new()
-                            .text_xs()
-                            .line_height(gpui::relative(1.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text(
-                                "Files, terminals, and browsers open as tabs here alongside your Agent conversation.",
-                                "会话旁边打开的文件、终端或浏览器标签都在这里，智能体打开的也会显示于此。",
-                                "對話旁開啟的檔案、終端或瀏覽器分頁都在這裡，智能體開啟的也會顯示於此。",
-                            )),
                     ),
             )
-            .content(EmptyContent::new().w_full().max_w(px(300.0)).child(card))
+            .content(EmptyContent::new().w_full().max_w(px(300.0)).child(actions))
             .into_any_element()
     }
 
@@ -15708,6 +15694,16 @@ impl CodeWorkbench {
         on_activate: PreviewEmptyActivateHandler,
         cx: &App,
     ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let row_bg = cx.theme().secondary;
+        let hover_bg = cx.theme().secondary_hover;
+        let active_bg = cx.theme().button_active;
+        let focus_ring = cx.theme().ring;
+        let pill_tint = cx
+            .theme()
+            .foreground
+            .opacity(if is_dark { 0.08 } else { 0.06 });
+        let pill_bg = row_bg.blend(pill_tint);
         let icon_color = if enabled {
             cx.theme().muted_foreground
         } else {
@@ -15726,21 +15722,26 @@ impl CodeWorkbench {
             .role(Role::Button)
             .aria_label(label)
             .w_full()
-            .h(px(34.0))
-            .px_2p5()
-            .gap_2p5()
+            .h(px(40.0))
+            .px_3p5()
+            .gap_3()
             .items_center()
             .justify_between()
-            .rounded(px(7.0))
+            .rounded(px(10.0))
+            .bg(if enabled {
+                row_bg
+            } else {
+                row_bg.opacity(0.55)
+            })
             .when(enabled, |this| {
                 this.focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .hover(|style| style.bg(cx.theme().list_hover))
-                    .active(|style| style.bg(cx.theme().list_active))
-                    .focus_visible(|style| {
-                        style.bg(cx.theme().list_hover).shadow(vec![
-                            gpui::BoxShadow::new(px(0.0), px(0.0), cx.theme().ring)
+                    .hover(move |style| style.bg(hover_bg))
+                    .active(move |style| style.bg(active_bg))
+                    .focus_visible(move |style| {
+                        style.bg(hover_bg).shadow(vec![
+                            gpui::BoxShadow::new(px(0.0), px(0.0), focus_ring)
                                 .spread_radius(px(2.0)),
                         ])
                     })
@@ -15776,17 +15777,14 @@ impl CodeWorkbench {
                 PreviewEmptyTrailing::Shortcut(keycap) => row.child(
                     h_flex()
                         .flex_none()
-                        .h(px(20.0))
-                        .px_1p5()
+                        .h(px(22.0))
+                        .px_2p5()
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.75))
-                        .bg(cx.theme().background)
-                        .font_family(cx.theme().mono_font_family.clone())
+                        .rounded_full()
+                        .bg(pill_bg)
                         .font_features(crate::typography::tabular_numerals())
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .text_color(cx.theme().muted_foreground)
                         .child(keycap),
                 ),
