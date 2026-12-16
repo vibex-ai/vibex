@@ -1031,6 +1031,18 @@ const RIGHT_RAIL_PANEL_MAX_WIDTH: f32 = 720.0;
 const RIGHT_RAIL_PANEL_VIEWPORT_RATIO: f32 = 0.57;
 const RIGHT_PANEL_RESIZE_HANDLE_WIDTH: f32 = 12.0;
 const RIGHT_PANEL_RESIZE_KEYBOARD_STEP: f32 = 16.0;
+/// Corner radius for the inset right-side editor and integrated panel cards.
+const RIGHT_PANEL_INSET_RADIUS: f32 = 10.0;
+/// Horizontal breathing gap separating each inset right panel from its neighbor.
+const RIGHT_PANEL_INSET_GAP: f32 = 8.0;
+/// Top inset below the floating title bar chrome for the right panel cards.
+const RIGHT_PANEL_INSET_TOP: f32 = 4.0;
+/// Bottom inset above the window edge for the right panel cards.
+const RIGHT_PANEL_INSET_BOTTOM: f32 = 8.0;
+/// Gap between an inset right panel and the right activity bar frame; paired
+/// with the bar's 4px side padding around 32px buttons, this yields an 8px
+/// visual separation matching `RIGHT_PANEL_INSET_GAP`.
+const RIGHT_PANEL_ACTIVITY_BAR_GAP: f32 = 4.0;
 const COMPOSER_TERMINAL_DEFAULT_HEIGHT_PX: f32 = 288.0;
 const COMPOSER_TERMINAL_MIN_HEIGHT_PX: f32 = 160.0;
 const COMPOSER_TERMINAL_MAX_HEIGHT_INSET_PX: f32 = 224.0;
@@ -65194,11 +65206,8 @@ impl VibexWorkbench {
                     .min_h_0()
                     .items_center()
                     .gap(px(RIGHT_ACTIVITY_ITEM_GAP))
-                    // The seam belongs to the open panel: with every rail surface
-                    // collapsed the workbench edge stays unbroken.
-                    .when(panel_open, |this| {
-                        this.border_l_1().border_color(cx.theme().border)
-                    })
+                    // Inset right panels float as borderless rounded cards, so
+                    // the activity bar draws no vertical divider seam beside them.
                     .bg(cx.theme().background)
                     .pt(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .pb(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
@@ -101648,6 +101657,39 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    /// Wraps a right-side editor or integrated panel in a borderless, rounded
+    /// inset color-block card framed by the workbench background.
+    fn inset_right_panel_frame(
+        content: impl IntoElement,
+        right_gap: f32,
+        floating: bool,
+        cx: &App,
+    ) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .pt(px(RIGHT_PANEL_INSET_TOP))
+            .pb(px(RIGHT_PANEL_INSET_BOTTOM))
+            .pl(px(RIGHT_PANEL_INSET_GAP))
+            .pr(px(right_gap))
+            .child(
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .rounded(px(RIGHT_PANEL_INSET_RADIUS))
+                    .overflow_hidden()
+                    .bg(theme::semantic_color(
+                        "right-rail-surface",
+                        cx.theme().is_dark(),
+                    ))
+                    .when(floating, |this| this.shadow_lg().occlude())
+                    .child(content),
+            )
+    }
+
     fn render_right_panel_resize_handle(
         &mut self,
         panel: RightPanelKind,
@@ -101685,10 +101727,11 @@ impl VibexWorkbench {
             .focusable()
             .tab_index(0)
             .absolute()
-            .top_0()
+            .top(px(RIGHT_PANEL_INSET_TOP))
             .left_0()
-            .bottom_0()
+            .bottom(px(RIGHT_PANEL_INSET_BOTTOM))
             .w(px(RIGHT_PANEL_RESIZE_HANDLE_WIDTH))
+            .rounded(px(4.0))
             .cursor_col_resize()
             .occlude()
             .on_hover(hover_listener(cx.entity_id(), seam_key.clone()))
@@ -101747,9 +101790,9 @@ impl VibexWorkbench {
             .child(
                 resize_seam::seam_line(&seam_key, cx.theme().border, false, resize_active, false)
                     .absolute()
-                    .top_0()
-                    .left_0()
-                    .bottom_0()
+                    .top(px(RIGHT_PANEL_INSET_RADIUS))
+                    .left(px(RIGHT_PANEL_INSET_GAP * 0.5))
+                    .bottom(px(RIGHT_PANEL_INSET_RADIUS))
                     .w(px(1.0)),
             )
             .into_any_element()
@@ -103369,16 +103412,15 @@ impl VibexWorkbench {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
             // full screen editor itself.
-            div()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(
-                    self.code_workbench
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                )
-                .into_any_element()
+            Self::inset_right_panel_frame(
+                self.code_workbench
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+                RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                false,
+                cx,
+            )
+            .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
             swept_page = Some(self.render_column_page(cx));
             empty_center_content()
@@ -103420,32 +103462,39 @@ impl VibexWorkbench {
                 preview_width,
                 cx,
             );
+            // When the right rail is docked beside the editor, its own left
+            // inset provides the 8px gap between the two cards.
+            let right_gap = if right_rail_docked {
+                0.0
+            } else {
+                RIGHT_PANEL_ACTIVITY_BAR_GAP
+            };
             div()
-                .relative()
                 .flex()
                 .flex_col()
                 .w_full()
                 .h_full()
-                // Full screen covers the column from the sidebar to the rail, so
-                // the seam it shares with the sidebar is the sidebar's own.
-                .when(!preview_fullscreen, |this| {
-                    this.border_l_1().border_color(cx.theme().border)
-                })
+                // The chrome floats above the panel; its inset card and resize
+                // gutter start below the bar.
+                .pt(px(TITLE_BAR_HEIGHT))
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
-                        .overflow_hidden()
-                        // The chrome floats above the panel; its content
-                        // starts below the bar while the seam stays full height.
-                        .pt(px(TITLE_BAR_HEIGHT))
-                        .child(
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(Self::inset_right_panel_frame(
                             self.code_workbench
                                 .clone()
                                 .cached(StyleRefinement::default().size_full()),
-                        ),
+                            right_gap,
+                            false,
+                            cx,
+                        ))
+                        .child(resize_handle),
                 )
-                .child(resize_handle)
                 .into_any_element()
         });
         shell = shell.child(if page_in_panel_slot {
@@ -103475,24 +103524,29 @@ impl VibexWorkbench {
             );
             let panel = self.render_right_rail_panel(cx);
             div()
-                .relative()
                 .flex()
                 .flex_col()
                 .w_full()
                 .h_full()
-                .border_l_1()
-                .border_color(cx.theme().border)
+                // The rail starts below the floating chrome: its inset card and
+                // resize gutter sit under the bar rather than behind it.
+                .pt(px(TITLE_BAR_HEIGHT))
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
-                        .overflow_hidden()
-                        // The rail starts below the floating chrome: the panel
-                        // is a column under the bar, not a surface behind it.
-                        .pt(px(TITLE_BAR_HEIGHT))
-                        .child(panel),
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(Self::inset_right_panel_frame(
+                            panel,
+                            RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                            false,
+                            cx,
+                        ))
+                        .child(resize_handle),
                 )
-                .child(resize_handle)
                 .into_any_element()
         });
         shell = shell.child(Self::render_docked_side_panel(
@@ -103523,17 +103577,14 @@ impl VibexWorkbench {
                 .right(px(RIGHT_ACTIVITY_BAR_WIDTH))
                 .w(px(right_rail_width))
                 .max_w_full()
-                // The floating rail frames its panel in the same surface,
-                // so the slide reads as one card.
-                .bg(theme::semantic_color(
-                    "right-rail-surface",
-                    cx.theme().is_dark(),
+                .flex()
+                .flex_col()
+                .child(Self::inset_right_panel_frame(
+                    panel,
+                    RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                    true,
+                    cx,
                 ))
-                .occlude()
-                .border_l_1()
-                .border_color(cx.theme().border)
-                .shadow_lg()
-                .child(panel)
                 .child(resize_handle)
         });
         let workbench = shell
@@ -103543,17 +103594,19 @@ impl VibexWorkbench {
                         .absolute()
                         .top(px(TITLE_BAR_HEIGHT))
                         .bottom_0()
-                        .right(px(40.0))
+                        .right(px(RIGHT_ACTIVITY_BAR_WIDTH))
                         .w(px(visibility.layout.preview_min_width.max(280.0)))
                         .max_w_full()
-                        .border_l_1()
-                        .border_color(cx.theme().border)
-                        .shadow_lg()
-                        .child(
+                        .flex()
+                        .flex_col()
+                        .child(Self::inset_right_panel_frame(
                             self.code_workbench
                                 .clone()
                                 .cached(StyleRefinement::default().size_full()),
-                        ),
+                            RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                            true,
+                            cx,
+                        )),
                 )
             })
             .when_some(floating_right_rail, |this, panel| this.child(panel));
@@ -154597,10 +154650,33 @@ Intro paragraph.
         assert!(activity_bar.contains(".id(\"right-rail-activity-bar-frame\")"));
         assert!(activity_bar.contains(".pt(px(TITLE_BAR_HEIGHT))"));
         assert!(activity_bar.contains(".pt(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))"));
-        // The rail's seam belongs to an open panel: the strip itself draws no
-        // divider, so a collapsed rail leaves the workbench edge unbroken.
-        assert!(activity_bar.contains(".when(panel_open, |this| {"));
-        assert!(!activity_bar.contains("\n            .border_l_1()"));
+        // Inset right panels float as borderless rounded cards, so the
+        // activity bar never draws a vertical divider seam beside them.
+        assert!(!activity_bar.contains(".border_l_1()"));
+    }
+
+    #[test]
+    fn right_panels_render_as_borderless_rounded_inset_cards() {
+        let source = include_str!("app.rs");
+        let frame = source
+            .split_once("    fn inset_right_panel_frame(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_right_panel_resize_handle("))
+            .map(|(body, _)| body)
+            .expect("inset right panel frame should remain inspectable");
+        assert!(frame.contains(".rounded(px(RIGHT_PANEL_INSET_RADIUS))"));
+        assert!(frame.contains(".overflow_hidden()"));
+        assert!(frame.contains("\"right-rail-surface\""));
+        assert!(!frame.contains(".border_"));
+
+        let shell = source
+            .split_once("        let preview_panel = preview_animation.render_child.then(|| {")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n        h_flex()\n            .id(\"foundation-shell\")")
+            })
+            .map(|(body, _)| body)
+            .expect("right panel shell section should remain inspectable");
+        assert!(shell.contains("Self::inset_right_panel_frame("));
+        assert!(!shell.contains(".border_l_1()"));
     }
 
     #[test]

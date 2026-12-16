@@ -14820,6 +14820,14 @@ impl CodeWorkbench {
         }
     }
 
+    fn panel_surface(&self, cx: &App) -> Hsla {
+        if self.preview_detached {
+            cx.theme().background
+        } else {
+            rail_surface(cx)
+        }
+    }
+
     fn render_preview_pane(
         &mut self,
         pane: PreviewPane,
@@ -14854,11 +14862,6 @@ impl CodeWorkbench {
         } else {
             self.preview_revealed_tab_ids.remove(&pane_id);
         }
-        // The folder bar scrolls itself (wheel included) and paints the tabs,
-        // so the strip only owns the chrome around it: the drop-target wash
-        // and the two trailing buttons. It draws no hairline under the bar:
-        // the selected tab already takes the page color, and a line there
-        // would cut the tab off from the pane it opens into.
         let active_index = active
             .as_deref()
             .and_then(|active| tabs.iter().position(|tab| tab.id == active));
@@ -14882,6 +14885,7 @@ impl CodeWorkbench {
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
         let is_detached = self.preview_detached;
         let is_fullscreen = self.preview_panel_fullscreen;
+        let pane_surface = self.panel_surface(cx);
         let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         // The file browser reads this machine's disk, so it is only offered
         // while the project itself is on this machine.
@@ -14893,13 +14897,15 @@ impl CodeWorkbench {
                 .is_some_and(|target| {
                     target.pane_id == pane_id && target.region == PreviewPaneDropRegion::TabGroup
                 });
-        // The strip paints the plate the folder tabs are read against; a drag
-        // over the tab group replaces it with the drop wash so the whole strip
-        // lights up as one target.
+        // Detached preview windows keep the folder tab plate; inset editor
+        // cards share the recessed panel surface with the right rail so both
+        // headers read as one family.
         let tab_strip_tone = if tab_group_drop_active {
             cx.theme().primary.opacity(0.10)
-        } else {
+        } else if is_detached {
             theme::tab_strip_plate(cx.theme())
+        } else {
+            pane_surface
         };
         let content_drop_region = cx
             .has_active_drag()
@@ -14914,7 +14920,7 @@ impl CodeWorkbench {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .bg(pane_surface)
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
@@ -15005,13 +15011,16 @@ impl CodeWorkbench {
                     .min_w_0()
                     .items_center()
                     .overflow_hidden()
-                    // The strip draws no bottom border. A border owns a layout
-                    // row, and the strip paints its plate across that row, so
-                    // the selected tab stopped one pixel short of the pane and
-                    // a hairline of plate cut it off from the surface it opens
-                    // into. The drag-over cue is painted as an overlay instead,
-                    // so lighting it up still moves nothing.
                     .bg(tab_strip_tone)
+                    // Detached windows keep the folder tab plate without a
+                    // bottom seam so the selected folder tab merges into the
+                    // page; inset editor cards match the right rail header with
+                    // a subtle hairline separating header chrome from content.
+                    .when(!is_detached, |this| {
+                        this.pl_1()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                    })
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                             if event.bounds.contains(&event.event.position) {
@@ -15030,16 +15039,13 @@ impl CodeWorkbench {
                         },
                     ))
                     .child(
-                        // The bar paints no plate of its own here: the strip's
-                        // plate shows between tabs, and the selected tab takes
-                        // the page color so it joins the content below.
-                        //
                         // It takes its content's width and only shrinks when
                         // the tabs outgrow the strip, so the "new tab" button
                         // sits right after the last tab while they fit and
                         // falls back to the strip's end once they scroll.
                         TabBar::new(format!("preview-tab-bar:{pane_id}"))
-                            .folder()
+                            .when(is_detached, |bar| bar.folder())
+                            .when(!is_detached, |bar| bar.underline())
                             .h_full()
                             .min_w_0()
                             .bg(cx.theme().transparent)
@@ -15400,7 +15406,7 @@ impl CodeWorkbench {
                                             .rounded_full()
                                             .border_1()
                                             .border_color(cx.theme().border)
-                                            .bg(cx.theme().background)
+                                            .bg(pane_surface)
                                             .child(
                                                 Icon::new(IconName::PanelLeftOpen).size(px(20.0)),
                                             ),
@@ -20537,7 +20543,7 @@ impl Render for CodeWorkbench {
             .relative()
             .size_full()
             .min_w_0()
-            .bg(cx.theme().background)
+            .bg(self.panel_surface(cx))
             // A source editor is deliberately not `searchable`, so its find
             // action travels up to here and the workbench's own bar answers it.
             // The action still names the editor it came from: the focused
@@ -28741,12 +28747,17 @@ impl Render for CodeWorkbenchFixture {
                 .size_full()
                 .min_w_0()
                 .min_h_0()
+                .p_2()
+                .gap_2()
                 .child(
                     div()
                         .flex_1()
                         .h_full()
                         .min_w_0()
                         .min_h_0()
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .bg(rail_surface(cx))
                         .child(self.workbench.clone()),
                 )
                 .child(
@@ -28754,8 +28765,9 @@ impl Render for CodeWorkbenchFixture {
                         .w(px(360.0))
                         .h_full()
                         .flex_none()
-                        .border_l_1()
-                        .border_color(cx.theme().border)
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .bg(rail_surface(cx))
                         .child(
                             self.right_rail
                                 .clone()
