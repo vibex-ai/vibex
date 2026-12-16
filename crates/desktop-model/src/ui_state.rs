@@ -1230,6 +1230,36 @@ impl SidebarUiState {
         true
     }
 
+    /// Reorders `dragged_id` immediately before (`after == false`) or after
+    /// (`after == true`) `target_id` in `runtime_order`.
+    pub fn reorder_runtime_relative(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        after: bool,
+        available_ids: &[String],
+    ) -> bool {
+        if dragged_id == target_id {
+            return false;
+        }
+        let before = self.ordered_runtime_ids(available_ids);
+        let mut ordered = before.clone();
+        let Some(from_idx) = ordered.iter().position(|id| id == dragged_id) else {
+            return false;
+        };
+        let moved = ordered.remove(from_idx);
+        let Some(target_idx) = ordered.iter().position(|id| id == target_id) else {
+            return false;
+        };
+        let insert_idx = target_idx + usize::from(after);
+        ordered.insert(insert_idx, moved);
+        if ordered == before {
+            return false;
+        }
+        self.runtime_order = ordered;
+        true
+    }
+
     /// Moves `runtime_id` to the first slot in `runtime_order`.
     pub fn move_runtime_to_front(&mut self, runtime_id: &str, available_ids: &[String]) -> bool {
         let mut ordered = self.ordered_runtime_ids(available_ids);
@@ -4556,6 +4586,28 @@ mod tests {
             vec!["ssh-gpu", "local", "wsl-ubuntu"]
         );
         // Moving wsl-ubuntu to front works cleanly.
+        assert!(state.move_runtime_to_front("wsl-ubuntu", &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["wsl-ubuntu", "ssh-gpu", "local"]
+        );
+        // Relative before/after reordering supports exact insertion slots and ignores no-ops.
+        assert!(!state.reorder_runtime_relative("wsl-ubuntu", "ssh-gpu", false, &available));
+        assert!(state.reorder_runtime_relative("wsl-ubuntu", "ssh-gpu", true, &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["ssh-gpu", "wsl-ubuntu", "local"]
+        );
+        assert!(state.reorder_runtime_relative("local", "ssh-gpu", false, &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["local", "ssh-gpu", "wsl-ubuntu"]
+        );
+        assert!(state.reorder_runtime_relative("local", "wsl-ubuntu", true, &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["ssh-gpu", "wsl-ubuntu", "local"]
+        );
         assert!(state.move_runtime_to_front("wsl-ubuntu", &available));
         assert_eq!(
             state.ordered_runtime_ids(&available),

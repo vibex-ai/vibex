@@ -12414,6 +12414,9 @@ impl Render for SidebarProjectDrag {
 struct SidebarRuntimeSectionDrag {
     runtime_id: String,
     label: SharedString,
+    os_kind: vibex_topbar_ui::RuntimeOsKind,
+    is_local: bool,
+    is_online: bool,
 }
 
 impl Render for SidebarRuntimeSectionDrag {
@@ -12423,7 +12426,7 @@ impl Render for SidebarRuntimeSectionDrag {
             .h(px(SIDEBAR_REORDER_ROW_HEIGHT))
             .min_w_0()
             .gap_2()
-            .px_2()
+            .px_2p5()
             .rounded(px(8.0))
             .border_1()
             .border_color(cx.theme().drag_border)
@@ -12431,7 +12434,12 @@ impl Render for SidebarRuntimeSectionDrag {
             .text_color(cx.theme().sidebar_foreground)
             .shadow_lg()
             .opacity(0.94)
-            .child(sidebar_icon("icons/vibex/layers.svg"))
+            .child(VibexWorkbench::render_aggregated_runtime_os_icon(
+                self.os_kind,
+                self.is_local,
+                self.is_online,
+                cx,
+            ))
             .child(
                 div()
                     .min_w_0()
@@ -12442,6 +12450,60 @@ impl Render for SidebarRuntimeSectionDrag {
                     .child(self.label.clone()),
             )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarRuntimeDropTarget {
+    runtime_id: String,
+    after: bool,
+}
+
+fn runtime_reorder_would_change(
+    ordered_ids: &[String],
+    dragged_id: &str,
+    target_id: &str,
+    after: bool,
+) -> bool {
+    if dragged_id == target_id {
+        return false;
+    }
+    let Some(from_idx) = ordered_ids.iter().position(|id| id == dragged_id) else {
+        return false;
+    };
+    let mut next = ordered_ids.to_vec();
+    let moved = next.remove(from_idx);
+    let Some(target_idx) = next.iter().position(|id| id == target_id) else {
+        return false;
+    };
+    next.insert(target_idx + usize::from(after), moved);
+    next != ordered_ids
+}
+
+fn resolve_runtime_drop_target(
+    ordered_ids: &[String],
+    dragged_id: &str,
+    target_id: &str,
+    prefer_after: bool,
+    allow_flip_for_adjacent: bool,
+) -> Option<SidebarRuntimeDropTarget> {
+    if dragged_id == target_id {
+        return None;
+    }
+    if runtime_reorder_would_change(ordered_ids, dragged_id, target_id, prefer_after) {
+        return Some(SidebarRuntimeDropTarget {
+            runtime_id: target_id.to_string(),
+            after: prefer_after,
+        });
+    }
+    if allow_flip_for_adjacent
+        && runtime_reorder_would_change(ordered_ids, dragged_id, target_id, !prefer_after)
+    {
+        return Some(SidebarRuntimeDropTarget {
+            runtime_id: target_id.to_string(),
+            after: !prefer_after,
+        });
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14154,8 +14216,10 @@ pub struct VibexWorkbench {
     pending_scoped_new_session_project: Option<ProjectId>,
     /// Background L1 mirror pump keeping `"local"` live while a remote is focal.
     local_sidebar_pump_task: Option<Task<()>>,
-    /// Active drop target runtime id while dragging an instance section header.
-    sidebar_runtime_drop_target: Option<String>,
+    /// Active drop target (runtime id + before/after) while dragging an instance tab or grouped section.
+    sidebar_runtime_drop_target: Option<SidebarRuntimeDropTarget>,
+    /// Runtime id currently being dragged in the multi-instance tab strip or grouped view.
+    sidebar_runtime_dragging_id: Option<String>,
     /// Selected instance tab in `SidebarMultiInstanceLayout::Tabs` mode.
     sidebar_multi_instance_selected_tab_id: Option<String>,
     /// Horizontal scroll handle for the multi-instance tab strip row.
@@ -16657,6 +16721,7 @@ impl VibexWorkbench {
             pending_scoped_new_session_project: None,
             local_sidebar_pump_task: None,
             sidebar_runtime_drop_target: None,
+            sidebar_runtime_dragging_id: None,
             sidebar_multi_instance_selected_tab_id: None,
             sidebar_instance_tabs_scroll,
             sidebar_selected_instance_tab_anchor,
@@ -30917,7 +30982,7 @@ impl VibexWorkbench {
         os_kind: vibex_topbar_ui::RuntimeOsKind,
         is_local: bool,
         is_online: bool,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> AnyElement {
         let color = if is_online {
             cx.theme().sidebar_foreground.opacity(0.82)
@@ -30940,6 +31005,70 @@ impl VibexWorkbench {
         icon.into_any_element()
     }
 
+    fn all_registered_runtime_ids(&self) -> Vec<String> {
+        std::iter::once(LOCAL_RUNTIME_ID.to_string())
+            .chain(
+                self.runtime_registry
+                    .runtimes
+                    .iter()
+                    .map(|rt| rt.id.clone()),
+            )
+            .collect()
+    }
+
+    fn visible_aggregated_runtime_ids(&self) -> Vec<String> {
+        let available_ids = self.all_registered_runtime_ids();
+        let ordered_ids = self.ui_state.sidebar.ordered_runtime_ids(&available_ids);
+        let online_only = matches!(
+            self.ui_state.sidebar.runtime_scope,
+            SidebarRuntimeScope::Online
+        );
+        ordered_ids
+            .into_iter()
+            .filter(|rt_id| !online_only || rt_id == LOCAL_RUNTIME_ID || self.is_runtime_online(rt_id))
+            .collect()
+    }
+
+    fn start_sidebar_runtime_drag(&mut self, runtime_id: &str, cx: &mut Context<Self>) {
+        self.sidebar_runtime_dragging_id = Some(runtime_id.to_string());
+        self.sidebar_runtime_drop_target = None;
+        cx.notify();
+    }
+
+    fn update_sidebar_runtime_drop_target(
+        &mut self,
+        next: Option<SidebarRuntimeDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_runtime_drop_target != next {
+            self.sidebar_runtime_drop_target = next;
+            cx.notify();
+        }
+    }
+
+    fn finish_sidebar_runtime_drag(
+        &mut self,
+        dragged_id: &str,
+        available_ids: &[String],
+        fallback_target: Option<SidebarRuntimeDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.sidebar_runtime_drop_target.take().or(fallback_target);
+        self.sidebar_runtime_dragging_id = None;
+        if let Some(target) = target
+            && target.runtime_id != dragged_id
+            && self.ui_state.sidebar.reorder_runtime_relative(
+                dragged_id,
+                &target.runtime_id,
+                target.after,
+                available_ids,
+            )
+        {
+            self.queue_ui_state();
+        }
+        cx.notify();
+    }
+
     /// Renders the aggregated sidebar (`All` / `Online` scopes) in either:
     /// - `Grouped`: collapsible, draggable per-instance sections with clean tonal
     ///   host headers and full single-instance tree parity inside each instance.
@@ -30958,14 +31087,7 @@ impl VibexWorkbench {
     ) -> (Option<AnyElement>, Vec<AnyElement>) {
         let model = self.build_aggregated_sidebar_model_for_render();
         let active_id = self.runtime_registry.active_runtime_id().to_string();
-        let available_ids: Vec<String> = std::iter::once(LOCAL_RUNTIME_ID.to_string())
-            .chain(
-                self.runtime_registry
-                    .runtimes
-                    .iter()
-                    .map(|rt| rt.id.clone()),
-            )
-            .collect();
+        let available_ids = self.all_registered_runtime_ids();
         let layout = self.ui_state.sidebar.multi_instance_layout;
         let is_dark = cx.theme().is_dark();
         let mut elements: Vec<AnyElement> = Vec::new();
@@ -31180,6 +31302,12 @@ impl VibexWorkbench {
         // Grouped layout: draggable & collapsible per-instance sections with
         // clean tonal host bars and symmetric metadata (no floating hairlines).
         let weak_self = cx.entity().downgrade();
+        let can_reorder = model.sections.len() > 1;
+        let visible_ids: Vec<String> = model
+            .sections
+            .iter()
+            .map(|section| section.runtime_id.clone())
+            .collect();
         let mut grouped_sections = v_flex().w_full().min_w_0().gap(px(10.0));
         for (section_idx, section) in model.sections.into_iter().enumerate() {
             let rt_id = section.runtime_id.clone();
@@ -31189,11 +31317,22 @@ impl VibexWorkbench {
             let is_focal = rt_id == active_id;
             let is_conflict = section.needs_attention_home_conflict;
             let hover_group = scoped_element_id("agg-rt-grp", &rt_id, "hdr");
-            let drop_active = self.sidebar_runtime_drop_target.as_deref() == Some(rt_id.as_str());
+            let is_dragging_self = cx.has_active_drag()
+                && self.sidebar_runtime_dragging_id.as_deref() == Some(rt_id.as_str());
+            let drop_after = cx
+                .has_active_drag()
+                .then_some(self.sidebar_runtime_drop_target.as_ref())
+                .flatten()
+                .filter(|target| target.runtime_id == rt_id)
+                .map(|target| target.after);
+            let drop_active = drop_after.is_some();
 
             let drag_payload = SidebarRuntimeSectionDrag {
                 runtime_id: rt_id.clone(),
                 label: SharedString::from(display_name.clone()),
+                os_kind: section.os_kind,
+                is_local,
+                is_online,
             };
 
             let status_dot_color = if is_conflict || section.is_connecting {
@@ -31310,7 +31449,7 @@ impl VibexWorkbench {
             };
 
             let header_bg = if drop_active {
-                cx.theme().sidebar_accent.opacity(0.24)
+                cx.theme().sidebar_accent.opacity(0.22)
             } else if is_focal {
                 if is_dark {
                     crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.06)
@@ -31328,7 +31467,7 @@ impl VibexWorkbench {
                 cx.theme().foreground.opacity(0.068)
             };
             let header_border = if drop_active {
-                cx.theme().drag_border
+                cx.theme().drag_border.opacity(0.75)
             } else if is_focal {
                 cx.theme()
                     .sidebar_border
@@ -31340,8 +31479,11 @@ impl VibexWorkbench {
             };
 
             let toggle_rt_id = rt_id.clone();
+            let drag_entity = weak_self.clone();
             let move_rt_id = rt_id.clone();
+            let move_visible_ids = visible_ids.clone();
             let drop_rt_id = rt_id.clone();
+            let drop_visible_ids = visible_ids.clone();
             let drop_available_ids = available_ids.clone();
             let focus_rt_id = rt_id.clone();
             let new_sess_rt_id = rt_id.clone();
@@ -31368,39 +31510,15 @@ impl VibexWorkbench {
                 .cursor_pointer()
                 .bg(header_bg)
                 .hover(move |s| s.bg(header_hover_bg))
-                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                .on_drag_move(cx.listener(
-                    move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
-                        let inside = event.bounds.contains(&event.event.position);
-                        let target = inside.then(|| move_rt_id.clone());
-                        if inside {
-                            if this.sidebar_runtime_drop_target != target {
-                                this.sidebar_runtime_drop_target = target;
-                                cx.notify();
-                            }
-                        } else if this.sidebar_runtime_drop_target.as_deref()
-                            == Some(move_rt_id.as_str())
-                        {
-                            this.sidebar_runtime_drop_target = None;
-                            cx.notify();
-                        }
-                    },
-                ))
-                .on_drop(
-                    cx.listener(move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
-                        this.sidebar_runtime_drop_target = None;
-                        if drag.runtime_id != drop_rt_id {
-                            this.ui_state.sidebar.reorder_runtime(
-                                &drag.runtime_id,
-                                &drop_rt_id,
-                                &drop_available_ids,
-                            );
-                            this.queue_ui_state();
-                            cx.notify();
-                        }
+                .when(can_reorder, |this| {
+                    this.on_drag(drag_payload, move |drag, _, _, cx| {
                         cx.stop_propagation();
-                    }),
-                )
+                        let _ = drag_entity.update(cx, |this, cx| {
+                            this.start_sidebar_runtime_drag(&drag.runtime_id, cx);
+                        });
+                        cx.new(|_| drag.clone())
+                    })
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ui_state
                         .sidebar
@@ -31548,9 +31666,66 @@ impl VibexWorkbench {
 
             let mut section_el = v_flex()
                 .id(scoped_element_id("agg-rt-sec", &rt_id, "section"))
+                .relative()
                 .w_full()
                 .min_w_0()
                 .gap(px(6.0))
+                .when(is_dragging_self, |this| this.opacity(0.45))
+                .when(can_reorder, |this| {
+                    this.on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let drag = event.drag(cx);
+                            let in_header = event.event.position.y < event.bounds.top() + px(30.0);
+                            let prefer_after = if in_header {
+                                event.event.position.y >= event.bounds.top() + px(15.0)
+                            } else {
+                                true
+                            };
+                            let next = resolve_runtime_drop_target(
+                                &move_visible_ids,
+                                &drag.runtime_id,
+                                &move_rt_id,
+                                prefer_after,
+                                in_header,
+                            );
+                            this.update_sidebar_runtime_drop_target(next, cx);
+                        },
+                    ))
+                    .on_drop(cx.listener(
+                        move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                            let fallback = resolve_runtime_drop_target(
+                                &drop_visible_ids,
+                                &drag.runtime_id,
+                                &drop_rt_id,
+                                true,
+                                true,
+                            );
+                            this.finish_sidebar_runtime_drag(
+                                &drag.runtime_id,
+                                &drop_available_ids,
+                                fallback,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                    ))
+                })
+                .when_some(drop_after, |this, after| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .rounded_full()
+                            .bg(cx.theme().drag_border)
+                            .map(|line| if after { line.bottom_0() } else { line.top_0() }),
+                    )
+                })
                 .child(header);
 
             if !section.collapsed {
@@ -31682,7 +31857,8 @@ impl VibexWorkbench {
 
     /// Renders the pinned horizontal instance switcher tab strip used by
     /// `SidebarMultiInstanceLayout::Tabs`. Supports smooth mouse-wheel
-    /// horizontal scrolling via `.overflow_x_scroll().track_scroll(...)`.
+    /// horizontal scrolling via `.overflow_x_scroll().track_scroll(...)` and
+    /// drag-and-drop reordering of instance tabs.
     fn render_aggregated_instance_tabs(
         &mut self,
         sections: &[crate::sidebar_aggregate::AggregatedRuntimeSection],
@@ -31693,12 +31869,18 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let is_dark = cx.theme().is_dark();
         let weak_self = cx.entity().downgrade();
+        let can_reorder = sections.len() > 1;
+        let visible_ids: Vec<String> = sections
+            .iter()
+            .map(|section| section.runtime_id.clone())
+            .collect();
         let active_bg = if is_dark {
             crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.10)
         } else {
             cx.theme().background
         };
         let active_border = cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 });
+        let strip_available_ids = available_ids.to_vec();
 
         let mut strip = h_flex()
             .id("sidebar-instance-tabs-strip")
@@ -31713,7 +31895,30 @@ impl VibexWorkbench {
             .border_b_1()
             .border_color(cx.theme().sidebar_border.opacity(0.45))
             .overflow_x_scroll()
-            .track_scroll(&self.sidebar_instance_tabs_scroll);
+            .track_scroll(&self.sidebar_instance_tabs_scroll)
+            .when(can_reorder, |this| {
+                this.on_drag_move(cx.listener(
+                    |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position)
+                            && this.sidebar_runtime_drop_target.is_some()
+                        {
+                            this.sidebar_runtime_drop_target = None;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop(cx.listener(
+                    move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                        this.finish_sidebar_runtime_drag(
+                            &drag.runtime_id,
+                            &strip_available_ids,
+                            None,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    },
+                ))
+            });
 
         for (idx, section) in sections.iter().enumerate() {
             let rt_id = section.runtime_id.clone();
@@ -31722,6 +31927,14 @@ impl VibexWorkbench {
             let is_online = section.is_online;
             let is_conflict = section.needs_attention_home_conflict;
             let can_move_top = idx > 0;
+            let is_dragging_self = cx.has_active_drag()
+                && self.sidebar_runtime_dragging_id.as_deref() == Some(rt_id.as_str());
+            let drop_after = cx
+                .has_active_drag()
+                .then_some(self.sidebar_runtime_drop_target.as_ref())
+                .flatten()
+                .filter(|target| target.runtime_id == rt_id)
+                .map(|target| target.after);
             let dot_color = if is_conflict || section.is_connecting || section.attention_count > 0 {
                 cx.theme().warning
             } else if is_online {
@@ -31730,6 +31943,19 @@ impl VibexWorkbench {
                 cx.theme().muted_foreground.opacity(0.45)
             };
 
+            let drag_payload = SidebarRuntimeSectionDrag {
+                runtime_id: rt_id.clone(),
+                label: SharedString::from(section.display_name.clone()),
+                os_kind: section.os_kind,
+                is_local,
+                is_online,
+            };
+            let drag_entity = weak_self.clone();
+            let move_rt_id = rt_id.clone();
+            let move_visible_ids = visible_ids.clone();
+            let drop_rt_id = rt_id.clone();
+            let drop_visible_ids = visible_ids.clone();
+            let drop_available_ids = available_ids.to_vec();
             let click_rt_id = rt_id.clone();
             let ctx_entity = weak_self.clone();
             let ctx_rt_id = rt_id.clone();
@@ -31740,6 +31966,7 @@ impl VibexWorkbench {
                 .anchor_scroll(
                     is_selected.then(|| self.sidebar_selected_instance_tab_anchor.clone()),
                 )
+                .relative()
                 .flex_none()
                 .h(px(28.0))
                 .items_center()
@@ -31747,7 +31974,9 @@ impl VibexWorkbench {
                 .px_2p5()
                 .rounded(px(7.0))
                 .border_1()
-                .border_color(if is_selected {
+                .border_color(if drop_after.is_some() {
+                    cx.theme().drag_border.opacity(0.55)
+                } else if is_selected {
                     active_border
                 } else {
                     cx.theme().transparent
@@ -31757,6 +31986,7 @@ impl VibexWorkbench {
                 } else {
                     cx.theme().transparent
                 })
+                .when(is_dragging_self, |this| this.opacity(0.45))
                 .hover(move |s| {
                     if is_selected {
                         s.bg(active_bg)
@@ -31765,6 +31995,62 @@ impl VibexWorkbench {
                     }
                 })
                 .cursor_pointer()
+                .when(can_reorder, |this| {
+                    this.on_drag(drag_payload, move |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = drag_entity.update(cx, |this, cx| {
+                            this.start_sidebar_runtime_drag(&drag.runtime_id, cx);
+                        });
+                        cx.new(|_| drag.clone())
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let drag = event.drag(cx);
+                            let next = resolve_runtime_drop_target(
+                                &move_visible_ids,
+                                &drag.runtime_id,
+                                &move_rt_id,
+                                event.event.position.x >= event.bounds.center().x,
+                                true,
+                            );
+                            this.update_sidebar_runtime_drop_target(next, cx);
+                        },
+                    ))
+                    .on_drop(cx.listener(
+                        move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                            let fallback = resolve_runtime_drop_target(
+                                &drop_visible_ids,
+                                &drag.runtime_id,
+                                &drop_rt_id,
+                                true,
+                                true,
+                            );
+                            this.finish_sidebar_runtime_drag(
+                                &drag.runtime_id,
+                                &drop_available_ids,
+                                fallback,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                    ))
+                })
+                .when_some(drop_after, |this, after| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_1()
+                            .bottom_1()
+                            .w(px(2.0))
+                            .rounded_full()
+                            .bg(cx.theme().drag_border)
+                            .map(|line| if after { line.right_0() } else { line.left_0() }),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sidebar_multi_instance_selected_tab_id = Some(click_rt_id.clone());
                     this.pending_sidebar_tab_scroll = true;
@@ -31840,6 +32126,56 @@ impl VibexWorkbench {
                 );
 
             strip = strip.child(chip);
+        }
+
+        if can_reorder && let Some(last_rt_id) = visible_ids.last().cloned() {
+            let trailing_move_visible_ids = visible_ids.clone();
+            let trailing_move_last_rt_id = last_rt_id.clone();
+            let trailing_drop_visible_ids = visible_ids;
+            let trailing_drop_last_rt_id = last_rt_id;
+            let trailing_drop_available_ids = available_ids.to_vec();
+            strip = strip.child(
+                div()
+                    .id("agg-tab-trailing-drop")
+                    .flex_1()
+                    .min_w(px(12.0))
+                    .h(px(28.0))
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let drag = event.drag(cx);
+                            let next = resolve_runtime_drop_target(
+                                &trailing_move_visible_ids,
+                                &drag.runtime_id,
+                                &trailing_move_last_rt_id,
+                                true,
+                                false,
+                            );
+                            this.update_sidebar_runtime_drop_target(next, cx);
+                        },
+                    ))
+                    .on_drop(cx.listener(
+                        move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                            let fallback = resolve_runtime_drop_target(
+                                &trailing_drop_visible_ids,
+                                &drag.runtime_id,
+                                &trailing_drop_last_rt_id,
+                                true,
+                                false,
+                            );
+                            this.finish_sidebar_runtime_drag(
+                                &drag.runtime_id,
+                                &trailing_drop_available_ids,
+                                fallback,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                    )),
+            );
         }
 
         strip.into_any_element()
@@ -40320,6 +40656,8 @@ impl VibexWorkbench {
             | self.sidebar_organization_root_drop_target.take().is_some()
             | self.sidebar_session_drop_target.take().is_some()
             | self.sidebar_project_drop_target.take().is_some()
+            | self.sidebar_runtime_drop_target.take().is_some()
+            | self.sidebar_runtime_dragging_id.take().is_some()
     }
 
     fn start_sidebar_workspace_drag(
@@ -73116,6 +73454,29 @@ impl VibexWorkbench {
                                 this.finish_sidebar_group_drag(&drag.group_id, cx);
                                 cx.stop_propagation();
                             }))
+                            .on_drag_move(cx.listener(
+                                |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                                    if !this.ui_state.sidebar.multi_instance_layout.is_tabs()
+                                        && !event.bounds.contains(&event.event.position)
+                                        && this.sidebar_runtime_drop_target.is_some()
+                                    {
+                                        this.sidebar_runtime_drop_target = None;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_drop(cx.listener(
+                                |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                                    let available_ids = this.all_registered_runtime_ids();
+                                    this.finish_sidebar_runtime_drag(
+                                        &drag.runtime_id,
+                                        &available_ids,
+                                        None,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                },
+                            ))
                             // A group pane's tab dragged onto the sidebar leaves
                             // the group: the sidebar is the surface the group's
                             // members also live on, so dragging a tab out of the
@@ -73274,6 +73635,33 @@ impl VibexWorkbench {
                                             );
                                         },
                                     ))
+                                    .when(is_aggregated && !multi_instance_layout.is_tabs(), |this| {
+                                        this.on_drag_move(cx.listener(
+                                            |this,
+                                             event: &DragMoveEvent<SidebarRuntimeSectionDrag>,
+                                             _,
+                                             cx| {
+                                                if !event.bounds.contains(&event.event.position) {
+                                                    return;
+                                                }
+                                                cx.stop_propagation();
+                                                let visible_ids =
+                                                    this.visible_aggregated_runtime_ids();
+                                                let Some(last_rt_id) = visible_ids.last() else {
+                                                    return;
+                                                };
+                                                let drag = event.drag(cx);
+                                                let next = resolve_runtime_drop_target(
+                                                    &visible_ids,
+                                                    &drag.runtime_id,
+                                                    last_rt_id,
+                                                    true,
+                                                    false,
+                                                );
+                                                this.update_sidebar_runtime_drop_target(next, cx);
+                                            },
+                                        ))
+                                    })
                                     .context_menu(move |menu, window, cx| {
                                         Self::build_sidebar_root_menu(
                                             menu,
@@ -158433,6 +158821,99 @@ Intro paragraph.
         assert!(!session_display_state_suppresses_unread(
             AgentSessionState::Idle
         ));
+    }
+
+    #[test]
+    fn instance_tabs_and_grouped_sections_support_drag_reordering() {
+        let ordered = vec![
+            "local".to_string(),
+            "dev-home".to_string(),
+            "txy".to_string(),
+        ];
+
+        // Self-drop is always ignored.
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "local", "local", false, true),
+            None
+        );
+        // Adjacent neighbor: dragging `local` onto the left/top half of `dev-home`
+        // flips to `after = true` when flip is allowed (header / tab), and is a no-op
+        // when flip is disabled (expanded body / trailing spacer).
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "local", "dev-home", false, true),
+            Some(SidebarRuntimeDropTarget {
+                runtime_id: "dev-home".to_string(),
+                after: true,
+            })
+        );
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "local", "dev-home", false, false),
+            None
+        );
+        // Non-adjacent target preserves explicit before vs after insertion slots.
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "local", "txy", false, true),
+            Some(SidebarRuntimeDropTarget {
+                runtime_id: "txy".to_string(),
+                after: false,
+            })
+        );
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "local", "txy", true, true),
+            Some(SidebarRuntimeDropTarget {
+                runtime_id: "txy".to_string(),
+                after: true,
+            })
+        );
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "txy", "local", false, true),
+            Some(SidebarRuntimeDropTarget {
+                runtime_id: "local".to_string(),
+                after: false,
+            })
+        );
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "txy", "local", true, true),
+            Some(SidebarRuntimeDropTarget {
+                runtime_id: "local".to_string(),
+                after: true,
+            })
+        );
+        // Trailing drop zone after last item only activates for non-last dragged items.
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "txy", "txy", true, false),
+            None
+        );
+        assert_eq!(
+            resolve_runtime_drop_target(&ordered, "dev-home", "txy", true, false),
+            Some(SidebarRuntimeDropTarget {
+                runtime_id: "txy".to_string(),
+                after: true,
+            })
+        );
+
+        let source = include_str!("app.rs");
+        let tabs_fn = source
+            .split_once("    fn render_aggregated_instance_tabs(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Renders the body of one instance"))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_instance_tabs should remain inspectable");
+        assert!(tabs_fn.contains(".on_drag("));
+        assert!(tabs_fn.contains(".on_drag_move("));
+        assert!(tabs_fn.contains(".on_drop("));
+        assert!(tabs_fn.contains("resolve_runtime_drop_target("));
+        assert!(tabs_fn.contains("finish_sidebar_runtime_drag("));
+        assert!(tabs_fn.contains("agg-tab-trailing-drop"));
+
+        let grouped_fn = source
+            .split_once("    fn render_aggregated_sidebar_content(")
+            .and_then(|(_, tail)| tail.split_once("\n    #[allow(clippy::too_many_arguments)]\n    fn build_aggregated_runtime_menu("))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_sidebar_content should remain inspectable");
+        assert!(grouped_fn.contains(".on_drag("));
+        assert!(grouped_fn.contains("resolve_runtime_drop_target("));
+        assert!(grouped_fn.contains("finish_sidebar_runtime_drag("));
+        assert!(grouped_fn.contains("cx.has_active_drag()"));
     }
 
     /// The SSH remote home-in-use dialog rides borderless NSH, remembers the
