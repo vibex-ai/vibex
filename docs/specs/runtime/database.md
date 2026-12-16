@@ -5,7 +5,7 @@ optionally, project-level `.vibex/` metadata. The database is the durable source
 of truth for projects, sessions, timelines, Provider profiles, routes, devices,
 and audit logs.
 
-Schema ownership lives in `crates/db/src/lib.rs` (`CURRENT_SCHEMA_VERSION = 97`).
+Schema ownership lives in `crates/db/src/lib.rs` (`CURRENT_SCHEMA_VERSION = 100`).
 Scheduled task and automation graph storage contracts live in
 [Automation And History](./automation-and-history.md).
 
@@ -64,7 +64,8 @@ remote_devices(device_id, display_name, public_key, auth_secret_hash,
 remote_pairing_codes(pairing_id, code_hash, permission_level, expires_at_ms,
   claimed_device_id, created_at_ms, claimed_at_ms)
 remote_audit_logs(audit_id, device_id, action, target_kind, target_id, outcome,
-  redacted_summary, request_id, correlation_id, created_at_ms)
+  redacted_summary, request_id, correlation_id, created_at_ms,
+  event_count DEFAULT 1)
 ```
 
 Rules:
@@ -74,6 +75,11 @@ Rules:
 - Pairing codes expire and can be claimed once.
 - Audit rows store redacted summaries only; never store secrets, terminal input,
   file contents, prompt bodies, provider tokens, or raw pairing/auth material.
+- An audit row is one event unless it is an aggregated read row, which counts
+  one device's reads in one action class during one minute in `event_count`
+  (v100). Aggregated rows are upserted by a deterministic `audit_id`, so
+  repeated flushes for the same minute add to one row; see
+  [Remote Protocol](remote-protocol.md#audit-logs).
 
 ## Timeline Persistence
 
