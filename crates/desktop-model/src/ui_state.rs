@@ -1005,6 +1005,36 @@ impl SidebarRuntimeScope {
     }
 }
 
+/// How multi-instance (`All` / `Online`) projects and sessions are arranged in
+/// the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMultiInstanceLayout {
+    /// Stack every visible instance vertically as collapsible sections.
+    #[default]
+    Grouped,
+    /// Show a horizontal scrollable instance switcher strip above one
+    /// instance's full project/session tree at a time.
+    Tabs,
+}
+
+impl SidebarMultiInstanceLayout {
+    pub const fn is_grouped(&self) -> bool {
+        matches!(self, Self::Grouped)
+    }
+
+    pub const fn is_tabs(&self) -> bool {
+        matches!(self, Self::Tabs)
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Grouped => Self::Tabs,
+            Self::Tabs => Self::Grouped,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
@@ -1061,6 +1091,13 @@ pub struct SidebarUiState {
     /// this field opens in `Single { runtime_id: "local" }`.
     #[serde(default, skip_serializing_if = "SidebarRuntimeScope::is_default_local")]
     pub runtime_scope: SidebarRuntimeScope,
+    /// Multi-instance sidebar presentation: stacked collapsible sections or a
+    /// horizontal instance switcher strip above a single tree.
+    #[serde(
+        default,
+        skip_serializing_if = "SidebarMultiInstanceLayout::is_grouped"
+    )]
+    pub multi_instance_layout: SidebarMultiInstanceLayout,
     /// User-customized display order of instances in aggregated sidebar mode.
     /// Unlisted runtimes append in registration order (with `"local"` first if
     /// not yet explicitly placed).
@@ -4528,11 +4565,20 @@ mod tests {
 
         let all_state = SidebarUiState {
             runtime_scope: SidebarRuntimeScope::All,
+            multi_instance_layout: SidebarMultiInstanceLayout::Tabs,
             ..Default::default()
         };
         let all_restored: SidebarUiState =
             serde_json::from_value(serde_json::to_value(&all_state).unwrap()).unwrap();
         assert_eq!(all_restored.runtime_scope, SidebarRuntimeScope::All);
+        assert_eq!(
+            all_restored.multi_instance_layout,
+            SidebarMultiInstanceLayout::Tabs
+        );
+        assert_eq!(
+            all_restored.multi_instance_layout.toggled(),
+            SidebarMultiInstanceLayout::Grouped
+        );
 
         // Authority arrangement capacity accommodates up to 64 authorities.
         assert_eq!(SidebarUiState::AUTHORITY_ARRANGEMENT_LIMIT, 64);

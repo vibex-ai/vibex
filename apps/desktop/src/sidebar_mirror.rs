@@ -60,6 +60,8 @@ pub struct SidebarSessionMirror {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at_ms: Option<i64>,
@@ -98,6 +100,7 @@ impl SidebarSessionMirror {
             state,
             created_at_ms: session.created_at_ms,
             updated_at_ms: session.updated_at_ms,
+            last_message_at_ms: Some(session.last_message_at_ms),
             archived_at_ms: session.archived_at_ms,
             deleted_at_ms: session.deleted_at_ms,
             needs_attention,
@@ -123,6 +126,7 @@ impl SidebarSessionMirror {
             state: stable_state,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
+            last_message_at_ms: self.last_message_at_ms,
             archived_at_ms: self.archived_at_ms,
             deleted_at_ms: self.deleted_at_ms,
             needs_attention: false,
@@ -156,6 +160,8 @@ pub struct RuntimeSidebarMirror {
     pub sessions: Vec<SidebarSessionMirror>,
     #[serde(default)]
     pub session_groups: Vec<SidebarSessionGroupMirror>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<RemoteSidebarOrganizationSnapshot>,
     #[serde(default)]
     pub attention_session_ids: BTreeSet<VibexSessionId>,
     #[serde(default)]
@@ -186,6 +192,16 @@ impl RuntimeSidebarMirror {
         });
         sessions.truncate(MAX_CACHED_SESSIONS_PER_RUNTIME);
 
+        let organization = self.organization.as_ref().map(|org| {
+            let mut stripped = org.clone();
+            stripped.revision = 0;
+            stripped.unread_session_ids.clear();
+            stripped.scheduled_sends.clear();
+            stripped.queued_sends.clear();
+            stripped.worktree_lifecycle.clear();
+            stripped
+        });
+
         Self {
             runtime_id: self.runtime_id.clone(),
             display_name: self.display_name.clone(),
@@ -195,6 +211,7 @@ impl RuntimeSidebarMirror {
             workspaces: self.workspaces.clone(),
             sessions,
             session_groups: self.session_groups.clone(),
+            organization,
             attention_session_ids: BTreeSet::new(),
             running_session_count: 0,
         }
@@ -267,17 +284,18 @@ pub async fn fetch_runtime_sidebar_mirror(
     }
 
     let session_groups = org_snapshot
+        .as_ref()
         .map(|snapshot| {
             snapshot
                 .groups
-                .into_iter()
+                .iter()
                 .map(|group| SidebarSessionGroupMirror {
-                    id: group.id,
-                    name: group.name,
+                    id: group.id.clone(),
+                    name: group.name.clone(),
                     session_ids: group
                         .member_session_ids
-                        .into_iter()
-                        .filter_map(|id| VibexSessionId::parse(id).ok())
+                        .iter()
+                        .filter_map(|id| VibexSessionId::parse(id.clone()).ok())
                         .collect(),
                 })
                 .collect()
@@ -293,6 +311,7 @@ pub async fn fetch_runtime_sidebar_mirror(
         workspaces,
         sessions,
         session_groups,
+        organization: org_snapshot,
         attention_session_ids,
         running_session_count,
     })
@@ -484,6 +503,7 @@ mod tests {
             .to_string(),
             created_at_ms: 100,
             updated_at_ms,
+            last_message_at_ms: Some(updated_at_ms),
             archived_at_ms: None,
             deleted_at_ms: None,
             needs_attention: attention,
@@ -524,6 +544,7 @@ mod tests {
             }],
             sessions,
             session_groups: Vec::new(),
+            organization: None,
             attention_session_ids,
             running_session_count,
         }
