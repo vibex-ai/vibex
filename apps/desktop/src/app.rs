@@ -12506,6 +12506,26 @@ fn resolve_runtime_drop_target(
     None
 }
 
+fn normalize_sidebar_scroll_offset_y(offset_y: Pixels) -> Pixels {
+    let y = f32::from(offset_y);
+    if y.is_finite() {
+        px(y.min(0.0))
+    } else {
+        px(0.0)
+    }
+}
+
+fn clamp_sidebar_scroll_offset_y(saved_y: Pixels, max_offset_y: Pixels) -> Pixels {
+    let normalized = normalize_sidebar_scroll_offset_y(saved_y);
+    let max_y = f32::from(max_offset_y);
+    let min_y = if max_y.is_finite() {
+        -max_y.max(0.0)
+    } else {
+        0.0
+    };
+    normalized.clamp(px(min_y), px(0.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarProjectDropTarget {
     project_id: String,
@@ -14222,6 +14242,18 @@ pub struct VibexWorkbench {
     sidebar_runtime_dragging_id: Option<String>,
     /// Selected instance tab in `SidebarMultiInstanceLayout::Tabs` mode.
     sidebar_multi_instance_selected_tab_id: Option<String>,
+    /// Last vertical scroll offset (`y <= 0`) remembered per runtime id while in
+    /// `SidebarMultiInstanceLayout::Tabs` mode.
+    sidebar_instance_tab_scroll_offsets: HashMap<String, Pixels>,
+    /// Runtime id whose session tree was last rendered in `Tabs` mode, used to
+    /// capture its outgoing scroll offset before switching to another tab.
+    sidebar_last_rendered_instance_tab_id: Option<String>,
+    /// Deferred post-layout vertical scroll restore `(runtime_id, saved_offset_y, seq)`
+    /// for `SidebarMultiInstanceLayout::Tabs` so restoring a tall tab after a shorter
+    /// tab is clamped against the incoming tab's measured height.
+    pending_sidebar_instance_tab_scroll_restore: Option<(String, Pixels, u64)>,
+    /// Monotonic generation counter invalidating stale deferred tab scroll restores.
+    sidebar_instance_tab_scroll_restore_seq: u64,
     /// Horizontal scroll handle for the multi-instance tab strip row.
     sidebar_instance_tabs_scroll: ScrollHandle,
     /// Scroll anchor bound to the selected instance tab chip for horizontal reveal.
@@ -16723,6 +16755,10 @@ impl VibexWorkbench {
             sidebar_runtime_drop_target: None,
             sidebar_runtime_dragging_id: None,
             sidebar_multi_instance_selected_tab_id: None,
+            sidebar_instance_tab_scroll_offsets: HashMap::new(),
+            sidebar_last_rendered_instance_tab_id: None,
+            pending_sidebar_instance_tab_scroll_restore: None,
+            sidebar_instance_tab_scroll_restore_seq: 0,
             sidebar_instance_tabs_scroll,
             sidebar_selected_instance_tab_anchor,
             pending_sidebar_tab_scroll: false,
@@ -30080,6 +30116,11 @@ impl VibexWorkbench {
     fn set_sidebar_runtime_scope(&mut self, scope: SidebarRuntimeScope, cx: &mut Context<Self>) {
         self.close_runtime_manager(cx);
         if self.ui_state.sidebar.runtime_scope != scope {
+            if self.is_sidebar_instance_tabs_view_active() && !scope.is_aggregated() {
+                self.save_current_sidebar_instance_tab_scroll_offset();
+                self.sidebar_last_rendered_instance_tab_id = None;
+                self.cancel_pending_sidebar_instance_tab_scroll_restore();
+            }
             self.ui_state.sidebar.runtime_scope = scope;
             self.queue_ui_state();
         }
@@ -30091,10 +30132,109 @@ impl VibexWorkbench {
     fn select_single_runtime_scope(&mut self, id: String, cx: &mut Context<Self>) {
         let target_scope = SidebarRuntimeScope::single(&id);
         if self.ui_state.sidebar.runtime_scope != target_scope {
+            if self.is_sidebar_instance_tabs_view_active() {
+                self.save_current_sidebar_instance_tab_scroll_offset();
+                self.sidebar_last_rendered_instance_tab_id = None;
+                self.cancel_pending_sidebar_instance_tab_scroll_restore();
+            }
             self.ui_state.sidebar.runtime_scope = target_scope;
             self.queue_ui_state();
         }
         self.switch_to_runtime(id, cx);
+    }
+
+    /// Returns whether the sidebar is currently rendering the multi-instance
+    /// `Tabs` view (aggregated scope + `SidebarMultiInstanceLayout::Tabs`).
+    fn is_sidebar_instance_tabs_view_active(&self) -> bool {
+        self.ui_state.sidebar.runtime_scope.is_aggregated()
+            && self.ui_state.sidebar.multi_instance_layout.is_tabs()
+    }
+
+    /// Cancels any queued post-layout vertical scroll restore for instance tabs.
+    fn cancel_pending_sidebar_instance_tab_scroll_restore(&mut self) {
+        self.pending_sidebar_instance_tab_scroll_restore = None;
+        self.sidebar_instance_tab_scroll_restore_seq =
+            self.sidebar_instance_tab_scroll_restore_seq.wrapping_add(1);
+    }
+
+    /// Captures the current sidebar vertical scroll offset under whichever
+    /// instance tab is presently rendered in `Tabs` view.
+    fn save_current_sidebar_instance_tab_scroll_offset(&mut self) {
+        if !self.is_sidebar_instance_tabs_view_active()
+            && self.sidebar_last_rendered_instance_tab_id.is_none()
+        {
+            return;
+        }
+        let Some(outgoing_id) = self
+            .sidebar_last_rendered_instance_tab_id
+            .as_deref()
+            .or(self.sidebar_multi_instance_selected_tab_id.as_deref())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let offset_y = normalize_sidebar_scroll_offset_y(self.sidebar_scroll.offset().y);
+        self.sidebar_instance_tab_scroll_offsets
+            .insert(outgoing_id, offset_y);
+    }
+
+    /// Restores the remembered vertical scroll offset for `runtime_id` (or
+    /// `0.0` if never scrolled yet) immediately and again after the incoming
+    /// tab finishes layout so GPUI clamps against the incoming list height.
+    fn restore_sidebar_instance_tab_scroll_offset(&mut self, runtime_id: &str) {
+        let saved_y = self
+            .sidebar_instance_tab_scroll_offsets
+            .get(runtime_id)
+            .copied()
+            .map(normalize_sidebar_scroll_offset_y)
+            .unwrap_or(px(0.0));
+        self.sidebar_scroll.set_offset(point(px(0.0), saved_y));
+        self.sidebar_instance_tab_scroll_restore_seq =
+            self.sidebar_instance_tab_scroll_restore_seq.wrapping_add(1);
+        self.pending_sidebar_instance_tab_scroll_restore = Some((
+            runtime_id.to_string(),
+            saved_y,
+            self.sidebar_instance_tab_scroll_restore_seq,
+        ));
+    }
+
+    /// Selects an instance tab in `SidebarMultiInstanceLayout::Tabs`, saving
+    /// the outgoing tab's scroll offset and optionally restoring the incoming
+    /// tab's remembered vertical scroll offset.
+    fn select_sidebar_instance_tab(
+        &mut self,
+        runtime_id: &str,
+        restore_scroll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target = runtime_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        let current_tab = self
+            .sidebar_multi_instance_selected_tab_id
+            .as_deref()
+            .or(self.sidebar_last_rendered_instance_tab_id.as_deref());
+        if current_tab == Some(target) {
+            self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
+            self.pending_sidebar_tab_scroll = true;
+            cx.notify();
+            return;
+        }
+        if self.is_sidebar_instance_tabs_view_active() {
+            self.save_current_sidebar_instance_tab_scroll_offset();
+        }
+        self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
+        if self.is_sidebar_instance_tabs_view_active() {
+            self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
+            if restore_scroll {
+                self.restore_sidebar_instance_tab_scroll_offset(target);
+            } else {
+                self.cancel_pending_sidebar_instance_tab_scroll_restore();
+            }
+        }
+        self.pending_sidebar_tab_scroll = true;
+        cx.notify();
     }
 
     /// Keeps the selected instance tab in `SidebarMultiInstanceLayout::Tabs`
@@ -30105,13 +30245,24 @@ impl VibexWorkbench {
         if target.is_empty() {
             return false;
         }
+        let current_tab = self
+            .sidebar_multi_instance_selected_tab_id
+            .as_deref()
+            .or(self.sidebar_last_rendered_instance_tab_id.as_deref());
+        let switching_tab = current_tab != Some(target);
         let changed = self.sidebar_multi_instance_selected_tab_id.as_deref() != Some(target);
         if changed {
+            let in_tabs_view = self.is_sidebar_instance_tabs_view_active();
+            if switching_tab && in_tabs_view {
+                self.save_current_sidebar_instance_tab_scroll_offset();
+            }
             self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
-            if self.ui_state.sidebar.runtime_scope.is_aggregated()
-                && self.ui_state.sidebar.multi_instance_layout.is_tabs()
-            {
+            if in_tabs_view {
+                self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
                 self.pending_sidebar_tab_scroll = true;
+                if switching_tab && !self.pending_sidebar_locate_selected {
+                    self.restore_sidebar_instance_tab_scroll_offset(target);
+                }
             }
         }
         changed
@@ -31110,6 +31261,24 @@ impl VibexWorkbench {
             None
         };
 
+        if let Some(next_tab_id) = selected_tab_id.as_deref() {
+            if self.sidebar_last_rendered_instance_tab_id.as_deref() != Some(next_tab_id) {
+                if let Some(prev_tab_id) = self.sidebar_last_rendered_instance_tab_id.take() {
+                    let offset_y = normalize_sidebar_scroll_offset_y(self.sidebar_scroll.offset().y);
+                    self.sidebar_instance_tab_scroll_offsets
+                        .insert(prev_tab_id, offset_y);
+                }
+                self.sidebar_last_rendered_instance_tab_id = Some(next_tab_id.to_string());
+                if self.pending_sidebar_instance_tab_scroll_restore.is_none()
+                    && !self.pending_sidebar_locate_selected
+                {
+                    self.restore_sidebar_instance_tab_scroll_offset(next_tab_id);
+                }
+            }
+        } else {
+            self.sidebar_last_rendered_instance_tab_id = None;
+        }
+
         let instance_tabs_strip = selected_tab_id.as_deref().map(|selected_id| {
             self.render_aggregated_instance_tabs(
                 &model.sections,
@@ -32052,9 +32221,7 @@ impl VibexWorkbench {
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sidebar_multi_instance_selected_tab_id = Some(click_rt_id.clone());
-                    this.pending_sidebar_tab_scroll = true;
-                    cx.notify();
+                    this.select_sidebar_instance_tab(&click_rt_id, true, cx);
                 }))
                 .context_menu(move |menu, window, cx| {
                     Self::build_aggregated_runtime_menu(
@@ -66054,6 +66221,7 @@ impl VibexWorkbench {
             self.queue_agent_ui_state();
             self.publish_sidebar_invalidation();
         }
+        self.cancel_pending_sidebar_instance_tab_scroll_restore();
         let selected_session_scroll_anchor = self.selected_session_scroll_anchor.clone();
         let sidebar_scroll = self.sidebar_scroll.clone();
         let scroll_to_selected = move |window: &mut Window, cx: &mut App| {
@@ -73142,20 +73310,29 @@ impl VibexWorkbench {
                                         .icon(sidebar_icon(icon_path))
                                         .tooltip(tip)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.is_sidebar_instance_tabs_view_active() {
+                                                this.save_current_sidebar_instance_tab_scroll_offset();
+                                                this.sidebar_last_rendered_instance_tab_id = None;
+                                                this.cancel_pending_sidebar_instance_tab_scroll_restore();
+                                            }
                                             this.ui_state.sidebar.multi_instance_layout = this
                                                 .ui_state
                                                 .sidebar
                                                 .multi_instance_layout
                                                 .toggled();
-                                            if this.ui_state.sidebar.multi_instance_layout.is_tabs()
-                                            {
+                                            if this.is_sidebar_instance_tabs_view_active() {
                                                 let active_id = this
                                                     .runtime_registry
                                                     .active_runtime_id()
                                                     .to_string();
                                                 this.sidebar_multi_instance_selected_tab_id =
-                                                    Some(active_id);
+                                                    Some(active_id.clone());
+                                                this.sidebar_last_rendered_instance_tab_id =
+                                                    Some(active_id.clone());
                                                 this.pending_sidebar_tab_scroll = true;
+                                                this.restore_sidebar_instance_tab_scroll_offset(
+                                                    &active_id,
+                                                );
                                             }
                                             this.queue_ui_state();
                                             cx.notify();
@@ -123802,6 +123979,30 @@ impl Render for VibexWorkbench {
                 });
             });
         }
+        if let Some((target_rt_id, saved_y, seq)) =
+            self.pending_sidebar_instance_tab_scroll_restore.take()
+        {
+            let workbench = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = workbench.update(cx, |this, cx| {
+                    if this.sidebar_instance_tab_scroll_restore_seq != seq
+                        || !this.is_sidebar_instance_tabs_view_active()
+                        || this.sidebar_last_rendered_instance_tab_id.as_deref()
+                            != Some(target_rt_id.as_str())
+                    {
+                        return;
+                    }
+                    let clamped_y = clamp_sidebar_scroll_offset_y(
+                        saved_y,
+                        this.sidebar_scroll.max_offset().y,
+                    );
+                    if (this.sidebar_scroll.offset().y - clamped_y).abs() > px(0.5) {
+                        this.sidebar_scroll.set_offset(point(px(0.0), clamped_y));
+                        cx.notify();
+                    }
+                });
+            });
+        }
         if self.session_removal_new_session_pending {
             self.session_removal_new_session_pending = false;
             let workbench = cx.weak_entity();
@@ -158916,6 +159117,80 @@ Intro paragraph.
         assert!(grouped_fn.contains("cx.has_active_drag()"));
     }
 
+    #[test]
+    fn instance_tabs_remember_and_restore_scroll_offset_per_runtime() {
+        assert_eq!(normalize_sidebar_scroll_offset_y(px(-320.0)), px(-320.0));
+        assert_eq!(normalize_sidebar_scroll_offset_y(px(0.0)), px(0.0));
+        assert_eq!(normalize_sidebar_scroll_offset_y(px(28.0)), px(0.0));
+        assert_eq!(normalize_sidebar_scroll_offset_y(px(f32::NAN)), px(0.0));
+
+        assert_eq!(
+            clamp_sidebar_scroll_offset_y(px(-600.0), px(1200.0)),
+            px(-600.0)
+        );
+        assert_eq!(
+            clamp_sidebar_scroll_offset_y(px(-600.0), px(240.0)),
+            px(-240.0)
+        );
+        assert_eq!(
+            clamp_sidebar_scroll_offset_y(px(-600.0), px(0.0)),
+            px(0.0)
+        );
+        assert_eq!(
+            clamp_sidebar_scroll_offset_y(px(-600.0), px(-40.0)),
+            px(0.0)
+        );
+        assert_eq!(
+            clamp_sidebar_scroll_offset_y(px(40.0), px(800.0)),
+            px(0.0)
+        );
+
+        let source = include_str!("app.rs");
+
+        let tabs_fn = source
+            .split_once("    fn render_aggregated_instance_tabs(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Renders the body of one instance"))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_instance_tabs should remain inspectable");
+        assert!(
+            tabs_fn.contains("this.select_sidebar_instance_tab(&click_rt_id, true, cx);"),
+            "clicking an instance tab must route through select_sidebar_instance_tab to save/restore scroll offsets"
+        );
+
+        let sync_fn = source
+            .split_once("    fn sync_sidebar_tab_to_runtime(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Makes `runtime_id`'s section visible"))
+            .map(|(body, _)| body)
+            .expect("sync_sidebar_tab_to_runtime should remain inspectable");
+        assert!(sync_fn.contains("self.save_current_sidebar_instance_tab_scroll_offset();"));
+        assert!(sync_fn.contains("self.restore_sidebar_instance_tab_scroll_offset(target);"));
+
+        let locator = source
+            .split_once("    fn locate_selected_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn toggle_sidebar_hierarchy_mode("))
+            .map(|(body, _)| body)
+            .expect("locate_selected_session should remain inspectable");
+        assert!(
+            locator.contains("self.cancel_pending_sidebar_instance_tab_scroll_restore();"),
+            "explicit locate-to-session must cancel any pending tab scroll restore"
+        );
+
+        let aggregated_fn = source
+            .split_once("    fn render_aggregated_sidebar_content(")
+            .and_then(|(_, tail)| {
+                tail.split_once(
+                    "\n    #[allow(clippy::too_many_arguments)]\n    fn build_aggregated_runtime_menu(",
+                )
+            })
+            .map(|(body, _)| body)
+            .expect("render_aggregated_sidebar_content should remain inspectable");
+        assert!(aggregated_fn.contains("self.sidebar_last_rendered_instance_tab_id"));
+        assert!(aggregated_fn.contains("self.restore_sidebar_instance_tab_scroll_offset("));
+
+        assert!(source.contains("self.pending_sidebar_instance_tab_scroll_restore.take()"));
+        assert!(source.contains("clamp_sidebar_scroll_offset_y("));
+    }
+
     /// The SSH remote home-in-use dialog rides borderless NSH, remembers the
     /// user's chosen connection mode on the SSH profile for subsequent
     /// connections, and lets the user change that mode anytime in Remote
@@ -168343,3 +168618,4 @@ mod route_picker_tests {
         assert!(!helper.contains("submit_new_session"));
     }
 }
+
