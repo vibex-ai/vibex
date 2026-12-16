@@ -10924,8 +10924,10 @@ dependencies = [
  "vibex-phone",
  "vibex-relay",
  "vibex-remote",
+ "vibex-remote-client",
  "vibex-terminal",
  "vibex-terminal-ui",
+ "vibex-workspace-snapshot",
  "webpki-root-certs",
  "zip",
 ]

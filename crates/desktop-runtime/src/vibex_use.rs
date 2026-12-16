@@ -111,6 +111,7 @@ pub struct VibexUseService {
     bots: std::sync::OnceLock<crate::BotHandle>,
     git: std::sync::OnceLock<crate::GitHandle>,
     forge: std::sync::OnceLock<crate::ForgeHandle>,
+    compute: std::sync::OnceLock<Arc<crate::ComputeRuntime>>,
 }
 
 impl VibexUseService {
@@ -137,6 +138,7 @@ impl VibexUseService {
             bots: std::sync::OnceLock::new(),
             git: std::sync::OnceLock::new(),
             forge: std::sync::OnceLock::new(),
+            compute: std::sync::OnceLock::new(),
         })
     }
 
@@ -150,6 +152,10 @@ impl VibexUseService {
 
     pub fn attach_forge(&self, forge: crate::ForgeHandle) {
         let _ = self.forge.set(forge);
+    }
+
+    pub fn attach_compute(&self, compute: Arc<crate::ComputeRuntime>) {
+        let _ = self.compute.set(compute);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -536,9 +542,16 @@ impl VibexUseService {
             )?
             .is_some(),
             forge_tools_available: self.forge_tools_available_for_actor(conn, actor),
+            remote_exec_available: false,
+            remote_jobs_available: false,
             presentation,
             available_tools: Vec::new(),
         };
+        if let Some(compute) = self.compute.get() {
+            let (exec, jobs) = compute.availability(&actor.session_id);
+            capability.remote_exec_available = exec && !Self::is_read_only_run(conn, actor)?;
+            capability.remote_jobs_available = jobs;
+        }
         capability.available_tools = vibex_core::vibex_use_tool_definitions(&capability)
             .into_iter()
             .map(|definition| definition.name)
@@ -6125,6 +6138,9 @@ impl VibexUseToolHost for VibexUseService {
                 | VibexUseTool::ForgeCreateReleaseDraft => {
                     self.dispatch_forge_tool(&actor, tool, &arguments).await
                 }
+                VibexUseTool::RemoteExec => self.remote_exec(&actor, &arguments).await,
+                VibexUseTool::RemoteJob => self.remote_job(&actor, &arguments).await,
+                VibexUseTool::RemoteJobCancel => self.remote_job_cancel(&actor, &arguments).await,
             };
             if result.is_ok()
                 && !matches!(tool, VibexUseTool::BotNoop)
@@ -6169,6 +6185,68 @@ impl VibexUseToolHost for VibexUseService {
 }
 
 impl VibexUseService {
+    fn compute_runtime(&self) -> VibexResult<Arc<crate::ComputeRuntime>> {
+        self.compute.get().cloned().ok_or_else(|| {
+            VibexError::capability(
+                use_codes::CAPABILITY_UNAVAILABLE,
+                "compute workers are not available in this runtime",
+            )
+        })
+    }
+
+    /// A Look Around Bot run is read-only: shipping its workspace to another
+    /// machine and running code there is never offered to it.
+    fn is_read_only_run(conn: &DbConnection, actor: &VibexUseActor) -> VibexResult<bool> {
+        Ok(
+            vibex_db::BotSessionRepository::get_by_session(conn, &actor.session_id)?
+                .is_some_and(|link| link.kind == vibex_core::BotSessionKind::LookAroundRun),
+        )
+    }
+
+    /// `vibex_remote_exec`: the job ships the caller session's own checkout.
+    async fn remote_exec(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let compute = self.compute_runtime()?;
+        let conn = self.open()?;
+        if Self::is_read_only_run(&conn, actor)? {
+            return Err(VibexError::capability(
+                use_codes::CAPABILITY_UNAVAILABLE,
+                "a read-only Look Around run cannot run commands on a compute worker",
+            ));
+        }
+        let session = SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
+            VibexError::new(
+                ErrorCategory::Permission,
+                use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                "session not found",
+            )
+        })?;
+        compute.exec(&session, arguments).await
+    }
+
+    async fn remote_job(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        self.compute_runtime()?
+            .job(&actor.session_id, arguments)
+            .await
+    }
+
+    async fn remote_job_cancel(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        self.compute_runtime()?
+            .cancel_for_session(&actor.session_id, arguments)
+            .await
+    }
+
     fn require_bot_context(
         &self,
         actor: &VibexUseActor,
