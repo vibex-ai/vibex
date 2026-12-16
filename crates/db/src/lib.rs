@@ -2504,7 +2504,15 @@ impl WorkspaceRepository {
         ))
     }
 
-    pub fn delete_workspace(conn: &mut Connection, workspace_id: &WorkspaceId) -> VibexResult<()> {
+    /// Soft-deletes the workspace and every live session in it.
+    ///
+    /// Returns the ids of the sessions this deletion removed: it bypasses the
+    /// Agent manager, so the caller has to announce them to whoever draws a
+    /// session list (`AgentManager::announce_sessions_removed`).
+    pub fn delete_workspace(
+        conn: &mut Connection,
+        workspace_id: &WorkspaceId,
+    ) -> VibexResult<Vec<VibexSessionId>> {
         let now = unix_timestamp_ms();
         let tx = conn.transaction().map_err(storage_err(
             "workspace_delete_transaction_failed",
@@ -2529,6 +2537,7 @@ impl WorkspaceRepository {
                 "workspace was not found",
             ));
         }
+        let removed = live_session_ids(&tx, "workspace_id", workspace_id.as_str())?;
         tx.execute(
             "
             UPDATE agent_sessions
@@ -2545,7 +2554,7 @@ impl WorkspaceRepository {
             "workspace_delete_commit_failed",
             "failed to commit workspace delete",
         ))?;
-        Ok(())
+        Ok(removed)
     }
 
     fn find_project_by_root(
@@ -2703,7 +2712,12 @@ impl WorkspaceRepository {
         Ok(project)
     }
 
-    pub fn delete_project(conn: &mut Connection, project_id: &ProjectId) -> VibexResult<()> {
+    /// Soft-deletes the project, its workspaces and every live session in
+    /// them, returning the removed session ids (see [`Self::delete_workspace`]).
+    pub fn delete_project(
+        conn: &mut Connection,
+        project_id: &ProjectId,
+    ) -> VibexResult<Vec<VibexSessionId>> {
         let now = unix_timestamp_ms();
         let tx = conn.transaction().map_err(storage_err(
             "project_delete_transaction_failed",
@@ -2752,6 +2766,7 @@ impl WorkspaceRepository {
             "workspace_delete_failed",
             "failed to delete project workspaces",
         ))?;
+        let removed = live_session_ids(&tx, "project_id", project_id.as_str())?;
         tx.execute(
             "
             UPDATE agent_sessions
@@ -2768,8 +2783,41 @@ impl WorkspaceRepository {
             "project_delete_commit_failed",
             "failed to commit project delete",
         ))?;
-        Ok(())
+        Ok(removed)
     }
+}
+
+/// Live (not yet deleted) session ids whose `column` is `value`. `column` is
+/// one of the two fixed owner columns, never caller input.
+fn live_session_ids(
+    conn: &Connection,
+    column: &'static str,
+    value: &str,
+) -> VibexResult<Vec<VibexSessionId>> {
+    debug_assert!(matches!(column, "workspace_id" | "project_id"));
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT session_id FROM agent_sessions WHERE {column} = ?1 AND deleted_at_ms IS NULL"
+        ))
+        .map_err(storage_err(
+            "owned_session_list_failed",
+            "failed to list the sessions a deletion removes",
+        ))?;
+    let ids = statement
+        .query_map(params![value], |row| row.get::<_, String>(0))
+        .map_err(storage_err(
+            "owned_session_list_failed",
+            "failed to list the sessions a deletion removes",
+        ))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage_err(
+            "owned_session_list_failed",
+            "failed to list the sessions a deletion removes",
+        ))?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| VibexSessionId::parse(id).ok())
+        .collect())
 }
 
 impl SessionRepository {
@@ -21830,7 +21878,17 @@ mod tests {
         };
         SessionRepository::insert(&conn, &session).unwrap();
 
-        WorkspaceRepository::delete_project(&mut conn, &project.id).unwrap();
+        // The deletion bypasses the Agent manager, so it names the sessions it
+        // removed for the caller to announce; a second call removes none.
+        assert_eq!(
+            WorkspaceRepository::delete_project(&mut conn, &project.id).unwrap(),
+            vec![session.id.clone()]
+        );
+        assert!(
+            WorkspaceRepository::delete_project(&mut conn, &project.id)
+                .unwrap()
+                .is_empty()
+        );
 
         assert!(sentinel_path.exists());
         assert!(WorkspaceRepository::list(&conn).unwrap().is_empty());
@@ -21889,7 +21947,10 @@ mod tests {
         };
         SessionRepository::insert(&conn, &session).unwrap();
 
-        WorkspaceRepository::delete_workspace(&mut conn, &workspace.id).unwrap();
+        assert_eq!(
+            WorkspaceRepository::delete_workspace(&mut conn, &workspace.id).unwrap(),
+            vec![session.id.clone()]
+        );
 
         assert!(sentinel_path.exists());
         assert!(WorkspaceRepository::list(&conn).unwrap().is_empty());

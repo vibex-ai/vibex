@@ -33253,7 +33253,10 @@ impl VibexWorkbench {
         let agent_streaming_surface_visible = self.agent_streaming_surface_visible.clone();
         let pump_backend = backend.clone();
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
-            let Ok(mut subscription) = pump_backend.subscribe() else {
+            // This pump drives the overview, the consumer of the catalogue
+            // mirror, so a `sidebar` event at a revision it already installed
+            // is not passed on. The pooled sidebar pumps subscribe plainly.
+            let Ok(mut subscription) = pump_backend.subscribe_session_catalog_consumer() else {
                 let _ = signal_tx.send(RuntimeUiSignal::RemoteReconnecting).await;
                 return;
             };
@@ -33699,13 +33702,25 @@ impl VibexWorkbench {
         }
     }
 
+    /// Commits a catalogue sync whose rows and flagged projections this shell
+    /// installed; see `SessionCatalogSync::commit_token`.
+    fn commit_session_catalog(&self, token: u64) {
+        if let Some(workflow) = self.shared_workflow.as_ref() {
+            workflow.agent.commit_session_catalog(token);
+        } else if let Some(backend) = self.backend.as_ref() {
+            backend.agent().commit_session_catalog(token);
+        }
+    }
+
     /// Starts the pass a coalesced request asked for, skipping the Agent and
     /// Profile catalogue unless a reconnect asked for it or none is loaded.
     fn start_coalesced_agent_overview(&mut self, cx: &mut Context<Self>) {
         let needs_catalog = std::mem::take(&mut self.remote_reads.overview_needs_catalog);
         self.remote_reads.overview_light_next = !needs_catalog;
+        self.remote_reads.overview_delta_next = true;
         self.load_agent_overview(cx);
         self.remote_reads.overview_light_next = false;
+        self.remote_reads.overview_delta_next = false;
     }
 
     /// Marks the overview pass settled and schedules the follow-up a request
@@ -33754,6 +33769,10 @@ impl VibexWorkbench {
         // a mutation or a registry change that may have touched the catalogue.
         let include_agent_catalog = !std::mem::take(&mut self.remote_reads.overview_light_next)
             || !self.remote_reads.overview_catalog_loaded;
+        // An invalidation-driven pass may read only what changed in the
+        // session catalogue (a runtime with `catalog_delta_v1`), and then only
+        // the projections the change touched. A direct pass reads it all.
+        let catalog_delta = std::mem::take(&mut self.remote_reads.overview_delta_next);
         let authority = self.ui_state.sidebar.active_authority().to_string();
         let reconciles_optimistic_session_deletions =
             self.optimistic_session_deletion_reconciliation_pending;
@@ -33784,13 +33803,27 @@ impl VibexWorkbench {
             } else {
                 Vec::new()
             };
+        // The workspace list the shell already holds stands in for a re-read
+        // when the catalogue says no workspace changed. An optimistic project
+        // deletion filters that list, so it is never reused while one is open.
+        let held_workspaces = (catalog_delta
+            && !reconciles_optimistic_project_deletions
+            && self.optimistically_removed_project_ids.is_empty()
+            && !self.workspaces.is_empty())
+        .then(|| self.workspaces.clone());
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let sessions = if let Some(shared_agent) = shared_agent {
-                shared_agent.list_sessions(false).await?
+            let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
+                shared_agent.sync_session_catalog(!catalog_delta).await?
             } else {
-                backend.agent().list_sessions(false).await?
+                backend.agent().sync_session_catalog(!catalog_delta).await?
             };
+            // The catalogue revision this pass read is committed only once
+            // the pass has installed the rows and every projection the change
+            // flagged. A pass that fails, is superseded, or drops a flagged
+            // projection leaves it uncommitted, so the next pass reads whole.
+            let mut catalog_commit = catalog.commit_token;
+            let sessions = catalog.sessions;
             let pending_submissions = local_authority
                 .as_ref()
                 .and_then(|runtime| {
@@ -33801,13 +33834,23 @@ impl VibexWorkbench {
                         .ok()
                 })
                 .unwrap_or_default();
-            let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = backend
-                .workspace()
-                .list_workspaces()
-                .await?
-                .into_iter()
-                .map(|summary| (summary.project, summary.workspace))
-                .collect();
+            let held_workspaces = held_workspaces.filter(|held| {
+                !catalog.workspaces_changed
+                    && sessions.iter().all(|session| {
+                        held.iter()
+                            .any(|(_, workspace)| workspace.id == session.workspace_id)
+                    })
+            });
+            let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = match held_workspaces {
+                Some(held) => held,
+                None => backend
+                    .workspace()
+                    .list_workspaces()
+                    .await?
+                    .into_iter()
+                    .map(|summary| (summary.project, summary.workspace))
+                    .collect(),
+            };
             let agent_catalog = if include_agent_catalog {
                 let agents = backend
                     .management()
@@ -33822,17 +33865,23 @@ impl VibexWorkbench {
             } else {
                 None
             };
-            let remote_sidebar_organization = if local_authority.is_none() {
-                backend.sidebar().sidebar_organization().await.ok()
-            } else {
-                None
-            };
+            let remote_sidebar_organization =
+                if local_authority.is_none() && catalog.sidebar_changed {
+                    let organization = backend.sidebar().sidebar_organization().await.ok();
+                    if organization.is_none() {
+                        catalog_commit = None;
+                    }
+                    organization
+                } else {
+                    None
+                };
             Ok::<_, vibex_backend::BackendError>((
                 sessions,
                 pending_submissions,
                 workspaces,
                 agent_catalog,
                 remote_sidebar_organization,
+                catalog_commit,
             ))
         });
         self.agent_overview_task = Some(cx.spawn(
@@ -33855,6 +33904,7 @@ impl VibexWorkbench {
                             workspaces,
                             agent_catalog,
                             remote_sidebar_organization,
+                            catalog_commit,
                         ))) => {
                             if reconciles_optimistic_session_deletions {
                                 // The runtime's answer decides the optimistic
@@ -34173,6 +34223,7 @@ impl VibexWorkbench {
                                         .map(|session| session.id.as_str().to_string()),
                                 );
                             }
+                            let mut sidebar_installed = remote_sidebar_organization.is_none();
                             if let Some(snapshot) = remote_sidebar_organization.as_ref()
                                 && this.remote_client.is_some()
                                 && this.remote_sidebar_mutation_epoch == sidebar_mutation_epoch
@@ -34181,6 +34232,13 @@ impl VibexWorkbench {
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
+                                sidebar_installed = true;
+                            }
+                            // Rows, workspaces and (when flagged) the sidebar
+                            // organisation are installed: the revision they
+                            // were read at is now this shell's.
+                            if let Some(token) = catalog_commit.filter(|_| sidebar_installed) {
+                                this.commit_session_catalog(token);
                             }
                             this.reconcile_sidebar_state();
                             if let Some(explicit_project_id) = scoped_new_session_target {

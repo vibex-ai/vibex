@@ -870,6 +870,16 @@ impl AgentManager {
         self.session_removals.subscribe()
     }
 
+    /// Announces sessions a deletion outside the manager removed (a workspace
+    /// or project deletion soft-deletes its sessions in the same transaction),
+    /// so every listener of [`Self::subscribe_session_removals`] drops them
+    /// exactly as it drops a session the manager deleted. Call after commit.
+    pub fn announce_sessions_removed(&self, session_ids: Vec<VibexSessionId>) {
+        if !session_ids.is_empty() {
+            let _ = self.session_removals.send(session_ids);
+        }
+    }
+
     /// Sessions whose running turn was explicitly interrupted.
     pub fn subscribe_session_interrupts(&self) -> broadcast::Receiver<VibexSessionId> {
         self.session_interrupts.subscribe()

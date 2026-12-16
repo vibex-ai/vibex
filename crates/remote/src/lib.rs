@@ -97,7 +97,9 @@ pub use team::RemoteTeamService;
 
 mod identity;
 pub use identity::{RemoteIdentity, RemoteIdentityStore};
+mod catalog;
 mod connection_auth;
+use catalog::{CatalogChangeKind, CatalogDeltaPlan, RemoteCatalogLog};
 mod gateway;
 mod lan_pairing;
 mod pairing_v2;
@@ -174,6 +176,9 @@ struct RemoteRouterState {
     forge_service: Option<Arc<dyn RemoteForgeService>>,
     workbench: Option<RemoteWorkbenchRuntime>,
     provider: Option<RemoteProviderRuntime>,
+    /// Revision log of the root-session catalogue. Shared by every clone of the
+    /// dispatcher, and with the gateway that publishes its `sidebar` events.
+    catalog: Arc<RemoteCatalogLog>,
 }
 
 #[async_trait]
@@ -1047,6 +1052,7 @@ impl RemoteRouterState {
             forge_service: None,
             workbench: None,
             provider: None,
+            catalog: Arc::default(),
         }
     }
 
@@ -1079,6 +1085,7 @@ impl RemoteRouterState {
             forge_service: None,
             workbench: None,
             provider: None,
+            catalog: Arc::default(),
         }
     }
 
@@ -1116,6 +1123,7 @@ impl RemoteRouterState {
             forge_service: None,
             workbench: Some(workbench),
             provider: Some(provider),
+            catalog: Arc::default(),
         }
     }
 
@@ -1155,6 +1163,7 @@ impl RemoteRouterState {
             forge_service: None,
             workbench: Some(workbench),
             provider: Some(provider),
+            catalog: Arc::default(),
         }
     }
 
@@ -1205,6 +1214,12 @@ impl RemoteRouterState {
 }
 
 impl RemoteDispatcher {
+    /// The catalogue revision log this dispatcher answers `ListSessionsSince`
+    /// from. The gateway records into it and emits its `sidebar` events.
+    pub(crate) fn catalog_log(&self) -> Arc<RemoteCatalogLog> {
+        self.state.catalog.clone()
+    }
+
     pub fn new(config: RemoteServiceConfig) -> Self {
         Self {
             state: RemoteRouterState::new(config),
@@ -5617,6 +5632,66 @@ fn remote_runtime_probe_source(
     })
 }
 
+/// Answers `ListSessionsSince` from the catalogue log.
+///
+/// The plan's revision is read before the catalogue, so the rows returned are
+/// at least as new as the revision the client stores. A delta that names no
+/// session does not touch the database at all.
+async fn sessions_since(
+    manager: &AgentManager,
+    catalog: &RemoteCatalogLog,
+    catalog_epoch: Option<u64>,
+    since_revision: Option<u64>,
+) -> VibexResult<vibex_core::RemoteAgentSessionsSinceResponse> {
+    match catalog.plan(catalog_epoch, since_revision) {
+        CatalogDeltaPlan::Full { revision } => Ok(vibex_core::RemoteAgentSessionsSinceResponse {
+            catalog_epoch: catalog.epoch(),
+            revision,
+            full: true,
+            upserted: manager.list_root_sessions(false).await?,
+            removed: Vec::new(),
+            sidebar_changed: true,
+            workspaces_changed: true,
+        }),
+        CatalogDeltaPlan::Delta {
+            revision,
+            session_ids,
+            sidebar_changed,
+            workspaces_changed,
+        } => {
+            let (upserted, removed) = if session_ids.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                // The same rows `ListSessions { include_archived: false }`
+                // returns, so a changed id that is not among them has left the
+                // catalogue: deleted, archived, or now a delegated child.
+                let roots = manager.list_root_sessions(false).await?;
+                let wanted = session_ids
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let upserted = roots
+                    .into_iter()
+                    .filter(|session| wanted.contains(&session.id))
+                    .collect::<Vec<_>>();
+                let removed = session_ids
+                    .into_iter()
+                    .filter(|id| !upserted.iter().any(|session| &session.id == id))
+                    .collect();
+                (upserted, removed)
+            };
+            Ok(vibex_core::RemoteAgentSessionsSinceResponse {
+                catalog_epoch: catalog.epoch(),
+                revision,
+                full: false,
+                upserted,
+                removed,
+                sidebar_changed,
+                workspaces_changed,
+            })
+        }
+    }
+}
+
 async fn dispatch_agent_request(
     state: &RemoteRouterState,
     request_id: RequestId,
@@ -5981,6 +6056,23 @@ async fn dispatch_agent_request(
                 sessions: summaries,
             })
             .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ListSessionsSince(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = sessions_since(
+                &manager,
+                &state.catalog,
+                request.catalog_epoch,
+                request.since_revision,
+            )
+            .await?;
+            serde_json::to_value(response).map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::ListArchivedSessions(request) => {
             authorize_agent_action(
@@ -7783,6 +7875,23 @@ fn remote_runtime_lifecycle(
     })
 }
 
+/// A workspace or project deletion soft-deletes its sessions in the same
+/// transaction, behind the Agent manager. The catalogue records them as
+/// removed (with the workspace change), and the manager announces them so the
+/// host's own session list and every other removal listener drop them too.
+fn record_owned_sessions_removed(state: &RemoteRouterState, removed: Vec<VibexSessionId>) {
+    state.catalog.record(
+        removed
+            .iter()
+            .cloned()
+            .map(CatalogChangeKind::SessionRemoved)
+            .chain([CatalogChangeKind::Workspaces]),
+    );
+    if let Some(manager) = state.agent_manager.as_ref() {
+        manager.announce_sessions_removed(removed);
+    }
+}
+
 async fn dispatch_workbench_request(
     state: &RemoteRouterState,
     request_id: RequestId,
@@ -7839,6 +7948,8 @@ async fn dispatch_workbench_request(
                 correlation_id,
             )?;
             let summary = open_workspace_summary(runtime, request.request)?;
+            // Opening a root the authority did not know adds it to the list.
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteWorkbenchOpenWorkspaceResponse { summary })
                 .map_err(remote_payload_encode_error)
         }
@@ -7855,6 +7966,7 @@ async fn dispatch_workbench_request(
             // may only create sessions in workspaces the authority knows.
             let connection = open_migrated_database(&runtime.db_path)?;
             WorkspaceRepository::ensure(&connection, &root, WorkspaceMode::CurrentCheckout)?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteWorkbenchTemporarySessionRootResponse { root })
                 .map_err(remote_payload_encode_error)
         }
@@ -7900,7 +8012,8 @@ async fn dispatch_workbench_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            result?;
+            let removed = result?;
+            record_owned_sessions_removed(state, removed);
             serde_json::to_value(RemoteWorkbenchDeleteWorkspaceResponse { deleted: true })
                 .map_err(remote_payload_encode_error)
         }
@@ -7924,7 +8037,8 @@ async fn dispatch_workbench_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            result?;
+            let removed = result?;
+            record_owned_sessions_removed(state, removed);
             serde_json::to_value(RemoteWorkbenchDeleteProjectResponse { deleted: true })
                 .map_err(remote_payload_encode_error)
         }
@@ -7950,6 +8064,7 @@ async fn dispatch_workbench_request(
                 correlation_id,
             )?;
             let project = result?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteWorkbenchRenameProjectResponse { project })
                 .map_err(remote_payload_encode_error)
         }
@@ -8270,38 +8385,52 @@ async fn dispatch_workbench_request(
             serde_json::to_value(RemoteGitBranchListResponse { branches })
                 .map_err(remote_payload_encode_error)
         }
-        RemoteWorkbenchRequest::GitBranchCreate(request) => git_mutation_status(
-            runtime,
-            request.auth,
-            request.request.workspace_id.clone(),
-            "git_branch_create",
-            format!("Git branch create: {}", request.request.name),
-            request_id,
-            correlation_id,
-            |root| {
-                vibex_git::branch_create(
-                    request.request.workspace_id.clone(),
-                    root,
-                    &request.request,
-                )
-            },
-        ),
-        RemoteWorkbenchRequest::GitBranchCheckout(request) => git_mutation_status(
-            runtime,
-            request.auth,
-            request.request.workspace_id.clone(),
-            "git_branch_checkout",
-            format!("Git branch checkout: {}", request.request.name),
-            request_id,
-            correlation_id,
-            |root| {
-                vibex_git::branch_checkout(
-                    request.request.workspace_id.clone(),
-                    root,
-                    &request.request,
-                )
-            },
-        ),
+        RemoteWorkbenchRequest::GitBranchCreate(request) => {
+            let result = git_mutation_status(
+                runtime,
+                request.auth,
+                request.request.workspace_id.clone(),
+                "git_branch_create",
+                format!("Git branch create: {}", request.request.name),
+                request_id,
+                correlation_id,
+                |root| {
+                    vibex_git::branch_create(
+                        request.request.workspace_id.clone(),
+                        root,
+                        &request.request,
+                    )
+                },
+            );
+            // `ListWorkspaces` shows each workspace's branch.
+            if result.is_ok() {
+                state.catalog.record([CatalogChangeKind::Workspaces]);
+            }
+            result
+        }
+        RemoteWorkbenchRequest::GitBranchCheckout(request) => {
+            let result = git_mutation_status(
+                runtime,
+                request.auth,
+                request.request.workspace_id.clone(),
+                "git_branch_checkout",
+                format!("Git branch checkout: {}", request.request.name),
+                request_id,
+                correlation_id,
+                |root| {
+                    vibex_git::branch_checkout(
+                        request.request.workspace_id.clone(),
+                        root,
+                        &request.request,
+                    )
+                },
+            );
+            // `ListWorkspaces` shows each workspace's branch.
+            if result.is_ok() {
+                state.catalog.record([CatalogChangeKind::Workspaces]);
+            }
+            result
+        }
         RemoteWorkbenchRequest::GitMerge(request) => {
             let auth = authorize_workbench_action(
                 runtime,
@@ -8426,6 +8555,8 @@ async fn dispatch_workbench_request(
                     request.idempotency_key,
                 )
                 .await?;
+            // A new worktree is a new workspace in every client's list.
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeCreateResponse { result })
                 .map_err(remote_payload_encode_error)
         }
@@ -8556,6 +8687,7 @@ async fn dispatch_workbench_request(
             )?;
             let source = remote_worktree_lifecycle(runtime)?;
             let record = source.archive(request.request).await?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
@@ -8582,6 +8714,7 @@ async fn dispatch_workbench_request(
             )?;
             let source = remote_worktree_lifecycle(runtime)?;
             let record = source.restore(request.request).await?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
@@ -8608,6 +8741,7 @@ async fn dispatch_workbench_request(
             )?;
             let source = remote_worktree_lifecycle(runtime)?;
             let record = source.discard(request.request).await?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
@@ -8647,6 +8781,8 @@ async fn dispatch_workbench_request(
                 correlation_id,
             )?;
             result?;
+            // The workspace's branch is part of its `ListWorkspaces` summary.
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeRenameBranchResponse { renamed: true })
                 .map_err(remote_payload_encode_error)
         }
@@ -12216,6 +12352,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_sessions_since_answers_a_delta_or_the_whole_catalogue() {
+        let (db_path, manager) = test_agent_manager("sessions-since");
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let first = create_mock_session(&manager, "since-first").await;
+        let second = create_mock_session(&manager, "since-second").await;
+        let dispatcher = RemoteDispatcher::with_agent_manager(
+            RemoteServiceConfig::loopback_disabled(),
+            manager.clone(),
+        );
+        let catalog = dispatcher.catalog_log();
+        let router = build_router_with_dispatcher(dispatcher);
+        let since = |epoch: Option<u64>, revision: Option<u64>| {
+            RemoteAgentRequest::ListSessionsSince(vibex_core::RemoteAgentSessionsSinceRequest {
+                auth: reader.clone(),
+                catalog_epoch: epoch,
+                since_revision: revision,
+            })
+        };
+        let read = |router: axum::Router, request: RemoteAgentRequest| async move {
+            let response = post_agent(router, request).await;
+            assert!(response.error.is_none(), "{:?}", response.error);
+            serde_json::from_value::<vibex_core::RemoteAgentSessionsSinceResponse>(
+                response.payload.unwrap(),
+            )
+            .unwrap()
+        };
+
+        // No revision yet: the whole catalogue, in `ListSessions` order.
+        let full = read(router.clone(), since(None, None)).await;
+        assert!(full.full && full.sidebar_changed && full.workspaces_changed);
+        assert_eq!(full.revision, 0);
+        assert_eq!(full.catalog_epoch, catalog.epoch());
+        let ids = full
+            .upserted
+            .iter()
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&first.id) && ids.contains(&second.id));
+        let epoch = Some(full.catalog_epoch);
+
+        // Up to date: nothing to read, and no session row on the wire.
+        let quiet = read(router.clone(), since(epoch, Some(0))).await;
+        assert!(!quiet.full && quiet.upserted.is_empty() && quiet.removed.is_empty());
+        assert!(!quiet.sidebar_changed && !quiet.workspaces_changed);
+
+        // One renamed row, one archived row, one deleted id the reader never had.
+        manager
+            .rename_session(vibex_core::RenameAgentSessionRequest {
+                session_id: first.id.clone(),
+                title: "renamed".to_string(),
+            })
+            .await
+            .unwrap();
+        manager.archive_session(&second.id).await.unwrap();
+        let deleted = vibex_core::VibexSessionId::new();
+        catalog.record([
+            CatalogChangeKind::SessionUpserted(first.id.clone()),
+            CatalogChangeKind::SessionUpserted(second.id.clone()),
+            CatalogChangeKind::SessionRemoved(deleted.clone()),
+        ]);
+        let delta = read(router.clone(), since(epoch, Some(0))).await;
+        assert!(!delta.full);
+        assert_eq!(delta.revision, 3);
+        assert_eq!(delta.upserted.len(), 1);
+        assert_eq!(delta.upserted[0].id, first.id);
+        assert_eq!(delta.upserted[0].title, "renamed");
+        let mut removed = delta.removed.clone();
+        removed.sort();
+        let mut expected = vec![second.id.clone(), deleted];
+        expected.sort();
+        assert_eq!(
+            removed, expected,
+            "archived and deleted rows leave the catalogue"
+        );
+
+        // A sidebar-organisation change asks for the projections, not rows.
+        catalog.record([CatalogChangeKind::Sidebar]);
+        let sidebar = read(router.clone(), since(epoch, Some(3))).await;
+        assert!(sidebar.sidebar_changed && sidebar.workspaces_changed);
+        assert!(sidebar.upserted.is_empty() && sidebar.removed.is_empty());
+
+        // Another epoch is another catalogue.
+        let other = read(router, since(Some(catalog.epoch() + 1), Some(4))).await;
+        assert!(other.full);
+        assert_eq!(other.upserted.len(), 1);
+    }
+
+    #[tokio::test]
     async fn sidebar_organization_reads_are_served_but_moves_need_mutate_permission() {
         let (db_path, manager) = test_agent_manager("sidebar-organization");
         let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
@@ -12578,6 +12803,7 @@ mod tests {
                 forge_service: None,
                 workbench: None,
                 provider: None,
+                catalog: Arc::default(),
             },
         };
         let router = build_router_with_dispatcher(dispatcher);

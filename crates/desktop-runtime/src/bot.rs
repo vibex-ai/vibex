@@ -1554,14 +1554,15 @@ impl BotService {
             if live_home_workspace_ids.contains(&workspace.id) {
                 continue;
             }
-            if let Err(err) = WorkspaceRepository::delete_project(&mut conn, &project.id) {
-                tracing::warn!(
+            match WorkspaceRepository::delete_project(&mut conn, &project.id) {
+                Ok(removed) => self.manager.announce_sessions_removed(removed),
+                Err(err) => tracing::warn!(
                     project_id = %project.id,
                     workspace_id = %workspace.id,
                     root_path = %workspace.root_path,
                     error = %err,
                     "failed to clean up orphaned bot home project"
-                );
+                ),
             }
         }
     }
@@ -2090,15 +2091,18 @@ impl BotService {
                 && self
                     .home_fs
                     .is_bot_home_dir(std::path::Path::new(&workspace.root_path))
-                && let Err(err) = WorkspaceRepository::delete_project(&mut conn, &project.id)
             {
-                tracing::warn!(
-                    bot_id = %bot.id,
-                    project_id = %project.id,
-                    workspace_id = %workspace.id,
-                    error = %err,
-                    "failed to soft-delete bot home project during bot deletion"
-                );
+                match WorkspaceRepository::delete_project(&mut conn, &project.id) {
+                    // The bot's home sessions went with its project.
+                    Ok(removed) => self.manager.announce_sessions_removed(removed),
+                    Err(err) => tracing::warn!(
+                        bot_id = %bot.id,
+                        project_id = %project.id,
+                        workspace_id = %workspace.id,
+                        error = %err,
+                        "failed to soft-delete bot home project during bot deletion"
+                    ),
+                }
             }
             deleted
         };

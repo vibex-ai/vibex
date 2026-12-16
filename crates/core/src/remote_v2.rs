@@ -664,8 +664,8 @@ impl RemoteRpcRequestV2 {
 
     /// Whether this request may use the RPC slots a connection keeps in
     /// reserve: interactive requests, and the catalogue reads a client needs
-    /// before it can show anything (info, sessions, workspaces, runtime
-    /// options, sidebar organization). Both the gateway and the client gate use this, so a burst of
+    /// before it can show anything (info, sessions and their delta, workspaces,
+    /// runtime options, sidebar organization). Both the gateway and the client gate use this, so a burst of
     /// session reads cannot starve them on either side.
     pub fn is_priority(&self) -> bool {
         if self.timeout_class == RemoteTimeoutClass::Interactive {
@@ -685,6 +685,7 @@ impl RemoteRpcRequestV2 {
                     matches!(
                         kind,
                         "list_sessions"
+                            | "list_sessions_since"
                             | "list_runtime_options"
                             | "list_workspaces"
                             | "get_sidebar_organization"
@@ -764,6 +765,41 @@ pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1: &str = "android_vscreen.ocr.
 /// (`RemoteControlMessageV2::FrameAck`). Both client and gateway advertise it so
 /// older builds see zero wire changes.
 pub const REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1: &str = "phone_frame_ack.v1";
+
+/// The runtime keeps a revision of its root-session catalogue and answers
+/// `RemoteAgentRequest::ListSessionsSince`. Advertised by the server; a client
+/// never sends that request to a runtime without it.
+pub const REMOTE_CAPABILITY_CATALOG_DELTA_V1: &str = "catalog_delta_v1";
+
+/// The connection wants `sidebar` events to carry a
+/// [`RemoteSidebarEventPayload`]. Advertised by the client in its hello; the
+/// gateway strips the payload for every connection that did not ask, so an
+/// older client sees exactly the payload-less invalidation it always did.
+pub const REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1: &str = "sidebar_event_payload_v1";
+
+/// Most session ids one `sidebar` event names in each of its lists. A
+/// coalescing window that saw more sets `overflow` instead.
+pub const REMOTE_SIDEBAR_EVENT_MAX_IDS: usize = 32;
+
+/// What a `sidebar` event says about the catalogue change behind it.
+///
+/// `revision` is the catalogue revision after the change: a client that already
+/// holds it (same `catalog_epoch`) has nothing to read. Otherwise it reads
+/// `ListSessionsSince` from the revision it holds. The id lists are a hint for
+/// rendering and are empty with `overflow: true` when the window changed more
+/// than [`REMOTE_SIDEBAR_EVENT_MAX_IDS`] sessions or lost track of what changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSidebarEventPayload {
+    pub catalog_epoch: u64,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_session_ids: Vec<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_session_ids: Vec<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow: bool,
+}
 
 /// The device is an exec-only compute worker that answers `device.exec.*`.
 /// The gateway honours it only from a device whose stored role is
@@ -2449,6 +2485,7 @@ mod tests {
             )
         };
         assert!(read(RemoteOperationKind::AgentSession, "list_sessions").is_priority());
+        assert!(read(RemoteOperationKind::AgentSession, "list_sessions_since").is_priority());
         assert!(read(RemoteOperationKind::AgentSession, "list_runtime_options").is_priority());
         assert!(read(RemoteOperationKind::WorkspaceFile, "list_workspaces").is_priority());
         assert!(
@@ -2473,6 +2510,50 @@ mod tests {
             expected_generation: None,
         });
         assert!(!mutation.is_priority());
+    }
+
+    #[test]
+    fn list_sessions_since_is_a_cancellable_priority_read() {
+        let request =
+            crate::RemoteAgentRequest::ListSessionsSince(crate::RemoteAgentSessionsSinceRequest {
+                auth: crate::RemoteAuthProof {
+                    device_id: crate::DeviceId::new(),
+                    auth_token: "token".to_string(),
+                },
+                catalog_epoch: Some(7),
+                since_revision: Some(41),
+            });
+        assert!(request.is_read_only());
+        let payload = serde_json::to_value(&request).unwrap();
+        assert_eq!(payload["type"], "list_sessions_since");
+        assert_eq!(payload["data"]["sinceRevision"], 41);
+        assert!(
+            RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, Some(payload)).is_priority()
+        );
+    }
+
+    #[test]
+    fn a_sidebar_payload_omits_what_it_does_not_say() {
+        let payload = RemoteSidebarEventPayload {
+            catalog_epoch: 3,
+            revision: 9,
+            changed_session_ids: Vec::new(),
+            removed_session_ids: Vec::new(),
+            overflow: true,
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "catalogEpoch": 3, "revision": 9, "overflow": true })
+        );
+        assert_eq!(
+            serde_json::from_value::<RemoteSidebarEventPayload>(value).unwrap(),
+            payload
+        );
+        let quiet: RemoteSidebarEventPayload =
+            serde_json::from_value(serde_json::json!({ "catalogEpoch": 3, "revision": 10 }))
+                .unwrap();
+        assert!(!quiet.overflow && quiet.changed_session_ids.is_empty());
     }
 
     fn v2() -> crate::RemoteProtocolVersion {

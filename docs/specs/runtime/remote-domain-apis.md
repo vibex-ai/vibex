@@ -129,7 +129,9 @@ VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
   callers (mutations, registry changes) keep their immediate pass; one that
   reads the catalogue also answers a queued reconnect's catalogue request.
 - **Light passes.** An invalidation-driven pass reads `ListSessions`,
-  `ListWorkspaces` and `GetSidebarOrganization` only. `ListAgents`,
+  `ListWorkspaces` and `GetSidebarOrganization` only; against a runtime with
+  `catalog_delta_v1` it reads one `ListSessionsSince` and then only the
+  projections the delta flags (see "Session Catalogue Revisions"). `ListAgents`,
   `ListProfiles` and the follow-up `ListRuntimeOptions` run on the first pass
   for an authority, on reconnect, and on every direct call; provider changes
   arrive as their own management invalidation.
@@ -213,6 +215,136 @@ VibexWorkbench::refresh_workspace_contexts_after_overview(cx)
 ```text
 Wrong: sidebar invalidation -> drop the overview task -> start 5 serial reads again
 Correct: sidebar invalidation -> queue one follow-up -> finish the pass -> one light pass
+```
+
+## Scenario: Session Catalogue Revisions and Delta Reads
+
+### 1. Scope / Trigger
+
+- Trigger: changing how a client learns that the root-session catalogue, the
+  workspace list or the sidebar organisation changed, or how the runtime
+  records those changes (issue #61, phase 2a).
+- Before revisions every session update cost every client a whole
+  `ListSessions` (plus `ListWorkspaces` and `GetSidebarOrganization`), up to
+  four times a second while Agents stream.
+
+### 2. Signatures
+
+```text
+crates/remote/src/catalog.rs
+  RemoteCatalogLog::{record, plan, take_event_payload}   // ring of 4096
+RemoteGateway::{publish_sidebar_invalidation, publish_session_catalog_changes,
+                publish_catalog_reset}
+RemoteAgentRequest::ListSessionsSince(RemoteAgentSessionsSinceRequest)
+  -> RemoteAgentSessionsSinceResponse
+RemoteSidebarEventPayload                                // `sidebar` event payload
+AgentBackend::{session_catalog_delta, sync_session_catalog(force_full),
+               reset_session_catalog} -> SessionCatalogSync
+crates/vibex-remote-client/src/catalog.rs
+  SessionCatalogMirror (one per transport, shared like RemoteRpcGate)
+```
+
+### 3. Contracts
+
+- **What bumps the revision.** The desktop runtime's session bridge records
+  each broadcast snapshot (`SessionUpserted`, including delegated children,
+  which a delta reports as removed) and each removal; a lagged broadcast
+  records `Reset`. Every `publish_sidebar_invalidation` (desktop shell,
+  sidebar-organisation bridge) records a sidebar change, which also flags
+  workspaces because the shell publishes it after its own workspace list
+  changes. `OpenWorkspace`, `EnsureTemporarySessionRoot`, `DeleteWorkspace`,
+  `DeleteProject`, `RenameProject`, `GitBranchCreate`, `GitBranchCheckout`
+  and the worktree `Create`, `Archive`, `Restore`, `Discard` and
+  `RenameBranch` operations record a workspace change (the summary shows each
+  workspace's branch). All of them go through one coalesced `sidebar` event
+  emitter.
+- **Deletions behind the manager.** `WorkspaceRepository::delete_workspace` /
+  `delete_project` soft-delete their sessions in the same transaction and
+  return the removed ids. Every caller announces them through
+  `AgentManager::announce_sessions_removed` (remote workbench, the runtime's
+  `WorkspaceHandle`, Bot home cleanup), so the session-removal bridge records
+  `SessionRemoved` for each; the remote workbench also records them directly
+  with the workspace change, and the host handle records the workspace change
+  through `RemoteGateway::publish_workspaces_changed`.
+- **Client mirror.** `WebRemoteBackend::sync_session_catalog` sends the
+  mirror's `(catalog_epoch, revision)` and applies the answer: `full` replaces
+  the rows, a delta upserts and removes and re-sorts like `ListSessions`
+  (`last_message_at_ms` desc, id desc). It always returns the whole catalogue,
+  so callers install it like a listing. An answer older than the mirror keeps
+  the newer rows; a delta for a mirror that was reset meanwhile is re-read
+  whole. `force_full` reads whole (a caller's own mutation).
+- **Two-phase apply.** Each apply returns a `commit_token`. Until the caller
+  calls `commit_session_catalog(token)` (after it installed the rows and every
+  projection the answer flagged), the mirror's `cursor()` is empty and
+  `holds()` is false: a caller that fails, is cancelled, or is superseded
+  leaves the next sync reading whole. A token from an older apply commits
+  nothing.
+- **Events.** Only `subscribe_session_catalog_consumer()` (the desktop's
+  focal pump, the phone's connection loop) drops a `sidebar` event whose
+  payload names a revision the mirror holds committed (same epoch). A plain
+  `subscribe()` (the desktop's pooled sidebar pumps) sees every event. A
+  payload-less event from an older runtime is always the usual
+  `ProjectionInvalidated(Sidebar)`.
+- **Desktop.** Only the coalesced (invalidation) overview pass may use a delta;
+  a direct `load_agent_overview` reads whole. The pass commits from its
+  completion handler, after the generation and authority checks, and only
+  when a flagged sidebar organisation was read and applied. The pass re-reads
+  `ListWorkspaces` only when the delta flags workspaces, a row names a
+  workspace the shell does not hold, or an optimistic project deletion is open,
+  and `GetSidebarOrganization` only when it flags the sidebar.
+- **Mobile.** With `session_catalog_delta()` the catalogue is read first; the
+  workspace list (flagged, none held, or `IfStale` and stale), the sidebar
+  (flagged) and the Bot overview (rows or sidebar changed, or full) follow only
+  when needed. `WorkspaceReloadPolicy::Always` (after the reader's own
+  mutation) reads whole. A resume or reconnect whose catalogue did not move
+  costs one `ListSessionsSince`. The pass commits after the listing is
+  installed, never when a flagged read or the unknown-workspace fallback
+  failed, or when the reconnect loop dropped the reload.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| Runtime without `catalog_delta_v1` | `ListSessions` as before; payload-less events pass through. |
+| Client without `sidebar_event_payload_v1` | Its `sidebar` events carry no payload. |
+| Revision older than the ring, other epoch, ahead of the log, or across a `Reset` | `full: true` with every root row. |
+| Delta names an archived, deleted or delegated session | It is in `removed`; a client that never held it ignores it. |
+| Event names a revision the mirror holds | No event reaches the UI and nothing is read. |
+| Flagged projection read fails, or the pass is cancelled or superseded | Not committed; next pass reads whole. |
+| A workspace or project deletion soft-deletes sessions | Each id is recorded as removed; the client mirror drops it. |
+| The pooled sidebar pump and the focal overview share a transport | Only the focal consumer skips held events. |
+
+### 5. Good / Base / Bad Cases
+
+- Good: a rename on a 24-session runtime costs one `sidebar` event and one
+  `ListSessionsSince` of one row (`catalog_delta_smoke`: 753 B against 20.5 KB
+  for `ListSessions`), with no workspace or sidebar read.
+- Base: an older runtime or client keeps the payload-less invalidation and the
+  whole listing.
+- Bad: send `ListSessionsSince` without the capability, trust a delta after a
+  lagged broadcast, or keep a mirror revision after failing to read a
+  projection it flagged.
+
+### 6. Tests Required
+
+- `catalog::tests` (server ring), the gateway and dispatcher tests listed in
+  `remote-protocol.md`, `vibex-remote-client` `catalog::tests` (mirror apply,
+  held revisions, stale answers, uncommitted applies) and backend tests
+  (capability gate, cursor on the wire, held events dropped only for the
+  catalogue consumer), `catalog_delta_smoke` (RPC count and bytes; a workspace
+  deletion drops its sessions from the mirror), the DB deletion tests (removed
+  ids returned),
+  desktop `a_catalogue_delta_pass_reads_only_what_the_change_touched` (commit
+  after install, none for a superseded pass or a failed flagged read) and
+  `only_the_focal_pump_may_skip_held_sidebar_events`, mobile
+  `a_catalogue_delta_reload_reads_only_what_the_change_touched` and
+  `an_uninstalled_catalogue_read_is_never_committed`.
+
+### 7. Wrong vs Correct
+
+```text
+Wrong: session update -> payload-less sidebar event -> ListSessions + ListWorkspaces + GetSidebarOrganization
+Correct: session update -> sidebar event {revision} -> ListSessionsSince(held revision) -> one row
 ```
 
 ## Scenario: Authority Directory Browsing

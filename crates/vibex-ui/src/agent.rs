@@ -803,6 +803,30 @@ impl AgentWorkflowController {
         Box::pin(async move { backend.list_sessions(include_archived).await })
     }
 
+    /// Brings the root-session catalogue up to date; see
+    /// [`AgentBackend::sync_session_catalog`]. Gated like [`Self::list_sessions`],
+    /// whose rows it returns.
+    pub fn sync_session_catalog(
+        &self,
+        force_full: bool,
+    ) -> BackendFuture<'static, vibex_backend::SessionCatalogSync> {
+        if let Err(error) = self.require(BackendOperation::AgentListSessions) {
+            return error_future(error);
+        }
+        let backend = self.backend.clone();
+        Box::pin(async move { backend.sync_session_catalog(force_full).await })
+    }
+
+    /// Commits a catalogue sync; see [`AgentBackend::commit_session_catalog`].
+    pub fn commit_session_catalog(&self, token: u64) {
+        self.backend.commit_session_catalog(token);
+    }
+
+    /// Forgets the catalogue revision; see [`AgentBackend::reset_session_catalog`].
+    pub fn reset_session_catalog(&self) {
+        self.backend.reset_session_catalog();
+    }
+
     /// Replaces root navigation rows without changing an explicitly opened
     /// session. Team workers remain valid selections outside this root list.
     ///

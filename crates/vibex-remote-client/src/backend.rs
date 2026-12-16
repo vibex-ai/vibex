@@ -12,9 +12,9 @@ use vibex_backend::{
     BrowserFrameSubscription, BrowserInputRequest, BrowserSessionOpenRequest,
     BrowserTabOpenRequest, BrowserTabSelection, BrowserViewportRequest, DeviceBackend,
     DomainCapabilities, FileBackend, GitBackend, ManagementBackend,
-    ManagementProfileSelectionRequest, MutationRequest, RelayStatusSummary, SidebarBackend,
-    TerminalBackend, TerminalFrameBatch, TerminalFrameSubscription, WorkspaceBackend,
-    WorkspaceSummary,
+    ManagementProfileSelectionRequest, MutationRequest, RelayStatusSummary, SessionCatalogSync,
+    SidebarBackend, TerminalBackend, TerminalFrameBatch, TerminalFrameSubscription,
+    WorkspaceBackend, WorkspaceSummary,
 };
 use vibex_core::{
     AcpProviderCatalogListResponse, AcpProviderConfig, AcpProviderProfileUpdateRequest,
@@ -207,6 +207,9 @@ pub struct WebRemoteBackend {
     /// transport (see `RemoteTransport::rpc_gate`).
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
+    /// The connection's catalogue mirror, shared like the gate (see
+    /// `RemoteTransport::session_catalog`).
+    session_catalog: Arc<crate::SessionCatalogMirror>,
     auth: RemoteAuthProof,
 }
 
@@ -372,6 +375,7 @@ impl Clone for WebRemoteBackend {
             disconnect_drain: self.disconnect_drain.clone(),
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: self.rpc_gate.clone(),
+            session_catalog: self.session_catalog.clone(),
             auth: self.auth.clone(),
         }
     }
@@ -382,12 +386,22 @@ impl WebRemoteBackend {
         Self {
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: transport.rpc_gate().unwrap_or_default(),
+            session_catalog: transport.session_catalog().unwrap_or_default(),
             transport,
             capabilities: Arc::new(Mutex::new(remote_capabilities(None))),
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
             auth,
         }
+    }
+
+    /// Whether the connected runtime answers `ListSessionsSince`.
+    pub fn supports_catalog_delta(&self) -> bool {
+        self.transport.server_info().is_some_and(|info| {
+            info.capabilities
+                .iter()
+                .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1)
+        })
     }
 
     pub fn from_direct(transport: DirectWebSocketTransport) -> Self {
@@ -1049,16 +1063,45 @@ impl WebRemoteBackend {
 
 struct RemoteEventSubscription {
     transport: Arc<dyn RemoteTransport>,
+    /// Set only for the consumer of the catalogue mirror, whose next sync a
+    /// held `sidebar` event would not change. Every other subscriber sees
+    /// every `sidebar` event.
+    session_catalog: Option<Arc<crate::SessionCatalogMirror>>,
+}
+
+/// Whether `event` is a `sidebar` event announcing a catalogue revision the
+/// mirror already holds: the read that would follow it would return nothing.
+fn sidebar_event_is_held(
+    event: &RemoteInboundEvent,
+    catalog: &crate::SessionCatalogMirror,
+) -> bool {
+    event.event.channel == "sidebar"
+        && event
+            .event
+            .payload
+            .as_ref()
+            .and_then(|payload| {
+                serde_json::from_value::<vibex_core::RemoteSidebarEventPayload>(payload.clone())
+                    .ok()
+            })
+            .is_some_and(|payload| catalog.holds(&payload))
 }
 
 impl BackendEventSubscription for RemoteEventSubscription {
     fn next(&mut self) -> BackendFuture<'_, Option<BackendEvent>> {
         let transport = self.transport.clone();
+        let session_catalog = self.session_catalog.clone();
         Box::pin(async move {
             loop {
                 match transport.next_domain_event().await? {
                     Some(RemoteTransportEvent::Event(event)) => match event.decision {
                         SyncDecision::Apply => {
+                            if session_catalog
+                                .as_deref()
+                                .is_some_and(|catalog| sidebar_event_is_held(&event, catalog))
+                            {
+                                continue;
+                            }
                             return Ok(Some(map_remote_event(event)));
                         }
                         SyncDecision::IgnoreDuplicate | SyncDecision::IgnoreStaleGeneration => {
@@ -1473,6 +1516,16 @@ impl AgentBackend for WebRemoteBackend {
     fn subscribe(&self) -> BackendResult<Box<dyn BackendEventSubscription>> {
         Ok(Box::new(RemoteEventSubscription {
             transport: self.transport.clone(),
+            session_catalog: None,
+        }))
+    }
+
+    fn subscribe_session_catalog_consumer(
+        &self,
+    ) -> BackendResult<Box<dyn BackendEventSubscription>> {
+        Ok(Box::new(RemoteEventSubscription {
+            transport: self.transport.clone(),
+            session_catalog: Some(self.session_catalog.clone()),
         }))
     }
 
@@ -1503,6 +1556,66 @@ impl AgentBackend for WebRemoteBackend {
                 .map(|summary| summary.session)
                 .collect())
         })
+    }
+
+    fn sync_session_catalog(&self, force_full: bool) -> BackendFuture<'_, SessionCatalogSync> {
+        let this = self.clone();
+        Box::pin(async move {
+            // An older runtime rejects the request it does not know, so it
+            // keeps answering the whole list.
+            if !this.supports_catalog_delta() {
+                return Ok(SessionCatalogSync::full(this.list_sessions(false).await?));
+            }
+            let (mut catalog_epoch, mut since_revision) = if force_full {
+                (None, None)
+            } else {
+                this.session_catalog.cursor()
+            };
+            loop {
+                let whole = since_revision.is_none();
+                let payload = RemoteAgentRequest::ListSessionsSince(
+                    vibex_core::RemoteAgentSessionsSinceRequest {
+                        auth: this.auth(),
+                        catalog_epoch,
+                        since_revision,
+                    },
+                );
+                let value = this
+                    .rpc(
+                        RemoteOperationKind::AgentSession,
+                        payload,
+                        None,
+                        None,
+                        vibex_core::RemoteTimeoutClass::Standard,
+                    )
+                    .await?;
+                let response: vibex_core::RemoteAgentSessionsSinceResponse = decode(value)?;
+                if let Some(sync) = this.session_catalog.apply(response) {
+                    return Ok(sync);
+                }
+                // The mirror was reset or moved to another epoch while the
+                // delta was on the wire; it cannot be patched, so read it whole.
+                if whole {
+                    return Err(BackendError::failed(
+                        "remote_session_catalog_unapplied",
+                        "the runtime answered a whole-catalogue read with a delta",
+                    ));
+                }
+                (catalog_epoch, since_revision) = (None, None);
+            }
+        })
+    }
+
+    fn commit_session_catalog(&self, token: u64) {
+        self.session_catalog.commit(token);
+    }
+
+    fn reset_session_catalog(&self) {
+        self.session_catalog.reset();
+    }
+
+    fn session_catalog_delta(&self) -> bool {
+        self.supports_catalog_delta()
     }
 
     fn open_session(&self, session_id: VibexSessionId) -> BackendFuture<'_, AgentSession> {
@@ -10617,7 +10730,10 @@ mod tests {
             inbound(SyncDecision::IgnoreDuplicate),
             RemoteTransportEvent::Closed,
         ]));
-        let mut subscription = RemoteEventSubscription { transport };
+        let mut subscription = RemoteEventSubscription {
+            transport,
+            session_catalog: None,
+        };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
             runtime.block_on(subscription.next()).unwrap(),
@@ -10637,7 +10753,10 @@ mod tests {
             )),
             inbound(SyncDecision::Apply),
         ]));
-        let mut subscription = RemoteEventSubscription { transport };
+        let mut subscription = RemoteEventSubscription {
+            transport,
+            session_catalog: None,
+        };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
             runtime.block_on(subscription.next()).unwrap(),
@@ -10654,7 +10773,10 @@ mod tests {
             })),
             inbound(SyncDecision::Apply),
         ]));
-        let mut subscription = RemoteEventSubscription { transport };
+        let mut subscription = RemoteEventSubscription {
+            transport,
+            session_catalog: None,
+        };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert!(matches!(
             runtime.block_on(subscription.next()).unwrap(),
@@ -10729,7 +10851,10 @@ mod tests {
                 },
             )),
         ]));
-        let mut subscription = RemoteEventSubscription { transport };
+        let mut subscription = RemoteEventSubscription {
+            transport,
+            session_catalog: None,
+        };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
             runtime.block_on(subscription.next()).unwrap(),
@@ -10763,6 +10888,179 @@ mod tests {
             !snapshot
                 .git
                 .supports(BackendOperation::GitWorktreeLifecycleMutate)
+        );
+    }
+
+    fn rpc_ok(payload: serde_json::Value) -> vibex_core::RemoteRpcResponseV2 {
+        vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: Some(payload),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        }
+    }
+
+    fn test_auth() -> RemoteAuthProof {
+        RemoteAuthProof {
+            device_id: vibex_core::DeviceId::new(),
+            auth_token: "test-token".to_string(),
+        }
+    }
+
+    fn sidebar_event(payload: Option<serde_json::Value>) -> RemoteTransportEvent {
+        RemoteTransportEvent::Event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "sidebar".to_string(),
+                generation: 1,
+                sequence: 1,
+                correlation_id: None,
+                payload,
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        })
+    }
+
+    /// A runtime that predates catalogue revisions would reject the new request
+    /// at deserialisation, so the client keeps reading the whole list there.
+    #[tokio::test]
+    async fn an_older_runtime_is_never_sent_a_catalogue_delta_read() {
+        let transport = Arc::new(MockTransport::with_responses([rpc_ok(
+            serde_json::json!({ "sessions": [] }),
+        )]));
+        transport.set_server_info(full_control_server_info(&["agent"]));
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        assert!(!backend.supports_catalog_delta());
+        let sync = backend.sync_session_catalog(false).await.unwrap();
+        assert!(sync.full && sync.sidebar_changed && sync.workspaces_changed);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].payload.as_ref().unwrap()["type"],
+            "list_sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_runtime_with_catalogue_revisions_is_read_by_delta() {
+        let transport = Arc::new(MockTransport::with_responses([
+            rpc_ok(serde_json::json!({
+                "catalogEpoch": 5, "revision": 3, "full": true,
+                "upserted": [], "removed": [], "sidebarChanged": true, "workspacesChanged": true,
+            })),
+            rpc_ok(serde_json::json!({
+                "catalogEpoch": 5, "revision": 4, "full": false,
+                "upserted": [], "removed": [], "sidebarChanged": false, "workspacesChanged": false,
+            })),
+        ]));
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities = vec![vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()];
+        transport.set_server_info(info);
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+
+        let first = backend.sync_session_catalog(false).await.unwrap();
+        assert!(first.full);
+        backend.commit_session_catalog(first.commit_token.unwrap());
+        let second = backend.sync_session_catalog(false).await.unwrap();
+        assert!(!second.full && !second.sessions_changed);
+        assert!(!second.sidebar_changed && !second.workspaces_changed);
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        let first = requests[0].payload.as_ref().unwrap();
+        assert_eq!(first["type"], "list_sessions_since");
+        assert!(first["data"].get("sinceRevision").is_none());
+        let second = requests[1].payload.as_ref().unwrap();
+        assert_eq!(second["data"]["catalogEpoch"], 5);
+        assert_eq!(second["data"]["sinceRevision"], 3);
+        assert!(requests[1].is_priority());
+    }
+
+    /// A `sidebar` event naming a revision this connection already holds would
+    /// only make the client read an empty delta, so it is not passed on. One
+    /// without a payload, from an older runtime, still is.
+    #[tokio::test]
+    async fn a_sidebar_event_at_a_held_revision_is_not_passed_on() {
+        let held = serde_json::json!({ "catalogEpoch": 5, "revision": 3 });
+        let ahead = serde_json::json!({ "catalogEpoch": 5, "revision": 4 });
+        let transport = Arc::new(MockTransport::new([
+            sidebar_event(Some(held)),
+            sidebar_event(Some(ahead)),
+            sidebar_event(None),
+        ]));
+        transport
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(rpc_ok(serde_json::json!({
+                "catalogEpoch": 5, "revision": 3, "full": true,
+                "upserted": [], "removed": [], "sidebarChanged": true, "workspacesChanged": true,
+            })));
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities = vec![vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()];
+        transport.set_server_info(info);
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let sync = backend.sync_session_catalog(false).await.unwrap();
+        backend.commit_session_catalog(sync.commit_token.unwrap());
+
+        let mut events = backend.subscribe_session_catalog_consumer().unwrap();
+        let sidebar =
+            BackendEvent::ProjectionInvalidated(vibex_backend::BackendProjection::Sidebar);
+        assert_eq!(events.next().await.unwrap(), Some(sidebar.clone()));
+        assert!(
+            transport.events.lock().unwrap().len() == 1,
+            "the held event was skipped"
+        );
+        assert_eq!(events.next().await.unwrap(), Some(sidebar));
+    }
+
+    /// A subscriber that does not consume the catalogue mirror (the desktop's
+    /// pooled sidebar pump for a runtime it is not driving, say) must see every
+    /// `sidebar` event, whatever revision the mirror holds; and an apply its
+    /// caller never committed holds nothing back from the consumer either.
+    #[tokio::test]
+    async fn only_the_catalogue_consumer_skips_held_sidebar_events() {
+        let held = serde_json::json!({ "catalogEpoch": 5, "revision": 3 });
+        let transport = Arc::new(MockTransport::new([
+            sidebar_event(Some(held.clone())),
+            sidebar_event(Some(held.clone())),
+            sidebar_event(Some(held)),
+        ]));
+        transport
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(rpc_ok(serde_json::json!({
+                "catalogEpoch": 5, "revision": 3, "full": true,
+                "upserted": [], "removed": [], "sidebarChanged": true, "workspacesChanged": true,
+            })));
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities = vec![vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()];
+        transport.set_server_info(info);
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let sync = backend.sync_session_catalog(false).await.unwrap();
+        let sidebar =
+            BackendEvent::ProjectionInvalidated(vibex_backend::BackendProjection::Sidebar);
+
+        // Not committed yet: even the consumer sees the event.
+        let mut consumer = backend.subscribe_session_catalog_consumer().unwrap();
+        assert_eq!(consumer.next().await.unwrap(), Some(sidebar.clone()));
+        backend.commit_session_catalog(sync.commit_token.unwrap());
+
+        // Committed: the plain subscriber still sees it; the consumer does not.
+        let mut pooled = backend.subscribe().unwrap();
+        assert_eq!(pooled.next().await.unwrap(), Some(sidebar.clone()));
+        assert_eq!(transport.events.lock().unwrap().len(), 1);
+        let mut consumer = backend.subscribe_session_catalog_consumer().unwrap();
+        // The held event is skipped and the drained mock reads as a closed
+        // stream.
+        assert_eq!(
+            consumer.next().await.unwrap(),
+            Some(BackendEvent::Disconnected),
+            "the held event was dropped"
         );
     }
 

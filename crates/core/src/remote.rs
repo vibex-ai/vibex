@@ -571,6 +571,7 @@ pub enum RemoteAgentOperationKind {
     ForgeRpc,
 
     ListSessions,
+    ListSessionsSince,
     ListArchivedSessions,
     GetSession,
     CreateSession,
@@ -654,6 +655,49 @@ pub struct RemoteAgentSessionListRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentSessionListResponse {
     pub sessions: Vec<AgentSessionSummary>,
+}
+
+/// Reads what changed in the root-session catalogue since a revision the
+/// client already holds (capability `catalog_delta_v1`).
+///
+/// The catalogue is what `ListSessions { include_archived: false }` returns.
+/// A client without a revision, or one from another `catalog_epoch`, sends
+/// `None`/its old values and receives the whole catalogue with `full: true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionsSinceRequest {
+    pub auth: RemoteAuthProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_revision: Option<u64>,
+}
+
+/// The catalogue change between the request's revision and `revision`.
+///
+/// `full: true` replaces the client's catalogue with `upserted` (the whole
+/// list, in `ListSessions` order); it is the answer whenever the revision fell
+/// out of the server's change log, the epoch differs, or the client sent none.
+/// Otherwise `upserted` holds the current row of every root session that
+/// changed and `removed` every id that left the catalogue (deleted, archived,
+/// or delegated); an id a client does not hold is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionsSinceResponse {
+    pub catalog_epoch: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub upserted: Vec<AgentSession>,
+    #[serde(default)]
+    pub removed: Vec<VibexSessionId>,
+    /// The sidebar organisation projection changed; re-read it.
+    #[serde(default)]
+    pub sidebar_changed: bool,
+    /// Projects or workspaces changed; re-read them.
+    #[serde(default)]
+    pub workspaces_changed: bool,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1710,6 +1754,9 @@ pub enum RemoteAgentRequest {
     ForgeRpc(crate::RemoteForgeRpcRequest),
 
     ListSessions(RemoteAgentSessionListRequest),
+    /// Sent only to a runtime that advertises `catalog_delta_v1`: an older one
+    /// rejects the unknown variant.
+    ListSessionsSince(RemoteAgentSessionsSinceRequest),
     ListArchivedSessions(RemoteAgentArchivedSessionListRequest),
     GetSession(RemoteAgentSessionDetailRequest),
     CreateSession(RemoteAgentCreateSessionRequest),
@@ -1791,6 +1838,7 @@ impl RemoteAgentRequest {
             Self::GetTeamSnapshot(_)
             | Self::GetSessionTree(_)
             | Self::ListSessions(_)
+            | Self::ListSessionsSince(_)
             | Self::ListArchivedSessions(_)
             | Self::GetSession(_)
             | Self::FetchTimeline(_)
@@ -1885,6 +1933,7 @@ impl RemoteAgentRequest {
             Self::ForgeRpc(_) => RemoteAgentOperationKind::ForgeRpc,
 
             Self::ListSessions(_) => RemoteAgentOperationKind::ListSessions,
+            Self::ListSessionsSince(_) => RemoteAgentOperationKind::ListSessionsSince,
             Self::ListArchivedSessions(_) => RemoteAgentOperationKind::ListArchivedSessions,
             Self::GetSession(_) => RemoteAgentOperationKind::GetSession,
             Self::CreateSession(_) => RemoteAgentOperationKind::CreateSession,
