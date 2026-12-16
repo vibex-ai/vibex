@@ -5103,8 +5103,13 @@ impl DesktopRuntime {
             loop {
                 match session_updates.recv().await {
                     Ok(session) => {
+                        let session_id = session.id.clone();
                         let _ = session_event_tx.send(DesktopEvent::SessionUpdated(session));
-                        if let Err(error) = session_gateway.publish_sidebar_invalidation() {
+                        // The catalogue revision names the row, so a client
+                        // holding the revision before it reads only this row.
+                        if let Err(error) = session_gateway
+                            .publish_session_catalog_changes([session_id], std::iter::empty())
+                        {
                             tracing::warn!(
                                 target: "vibex_desktop",
                                 error_code = %error.code,
@@ -5118,7 +5123,9 @@ impl DesktopRuntime {
                             skipped,
                             refetch: AuthoritativeRefetch::for_stream(DesktopEventStream::Fanout),
                         });
-                        if let Err(error) = session_gateway.publish_sidebar_invalidation() {
+                        // The skipped snapshots are unknown, so no delta can
+                        // cover them: every client behind this reads it all.
+                        if let Err(error) = session_gateway.publish_catalog_reset() {
                             tracing::warn!(
                                 target: "vibex_desktop",
                                 error_code = %error.code,
@@ -5137,11 +5144,14 @@ impl DesktopRuntime {
             loop {
                 match session_removals.recv().await {
                     Ok(session_ids) => {
+                        let removed = session_ids.clone();
                         let _ = removal_tx.send(DesktopEvent::SessionsRemoved(session_ids));
                         // A remote client draws its list from the sidebar
                         // projection, so a removal has to invalidate it exactly
                         // as a snapshot update does.
-                        if let Err(error) = removal_gateway.publish_sidebar_invalidation() {
+                        if let Err(error) = removal_gateway
+                            .publish_session_catalog_changes(std::iter::empty(), removed)
+                        {
                             tracing::warn!(
                                 target: "vibex_desktop",
                                 error_code = %error.code,
@@ -5155,7 +5165,7 @@ impl DesktopRuntime {
                             skipped,
                             refetch: AuthoritativeRefetch::for_stream(DesktopEventStream::Fanout),
                         });
-                        if let Err(error) = removal_gateway.publish_sidebar_invalidation() {
+                        if let Err(error) = removal_gateway.publish_catalog_reset() {
                             tracing::warn!(
                                 target: "vibex_desktop",
                                 error_code = %error.code,

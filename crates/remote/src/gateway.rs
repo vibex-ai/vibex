@@ -32,7 +32,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_CAPABILITY_CATALOG_DELTA_V1, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
+    REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
     REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
     REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
     RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
@@ -61,6 +62,7 @@ use vibex_db::RemotePairingOfferRepository;
 use vibex_terminal::TerminalManager;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use super::catalog::{CatalogChangeKind, RemoteCatalogLog};
 use super::connection_auth::{self, ConnectionAuth};
 use super::lan_pairing::{LanPairingCoordinator, normalize_https_origin};
 use super::pairing_v2::secure_secret;
@@ -653,6 +655,8 @@ struct RemoteGatewayInner {
     lan_pairing_requests: Arc<Semaphore>,
     peer_limiter: Arc<PeerRateLimiter>,
     session_epoch: AtomicU64,
+    /// The dispatcher's catalogue revision log; see [`crate::catalog`].
+    catalog: Arc<RemoteCatalogLog>,
 }
 
 #[derive(Default)]
@@ -724,6 +728,60 @@ impl GatewayDomainEvents {
     }
 }
 
+/// Publishes the `sidebar` event for the catalogue changes recorded so far,
+/// coalesced to a leading edge and one trailing edge per window.
+///
+/// The payload is drained from the log when the event is sent, so a trailing
+/// event names everything recorded during its window, at the revision current
+/// when it leaves.
+fn emit_sidebar_event(inner: &Arc<RemoteGatewayInner>) {
+    let now = Instant::now();
+    {
+        let Ok(mut state) = inner.sidebar_invalidation.lock() else {
+            return;
+        };
+        if let Some(last) = state.last_emitted {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < SIDEBAR_INVALIDATION_COALESCE_WINDOW {
+                if state.trailing_scheduled {
+                    return;
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    state.trailing_scheduled = true;
+                    let delay = SIDEBAR_INVALIDATION_COALESCE_WINDOW.saturating_sub(elapsed);
+                    let inner = Arc::downgrade(inner);
+                    drop(state);
+                    handle.spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let Some(inner) = inner.upgrade() else {
+                            return;
+                        };
+                        if let Ok(mut state) = inner.sidebar_invalidation.lock() {
+                            state.trailing_scheduled = false;
+                            state.last_emitted = Some(Instant::now());
+                        }
+                        publish_sidebar_event_now(&inner);
+                    });
+                    return;
+                }
+            }
+        }
+        // Leading edge (or no Tokio runtime active): emit immediately.
+        state.last_emitted = Some(now);
+    }
+    publish_sidebar_event_now(inner);
+}
+
+fn publish_sidebar_event_now(inner: &RemoteGatewayInner) {
+    let payload = serde_json::to_value(inner.catalog.take_event_payload()).ok();
+    let _ = inner.domain_events.publish_with_payload(
+        "sidebar",
+        inner.session_epoch.load(Ordering::Acquire),
+        None,
+        payload,
+    );
+}
+
 #[derive(Default)]
 struct GatewayLifecycle {
     bound_addr: Option<SocketAddr>,
@@ -747,7 +805,8 @@ impl RemoteGateway {
     ) -> Self {
         let initial_config = config.clone();
         let pairing_routes = config.pairing_routes.clone();
-        Self {
+        let catalog = dispatcher.catalog_log();
+        let gateway = Self {
             inner: Arc::new(RemoteGatewayInner {
                 config,
                 relay_live_preview: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -773,8 +832,19 @@ impl RemoteGateway {
                 lan_pairing_requests: Arc::new(Semaphore::new(LAN_PAIRING_MAX_CONCURRENT_REQUESTS)),
                 peer_limiter: Arc::new(PeerRateLimiter::default()),
                 session_epoch: AtomicU64::new(0),
+                catalog: catalog.clone(),
             }),
-        }
+        };
+        // Every catalogue change, whoever records it (this gateway for session
+        // and sidebar changes, the dispatcher for workspace mutations), reaches
+        // connected clients as one coalesced `sidebar` event.
+        let inner = Arc::downgrade(&gateway.inner);
+        catalog.set_listener(Some(Arc::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                emit_sidebar_event(&inner);
+            }
+        })));
+        gateway
     }
 
     pub fn config(&self) -> &RemoteGatewayConfig {
@@ -803,52 +873,39 @@ impl RemoteGateway {
     /// The Desktop shell owns sidebar ordering and placement. Connected clients
     /// refetch that projection after this notification rather than treating the
     /// event itself as a second source of sidebar state.
+    ///
+    /// It bumps the catalogue revision as a sidebar-projection change; session
+    /// rows have their own [`Self::publish_session_catalog_changes`].
     pub fn publish_sidebar_invalidation(&self) -> VibexResult<()> {
-        let now = Instant::now();
-        {
-            let mut state = self
-                .inner
-                .sidebar_invalidation
-                .lock()
-                .map_err(|_| gateway_state_error())?;
-            if let Some(last) = state.last_emitted {
-                let elapsed = now.saturating_duration_since(last);
-                if elapsed < SIDEBAR_INVALIDATION_COALESCE_WINDOW {
-                    if state.trailing_scheduled {
-                        return Ok(());
-                    }
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        state.trailing_scheduled = true;
-                        let delay = SIDEBAR_INVALIDATION_COALESCE_WINDOW.saturating_sub(elapsed);
-                        let inner = Arc::downgrade(&self.inner);
-                        drop(state);
-                        handle.spawn(async move {
-                            tokio::time::sleep(delay).await;
-                            let Some(inner) = inner.upgrade() else {
-                                return;
-                            };
-                            if let Ok(mut state) = inner.sidebar_invalidation.lock() {
-                                state.trailing_scheduled = false;
-                                state.last_emitted = Some(Instant::now());
-                            }
-                            let _ = inner.domain_events.publish(
-                                "sidebar",
-                                inner.session_epoch.load(Ordering::Acquire),
-                                None,
-                            );
-                        });
-                        return Ok(());
-                    }
-                }
-            }
-            // Leading edge (or no Tokio runtime active): emit immediately.
-            state.last_emitted = Some(now);
-        }
-        self.inner.domain_events.publish(
-            "sidebar",
-            self.inner.session_epoch.load(Ordering::Acquire),
-            None,
-        )
+        self.inner.catalog.record([CatalogChangeKind::Sidebar]);
+        Ok(())
+    }
+
+    /// Records that these root-catalogue sessions changed or were deleted, and
+    /// publishes the coalesced `sidebar` event that names them.
+    ///
+    /// `changed` may name a session that is not (or no longer) in the root
+    /// catalogue, such as a delegated child or an archived session: a delta
+    /// read reports it as removed, and a client that never held it ignores it.
+    pub fn publish_session_catalog_changes(
+        &self,
+        changed: impl IntoIterator<Item = VibexSessionId>,
+        removed: impl IntoIterator<Item = VibexSessionId>,
+    ) -> VibexResult<()> {
+        self.inner.catalog.record(
+            changed
+                .into_iter()
+                .map(CatalogChangeKind::SessionUpserted)
+                .chain(removed.into_iter().map(CatalogChangeKind::SessionRemoved)),
+        );
+        Ok(())
+    }
+
+    /// Records that catalogue changes were lost (a lagged session broadcast).
+    /// Every client behind this point reads the whole catalogue next.
+    pub fn publish_catalog_reset(&self) -> VibexResult<()> {
+        self.inner.catalog.record([CatalogChangeKind::Reset]);
+        Ok(())
     }
 
     /// Replace the validated Gateway configuration while the listener is
@@ -1769,6 +1826,9 @@ impl RemoteGateway {
                 // connection with no capabilities, and the error evicts the
                 // Relay session.
                 let server_info = self.relay_server_info(context, &hello)?;
+                if let Ok(mut subscriptions) = subscriptions.lock() {
+                    subscriptions.apply_hello_capabilities(&hello.capabilities);
+                }
                 state.registry.update_relay_device_capabilities(
                     &context.device_id,
                     &context.proof_challenge,
@@ -4425,7 +4485,9 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
             return;
         }
     };
-    let subscriptions = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+    let mut connection_subscriptions = GatewaySubscriptions::default();
+    connection_subscriptions.apply_hello_capabilities(&hello.capabilities);
+    let subscriptions = Arc::new(Mutex::new(connection_subscriptions));
     // The runtime's published name is read at handshake time, so a rename made
     // while this socket was connecting is what the client renders.
     let server_display_name = run_blocking_gateway({
@@ -5325,9 +5387,27 @@ pub struct GatewaySubscriptions {
     /// `None` keeps the historical all-sessions behavior. `Some` is a
     /// connection-scoped allow-list for `agent_session` events.
     timeline_sessions: Option<HashSet<VibexSessionId>>,
+    /// The client's hello advertised `sidebar_event_payload_v1`. Every other
+    /// connection gets `sidebar` events without a payload, as it always did.
+    sidebar_event_payload: bool,
 }
 
 impl GatewaySubscriptions {
+    /// Applies what a hello says this connection understands.
+    pub(crate) fn apply_hello_capabilities(&mut self, capabilities: &[String]) {
+        self.sidebar_event_payload = capabilities
+            .iter()
+            .any(|capability| capability == REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1);
+    }
+
+    /// The event as this connection receives it.
+    fn shape_event(&self, mut event: RemoteEventV2) -> RemoteEventV2 {
+        if event.channel == "sidebar" && !self.sidebar_event_payload {
+            event.payload = None;
+        }
+        event
+    }
+
     fn contains(&self, topic: &str) -> bool {
         self.topics.contains(topic)
     }
@@ -5634,11 +5714,12 @@ fn spawn_domain_events(
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let subscribed = subscriptions
-                        .lock()
-                        .map(|subscriptions| subscriptions.contains(&event.channel))
-                        .unwrap_or(false);
-                    if subscribed
+                    let event = subscriptions.lock().ok().and_then(|subscriptions| {
+                        subscriptions
+                            .contains(&event.channel)
+                            .then(|| subscriptions.shape_event(event))
+                    });
+                    if let Some(event) = event
                         && domain_event_permitted(permission_level, &event.channel)
                         && send_json(&outbound, RemoteJsonMessageV2::Event(event))
                             .await
@@ -7781,6 +7862,8 @@ fn gateway_capabilities() -> Vec<String> {
         "resync_required",
         "single_use_ws_ticket",
         REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
+        REMOTE_CAPABILITY_CATALOG_DELTA_V1,
+        REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
     ]
     .into_iter()
     .map(str::to_string)
@@ -10006,6 +10089,160 @@ mod tests {
         gateway.stop().await.unwrap();
     }
 
+    /// Opens a Direct socket for a freshly paired read-only device whose hello
+    /// advertises `capabilities`, and subscribes it to the `sidebar` topic.
+    async fn sidebar_subscriber(
+        gateway: &RemoteGateway,
+        database_path: &FsPath,
+        address: SocketAddr,
+        capabilities: Vec<String>,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let origin = format!("http://{address}");
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public = PublicKey::from(&device_identity);
+        let auth = pair_test_device(
+            database_path,
+            RemoteDevicePermissionLevel::ReadOnly,
+            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(device_public.as_bytes())),
+        );
+        let ticket = issue_test_ticket(gateway, auth.clone()).await;
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(ws_request(address, &origin, &ticket.subprotocol))
+                .await
+                .unwrap();
+        let client_ephemeral = StaticSecret::random_from_rng(OsRng);
+        let identity = gateway.identity().unwrap();
+        let mut hello = RemoteHello {
+            client_id: "sidebar-client".to_string(),
+            client_type: vibex_core::RemoteClientType::Browser,
+            app_version: "test".to_string(),
+            protocol_range: RemoteProtocolVersionRange::v2(),
+            device_id: auth.device_id.clone(),
+            device_identity_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(device_public.as_bytes()),
+            client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(PublicKey::from(&client_ephemeral).as_bytes()),
+            identity_proof: String::new(),
+            relay_auth: None,
+            transport_endpoint: None,
+            permission_context_hash: None,
+            capabilities,
+            enabled_features: Vec::new(),
+            last_session_epoch: None,
+            cursors: Vec::new(),
+        };
+        let transcript = hello_transcript(
+            &hello,
+            &ticket.proof_challenge,
+            identity.server_id(),
+            gateway.status().session_epoch,
+        )
+        .unwrap();
+        let server_public =
+            decode_x25519_public_key(&identity.public_key_base64(), "test_server_key_invalid")
+                .unwrap();
+        let shared = device_identity.diffie_hellman(&server_public);
+        let key = derive_key(
+            shared.as_bytes(),
+            b"vibex.remote.v2.identity-proof",
+            &transcript,
+        )
+        .unwrap();
+        hello.identity_proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(authentication_tag(&key, &transcript).unwrap());
+        let send = |message: RemoteJsonMessageV2| {
+            ClientMessage::Text(serde_json::to_string(&message).unwrap().into())
+        };
+        socket
+            .send(send(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Hello(hello),
+            )))
+            .await
+            .unwrap();
+        let RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info)) =
+            next_json_message(&mut socket).await
+        else {
+            panic!("expected server info");
+        };
+        assert!(
+            info.capabilities
+                .contains(&REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string())
+        );
+        socket
+            .send(send(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Subscribe(RemoteSubscribeRequestV2 {
+                    subscription_id: "sidebar".to_string(),
+                    topics: vec!["sidebar".to_string()],
+                    session_ids: Some(Vec::new()),
+                    cursors: Vec::new(),
+                }),
+            )))
+            .await
+            .unwrap();
+        loop {
+            if let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(_)) =
+                next_json_message(&mut socket).await
+            {
+                return socket;
+            }
+        }
+    }
+
+    /// Over a real socket: a client that predates `sidebar_event_payload_v1`
+    /// receives exactly the payload-less invalidation it always did, while a
+    /// client that asked for it learns the revision and the changed row.
+    #[tokio::test]
+    async fn sidebar_payloads_go_only_to_clients_that_advertise_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let address = gateway.start().await.unwrap().unwrap();
+        let mut old_client =
+            sidebar_subscriber(&gateway, &database_path, address, vec!["rpc".to_string()]).await;
+        let mut new_client = sidebar_subscriber(
+            &gateway,
+            &database_path,
+            address,
+            vec![
+                "rpc".to_string(),
+                REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string(),
+            ],
+        )
+        .await;
+
+        let session = VibexSessionId::new();
+        gateway
+            .publish_session_catalog_changes([session.clone()], std::iter::empty())
+            .unwrap();
+        async fn next_sidebar_event<S>(
+            socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        ) -> RemoteEventV2
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            loop {
+                if let RemoteJsonMessageV2::Event(event) = next_json_message(socket).await
+                    && event.channel == "sidebar"
+                {
+                    return event;
+                }
+            }
+        }
+        let old_event = next_sidebar_event(&mut old_client).await;
+        assert_eq!(old_event.payload, None);
+        let new_event = next_sidebar_event(&mut new_client).await;
+        let payload: vibex_core::RemoteSidebarEventPayload =
+            serde_json::from_value(new_event.payload.unwrap()).unwrap();
+        assert_eq!(payload.revision, 1);
+        assert_eq!(payload.changed_session_ids, vec![session]);
+        assert_eq!(old_event.sequence, new_event.sequence);
+        gateway.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn gateway_pairing_code_claim_issues_one_device_and_rejects_reuse() {
         let directory = tempfile::tempdir().unwrap();
@@ -11161,6 +11398,127 @@ mod tests {
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// A burst of catalogue changes costs one leading and one trailing event,
+    /// and the trailing one names every session its window changed, at the
+    /// revision current when it leaves.
+    #[tokio::test]
+    async fn sidebar_events_carry_the_catalogue_change_behind_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            dir.path().join("sidebar-payload.db"),
+            dir.path().join("identity.json"),
+        );
+        let mut events = gateway.inner.domain_events.subscribe();
+        let first = VibexSessionId::new();
+        let second = VibexSessionId::new();
+        let gone = VibexSessionId::new();
+
+        gateway
+            .publish_session_catalog_changes([first.clone()], std::iter::empty())
+            .unwrap();
+        gateway
+            .publish_session_catalog_changes([second.clone(), first.clone()], [gone.clone()])
+            .unwrap();
+        gateway.publish_sidebar_invalidation().unwrap();
+
+        let payload = |event: RemoteEventV2| {
+            serde_json::from_value::<vibex_core::RemoteSidebarEventPayload>(
+                event.payload.expect("a sidebar event carries its change"),
+            )
+            .unwrap()
+        };
+        let leading = payload(events.try_recv().unwrap());
+        assert_eq!(leading.revision, 1);
+        assert_eq!(leading.changed_session_ids, vec![first.clone()]);
+        let trailing = tokio::time::timeout(
+            SIDEBAR_INVALIDATION_COALESCE_WINDOW + Duration::from_millis(250),
+            events.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(trailing.channel, "sidebar");
+        let trailing = payload(trailing);
+        assert_eq!(trailing.revision, 5);
+        assert_eq!(trailing.catalog_epoch, leading.catalog_epoch);
+        let mut changed = trailing.changed_session_ids.clone();
+        changed.sort();
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(changed, expected);
+        assert_eq!(trailing.removed_session_ids, vec![gone]);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        gateway.publish_catalog_reset().unwrap();
+        tokio::time::sleep(SIDEBAR_INVALIDATION_COALESCE_WINDOW + Duration::from_millis(50)).await;
+        let reset = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(payload(reset).overflow, "a lost change is an overflow");
+    }
+
+    /// Only a connection whose hello asked for `sidebar_event_payload_v1` sees
+    /// the payload; every other one gets the payload-less invalidation an older
+    /// client has always received.
+    #[test]
+    fn the_sidebar_payload_reaches_only_connections_that_asked_for_it() {
+        let event = RemoteEventV2 {
+            event_id: EventId::new(),
+            channel: "sidebar".to_string(),
+            generation: 1,
+            sequence: 1,
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "catalogEpoch": 1, "revision": 2 })),
+            emitted_at_ms: 0,
+        };
+        let old_client = GatewaySubscriptions::default();
+        assert_eq!(old_client.shape_event(event.clone()).payload, None);
+
+        let mut new_client = GatewaySubscriptions::default();
+        new_client.apply_hello_capabilities(&[
+            "rpc".to_string(),
+            REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string(),
+        ]);
+        assert_eq!(new_client.shape_event(event.clone()).payload, event.payload);
+
+        // Other channels keep their payloads whatever the client advertised.
+        let device = RemoteEventV2 {
+            channel: "device".to_string(),
+            ..event.clone()
+        };
+        assert_eq!(
+            old_client.shape_event(device.clone()).payload,
+            device.payload
+        );
+        assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()));
+    }
+
+    /// A workspace mutation the dispatcher records reaches connected clients
+    /// through the gateway's coalesced emitter, like any other catalogue change.
+    #[tokio::test]
+    async fn a_change_the_dispatcher_records_is_published_as_a_sidebar_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let dispatcher = RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled());
+        let catalog = dispatcher.catalog_log();
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            dispatcher,
+            dir.path().join("sidebar-dispatcher.db"),
+            dir.path().join("identity.json"),
+        );
+        let mut events = gateway.inner.domain_events.subscribe();
+        catalog.record([CatalogChangeKind::Workspaces]);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.channel, "sidebar");
+        assert_eq!(event.payload.unwrap()["revision"], 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
