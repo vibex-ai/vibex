@@ -1175,7 +1175,11 @@ impl WorkspaceHandle {
 
     pub fn rename_project(&self, project_id: &ProjectId, name: &str) -> VibexResult<ProjectRecord> {
         let mut connection = open_database(&self.db_path)?;
-        WorkspaceRepository::rename_project(&mut connection, project_id, name)
+        let project = WorkspaceRepository::rename_project(&mut connection, project_id, name)?;
+        // A rename from this shell reaches paired clients the way a remote
+        // `RenameProject` does: as a workspace-list change in their catalogue.
+        let _ = self.remote_gateway.publish_workspaces_changed();
+        Ok(project)
     }
 
     pub fn delete_project(&self, project_id: &ProjectId) -> VibexResult<()> {
