@@ -810,10 +810,10 @@ pub fn pagination_bar(
     row = row.child(
         icon_btn(
             icons::chevron_left(),
-            28.0,
+            26.0,
             14.0,
             theme.fg_secondary,
-            Some(theme.card_bg()),
+            None,
             !can_prev,
             theme,
             move || {
@@ -829,23 +829,19 @@ pub fn pagination_bar(
         let active = page == current_page;
         let on_page = on_select.clone();
         let bg = if active {
-            theme.primary
-        } else {
             theme.card_bg()
-        };
-        let fg = if active {
-            contrast_fg(theme.primary)
         } else {
-            theme.fg_secondary
+            rgba(0x00000000).into()
         };
+        let fg = if active { theme.fg } else { theme.fg_muted };
         let hover = if active { bg } else { theme.surface_hover };
         row = row.child(
             button()
                 .on_press(move || on_page(page))
-                .min_w(px(28.0))
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(8.0))
+                .min_w(px(26.0))
+                .h(px(26.0))
+                .px(px(7.0))
+                .rounded(px(7.0))
                 .items_center()
                 .justify_center()
                 .bg(bg)
@@ -859,7 +855,7 @@ pub fn pagination_bar(
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
-                            FontWeight::MEDIUM
+                            FontWeight::NORMAL
                         })
                         .tabular_nums()
                         .text_color(fg),
@@ -871,10 +867,10 @@ pub fn pagination_bar(
     row = row.child(
         icon_btn(
             icons::chevron_right(),
-            28.0,
+            26.0,
             14.0,
             theme.fg_secondary,
-            Some(theme.card_bg()),
+            None,
             !can_next,
             theme,
             move || {

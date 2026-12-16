@@ -1,11 +1,11 @@
-//! Native Shell (`nsh`) Mobile Device Pairing & Paired Devices surface.
+//! Native Shell (`nsh`) Remote Device Pairing & Paired Devices surface.
 //!
-//! 100% borderless tonal color-block design featuring a GPU-accelerated NSH
-//! Canvas QR renderer (integer-pixel-aligned modules with a 4-module quiet
-//! zone), live countdown progress, transport & permission segmented selectors,
-//! LAN / Zero-Config 6-digit verification tiles, paginated device management
-//! with Phone Virtual Screen toggles, and inline borderless confirmation sheets
-//! (zero nested GPUI dialogs).
+//! 100% borderless tonal design featuring a GPU-accelerated NSH Canvas QR
+//! renderer (integer-pixel-aligned modules with a 4-module quiet zone), live
+//! countdown progress, unified connection method list, transport & permission
+//! segmented selectors, LAN 6-digit verification tiles, compact hairline-divided
+//! paired device management, content-adaptive height reporting, and inline
+//! borderless confirmation sheets (zero nested GPUI dialogs).
 
 use std::sync::{
     Arc, Mutex,
@@ -15,17 +15,18 @@ use std::sync::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
     controls::{
-        SegmentOption, danger_btn, empty_state, ghost_btn, icon_badge, icon_btn, neutral_badge,
-        pagination_bar, primary_btn, secondary_btn, segmented_control, status_pill, tonal_banner,
-        tonal_card, tonal_switch, tonal_tile, tonal_tooltip,
+        SegmentOption, danger_btn, empty_state, ghost_btn, icon_badge, icon_btn, pagination_bar,
+        primary_btn, secondary_btn, segmented_control, status_pill, tonal_banner, tonal_card,
+        tonal_switch, tonal_tile, tonal_tooltip,
     },
     icons,
     theme::{
-        TopbarAppearance, TopbarLocale, TopbarTheme, TopbarThemePalette, apply_ui_font, with_alpha,
+        TopbarAppearance, TopbarLocale, TopbarTheme, TopbarThemePalette, apply_ui_font, mix_hsla,
+        with_alpha,
     },
 };
 
@@ -273,6 +274,10 @@ pub enum MobilePairingCommand {
     RevokeDevice(String),
     RestoreDevice(String),
     DeleteDevice(String),
+    ReportContentHeight {
+        page: MobilePairingPage,
+        height_px: u16,
+    },
 }
 
 /// Typed bidirectional bridge between GPUI and `MobilePairingRoot`.
@@ -377,13 +382,16 @@ fn use_pairing_bridge() -> (Arc<MobilePairingBridge>, Signal<MobilePairingSnapsh
     (bridge, snapshot)
 }
 
-/// Root NSH component mounted inside the desktop Pair Mobile Device modal.
+/// Root NSH component mounted inside the desktop device pairing modal.
 #[component]
 pub fn MobilePairingRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_pairing_bridge();
 
     let viewport_width = signal(760.0_f32);
-    let advanced_expanded = signal(false);
+    let header_height = signal(0.0_f32);
+    let nav_height = signal(0.0_f32);
+    let body_height = signal(0.0_f32);
+    let last_reported_height = signal(Option::<(MobilePairingPage, u16)>::None);
     let direct_origin_draft = signal(String::new());
     let relay_origin_draft = signal(String::new());
     let origins_seeded = signal(false);
@@ -408,16 +416,45 @@ pub fn MobilePairingRoot() -> impl IntoElement {
             }
             origins_seeded.set(true);
         }
-        // Auto-expand "Other ways to connect" if user or backend selected an advanced entry.
-        if matches!(
-            snap.selected_entry,
-            MobileConnectionEntryKind::Direct | MobileConnectionEntryKind::SelfHostedRelay
-        ) {
-            advanced_expanded.set(true);
-        }
         // Reset copied badge whenever offer disappears.
         if snap.active_offer.is_none() && copied_link.get_untracked() {
             copied_link.set(false);
+        }
+    });
+
+    // Report intrinsic content height back to the GPUI dialog host so the
+    // dialog resizes snugly to its active page instead of leaving blank space.
+    let b_height = bridge.clone();
+    effect(move || {
+        let snap = snapshot.get();
+        let hh = header_height.get();
+        let nh = nav_height.get();
+        let bh = body_height.get();
+        let modal_open = confirm_modal.get() != PairingConfirmModal::None
+            || snap.tailscale_port_prompt.is_some();
+
+        if hh <= 0.0 || bh <= 0.0 {
+            return;
+        }
+
+        let mut total = (hh + 1.0 + nh + bh).ceil();
+        if modal_open {
+            total = total.max(360.0);
+        }
+        let height_px = total.clamp(220.0, 1200.0) as u16;
+
+        let should_emit = match last_reported_height.get_untracked() {
+            Some((prev_page, prev_h)) => {
+                prev_page != snap.page || (prev_h as i32 - height_px as i32).abs() >= 2
+            }
+            None => true,
+        };
+        if should_emit {
+            last_reported_height.set(Some((snap.page, height_px)));
+            b_height.send(MobilePairingCommand::ReportContentHeight {
+                page: snap.page,
+                height_px,
+            });
         }
     });
 
@@ -441,95 +478,13 @@ pub fn MobilePairingRoot() -> impl IntoElement {
         let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
         let locale = snap.locale;
         let vw = viewport_width.get();
+        let wide_header = vw >= 600.0;
 
-        // Top header bar
-        let b_docs = b_render.clone();
-        let b_close = b_render.clone();
-        let docs_tip = locale.tr(
-            "Mobile pairing documentation",
-            "移动设备配对文档",
-            "行動裝置配對文件",
-        );
-        let close_tip = locale.tr("Close", "关闭", "關閉");
-
-        let header = view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(20.0))
-            .pt(px(18.0))
-            .pb(px(12.0))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
-                    .child(icon_badge(
-                        icons::smartphone(),
-                        32.0,
-                        16.0,
-                        theme.status_pill_bg(theme.primary),
-                        theme.primary,
-                    ))
-                    .child(
-                        text(locale.tr("Connect a mobile device", "连接移动设备", "連接行動裝置"))
-                            .text_size(px(15.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    )
-                    .child(
-                        icon_btn(
-                            icons::help_circle(),
-                            24.0,
-                            14.0,
-                            theme.fg_muted,
-                            None,
-                            false,
-                            theme,
-                            move || b_docs.send(MobilePairingCommand::OpenDocs),
-                        )
-                        .tooltip(tonal_tooltip(docs_tip, theme)),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(status_pill(
-                        snap.overall_status_label.clone(),
-                        snap.overall_status_tone.color(theme),
-                        true,
-                        theme,
-                    ))
-                    .child(
-                        icon_btn(
-                            icons::x_mark(),
-                            28.0,
-                            15.0,
-                            theme.fg_muted,
-                            Some(theme.card_bg()),
-                            false,
-                            theme,
-                            move || b_close.send(MobilePairingCommand::Close),
-                        )
-                        .tooltip(tonal_tooltip(close_tip, theme)),
-                    ),
-            );
-
-        // Mode tabs + optional active pairing resume strip
         let has_active_pairing = snap.active_offer.is_some() || snap.active_lan_window.is_some();
         let active_tab = match snap.page {
             MobilePairingPage::Devices => 1,
             MobilePairingPage::Setup | MobilePairingPage::Pairing => 0,
         };
-        let b_tab = b_render.clone();
         let device_badge = (snap.total_device_count > 0).then(|| {
             if snap.online_device_count > 0 {
                 format!("{}/{}", snap.online_device_count, snap.total_device_count)
@@ -538,14 +493,9 @@ pub fn MobilePairingRoot() -> impl IntoElement {
             }
         });
 
-        let mut nav_band = view()
-            .flex_col()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(20.0))
-            .pb(px(12.0))
-            .gap(px(8.0))
-            .child(segmented_control(
+        let make_page_tabs = |full_width: bool, height: f32| {
+            let b_tab = b_render.clone();
+            segmented_control(
                 vec![
                     SegmentOption {
                         label: locale.tr("Connect", "连接配对", "連接配對").to_string(),
@@ -556,15 +506,15 @@ pub fn MobilePairingRoot() -> impl IntoElement {
                         label: locale
                             .tr("Paired devices", "已配对设备", "已配對裝置")
                             .to_string(),
-                        badge: device_badge,
-                        icon: Some(icons::smartphone()),
+                        badge: device_badge.clone(),
+                        icon: Some(icons::devices()),
                     },
                 ],
                 active_tab,
                 false,
-                true,
+                full_width,
                 false,
-                34.0,
+                height,
                 theme,
                 move |idx| {
                     let target = if idx == 1 {
@@ -576,91 +526,227 @@ pub fn MobilePairingRoot() -> impl IntoElement {
                     };
                     b_tab.send(MobilePairingCommand::SelectPage(target));
                 },
-            ));
+            )
+        };
 
-        // Resume strip when user switches away from an active pairing session
-        if has_active_pairing && snap.page != MobilePairingPage::Pairing {
-            let b_resume = b_render.clone();
-            let countdown = snap
-                .active_offer
-                .as_ref()
-                .map(|o| o.countdown_label.clone())
-                .or_else(|| {
-                    snap.active_lan_window
-                        .as_ref()
-                        .map(|w| w.countdown_label.clone())
-                })
-                .unwrap_or_default();
-            let label = if countdown.is_empty() {
-                locale
-                    .tr(
-                        "Pairing session active",
-                        "配对会话进行中",
-                        "配對工作階段進行中",
-                    )
-                    .to_string()
-            } else {
-                format!(
-                    "{} · {countdown}",
-                    locale.tr(
-                        "Pairing session active",
-                        "配对会话进行中",
-                        "配對工作階段進行中"
-                    )
+        // Top chrome header bar
+        let b_docs = b_render.clone();
+        let b_close = b_render.clone();
+        let docs_tip = locale.tr(
+            "Remote pairing documentation",
+            "远程配对文档",
+            "遠端配對文件",
+        );
+        let close_tip = locale.tr("Close", "关闭", "關閉");
+
+        let overall_color = snap.overall_status_tone.color(theme);
+        let overall_text_color = match snap.overall_status_tone {
+            PairingTone::Warning | PairingTone::Danger => overall_color,
+            _ => theme.fg_muted,
+        };
+
+        let mut header_left = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .child(
+                svg(icons::devices())
+                    .size(px(16.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_secondary),
+            )
+            .child(
+                text(locale.tr("Connect a device", "连接设备", "連接裝置"))
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg)
+                    .truncate(),
+            )
+            .child(
+                icon_btn(
+                    icons::help_circle(),
+                    22.0,
+                    13.5,
+                    theme.fg_muted,
+                    None,
+                    false,
+                    theme,
+                    move || b_docs.send(MobilePairingCommand::OpenDocs),
                 )
-            };
-            nav_band = nav_band.child(
+                .tooltip(tonal_tooltip(docs_tip, theme)),
+            );
+
+        if !snap.overall_status_label.trim().is_empty() {
+            header_left = header_left.child(hairline_v(12.0, theme)).child(
                 view()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(theme.tinted_plate(theme.primary))
+                    .gap(px(5.0))
+                    .flex_shrink_0()
                     .child(
                         view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(view().size(px(7.0)).rounded_full().bg(theme.primary))
-                            .child(
-                                text(label)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg),
-                            ),
+                            .size(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(overall_color),
                     )
-                    .child(primary_btn(
-                        locale.tr("Return to pairing", "返回配对", "返回配對"),
-                        None,
-                        false,
-                        26.0,
-                        theme,
-                        move || {
-                            b_resume
-                                .send(MobilePairingCommand::SelectPage(MobilePairingPage::Pairing))
-                        },
-                    )),
+                    .child(
+                        text(snap.overall_status_label.clone())
+                            .text_size(px(11.5))
+                            .text_color(overall_text_color)
+                            .truncate(),
+                    ),
             );
         }
 
-        // Inline actionable error banner
-        if let Some(err) = snap
+        let mut header_right = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0();
+        if wide_header {
+            header_right = header_right.child(make_page_tabs(false, 30.0));
+        }
+        header_right = header_right.child(
+            icon_btn(
+                icons::x_mark(),
+                28.0,
+                15.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || b_close.send(MobilePairingCommand::Close),
+            )
+            .tooltip(tonal_tooltip(close_tip, theme)),
+        );
+
+        let header = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(12.0))
+            .on_layout(move |b: &Bounds<Points>| {
+                let h = b.size.height.0;
+                if (header_height.get_untracked() - h).abs() > 0.5 {
+                    header_height.set(h);
+                }
+            })
+            .child(header_left)
+            .child(header_right);
+
+        // Optional contextual strip (narrow-mode tabs, resume pairing banner, error banner)
+        let show_resume = has_active_pairing && snap.page != MobilePairingPage::Pairing;
+        let error_text = snap
             .error_message
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            nav_band = nav_band.child(tonal_banner(
-                icons::alert_triangle(),
-                theme.danger,
-                err.to_string(),
-                None,
-                theme,
-                None,
-            ));
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_nav_content = !wide_header || show_resume || error_text.is_some();
+
+        let mut nav_band =
+            view()
+                .flex_col()
+                .w_full()
+                .flex_shrink_0()
+                .on_layout(move |b: &Bounds<Points>| {
+                    let h = b.size.height.0;
+                    if (nav_height.get_untracked() - h).abs() > 0.5 {
+                        nav_height.set(h);
+                    }
+                });
+
+        if has_nav_content {
+            nav_band = nav_band.px(px(20.0)).pt(px(10.0)).pb(px(2.0)).gap(px(8.0));
+
+            if !wide_header {
+                nav_band = nav_band.child(make_page_tabs(true, 32.0));
+            }
+
+            if show_resume {
+                let b_resume = b_render.clone();
+                let countdown = snap
+                    .active_offer
+                    .as_ref()
+                    .map(|o| o.countdown_label.clone())
+                    .or_else(|| {
+                        snap.active_lan_window
+                            .as_ref()
+                            .map(|w| w.countdown_label.clone())
+                    })
+                    .unwrap_or_default();
+                let label = if countdown.is_empty() {
+                    locale
+                        .tr(
+                            "Pairing session active",
+                            "配对会话进行中",
+                            "配對工作階段進行中",
+                        )
+                        .to_string()
+                } else {
+                    format!(
+                        "{} · {countdown}",
+                        locale.tr(
+                            "Pairing session active",
+                            "配对会话进行中",
+                            "配對工作階段進行中"
+                        )
+                    )
+                };
+                nav_band = nav_band.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(theme.tinted_plate(theme.primary))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(view().size(px(6.5)).rounded_full().bg(theme.primary))
+                                .child(
+                                    text(label)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg),
+                                ),
+                        )
+                        .child(primary_btn(
+                            locale.tr("Return to pairing", "返回配对", "返回配對"),
+                            None,
+                            false,
+                            26.0,
+                            theme,
+                            move || {
+                                b_resume.send(MobilePairingCommand::SelectPage(
+                                    MobilePairingPage::Pairing,
+                                ))
+                            },
+                        )),
+                );
+            }
+
+            if let Some(err) = error_text {
+                nav_band = nav_band.child(tonal_banner(
+                    icons::alert_triangle(),
+                    theme.danger,
+                    err.to_string(),
+                    None,
+                    theme,
+                    None,
+                ));
+            }
         }
 
         // Page body
@@ -669,19 +755,37 @@ pub fn MobilePairingRoot() -> impl IntoElement {
                 &snap,
                 vw,
                 theme,
-                advanced_expanded,
                 direct_origin_draft,
                 relay_origin_draft,
                 confirm_modal,
                 b_render.clone(),
             ),
             MobilePairingPage::Pairing => {
-                render_pairing_page(&snap, theme, copied_link, b_render.clone())
+                render_pairing_page(&snap, vw, theme, copied_link, b_render.clone())
             }
-            MobilePairingPage::Devices => {
-                render_devices_page(&snap, theme, confirm_modal, rename_draft, b_render.clone())
-            }
+            MobilePairingPage::Devices => render_devices_page(
+                &snap,
+                vw,
+                theme,
+                confirm_modal,
+                rename_draft,
+                b_render.clone(),
+            ),
         };
+
+        let page_container = view()
+            .flex_col()
+            .w_full()
+            .px(px(20.0))
+            .pt(px(14.0))
+            .pb(px(18.0))
+            .on_layout(move |b: &Bounds<Points>| {
+                let h = b.size.height.0;
+                if (body_height.get_untracked() - h).abs() > 0.5 {
+                    body_height.set(h);
+                }
+            })
+            .child(page_view);
 
         let mut shell = view()
             .relative()
@@ -691,16 +795,14 @@ pub fn MobilePairingRoot() -> impl IntoElement {
             .min_h(px(0.0))
             .bg(theme.shell_bg())
             .child(header)
+            .child(hairline_h(theme))
             .child(nav_band)
             .child(
-                scroll().flex_1().min_h(px(0.0)).w_full().child(
-                    view()
-                        .flex_col()
-                        .w_full()
-                        .px(px(20.0))
-                        .pb(px(20.0))
-                        .child(page_view),
-                ),
+                scroll()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(page_container),
             );
 
         // Inline borderless confirmation overlay (Tailscale port OR local modal)
@@ -741,91 +843,139 @@ pub fn MobilePairingRoot() -> impl IntoElement {
         .child(body_content)
 }
 
+fn hairline_h(theme: TopbarTheme) -> View {
+    let color = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.07 });
+    view().w_full().h(px(1.0)).flex_shrink_0().bg(color)
+}
+
+fn hairline_v(height_px: f32, theme: TopbarTheme) -> View {
+    let color = with_alpha(theme.fg, if theme.dark { 0.10 } else { 0.09 });
+    view().w(px(1.0)).h(px(height_px)).flex_shrink_0().bg(color)
+}
+
+/// Low-emphasis destructive button: quiet muted text at rest, soft danger wash
+/// and danger text only on hover so lists never look like pink warning blocks.
+fn quiet_danger_btn(
+    label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    disabled: bool,
+    height_px: f32,
+    theme: TopbarTheme,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let hover_bg = theme.status_pill_bg(theme.danger);
+    let rest_fg = theme.fg_muted;
+    let danger_fg = theme.danger;
+
+    let mut btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .bg(rgba(0x00000000))
+        .opacity(if disabled { 0.42 } else { 1.0 })
+        .transition_all()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg).text_color(danger_fg))
+        .active(|s| s.opacity(0.82))
+        .text_color(rest_fg);
+
+    if let Some(ic) = icon {
+        btn = btn.child(svg(ic).size(px(13.0)).flex_shrink_0());
+    }
+
+    btn.child(
+        text(label.into())
+            .text_size(px(11.5))
+            .font_weight(FontWeight::NORMAL)
+            .truncate(),
+    )
+}
+
+/// Compact destructive icon button: muted icon at rest, soft danger wash on hover.
+fn quiet_danger_icon_btn(
+    icon: ImageSrc,
+    box_px: f32,
+    icon_px: f32,
+    disabled: bool,
+    theme: TopbarTheme,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let hover_bg = theme.status_pill_bg(theme.danger);
+    let rest_fg = theme.fg_muted;
+    let danger_fg = theme.danger;
+
+    button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .size(px(box_px))
+        .flex_shrink_0()
+        .rounded(px(7.0))
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000000))
+        .text_color(rest_fg)
+        .opacity(if disabled { 0.42 } else { 1.0 })
+        .transition_all()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg).text_color(danger_fg))
+        .active(|s| s.opacity(0.82))
+        .child(svg(icon).size(px(icon_px)).flex_shrink_0())
+}
+
+fn device_kind_icon(name: &str) -> ImageSrc {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("desktop")
+        || lower.contains("macbook")
+        || lower.contains("imac")
+        || lower.contains("windows")
+        || lower.contains("linux")
+    {
+        icons::monitor()
+    } else if lower.contains("tui") || lower.contains("cli") || lower.contains("terminal") {
+        icons::terminal()
+    } else {
+        icons::smartphone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_setup_page(
     snap: &MobilePairingSnapshot,
     viewport_width: f32,
     theme: TopbarTheme,
-    advanced_expanded: Signal<bool>,
     direct_origin_draft: Signal<String>,
     relay_origin_draft: Signal<String>,
     confirm_modal: Signal<PairingConfirmModal>,
     bridge: Arc<MobilePairingBridge>,
 ) -> View {
     let locale = snap.locale;
-    let two_col = viewport_width >= 600.0;
+    let two_col = viewport_width >= 580.0;
 
-    // Left rail: primary methods + collapsible advanced methods
-    let primary_entries: Vec<&ConnectionEntryItem> =
-        snap.entries.iter().filter(|e| !e.advanced).collect();
-    let advanced_entries: Vec<&ConnectionEntryItem> =
-        snap.entries.iter().filter(|e| e.advanced).collect();
-
-    let mut left_rail = view().flex_col().gap(px(6.0)).flex_shrink_0();
+    // Unified flat left rail showing all connection methods together (no collapse).
+    let mut left_rail = view().flex_col().gap(px(2.0)).flex_shrink_0();
     left_rail = if two_col {
-        left_rail.w(px(252.0))
+        left_rail.w(px(228.0))
     } else {
         left_rail.w_full()
     };
 
-    let mut primary_group = tonal_card(theme).p(px(5.0)).gap(px(4.0));
-    for entry in primary_entries {
-        primary_group = primary_group.child(render_connection_entry_row(
+    for entry in &snap.entries {
+        left_rail = left_rail.child(render_connection_entry_row(
             entry,
             entry.kind == snap.selected_entry,
             locale,
             theme,
             bridge.clone(),
         ));
-    }
-    left_rail = left_rail.child(primary_group);
-
-    if !advanced_entries.is_empty() {
-        let selected_is_advanced = matches!(
-            snap.selected_entry,
-            MobileConnectionEntryKind::Direct | MobileConnectionEntryKind::SelfHostedRelay
-        );
-        let expanded = advanced_expanded.get() || selected_is_advanced;
-        let mut adv_group = tonal_card(theme).p(px(5.0)).gap(px(4.0));
-        adv_group = adv_group.child(
-            button()
-                .on_press(move || advanced_expanded.set(!expanded))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .hover(move |s| s.bg(theme.surface_hover))
-                .child(
-                    text(locale.tr("Other ways to connect", "其他连接方式", "其他連線方式"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_muted),
-                )
-                .child(
-                    svg(if expanded {
-                        icons::chevron_up()
-                    } else {
-                        icons::chevron_down()
-                    })
-                    .size(px(13.5))
-                    .text_color(theme.fg_muted),
-                ),
-        );
-        if expanded {
-            for entry in advanced_entries {
-                adv_group = adv_group.child(render_connection_entry_row(
-                    entry,
-                    entry.kind == snap.selected_entry,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                ));
-            }
-        }
-        left_rail = left_rail.child(adv_group);
     }
 
     // Right pane: selected entry detail + permission + CTA
@@ -849,9 +999,9 @@ fn render_setup_page(
         tonal_card(theme).p(px(20.0)).child(empty_state(
             icons::wifi(),
             locale.tr(
-                "Loading connection methods…",
-                "正在加载连接方式…",
-                "正在載入連線方式…",
+                "Loading connection methods",
+                "正在加载连接方式",
+                "正在載入連線方式",
             ),
             None,
             theme,
@@ -862,7 +1012,7 @@ fn render_setup_page(
         view()
             .flex_row()
             .items_start()
-            .gap(px(14.0))
+            .gap(px(16.0))
             .w_full()
             .child(left_rail)
             .child(view().flex_1().min_w(px(0.0)).child(right_pane))
@@ -876,7 +1026,7 @@ fn render_setup_page(
     }
 }
 
-fn connection_entry_icon(kind: MobileConnectionEntryKind) -> nsh_core::element::ImageSrc {
+fn connection_entry_icon(kind: MobileConnectionEntryKind) -> ImageSrc {
     match kind {
         MobileConnectionEntryKind::OfficialRelay => icons::cloud(),
         MobileConnectionEntryKind::LocalNetwork => icons::wifi(),
@@ -895,25 +1045,25 @@ fn render_connection_entry_row(
 ) -> impl IntoElement {
     let kind = entry.kind;
     let disabled = entry.unavailable;
+    let selected_bg = if theme.dark {
+        mix_hsla(theme.shell_bg(), theme.fg, 0.085)
+    } else {
+        theme.card_bg()
+    };
     let base_bg = if selected {
-        theme.tile_bg()
+        selected_bg
     } else {
         rgba(0x00000000).into()
     };
     let hover_bg = if selected || disabled {
         base_bg
     } else {
-        theme.surface_hover
-    };
-    let icon_bg = if selected {
-        theme.status_pill_bg(theme.primary)
-    } else {
-        theme.surface_subtle
+        theme.hover_row_bg()
     };
     let icon_fg = if selected {
         theme.primary
     } else {
-        theme.fg_secondary
+        theme.fg_muted
     };
 
     let mut top_line = view()
@@ -931,30 +1081,43 @@ fn render_connection_entry_row(
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(theme.fg)
+                .text_color(if selected {
+                    theme.fg
+                } else {
+                    theme.fg_secondary
+                })
                 .truncate(),
         );
 
     if entry.recommended && !entry.unavailable {
-        top_line = top_line.child(status_pill(
-            locale.tr("Recommended", "推荐", "推薦"),
-            theme.primary,
-            false,
-            theme,
-        ));
+        top_line = top_line.child(
+            text(locale.tr("Recommended", "推荐", "推薦"))
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary),
+        );
     }
 
     let badge_label = entry
         .unavailable_pill
         .clone()
         .unwrap_or_else(|| entry.status_label.clone());
-    let badge_color = if entry.unavailable {
+    let dot_color = if entry.unavailable {
         theme.danger
     } else {
         entry.status_tone.color(theme)
     };
+    let status_text_color = if entry.unavailable {
+        theme.danger
+    } else {
+        match entry.status_tone {
+            PairingTone::Success | PairingTone::Warning | PairingTone::Danger => dot_color,
+            _ => theme.fg_muted,
+        }
+    };
 
-    let mut btn = button()
+    button()
         .disabled(disabled)
         .on_press(move || {
             if !disabled {
@@ -963,50 +1126,50 @@ fn render_connection_entry_row(
         })
         .flex_row()
         .items_center()
-        .gap(px(9.0))
+        .gap(px(10.0))
         .w_full()
-        .px(px(9.0))
-        .py(px(8.5))
+        .px(px(10.0))
+        .py(px(8.0))
         .rounded(px(9.0))
         .bg(base_bg)
-        .opacity(if disabled { 0.56 } else { 1.0 })
+        .opacity(if disabled { 0.50 } else { 1.0 })
         .transition_all()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover_bg));
-
-    if selected {
-        btn = btn.shadow_sm();
-    }
-
-    btn.child(icon_badge(
-        connection_entry_icon(kind),
-        30.0,
-        15.0,
-        icon_bg,
-        icon_fg,
-    ))
-    .child(
-        view()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex_col()
-            .gap(px(3.0))
-            .child(top_line)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(view().size(px(6.0)).rounded_full().bg(badge_color))
-                    .child(
-                        text(badge_label)
-                            .text_size(px(11.0))
-                            .text_color(badge_color)
-                            .truncate(),
-                    ),
-            ),
-    )
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            svg(connection_entry_icon(kind))
+                .size(px(16.0))
+                .flex_shrink_0()
+                .text_color(icon_fg),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(top_line)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            view()
+                                .size(px(5.5))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            text(badge_label)
+                                .text_size(px(11.0))
+                                .text_color(status_text_color)
+                                .truncate(),
+                        ),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1022,23 +1185,114 @@ fn render_setup_detail_pane(
     let locale = snap.locale;
     let kind = entry.kind;
     let is_lan = kind == MobileConnectionEntryKind::LocalNetwork;
+    let uses_origin_input = matches!(
+        kind,
+        MobileConnectionEntryKind::Direct | MobileConnectionEntryKind::SelfHostedRelay
+    );
 
     let mut card = tonal_card(theme).p(px(16.0)).gap(px(14.0));
 
-    // Title + status
+    // Title + inline status + contextual method control (Enable / Repair / Disable)
+    let status_text = entry
+        .unavailable_pill
+        .clone()
+        .unwrap_or_else(|| entry.status_label.clone());
+    let status_color = if entry.unavailable {
+        theme.danger
+    } else {
+        entry.status_tone.color(theme)
+    };
+
+    let mut header_right = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0();
+
+    header_right = header_right.child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .pr(px(2.0))
+            .child(
+                view()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(status_color),
+            )
+            .child(
+                text(status_text)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(match entry.status_tone {
+                        PairingTone::Muted if !entry.unavailable => theme.fg_muted,
+                        _ => status_color,
+                    }),
+            ),
+    );
+
+    if !is_lan && !entry.unavailable {
+        if !entry.enabled && !uses_origin_input {
+            let b_en = bridge.clone();
+            header_right = header_right.child(secondary_btn(
+                locale.tr("Enable", "启用", "啟用"),
+                Some(icons::power()),
+                snap.busy,
+                true,
+                26.0,
+                theme,
+                move || {
+                    b_en.send(MobilePairingCommand::EnableMethod {
+                        entry: kind,
+                        origin: None,
+                    });
+                },
+            ));
+        } else if entry.enabled {
+            if entry.can_repair {
+                let b_rep = bridge.clone();
+                let label = entry
+                    .recovery_label
+                    .clone()
+                    .unwrap_or_else(|| locale.tr("Repair", "修复", "修復").to_string());
+                header_right = header_right.child(secondary_btn(
+                    label,
+                    Some(icons::refresh()),
+                    snap.busy,
+                    true,
+                    26.0,
+                    theme,
+                    move || b_rep.send(MobilePairingCommand::RepairMethod(kind)),
+                ));
+            }
+            let b_dis = bridge.clone();
+            header_right = header_right.child(ghost_btn(
+                locale.tr("Disable", "停用", "停用"),
+                None,
+                false,
+                snap.busy,
+                26.0,
+                theme,
+                move || b_dis.send(MobilePairingCommand::DisableMethod(kind)),
+            ));
+        }
+    }
+
     card = card.child(
         view()
             .flex_row()
             .items_start()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .w_full()
             .child(
                 view()
                     .flex_1()
                     .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(3.0))
                     .child(
                         text(entry.name.clone())
                             .text_size(px(14.0))
@@ -1051,22 +1305,10 @@ fn render_setup_detail_pane(
                             .text_color(theme.fg_muted),
                     ),
             )
-            .child(status_pill(
-                entry
-                    .unavailable_pill
-                    .clone()
-                    .unwrap_or_else(|| entry.status_label.clone()),
-                if entry.unavailable {
-                    theme.danger
-                } else {
-                    entry.status_tone.color(theme)
-                },
-                true,
-                theme,
-            )),
+            .child(header_right),
     );
 
-    // Optional method-specific error or note
+    // Optional method-specific error or quiet note
     if let Some(err) = entry
         .error_message
         .as_deref()
@@ -1086,11 +1328,9 @@ fn render_setup_detail_pane(
         .filter(|s| !s.trim().is_empty())
     {
         card = card.child(
-            tonal_tile(theme).px(px(11.0)).py(px(8.5)).child(
-                text(note.to_string())
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_secondary),
-            ),
+            text(note.to_string())
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
         );
     }
 
@@ -1108,8 +1348,8 @@ fn render_setup_detail_pane(
                 .gap(px(8.0))
                 .w_full()
                 .px(px(11.0))
-                .py(px(8.5))
-                .rounded(px(10.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
                 .bg(theme.tinted_plate(theme.warning))
                 .child(
                     view()
@@ -1138,7 +1378,7 @@ fn render_setup_detail_pane(
                     Some(icons::check_circle()),
                     snap.busy,
                     true,
-                    28.0,
+                    26.0,
                     theme,
                     move || confirm_modal.set(PairingConfirmModal::TailscalePort(port)),
                 )),
@@ -1146,10 +1386,7 @@ fn render_setup_detail_pane(
     }
 
     // Origin editor for Direct HTTPS & Self-Hosted Relay
-    if matches!(
-        kind,
-        MobileConnectionEntryKind::Direct | MobileConnectionEntryKind::SelfHostedRelay
-    ) {
+    if uses_origin_input {
         let draft_sig = if kind == MobileConnectionEntryKind::Direct {
             direct_origin_draft
         } else {
@@ -1185,7 +1422,7 @@ fn render_setup_detail_pane(
                             view()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .h(px(34.0))
+                                .h(px(32.0))
                                 .px(px(10.0))
                                 .rounded(px(8.0))
                                 .flex_row()
@@ -1212,7 +1449,7 @@ fn render_setup_detail_pane(
                             None,
                             snap.busy,
                             true,
-                            34.0,
+                            32.0,
                             theme,
                             move || {
                                 b_save.send(MobilePairingCommand::EnableMethod {
@@ -1223,91 +1460,9 @@ fn render_setup_detail_pane(
                         )),
                 ),
         );
-    } else if !is_lan && !entry.unavailable {
-        // Enable / Repair / Disable controls for Official Relay & Tailscale Serve
-        let mut method_actions = view().flex_row().items_center().gap(px(8.0)).flex_wrap();
-        if !entry.enabled {
-            let b_en = bridge.clone();
-            method_actions = method_actions.child(secondary_btn(
-                locale.tr("Enable", "启用", "啟用"),
-                Some(icons::power()),
-                snap.busy,
-                true,
-                30.0,
-                theme,
-                move || {
-                    b_en.send(MobilePairingCommand::EnableMethod {
-                        entry: kind,
-                        origin: None,
-                    });
-                },
-            ));
-        } else {
-            if entry.can_repair {
-                let b_rep = bridge.clone();
-                let label = entry
-                    .recovery_label
-                    .clone()
-                    .unwrap_or_else(|| locale.tr("Repair", "修复", "修復").to_string());
-                method_actions = method_actions.child(secondary_btn(
-                    label,
-                    Some(icons::refresh()),
-                    snap.busy,
-                    true,
-                    30.0,
-                    theme,
-                    move || b_rep.send(MobilePairingCommand::RepairMethod(kind)),
-                ));
-            }
-            let b_dis = bridge.clone();
-            method_actions = method_actions.child(ghost_btn(
-                locale.tr("Disable", "停用", "停用"),
-                None,
-                false,
-                snap.busy,
-                30.0,
-                theme,
-                move || b_dis.send(MobilePairingCommand::DisableMethod(kind)),
-            ));
-        }
-        card = card.child(method_actions);
     }
 
-    // Disable button for already-enabled Direct / SelfHostedRelay
-    if matches!(
-        kind,
-        MobileConnectionEntryKind::Direct | MobileConnectionEntryKind::SelfHostedRelay
-    ) && entry.enabled
-    {
-        let mut row = view().flex_row().items_center().gap(px(8.0));
-        if entry.can_repair {
-            let b_rep = bridge.clone();
-            let label = entry
-                .recovery_label
-                .clone()
-                .unwrap_or_else(|| locale.tr("Repair", "修复", "修復").to_string());
-            row = row.child(secondary_btn(
-                label,
-                Some(icons::refresh()),
-                snap.busy,
-                true,
-                28.0,
-                theme,
-                move || b_rep.send(MobilePairingCommand::RepairMethod(kind)),
-            ));
-        }
-        let b_dis = bridge.clone();
-        row = row.child(ghost_btn(
-            locale.tr("Disable", "停用", "停用"),
-            None,
-            false,
-            snap.busy,
-            28.0,
-            theme,
-            move || b_dis.send(MobilePairingCommand::DisableMethod(kind)),
-        ));
-        card = card.child(row);
-    }
+    card = card.child(hairline_h(theme));
 
     // Permission selector (shared across all methods)
     card = card.child(render_permission_selector(
@@ -1319,12 +1474,12 @@ fn render_setup_detail_pane(
         bridge.clone(),
     ));
 
-    // Primary pairing CTA + subtle Disable All
+    // Primary pairing CTA + quiet hover-only Disable All
     let b_start = bridge.clone();
     let start_label = if is_lan {
         locale.tr("Start local pairing", "开始局域网配对", "開始區域網路配對")
     } else {
-        locale.tr("Generate QR code", "生成配对二维码", "產生配對 QR 碼")
+        locale.tr("Create pairing code", "生成配对码", "產生配對碼")
     };
     let start_icon = if is_lan {
         icons::wifi()
@@ -1338,7 +1493,7 @@ fn render_setup_detail_pane(
         .justify_between()
         .gap(px(10.0))
         .w_full()
-        .pt(px(4.0))
+        .pt(px(2.0))
         .child(primary_btn(
             start_label,
             Some(start_icon),
@@ -1349,12 +1504,11 @@ fn render_setup_detail_pane(
         ));
 
     if snap.any_remote_enabled {
-        footer_row = footer_row.child(danger_btn(
+        footer_row = footer_row.child(quiet_danger_btn(
             locale.tr("Disable all", "全部停用", "全部停用"),
             None,
-            false,
             snap.busy,
-            30.0,
+            28.0,
             theme,
             move || confirm_modal.set(PairingConfirmModal::DisableAll),
         ));
@@ -1378,14 +1532,14 @@ fn render_permission_selector(
             "僅可檢視工作階段、檔案與狀態，無法傳送指令或核准操作。",
         ),
         MobilePairingPermission::ApproveOnly => locale.tr(
-            "View sessions and approve or reject tool calls from your phone.",
-            "查看会话并在手机端审批或拒绝工具调用。",
-            "檢視工作階段並在手機端核准或拒絕工具呼叫。",
+            "View sessions and approve or reject tool calls from paired devices.",
+            "查看会话并在已配对设备上审批或拒绝工具调用。",
+            "檢視工作階段並在已配對裝置上核准或拒絕工具呼叫。",
         ),
         MobilePairingPermission::FullControl => locale.tr(
-            "Send messages, approve tool calls, and control workspaces from your phone.",
-            "可在手机端发送消息、审批工具调用并完整操作工作区。",
-            "可在手機端傳送訊息、核准工具呼叫並完整操作工作區。",
+            "Send messages, approve tool calls, and control workspaces remotely.",
+            "可在已配对设备上发送消息、审批工具调用并完整操作工作区。",
+            "可在已配對裝置上傳送訊息、核准工具呼叫並完整操作工作區。",
         ),
     };
 
@@ -1423,7 +1577,7 @@ fn render_permission_selector(
             on_card,
             true,
             disabled,
-            32.0,
+            30.0,
             theme,
             move |idx| {
                 bridge.send(MobilePairingCommand::SetPermission(
@@ -1431,17 +1585,18 @@ fn render_permission_selector(
                 ));
             },
         ))
-        .child(text(desc).text_size(px(11.0)).text_color(theme.fg_muted))
+        .child(text(desc).text_size(px(11.5)).text_color(theme.fg_muted))
 }
 
 fn render_pairing_page(
     snap: &MobilePairingSnapshot,
+    viewport_width: f32,
     theme: TopbarTheme,
     copied_link: Signal<bool>,
     bridge: Arc<MobilePairingBridge>,
 ) -> View {
     if let Some(offer) = snap.active_offer.as_ref() {
-        return render_qr_offer_sheet(snap, offer, theme, copied_link, bridge);
+        return render_qr_offer_sheet(snap, offer, viewport_width, theme, copied_link, bridge);
     }
     if let Some(window) = snap.active_lan_window.as_ref() {
         return render_lan_window_sheet(snap, window, theme, bridge);
@@ -1523,6 +1678,7 @@ fn render_qr_canvas(matrix: QrCodeMatrix) -> impl IntoElement {
 fn render_qr_offer_sheet(
     snap: &MobilePairingSnapshot,
     offer: &PairingOfferSnapshot,
+    viewport_width: f32,
     theme: TopbarTheme,
     copied_link: Signal<bool>,
     bridge: Arc<MobilePairingBridge>,
@@ -1530,9 +1686,9 @@ fn render_qr_offer_sheet(
     let locale = snap.locale;
     let terminal = offer.claimed || offer.expired || offer.canceled;
 
-    let mut card = tonal_card(theme).p(px(18.0)).gap(px(14.0));
+    let mut card = tonal_card(theme).p(px(16.0)).gap(px(14.0));
 
-    // Top row: Back + title + countdown pill
+    // Top row: Back + title + quiet countdown
     let b_back = bridge.clone();
     let timer_tone = if offer.claimed {
         theme.success
@@ -1555,13 +1711,13 @@ fn render_qr_offer_sheet(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(icon_btn(
                         icons::chevron_left(),
-                        28.0,
+                        26.0,
                         15.0,
                         theme.fg_secondary,
-                        Some(theme.tile_bg()),
+                        None,
                         false,
                         theme,
                         move || {
@@ -1570,30 +1726,39 @@ fn render_qr_offer_sheet(
                     ))
                     .child(
                         text(locale.tr(
-                            "Scan with Vibex Mobile",
-                            "使用 Vibex 移动端扫码",
-                            "使用 Vibex 行動端掃碼",
+                            "Scan or use pairing link",
+                            "扫码或使用链接配对",
+                            "掃碼或使用連結配對",
                         ))
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.fg),
                     ),
             )
-            .child(status_pill(
-                offer.countdown_label.clone(),
-                timer_tone,
-                true,
-                theme,
-            )),
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(view().size(px(6.0)).rounded_full().bg(timer_tone))
+                    .child(
+                        text(offer.countdown_label.clone())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums()
+                            .text_color(timer_tone),
+                    ),
+            ),
     );
 
-    // Visual countdown progress bar (when live)
+    // Subtle countdown progress bar (when live)
     if !terminal && offer.total_seconds > 0 {
         let ratio = (offer.remaining_seconds as f32 / offer.total_seconds as f32).clamp(0.0, 1.0);
         card = card.child(
             view()
                 .w_full()
-                .h(px(4.0))
+                .h(px(3.0))
                 .rounded_full()
                 .overflow_hidden()
                 .bg(theme.segmented_track(true))
@@ -1607,98 +1772,11 @@ fn render_qr_offer_sheet(
         );
     }
 
-    // Center hero: QR card OR terminal state card
-    if offer.claimed {
-        card = card.child(
-            view()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.0))
-                .w_full()
-                .py(px(28.0))
-                .px(px(16.0))
-                .rounded(px(12.0))
-                .bg(theme.tinted_plate(theme.success))
-                .child(icon_badge(
-                    icons::check(),
-                    44.0,
-                    22.0,
-                    with_alpha(theme.success, if theme.dark { 0.24 } else { 0.16 }),
-                    theme.success,
-                ))
-                .child(
-                    text(locale.tr("Device paired", "设备配对成功", "裝置配對成功"))
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(
-                    text(locale.tr(
-                        "Your mobile device now has encrypted access to this desktop runtime.",
-                        "移动设备已与当前桌面端建立加密连接。",
-                        "行動裝置已與目前桌面端建立加密連線。",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_secondary)
-                    .text_center(),
-                ),
-        );
-    } else if offer.expired || offer.canceled {
-        card = card.child(empty_state(
-            icons::qr_code(),
-            if offer.expired {
-                locale.tr("Pairing code expired", "配对码已过期", "配對碼已過期")
-            } else {
-                locale.tr("Pairing canceled", "配对已取消", "配對已取消")
-            },
-            Some(
-                locale
-                    .tr(
-                        "Generate a fresh code to pair another device.",
-                        "重新生成新的二维码以继续配对。",
-                        "重新產生新的 QR 碼以繼續配對。",
-                    )
-                    .to_string(),
-            ),
-            theme,
-        ));
-    } else if let Some(matrix) = offer.qr.clone() {
-        let frame_px = matrix.size_px as f32 + 16.0;
-        let qr_block = view()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.0))
-            .w_full()
-            .py(px(6.0))
-            .child(
-                view()
-                    .size(px(frame_px))
-                    .p(px(8.0))
-                    .rounded(px(14.0))
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(0xFFFFFF))
-                    .shadow_md()
-                    .child(render_qr_canvas(matrix)),
-            )
-            .child(
-                text(locale.tr(
-                    "Open Vibex Mobile → Scan QR code to connect securely.",
-                    "打开 Vibex 移动端 → 扫描上方二维码即可安全配对。",
-                    "開啟 Vibex 行動端 → 掃描上方 QR 碼即可安全配對。",
-                ))
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted)
-                .text_center(),
-            );
-        card = card.child(qr_block);
-    }
-
-    // Transport switcher pills (if multiple routes offered)
-    if offer.transport_options.len() > 1 {
-        let b_tr = bridge.clone();
+    // Build shared route + permission controls
+    let build_route_selector = |bridge: Arc<MobilePairingBridge>| -> Option<View> {
+        if offer.transport_options.len() <= 1 {
+            return None;
+        }
         let active_pos = offer
             .transport_options
             .iter()
@@ -1714,7 +1792,7 @@ fn render_qr_offer_sheet(
                 icon: None,
             })
             .collect();
-        card = card.child(
+        Some(
             view()
                 .flex_col()
                 .gap(px(5.0))
@@ -1735,22 +1813,195 @@ fn render_qr_offer_sheet(
                     theme,
                     move |pos| {
                         if let Some(&idx) = indices.get(pos) {
-                            b_tr.send(MobilePairingCommand::SelectOfferTransport(idx));
+                            bridge.send(MobilePairingCommand::SelectOfferTransport(idx));
                         }
                     },
                 )),
+        )
+    };
+
+    let side_by_side =
+        !terminal && offer.qr.as_ref().is_some_and(|m| m.size_px <= 300) && viewport_width >= 600.0;
+
+    if offer.claimed {
+        card = card.child(
+            view()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .w_full()
+                .py(px(24.0))
+                .px(px(16.0))
+                .rounded(px(10.0))
+                .bg(theme.tinted_plate(theme.success))
+                .child(icon_badge(
+                    icons::check(),
+                    40.0,
+                    20.0,
+                    with_alpha(theme.success, if theme.dark { 0.24 } else { 0.16 }),
+                    theme.success,
+                ))
+                .child(
+                    text(locale.tr("Device paired", "设备配对成功", "裝置配對成功"))
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                )
+                .child(
+                    text(locale.tr(
+                        "The paired device now has encrypted access to this runtime.",
+                        "该设备已与当前运行时建立加密连接。",
+                        "該裝置已與目前執行環境建立加密連線。",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_secondary)
+                    .text_center(),
+                ),
         );
+    } else if offer.expired || offer.canceled {
+        card = card.child(empty_state(
+            icons::qr_code(),
+            if offer.expired {
+                locale.tr("Pairing code expired", "配对码已过期", "配對碼已過期")
+            } else {
+                locale.tr("Pairing canceled", "配对已取消", "配對已取消")
+            },
+            Some(
+                locale
+                    .tr(
+                        "Generate a fresh code or link to pair another device.",
+                        "重新生成新的配对码或链接以继续配对。",
+                        "重新產生新的配對碼或連結以繼續配對。",
+                    )
+                    .to_string(),
+            ),
+            theme,
+        ));
+    } else if let Some(matrix) = offer.qr.clone() {
+        let frame_px = matrix.size_px as f32 + 16.0;
+        let qr_frame = view()
+            .size(px(frame_px))
+            .flex_shrink_0()
+            .p(px(8.0))
+            .rounded(px(12.0))
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xFFFFFF))
+            .shadow_sm()
+            .child(render_qr_canvas(matrix));
+
+        let hint_text = locale.tr(
+            "Scan with mobile, or copy the pairing link to connect another desktop or terminal client.",
+            "使用移动端扫码，或复制配对链接在其他桌面端 / 终端客户端中连接。",
+            "使用行動端掃碼，或複製配對連結在其他桌面端 / 終端用戶端中連線。",
+        );
+
+        let is_copied = copied_link.get();
+        let copy_cta = offer.can_copy_link.then(|| {
+            let b_copy = bridge.clone();
+            primary_btn(
+                if is_copied {
+                    locale.tr("Copied pairing link", "已复制配对链接", "已複製配對連結")
+                } else {
+                    locale.tr("Copy pairing link", "复制配对链接", "複製配對連結")
+                },
+                Some(if is_copied {
+                    icons::check()
+                } else {
+                    icons::link()
+                }),
+                snap.busy,
+                32.0,
+                theme,
+                move || {
+                    copied_link.set(true);
+                    b_copy.send(MobilePairingCommand::CopyPairingLink);
+                },
+            )
+        });
+
+        if side_by_side {
+            let mut right_col = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    text(hint_text)
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                );
+            if let Some(btn) = copy_cta {
+                right_col = right_col.child(view().flex_row().child(btn));
+            }
+            if let Some(route_sel) = build_route_selector(bridge.clone()) {
+                right_col = right_col.child(route_sel);
+            }
+            right_col = right_col.child(render_permission_selector(
+                offer.permission,
+                snap.busy || terminal,
+                true,
+                locale,
+                theme,
+                bridge.clone(),
+            ));
+
+            card = card.child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(18.0))
+                    .w_full()
+                    .child(qr_frame)
+                    .child(right_col),
+            );
+        } else {
+            let mut qr_col = view()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .w_full()
+                .child(qr_frame)
+                .child(
+                    text(hint_text)
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .text_center(),
+                );
+            if let Some(btn) = copy_cta {
+                qr_col = qr_col.child(btn);
+            }
+            card = card.child(qr_col);
+            if let Some(route_sel) = build_route_selector(bridge.clone()) {
+                card = card.child(route_sel);
+            }
+            card = card.child(render_permission_selector(
+                offer.permission,
+                snap.busy || terminal,
+                true,
+                locale,
+                theme,
+                bridge.clone(),
+            ));
+        }
     }
 
-    // Permission selector (locked while busy/terminal)
-    card = card.child(render_permission_selector(
-        offer.permission,
-        snap.busy || terminal,
-        true,
-        locale,
-        theme,
-        bridge.clone(),
-    ));
+    if terminal {
+        if let Some(route_sel) = build_route_selector(bridge.clone()) {
+            card = card.child(route_sel);
+        }
+        card = card.child(render_permission_selector(
+            offer.permission,
+            true,
+            true,
+            locale,
+            theme,
+            bridge.clone(),
+        ));
+    }
+
+    card = card.child(hairline_h(theme));
 
     // Action bar
     let mut actions = view()
@@ -1758,8 +2009,7 @@ fn render_qr_offer_sheet(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .w_full()
-        .pt(px(2.0));
+        .w_full();
 
     if offer.claimed {
         let b_done = bridge.clone();
@@ -1783,54 +2033,30 @@ fn render_qr_offer_sheet(
                 move || b_done.send(MobilePairingCommand::DismissOffer),
             ));
     } else {
-        let is_copied = copied_link.get();
-        let b_copy = bridge.clone();
         let b_regen = bridge.clone();
         let b_cancel = bridge;
-        let mut left = view().flex_row().items_center().gap(px(8.0));
-        if offer.can_copy_link && !terminal {
-            left = left.child(secondary_btn(
-                if is_copied {
-                    locale.tr("Copied link", "已复制链接", "已複製連結")
-                } else {
-                    locale.tr("Copy pairing link", "复制配对链接", "複製配對連結")
-                },
-                Some(if is_copied {
-                    icons::check()
-                } else {
-                    icons::link()
-                }),
-                snap.busy,
+        actions = actions
+            .child(secondary_btn(
+                locale.tr("Regenerate", "重新生成", "重新產生"),
+                Some(icons::refresh()),
+                snap.busy || !offer.can_regenerate,
                 true,
-                32.0,
+                30.0,
                 theme,
                 move || {
-                    copied_link.set(true);
-                    b_copy.send(MobilePairingCommand::CopyPairingLink);
+                    copied_link.set(false);
+                    b_regen.send(MobilePairingCommand::RegenerateOffer);
                 },
+            ))
+            .child(ghost_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                false,
+                snap.busy,
+                30.0,
+                theme,
+                move || b_cancel.send(MobilePairingCommand::CancelOffer),
             ));
-        }
-        left = left.child(secondary_btn(
-            locale.tr("Regenerate", "重新生成", "重新產生"),
-            Some(icons::refresh()),
-            snap.busy || !offer.can_regenerate,
-            true,
-            32.0,
-            theme,
-            move || {
-                copied_link.set(false);
-                b_regen.send(MobilePairingCommand::RegenerateOffer);
-            },
-        ));
-        actions = actions.child(left).child(ghost_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            false,
-            snap.busy,
-            32.0,
-            theme,
-            move || b_cancel.send(MobilePairingCommand::CancelOffer),
-        ));
     }
 
     card.child(actions)
@@ -1853,7 +2079,7 @@ fn render_lan_window_sheet(
         theme.primary
     };
 
-    let mut card = tonal_card(theme).p(px(18.0)).gap(px(14.0));
+    let mut card = tonal_card(theme).p(px(16.0)).gap(px(14.0));
 
     let b_back = bridge.clone();
     card = card.child(
@@ -1867,13 +2093,13 @@ fn render_lan_window_sheet(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(icon_btn(
                         icons::chevron_left(),
-                        28.0,
+                        26.0,
                         15.0,
                         theme.fg_secondary,
-                        Some(theme.tile_bg()),
+                        None,
                         false,
                         theme,
                         move || {
@@ -1891,12 +2117,21 @@ fn render_lan_window_sheet(
                         .text_color(theme.fg),
                     ),
             )
-            .child(status_pill(
-                window.countdown_label.clone(),
-                timer_tone,
-                true,
-                theme,
-            )),
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(view().size(px(6.0)).rounded_full().bg(timer_tone))
+                    .child(
+                        text(window.countdown_label.clone())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums()
+                            .text_color(timer_tone),
+                    ),
+            ),
     );
 
     // 6-digit verification code display in crisp tonal digit tiles once a device connects
@@ -1912,13 +2147,13 @@ fn render_lan_window_sheet(
             .justify_center()
             .gap(px(6.0))
             .w_full()
-            .py(px(10.0));
+            .py(px(8.0));
         for (idx, ch) in digits.iter().enumerate() {
             if idx == 3 {
                 code_row = code_row.child(view().w(px(10.0)));
             }
             let mut digit_txt = text(ch.to_string())
-                .text_size(px(24.0))
+                .text_size(px(22.0))
                 .font_weight(FontWeight::BOLD)
                 .tabular_nums()
                 .text_color(theme.fg);
@@ -1927,9 +2162,9 @@ fn render_lan_window_sheet(
             }
             code_row = code_row.child(
                 view()
-                    .w(px(40.0))
-                    .h(px(48.0))
-                    .rounded(px(10.0))
+                    .w(px(38.0))
+                    .h(px(46.0))
+                    .rounded(px(9.0))
                     .items_center()
                     .justify_center()
                     .bg(theme.tile_bg())
@@ -1947,9 +2182,9 @@ fn render_lan_window_sheet(
                 .child(code_row)
                 .child(
                     text(locale.tr(
-                        "Confirm this 6-digit code matches the one shown on your mobile device before approving.",
-                        "批准前，请确认该 6 位验证码与移动设备上显示的一致。",
-                        "核准前，請確認此 6 位數驗證碼與行動裝置上顯示的一致。",
+                        "Confirm this 6-digit code matches the one shown on the connecting device before approving.",
+                        "批准前，请确认该 6 位验证码与待连接设备上显示的一致。",
+                        "核准前，請確認此 6 位數驗證碼與待連線裝置上顯示的一致。",
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted)
@@ -1959,9 +2194,9 @@ fn render_lan_window_sheet(
     } else {
         card = card.child(
             text(locale.tr(
-                "Open Vibex Mobile on the same Wi-Fi network and select this computer. A 6-digit verification code will appear here once it connects.",
-                "在同一 Wi-Fi 下打开 Vibex 移动端并选择本台电脑，设备连接后此处将显示 6 位验证码。",
-                "在相同 Wi-Fi 下開啟 Vibex 行動端並選擇此電腦，裝置連線後此處將顯示 6 位數驗證碼。",
+                "Open Vibex on another device on the same Wi-Fi network and select this computer. A 6-digit verification code will appear once it connects.",
+                "在同一 Wi-Fi 下打开另一台设备上的 Vibex 并选择本机，连接后此处将显示 6 位验证码。",
+                "在相同 Wi-Fi 下開啟另一台裝置上的 Vibex 並選擇本機，連線後此處將顯示 6 位數驗證碼。",
             ))
             .text_size(px(12.0))
             .text_color(theme.fg_muted)
@@ -1985,23 +2220,24 @@ fn render_lan_window_sheet(
         card = card.child(
             tonal_tile(theme)
                 .px(px(14.0))
-                .py(px(14.0))
+                .py(px(12.0))
                 .items_center()
-                .gap(px(4.0))
                 .child(
                     text(locale.tr(
-                        "Waiting for your mobile device…",
-                        "正在等待移动设备发起配对请求…",
-                        "正在等待行動裝置發起配對請求…",
+                        "Waiting for an incoming pairing request",
+                        "正在等待设备发起配对请求",
+                        "正在等待裝置發起配對請求",
                     ))
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_secondary),
+                    .text_color(theme.fg_muted),
                 ),
         );
     } else {
-        let mut req_col = view().flex_col().gap(px(8.0)).w_full();
-        for req in &window.requests {
+        let mut req_list = tonal_tile(theme).overflow_hidden();
+        for (idx, req) in window.requests.iter().enumerate() {
+            if idx > 0 {
+                req_list = req_list.child(view().w_full().px(px(12.0)).child(hairline_h(theme)));
+            }
             let rid_a = req.request_id.clone();
             let rid_r = req.request_id.clone();
             let b_app = bridge.clone();
@@ -2012,9 +2248,11 @@ fn render_lan_window_sheet(
                 .collect::<Vec<_>>()
                 .join(" · ");
 
-            req_col = req_col.child(
-                tonal_tile(theme)
-                    .p(px(12.0))
+            req_list = req_list.child(
+                view()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -2028,7 +2266,7 @@ fn render_lan_window_sheet(
                             .child(
                                 text(req.device_name.clone())
                                     .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.fg)
                                     .truncate(),
                             )
@@ -2045,12 +2283,12 @@ fn render_lan_window_sheet(
                             .items_center()
                             .gap(px(6.0))
                             .flex_shrink_0()
-                            .child(secondary_btn(
+                            .child(ghost_btn(
                                 locale.tr("Reject", "拒绝", "拒絕"),
                                 None,
-                                snap.busy,
                                 false,
-                                30.0,
+                                snap.busy,
+                                28.0,
                                 theme,
                                 move || {
                                     b_rej.send(MobilePairingCommand::RejectLanRequest {
@@ -2063,7 +2301,7 @@ fn render_lan_window_sheet(
                                 locale.tr("Approve", "批准", "核准"),
                                 Some(icons::check()),
                                 snap.busy,
-                                30.0,
+                                28.0,
                                 theme,
                                 move || {
                                     b_app.send(MobilePairingCommand::ApproveLanRequest {
@@ -2075,7 +2313,7 @@ fn render_lan_window_sheet(
                     ),
             );
         }
-        card = card.child(req_col);
+        card = card.child(req_list);
     }
 
     let b_cancel = bridge;
@@ -2085,12 +2323,12 @@ fn render_lan_window_sheet(
             .items_center()
             .justify_end()
             .w_full()
-            .child(secondary_btn(
+            .child(ghost_btn(
                 locale.tr("Cancel pairing", "取消配对", "取消配對"),
                 None,
+                false,
                 snap.busy,
-                true,
-                32.0,
+                30.0,
                 theme,
                 move || b_cancel.send(MobilePairingCommand::CancelLanWindow { zero_config }),
             )),
@@ -2099,12 +2337,14 @@ fn render_lan_window_sheet(
 
 fn render_devices_page(
     snap: &MobilePairingSnapshot,
+    viewport_width: f32,
     theme: TopbarTheme,
     confirm_modal: Signal<PairingConfirmModal>,
     rename_draft: Signal<String>,
     bridge: Arc<MobilePairingBridge>,
 ) -> View {
     let locale = snap.locale;
+    let compact = viewport_width < 560.0;
 
     let b_ref = bridge.clone();
     let refresh_tip = locale.tr("Refresh devices", "刷新设备列表", "重新整理裝置清單");
@@ -2114,19 +2354,19 @@ fn render_devices_page(
         .justify_between()
         .gap(px(10.0))
         .w_full()
-        .pb(px(10.0))
         .child(
             text(snap.device_summary.clone())
                 .text_size(px(12.0))
+                .tabular_nums()
                 .text_color(theme.fg_muted),
         )
         .child(
             icon_btn(
                 icons::refresh(),
-                28.0,
+                26.0,
                 14.0,
-                theme.fg_secondary,
-                Some(theme.card_bg()),
+                theme.fg_muted,
+                None,
                 snap.devices_loading,
                 theme,
                 move || b_ref.send(MobilePairingCommand::RefreshDevices),
@@ -2134,18 +2374,18 @@ fn render_devices_page(
             .tooltip(tonal_tooltip(refresh_tip, theme)),
         );
 
-    let mut col = view().flex_col().w_full().gap(px(8.0)).child(header);
+    let mut col = view().flex_col().w_full().gap(px(10.0)).child(header);
 
     if snap.devices.is_empty() {
         col = col.child(tonal_card(theme).child(empty_state(
-            icons::smartphone(),
+            icons::devices(),
             locale.tr("No paired devices yet", "暂无已配对设备", "尚無已配對裝置"),
             Some(
                 locale
                     .tr(
-                        "Switch to Connect and scan the QR code or use local network discovery to pair a phone.",
-                        "切换到「连接配对」，扫描二维码或使用局域网发现配对你的手机。",
-                        "切換至「連接配對」，掃描 QR 碼或使用區域網路探索配對你的手機。",
+                        "Switch to Connect to scan a QR code, copy a pairing link, or use local network discovery.",
+                        "切换到「连接配对」，通过扫码、复制配对链接或局域网发现配对其他设备。",
+                        "切換至「連接配對」，透過掃碼、複製配對連結或區域網路探索配對其他裝置。",
                     )
                     .to_string(),
             ),
@@ -2154,9 +2394,15 @@ fn render_devices_page(
         return col;
     }
 
-    for dev in &snap.devices {
-        col = col.child(render_paired_device_card(
+    // Single calm grouped surface with hairline-divided rows (zero patchwork blocks).
+    let mut list_card = tonal_card(theme).overflow_hidden();
+    for (idx, dev) in snap.devices.iter().enumerate() {
+        if idx > 0 {
+            list_card = list_card.child(view().w_full().px(px(14.0)).child(hairline_h(theme)));
+        }
+        list_card = list_card.child(render_paired_device_row(
             dev,
+            compact,
             locale,
             theme,
             confirm_modal,
@@ -2164,6 +2410,7 @@ fn render_devices_page(
             bridge.clone(),
         ));
     }
+    col = col.child(list_card);
 
     if snap.device_total_pages > 1 {
         let b_page = bridge;
@@ -2180,130 +2427,164 @@ fn render_devices_page(
     col
 }
 
-fn render_paired_device_card(
+#[allow(clippy::too_many_arguments)]
+fn render_paired_device_row(
     dev: &PairedDeviceItem,
+    compact: bool,
     locale: TopbarLocale,
     theme: TopbarTheme,
     confirm_modal: Signal<PairingConfirmModal>,
     rename_draft: Signal<String>,
     bridge: Arc<MobilePairingBridge>,
 ) -> View {
-    let status_color = dev.status_tone.color(theme);
-    let mut card = tonal_card(theme).p(px(12.0)).gap(px(10.0));
+    let icon_color = if dev.online {
+        theme.success
+    } else {
+        theme.fg_muted
+    };
 
-    // Top row: icon + identity + status pill
-    let mut top = view()
+    // Line 1: Device name + earned status indicator (online dot or revoked label only)
+    let mut title_line = view()
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .w_full()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .child(
+            text(dev.name.clone())
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if dev.revoked {
+                    theme.fg_muted
+                } else {
+                    theme.fg
+                })
+                .truncate(),
+        );
+
+    if dev.online {
+        title_line = title_line.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.5))
+                .flex_shrink_0()
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme.success),
+                )
+                .child(
+                    text(dev.status_label.clone())
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.success),
+                ),
+        );
+    } else if dev.revoked {
+        title_line = title_line.child(
+            text(dev.status_label.clone())
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.danger),
+        );
+    }
+
+    // Line 2: Permission + activity metadata in one quiet typographic line
+    let meta_text = if dev.activity_label.trim().is_empty() {
+        dev.permission_label.clone()
+    } else if dev.permission_label.trim().is_empty() {
+        dev.activity_label.clone()
+    } else {
+        format!("{} · {}", dev.permission_label, dev.activity_label)
+    };
+
+    let mut meta_line = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .min_w(px(0.0))
+        .child(
+            text(meta_text)
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .tabular_nums()
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    if let Some((pill_text, pill_tone)) = dev.phone_vscreen_pill.as_ref() {
+        meta_line = meta_line.child(status_pill(
+            pill_text.clone(),
+            pill_tone.color(theme),
+            false,
+            theme,
+        ));
+    }
+
+    let identity = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(11.0))
+        .child(
+            svg(device_kind_icon(&dev.name))
+                .size(px(16.0))
+                .flex_shrink_0()
+                .opacity(if dev.revoked { 0.55 } else { 1.0 })
+                .text_color(icon_color),
+        )
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(icon_badge(
-                    icons::smartphone(),
-                    34.0,
-                    16.5,
-                    if dev.online {
-                        theme.status_pill_bg(theme.success)
-                    } else {
-                        theme.tile_bg()
-                    },
-                    if dev.online {
-                        theme.success
-                    } else {
-                        theme.fg_muted
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.5))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    text(dev.name.clone())
-                                        .min_w(px(0.0))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                )
-                                .child(neutral_badge(dev.permission_label.clone(), true, theme)),
-                        )
-                        .child(
-                            text(dev.activity_label.clone())
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        ),
-                ),
+                .flex_col()
+                .gap(px(2.0))
+                .child(title_line)
+                .child(meta_line),
         );
 
-    top = top.child(status_pill(
-        dev.status_label.clone(),
-        status_color,
-        true,
-        theme,
-    ));
-    card = card.child(top);
+    // Trailing controls: inline Phone control switch + quiet Rename / Revoke-or-Restore / Delete
+    let mut controls = view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0();
 
-    // Optional Phone Virtual Screen control strip
     if dev.phone_control_present {
         let did = dev.device_id.clone();
         let b_phone = bridge;
-        let mut phone_strip = tonal_tile(theme)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(7.5));
-
-        let mut left_p = view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .min_w(px(0.0))
+        controls = controls
             .child(
-                text(locale.tr("Phone control", "手机控制", "手機控制"))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_secondary),
-            );
-        if let Some((pill_text, pill_tone)) = dev.phone_vscreen_pill.as_ref() {
-            left_p = left_p.child(status_pill(
-                pill_text.clone(),
-                pill_tone.color(theme),
-                true,
-                theme,
-            ));
-        }
-        phone_strip = phone_strip.child(left_p).child(tonal_switch(
-            dev.phone_control_allowed,
-            dev.mutation_busy || dev.revoked,
-            theme,
-            move |next| {
-                b_phone.send(MobilePairingCommand::SetPhoneControlAllowed {
-                    device_id: did.clone(),
-                    allowed: next,
-                });
-            },
-        ));
-        card = card.child(phone_strip);
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .pr(px(4.0))
+                    .child(
+                        text(locale.tr("Phone control", "手机控制", "手機控制"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(tonal_switch(
+                        dev.phone_control_allowed,
+                        dev.mutation_busy || dev.revoked,
+                        theme,
+                        move |next| {
+                            b_phone.send(MobilePairingCommand::SetPhoneControlAllowed {
+                                device_id: did.clone(),
+                                allowed: next,
+                            });
+                        },
+                    )),
+            )
+            .child(hairline_v(16.0, theme));
     }
 
-    // Footer action row: Rename | Revoke / Restore | Delete
     let did_ren = dev.device_id.clone();
     let name_ren = dev.name.clone();
     let did_rev = dev.device_id.clone();
@@ -2312,23 +2593,17 @@ fn render_paired_device_card(
     let name_del = dev.name.clone();
     let is_revoked = dev.revoked;
 
-    let mut action_row = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .w_full();
+    let rename_tip = locale.tr("Rename", "重命名", "重新命名");
+    let delete_tip = locale.tr("Delete record", "删除记录", "刪除記錄");
 
-    let mut left_btns = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(ghost_btn(
-            locale.tr("Rename", "重命名", "重新命名"),
-            Some(icons::pencil()),
-            false,
-            dev.mutation_busy,
+    controls = controls.child(
+        icon_btn(
+            icons::pencil(),
             26.0,
+            13.5,
+            theme.fg_muted,
+            None,
+            dev.mutation_busy,
             theme,
             move || {
                 rename_draft.set(name_ren.clone());
@@ -2336,14 +2611,16 @@ fn render_paired_device_card(
                     device_id: did_ren.clone(),
                 });
             },
-        ));
+        )
+        .tooltip(tonal_tooltip(rename_tip, theme)),
+    );
 
     if dev.revoked {
-        left_btns = left_btns.child(secondary_btn(
-            locale.tr("Restore", "恢复访问", "恢復存取"),
+        controls = controls.child(ghost_btn(
+            locale.tr("Restore", "恢复", "恢復"),
             Some(icons::rotate_ccw()),
+            false,
             dev.mutation_busy,
-            true,
             26.0,
             theme,
             move || {
@@ -2354,10 +2631,9 @@ fn render_paired_device_card(
             },
         ));
     } else {
-        left_btns = left_btns.child(danger_btn(
-            locale.tr("Revoke", "撤销访问", "撤銷存取"),
+        controls = controls.child(quiet_danger_btn(
+            locale.tr("Revoke", "撤销", "撤銷"),
             None,
-            false,
             dev.mutation_busy,
             26.0,
             theme,
@@ -2370,23 +2646,66 @@ fn render_paired_device_card(
         ));
     }
 
-    action_row = action_row.child(left_btns).child(danger_btn(
-        locale.tr("Delete", "删除记录", "刪除記錄"),
-        Some(icons::trash()),
-        false,
-        dev.mutation_busy,
-        26.0,
-        theme,
-        move || {
-            confirm_modal.set(PairingConfirmModal::DeleteDevice {
-                device_id: did_del.clone(),
-                name: name_del.clone(),
-                revoked: is_revoked,
-            });
-        },
-    ));
+    controls = controls.child(
+        quiet_danger_icon_btn(
+            icons::trash(),
+            26.0,
+            13.5,
+            dev.mutation_busy,
+            theme,
+            move || {
+                confirm_modal.set(PairingConfirmModal::DeleteDevice {
+                    device_id: did_del.clone(),
+                    name: name_del.clone(),
+                    revoked: is_revoked,
+                });
+            },
+        )
+        .tooltip(tonal_tooltip(delete_tip, theme)),
+    );
 
-    card.child(action_row)
+    let hover_bg = if theme.dark {
+        mix_hsla(theme.card_bg(), theme.fg, 0.045)
+    } else {
+        mix_hsla(theme.card_bg(), theme.fg, 0.032)
+    };
+
+    if compact {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .transition_all()
+            .duration(100.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover_bg))
+            .child(identity)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .w_full()
+                    .child(controls),
+            )
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .transition_all()
+            .duration(100.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover_bg))
+            .child(identity)
+            .child(controls)
+    }
 }
 
 fn render_tailscale_port_overlay(
@@ -2555,9 +2874,9 @@ fn render_confirm_modal_overlay(
                 )
                 .child(
                     text(locale.tr(
-                        "Turns off Relay, Tailscale Serve, and Direct HTTPS. Mobile devices will disconnect until you re-enable a route.",
-                        "将关闭 Relay、Tailscale Serve 与直连 HTTPS。移动端连接会断开，直到你重新启用任一方式。",
-                        "將關閉 Relay、Tailscale Serve 與直連 HTTPS。行動端連線會中斷，直到你重新啟用任一方式。",
+                        "Turns off Relay, Tailscale Serve, and Direct HTTPS. Connected devices will disconnect until you re-enable a route.",
+                        "将关闭 Relay、Tailscale Serve 与直连 HTTPS。已连接设备将断开，直到你重新启用任一方式。",
+                        "將關閉 Relay、Tailscale Serve 與直連 HTTPS。已連線裝置將中斷，直到你重新啟用任一方式。",
                     ))
                     .text_size(px(12.5))
                     .text_color(theme.fg_secondary),
@@ -2761,8 +3080,8 @@ fn render_confirm_modal_overlay(
                 .child(
                     text(locale.tr(
                         "Allows this device to reconnect with its existing credential without pairing again.",
-                        "允许该设备使用原有凭据重新连接，无需再次扫码配对。",
-                        "允許該裝置使用原有憑證重新連線，無需再次掃碼配對。",
+                        "允许该设备使用原有凭据重新连接，无需再次配对。",
+                        "允許該裝置使用原有憑證重新連線，無需再次配對。",
                     ))
                     .text_size(px(12.5))
                     .text_color(theme.fg_secondary),
