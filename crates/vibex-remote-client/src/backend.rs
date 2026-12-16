@@ -1063,7 +1063,10 @@ impl WebRemoteBackend {
 
 struct RemoteEventSubscription {
     transport: Arc<dyn RemoteTransport>,
-    session_catalog: Arc<crate::SessionCatalogMirror>,
+    /// Set only for the consumer of the catalogue mirror, whose next sync a
+    /// held `sidebar` event would not change. Every other subscriber sees
+    /// every `sidebar` event.
+    session_catalog: Option<Arc<crate::SessionCatalogMirror>>,
 }
 
 /// Whether `event` is a `sidebar` event announcing a catalogue revision the
@@ -1093,7 +1096,10 @@ impl BackendEventSubscription for RemoteEventSubscription {
                 match transport.next_domain_event().await? {
                     Some(RemoteTransportEvent::Event(event)) => match event.decision {
                         SyncDecision::Apply => {
-                            if sidebar_event_is_held(&event, &session_catalog) {
+                            if session_catalog
+                                .as_deref()
+                                .is_some_and(|catalog| sidebar_event_is_held(&event, catalog))
+                            {
                                 continue;
                             }
                             return Ok(Some(map_remote_event(event)));
@@ -1510,7 +1516,16 @@ impl AgentBackend for WebRemoteBackend {
     fn subscribe(&self) -> BackendResult<Box<dyn BackendEventSubscription>> {
         Ok(Box::new(RemoteEventSubscription {
             transport: self.transport.clone(),
-            session_catalog: self.session_catalog.clone(),
+            session_catalog: None,
+        }))
+    }
+
+    fn subscribe_session_catalog_consumer(
+        &self,
+    ) -> BackendResult<Box<dyn BackendEventSubscription>> {
+        Ok(Box::new(RemoteEventSubscription {
+            transport: self.transport.clone(),
+            session_catalog: Some(self.session_catalog.clone()),
         }))
     }
 
@@ -1589,6 +1604,10 @@ impl AgentBackend for WebRemoteBackend {
                 (catalog_epoch, since_revision) = (None, None);
             }
         })
+    }
+
+    fn commit_session_catalog(&self, token: u64) {
+        self.session_catalog.commit(token);
     }
 
     fn reset_session_catalog(&self) {
@@ -10713,7 +10732,7 @@ mod tests {
         ]));
         let mut subscription = RemoteEventSubscription {
             transport,
-            session_catalog: Arc::default(),
+            session_catalog: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
@@ -10736,7 +10755,7 @@ mod tests {
         ]));
         let mut subscription = RemoteEventSubscription {
             transport,
-            session_catalog: Arc::default(),
+            session_catalog: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
@@ -10756,7 +10775,7 @@ mod tests {
         ]));
         let mut subscription = RemoteEventSubscription {
             transport,
-            session_catalog: Arc::default(),
+            session_catalog: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert!(matches!(
@@ -10834,7 +10853,7 @@ mod tests {
         ]));
         let mut subscription = RemoteEventSubscription {
             transport,
-            session_catalog: Arc::default(),
+            session_catalog: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
@@ -10944,6 +10963,7 @@ mod tests {
 
         let first = backend.sync_session_catalog(false).await.unwrap();
         assert!(first.full);
+        backend.commit_session_catalog(first.commit_token.unwrap());
         let second = backend.sync_session_catalog(false).await.unwrap();
         assert!(!second.full && !second.sessions_changed);
         assert!(!second.sidebar_changed && !second.workspaces_changed);
@@ -10983,9 +11003,10 @@ mod tests {
         info.capabilities = vec![vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()];
         transport.set_server_info(info);
         let backend = WebRemoteBackend::new(transport.clone(), test_auth());
-        backend.sync_session_catalog(false).await.unwrap();
+        let sync = backend.sync_session_catalog(false).await.unwrap();
+        backend.commit_session_catalog(sync.commit_token.unwrap());
 
-        let mut events = backend.subscribe().unwrap();
+        let mut events = backend.subscribe_session_catalog_consumer().unwrap();
         let sidebar =
             BackendEvent::ProjectionInvalidated(vibex_backend::BackendProjection::Sidebar);
         assert_eq!(events.next().await.unwrap(), Some(sidebar.clone()));
@@ -10994,6 +11015,53 @@ mod tests {
             "the held event was skipped"
         );
         assert_eq!(events.next().await.unwrap(), Some(sidebar));
+    }
+
+    /// A subscriber that does not consume the catalogue mirror (the desktop's
+    /// pooled sidebar pump for a runtime it is not driving, say) must see every
+    /// `sidebar` event, whatever revision the mirror holds; and an apply its
+    /// caller never committed holds nothing back from the consumer either.
+    #[tokio::test]
+    async fn only_the_catalogue_consumer_skips_held_sidebar_events() {
+        let held = serde_json::json!({ "catalogEpoch": 5, "revision": 3 });
+        let transport = Arc::new(MockTransport::new([
+            sidebar_event(Some(held.clone())),
+            sidebar_event(Some(held.clone())),
+            sidebar_event(Some(held)),
+        ]));
+        transport
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(rpc_ok(serde_json::json!({
+                "catalogEpoch": 5, "revision": 3, "full": true,
+                "upserted": [], "removed": [], "sidebarChanged": true, "workspacesChanged": true,
+            })));
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities = vec![vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()];
+        transport.set_server_info(info);
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let sync = backend.sync_session_catalog(false).await.unwrap();
+        let sidebar =
+            BackendEvent::ProjectionInvalidated(vibex_backend::BackendProjection::Sidebar);
+
+        // Not committed yet: even the consumer sees the event.
+        let mut consumer = backend.subscribe_session_catalog_consumer().unwrap();
+        assert_eq!(consumer.next().await.unwrap(), Some(sidebar.clone()));
+        backend.commit_session_catalog(sync.commit_token.unwrap());
+
+        // Committed: the plain subscriber still sees it; the consumer does not.
+        let mut pooled = backend.subscribe().unwrap();
+        assert_eq!(pooled.next().await.unwrap(), Some(sidebar.clone()));
+        assert_eq!(transport.events.lock().unwrap().len(), 1);
+        let mut consumer = backend.subscribe_session_catalog_consumer().unwrap();
+        // The held event is skipped and the drained mock reads as a closed
+        // stream.
+        assert_eq!(
+            consumer.next().await.unwrap(),
+            Some(BackendEvent::Disconnected),
+            "the held event was dropped"
+        );
     }
 
     #[tokio::test]

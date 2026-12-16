@@ -2668,7 +2668,9 @@ impl SessionService {
                 }
                 continue;
             }
-            let subscription = match self.backend.subscribe() {
+            // This loop drives the catalogue reads, so it may skip a `sidebar`
+            // event at a revision it already installed.
+            let subscription = match self.backend.subscribe_session_catalog_consumer() {
                 Ok(subscription) => subscription,
                 Err(error) => {
                     self.connection.set(ConnectionState::Offline);
@@ -3030,33 +3032,39 @@ impl SessionService {
             }
             WorkspaceReloadPolicy::OnUnknownOnly => existing_spaces.is_empty(),
         };
-        let (result, fetched_spaces, refresh_bots) = if self.backend.session_catalog_delta() {
-            self.read_catalog_delta(
-                workspace_policy,
-                self.workspaces_stale.get(),
-                existing_spaces.is_empty(),
-            )
-            .await
-        } else {
-            let backend = self.backend.clone();
-            let workspaces = self.workspace_backend.clone();
-            let sessions_fut =
-                crate::runtime::handle().spawn(async move { backend.list_sessions(false).await });
-            let workspaces_fut = async move {
-                if !fetch_workspaces {
-                    return None;
-                }
-                crate::runtime::handle()
-                    .spawn(async move { workspaces.list_workspaces().await })
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
+        // `catalog_commit` is the catalogue sync's commit token, kept only while
+        // every projection its change flagged is read; it is committed after
+        // the listing is installed, so a pass that fails, is cancelled (the
+        // reconnect loop drops this future), or skips a projection leaves the
+        // revision uncommitted and the next pass reads whole.
+        let (result, fetched_spaces, refresh_bots, mut catalog_commit) =
+            if self.backend.session_catalog_delta() {
+                self.read_catalog_delta(
+                    workspace_policy,
+                    self.workspaces_stale.get(),
+                    existing_spaces.is_empty(),
+                )
+                .await
+            } else {
+                let backend = self.backend.clone();
+                let workspaces = self.workspace_backend.clone();
+                let sessions_fut = crate::runtime::handle()
+                    .spawn(async move { backend.list_sessions(false).await });
+                let workspaces_fut = async move {
+                    if !fetch_workspaces {
+                        return None;
+                    }
+                    crate::runtime::handle()
+                        .spawn(async move { workspaces.list_workspaces().await })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                };
+                let sidebar_fut = self.reload_sidebar();
+                let (result, fetched_spaces, _sidebar_result) =
+                    tokio::join!(sessions_fut, workspaces_fut, sidebar_fut);
+                (result, fetched_spaces, true, None)
             };
-            let sidebar_fut = self.reload_sidebar();
-            let (result, fetched_spaces, _sidebar_result) =
-                tokio::join!(sessions_fut, workspaces_fut, sidebar_fut);
-            (result, fetched_spaces, true)
-        };
         match result {
             Ok(Ok(sessions)) => {
                 let spaces = if let Some(spaces) = fetched_spaces {
@@ -3081,6 +3089,9 @@ impl SessionService {
                             self.workspace_records.set(refreshed.clone());
                             refreshed
                         } else {
+                            // A row names a workspace this phone cannot show;
+                            // the revision must not claim the list is current.
+                            catalog_commit = None;
                             existing_spaces
                         }
                     } else {
@@ -3181,6 +3192,9 @@ impl SessionService {
                         self.refresh_runtime(&session_id);
                     }
                 }
+                if let Some(token) = catalog_commit {
+                    self.backend.commit_session_catalog(token);
+                }
                 self.note_catalog_read_succeeded();
                 if refresh_bots {
                     self.bots.refresh_overview(self.active.get_untracked());
@@ -3226,6 +3240,7 @@ impl SessionService {
         Result<Result<Vec<AgentSession>, BackendError>, tokio::task::JoinError>,
         Option<Vec<vibex_backend::WorkspaceSummary>>,
         bool,
+        Option<u64>,
     ) {
         let backend = self.backend.clone();
         let force_full = workspace_policy == WorkspaceReloadPolicy::Always;
@@ -3234,8 +3249,8 @@ impl SessionService {
             .await;
         let sync = match synced {
             Ok(Ok(sync)) => sync,
-            Ok(Err(error)) => return (Ok(Err(error)), None, true),
-            Err(error) => return (Err(error), None, true),
+            Ok(Err(error)) => return (Ok(Err(error)), None, true, None),
+            Err(error) => return (Err(error), None, true, None),
         };
         let fetch_workspaces = sync.workspaces_changed
             || no_workspaces_held
@@ -3259,13 +3274,13 @@ impl SessionService {
             }
         };
         let (fetched_spaces, sidebar_read) = tokio::join!(workspaces_fut, sidebar_fut);
-        if !sidebar_read || (fetch_workspaces && fetched_spaces.is_none()) {
-            // A projection the change touched could not be read; forget the
-            // revision so the next pass reads it again instead of trusting it.
-            self.backend.reset_session_catalog();
-        }
+        // A projection the change touched that could not be read keeps the
+        // revision uncommitted, so the next pass reads it again.
+        let commit = sync
+            .commit_token
+            .filter(|_| sidebar_read && (!fetch_workspaces || fetched_spaces.is_some()));
         let refresh_bots = sync.full || sync.sessions_changed || sync.sidebar_changed;
-        (Ok(Ok(sync.sessions)), fetched_spaces, refresh_bots)
+        (Ok(Ok(sync.sessions)), fetched_spaces, refresh_bots, commit)
     }
 
     /// Keeps the per-session draft map on the device.
@@ -24301,7 +24316,7 @@ mod background_send_reconciliation_tests {
         catalog_syncs: Vec<vibex_backend::SessionCatalogSync>,
         catalog_sync_calls: usize,
         catalog_forced: usize,
-        catalog_resets: usize,
+        catalog_commits: Vec<u64>,
     }
 
     #[derive(Clone)]
@@ -24345,8 +24360,8 @@ mod background_send_reconciliation_tests {
             })
         }
 
-        fn reset_session_catalog(&self) {
-            self.state.lock().unwrap().catalog_resets += 1;
+        fn commit_session_catalog(&self, token: u64) {
+            self.state.lock().unwrap().catalog_commits.push(token);
         }
 
         fn list_sessions(&self, _include_archived: bool) -> BackendFuture<'_, Vec<AgentSession>> {
@@ -25702,15 +25717,22 @@ mod background_send_reconciliation_tests {
         app.wait_for("permanent-errors-non-blocking-ok").unwrap();
     }
 
-    /// Counts sidebar-organisation reads.
+    /// Counts sidebar-organisation reads; with `stall`, a read never answers.
     struct CountingSidebarBackend {
         reads: Arc<AtomicUsize>,
+        stall: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl SidebarBackend for CountingSidebarBackend {
         fn sidebar_organization(&self) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
             self.reads.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(RemoteSidebarOrganizationSnapshot::default()) })
+            let stall = self.stall.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                Ok(RemoteSidebarOrganizationSnapshot::default())
+            })
         }
 
         fn mutate_sidebar_organization(
@@ -25722,10 +25744,61 @@ mod background_send_reconciliation_tests {
         }
     }
 
+    /// A workspace list that cannot be read.
+    struct FailingWorkspaceBackend;
+
+    impl WorkspaceBackend for FailingWorkspaceBackend {
+        fn list_workspaces(&self) -> BackendFuture<'_, Vec<WorkspaceSummary>> {
+            Box::pin(async { Err(BackendError::offline("test_offline", "list failed")) })
+        }
+
+        fn open_workspace(
+            &self,
+            _request: MutationRequest<OpenWorkspaceRequest>,
+        ) -> BackendFuture<'_, WorkspaceSummary> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn get_workspace(&self, _workspace_id: WorkspaceId) -> BackendFuture<'_, WorkspaceSummary> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn delete_workspace(
+            &self,
+            _request: MutationRequest<WorkspaceId>,
+        ) -> BackendFuture<'_, ()> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn delete_project(&self, _request: MutationRequest<ProjectId>) -> BackendFuture<'_, ()> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn ensure_temporary_session_root(&self) -> BackendFuture<'_, String> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+    }
+
+    fn scripted_sync(
+        sessions: Vec<AgentSession>,
+        token: u64,
+        changed: bool,
+    ) -> vibex_backend::SessionCatalogSync {
+        vibex_backend::SessionCatalogSync {
+            sessions,
+            full: false,
+            sessions_changed: changed,
+            sidebar_changed: changed,
+            workspaces_changed: changed,
+            commit_token: Some(token),
+        }
+    }
+
     /// Against a runtime with catalogue revisions, a resume or reconnect whose
     /// catalogue did not move costs one catalogue read: the workspace list and
     /// the sidebar organisation are read only when the change touched them,
-    /// and a reload after the reader's own mutation reads everything.
+    /// and a reload after the reader's own mutation reads everything. Each
+    /// pass commits the revision only after installing what it flagged.
     #[component]
     fn CatalogDeltaReloadView() -> impl IntoElement {
         let status = signal("running".to_owned());
@@ -25746,23 +25819,19 @@ mod background_send_reconciliation_tests {
         let sidebar_reads = Arc::new(AtomicUsize::new(0));
         service.sidebar_backend = Arc::new(CountingSidebarBackend {
             reads: sidebar_reads.clone(),
+            stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         let session = make_session(
             session_id,
             workspace.workspace.id.clone(),
             workspace.project.id.clone(),
         );
-        let sync = |changed: bool| vibex_backend::SessionCatalogSync {
-            sessions: vec![session.clone()],
-            full: false,
-            sessions_changed: changed,
-            sidebar_changed: changed,
-            workspaces_changed: changed,
-        };
+        let mut forced = scripted_sync(vec![session.clone()], 3, true);
+        forced.full = true;
         backend_state.lock().unwrap().catalog_syncs.extend([
-            sync(false),
-            sync(true),
-            vibex_backend::SessionCatalogSync::full(vec![session.clone()]),
+            scripted_sync(vec![session.clone()], 1, false),
+            scripted_sync(vec![session.clone()], 2, true),
+            forced,
         ]);
 
         let check_service = service.clone();
@@ -25775,31 +25844,31 @@ mod background_send_reconciliation_tests {
                     list_calls.load(Ordering::SeqCst),
                     sidebar_reads.load(Ordering::SeqCst),
                     guard.catalog_forced,
+                    guard.catalog_commits.clone(),
                 )
             };
             // 1. A resume with nothing new: one catalogue read and nothing else.
-            let quiet_listed = check_service
+            let quiet = check_service
                 .reload_sessions_with_policy(WorkspaceReloadPolicy::IfStale)
-                .await;
-            let quiet_counts = counts();
-            let quiet = quiet_listed && quiet_counts == (1, 0, 0, 0, 0);
+                .await
+                && counts() == (1, 0, 0, 0, 0, vec![1]);
             // 2. A change that touched the projections re-reads them.
             let touched = check_service
                 .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
                 .await
-                && counts() == (2, 0, 1, 1, 0);
+                && counts() == (2, 0, 1, 1, 0, vec![1, 2]);
             // 3. After the reader's own mutation the catalogue is read whole.
             let forced = check_service
                 .reload_sessions_with_policy(WorkspaceReloadPolicy::Always)
                 .await
-                && counts() == (3, 0, 2, 2, 1);
-            let resets = backend_state.lock().unwrap().catalog_resets;
+                && counts() == (3, 0, 2, 2, 1, vec![1, 2, 3]);
             check_service.shutdown();
-            status.set(if quiet && touched && forced && resets == 0 {
+            status.set(if quiet && touched && forced {
                 "catalog-delta-ok".to_owned()
             } else {
                 format!(
-                    "catalog-delta-failed {quiet_listed} {quiet_counts:?} {touched} {forced} {resets}"
+                    "catalog-delta-failed {quiet} {touched} {forced} {:?}",
+                    counts()
                 )
             });
         });
@@ -25813,6 +25882,81 @@ mod background_send_reconciliation_tests {
         let mut app =
             Headless::start(EngineConfig::new(Root::of::<CatalogDeltaReloadView>())).unwrap();
         app.wait_for("catalog-delta-ok").unwrap();
+    }
+
+    /// A pass that does not install what its catalogue read flagged never
+    /// commits the revision: one dropped mid-way (the reconnect loop's
+    /// `connection_wake` / `retry_now` race drops the reload future while the
+    /// spawned sync task runs on), and one whose unknown-workspace fallback
+    /// cannot read the list. The next pass then reads whole.
+    #[component]
+    fn CatalogDeltaUncommittedView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            catalog_delta: true,
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (mut service, session_id, workspace) = build_service_with_session(Arc::new(backend));
+        service.workspaces_stale.set(false);
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        service.sidebar_backend = Arc::new(CountingSidebarBackend {
+            reads: Arc::new(AtomicUsize::new(0)),
+            stall: stall.clone(),
+        });
+        service.workspace_backend = Arc::new(FailingWorkspaceBackend);
+        let known = make_session(
+            session_id,
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        let stranger = make_session(
+            VibexSessionId::new(),
+            WorkspaceId::new(),
+            workspace.project.id.clone(),
+        );
+        let mut sidebar_only = scripted_sync(vec![known.clone()], 1, false);
+        sidebar_only.sidebar_changed = true;
+        backend_state.lock().unwrap().catalog_syncs.extend([
+            sidebar_only,
+            scripted_sync(vec![known.clone(), stranger], 2, false),
+        ]);
+
+        let check_service = service.clone();
+        spawn(async move {
+            let commits = || backend_state.lock().unwrap().catalog_commits.clone();
+            // 1. Dropped while the flagged sidebar read hangs.
+            let dropped = tokio::select! {
+                _ = check_service.reload_sessions_with_policy(WorkspaceReloadPolicy::IfStale) => false,
+                () = timer(Duration::from_millis(200)) => true,
+            };
+            let dropped_ok = dropped && commits().is_empty();
+            stall.store(false, Ordering::SeqCst);
+            // 2. A row in an unknown workspace whose list cannot be read.
+            let _ = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await;
+            let fallback_ok = commits().is_empty();
+            check_service.shutdown();
+            status.set(if dropped_ok && fallback_ok {
+                "catalog-uncommitted-ok".to_owned()
+            } else {
+                format!(
+                    "catalog-uncommitted-failed {dropped_ok} {fallback_ok} {:?}",
+                    commits()
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn an_uninstalled_catalogue_read_is_never_committed() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<CatalogDeltaUncommittedView>())).unwrap();
+        app.wait_for("catalog-uncommitted-ok").unwrap();
     }
 
     #[component]

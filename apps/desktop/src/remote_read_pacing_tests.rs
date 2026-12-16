@@ -36,7 +36,8 @@ struct Counters {
     list_sessions: AtomicUsize,
     catalog_syncs: AtomicUsize,
     catalog_forced: AtomicUsize,
-    catalog_resets: AtomicUsize,
+    /// Tokens the workbench committed, in order.
+    catalog_commits: Mutex<Vec<u64>>,
     session_trees: AtomicUsize,
     token_usage: AtomicUsize,
     timeline_in_flight: AtomicUsize,
@@ -90,7 +91,13 @@ impl vibex_backend::AgentBackend for PacedAgent {
         match self.catalog_script.lock().unwrap().pop_front() {
             Some(sync) => {
                 self.counters.catalog_syncs.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move { Ok(sync) })
+                // Scripted syncs wait for a permit like `list_sessions`, so a
+                // test can hold one on the wire.
+                let gate = self.list_gate.clone();
+                Box::pin(async move {
+                    gate.acquire().await.unwrap().forget();
+                    Ok(sync)
+                })
             }
             None => {
                 Box::pin(
@@ -99,8 +106,8 @@ impl vibex_backend::AgentBackend for PacedAgent {
             }
         }
     }
-    fn reset_session_catalog(&self) {
-        self.counters.catalog_resets.fetch_add(1, Ordering::SeqCst);
+    fn commit_session_catalog(&self, token: u64) {
+        self.counters.catalog_commits.lock().unwrap().push(token);
     }
     fn session_tree(&self, _request: SessionTreeRequest) -> BackendFuture<'_, SessionTreePage> {
         self.counters.session_trees.fetch_add(1, Ordering::SeqCst);
@@ -530,8 +537,8 @@ async fn invalidations_during_an_overview_cost_one_follow_up_pass(cx: &mut TestA
 /// Against a runtime with catalogue revisions, a sidebar invalidation for a
 /// changed session row costs one catalogue read and nothing else: the
 /// workspace list and the sidebar organisation are re-read only when the change
-/// touched them, and a pass this shell asks for itself reads the catalogue
-/// whole.
+/// touched them. The revision is committed only after the pass installed what
+/// the change flagged, and a pass this shell asks for itself reads whole.
 #[gpui::test]
 async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut TestAppContext) {
     let Fixture {
@@ -542,21 +549,24 @@ async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut Test
         ..
     } = fixture(cx, Some(RemoteReadPacing::Direct));
     let counter = |value: &AtomicUsize| value.load(Ordering::SeqCst);
+    let commits = |agent: &PacedAgent| agent.counters.catalog_commits.lock().unwrap().clone();
     let mut renamed = session(1);
     renamed.title = "Renamed elsewhere".to_string();
     let rows = vec![session(0), renamed, session(2)];
-    let delta = |workspaces_changed: bool, sidebar_changed: bool| SessionCatalogSync {
+    let delta = |token: u64, workspaces_changed: bool, sidebar_changed: bool| SessionCatalogSync {
         sessions: rows.clone(),
         full: false,
         sessions_changed: true,
         sidebar_changed,
         workspaces_changed,
+        commit_token: Some(token),
     };
     agent.catalog_script.lock().unwrap().extend([
-        delta(false, false),
-        delta(true, false),
-        delta(false, true),
+        delta(1, false, false),
+        delta(2, true, false),
+        delta(3, false, true),
     ]);
+    agent.list_gate.add_permits(3);
     workbench.update(cx, |workbench, _| {
         workbench.workspaces = (0..3).map(workspace_record).collect();
         // An earlier pass installed the Agent and Profile catalogue, so these
@@ -569,10 +579,15 @@ async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut Test
                 !workbench.remote_reads.overview.in_flight()
             })
     };
+    let invalidate = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
+        workbench.update(cx, |workbench, cx| {
+            workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
+        });
+    };
 
-    workbench.update(cx, |workbench, cx| {
-        workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
-    });
+    invalidate(cx);
     pump_until(cx, |cx| settled(cx, 1));
     settle(cx);
     assert_eq!(
@@ -581,8 +596,8 @@ async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut Test
         "no whole listing"
     );
     assert_eq!(counter(&workspaces.lists), 0, "no workspace changed");
-    assert_eq!(counter(&agent.counters.catalog_resets), 0);
     assert_eq!(counter(&agent.counters.catalog_forced), 0);
+    assert_eq!(commits(&agent), [1], "an installed pass commits");
     workbench.read_with(cx, |workbench, _| {
         assert!(
             workbench
@@ -593,11 +608,7 @@ async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut Test
         );
     });
 
-    cx.executor()
-        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
-    workbench.update(cx, |workbench, cx| {
-        workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
-    });
+    invalidate(cx);
     pump_until(cx, |cx| settled(cx, 2));
     settle(cx);
     assert_eq!(
@@ -605,27 +616,73 @@ async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut Test
         1,
         "a workspace change re-reads the list"
     );
+    assert_eq!(commits(&agent), [1, 2]);
 
     // The sidebar organisation is re-read when the change touched it. This
-    // fixture's sidebar is offline, so the read fails, and the revision is
-    // forgotten rather than leaving the organisation stale. (This fixture's
-    // workspace list reads empty, so the held list is put back first.)
-    cx.executor()
-        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
-    workbench.update(cx, |workbench, cx| {
+    // fixture's sidebar is offline, so the read fails and the pass does not
+    // commit: the next pass reads whole rather than trusting a stale
+    // organisation. (This fixture's workspace list reads empty, so the held
+    // list is put back first.)
+    workbench.update(cx, |workbench, _| {
         workbench.workspaces = (0..3).map(workspace_record).collect();
-        workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
     });
+    invalidate(cx);
     pump_until(cx, |cx| settled(cx, 3));
     settle(cx);
-    assert_eq!(counter(&agent.counters.catalog_resets), 1);
     assert_eq!(counter(&workspaces.lists), 1);
+    assert_eq!(
+        commits(&agent),
+        [1, 2],
+        "an uninstalled projection is not committed"
+    );
 
-    // A pass this shell asks for itself (after its own mutation) reads whole.
-    agent.list_gate.add_permits(1);
+    // A pass superseded by a direct one (its generation is stale when it
+    // lands) installs nothing and commits nothing; the direct pass reads
+    // whole and commits its own read.
+    agent
+        .catalog_script
+        .lock()
+        .unwrap()
+        .extend([delta(4, false, false), delta(5, true, true)]);
+    workbench.update(cx, |workbench, _| {
+        workbench.workspaces = (0..3).map(workspace_record).collect();
+    });
+    invalidate(cx);
+    pump_until(cx, |_| counter(&agent.counters.catalog_syncs) == 4);
     workbench.update(cx, |workbench, cx| workbench.load_agent_overview(cx));
-    pump_until(cx, |_| counter(&agent.counters.list_sessions) == 1);
+    pump_until(cx, |_| counter(&agent.counters.catalog_syncs) == 5);
     assert_eq!(counter(&agent.counters.catalog_forced), 1);
+    agent.list_gate.add_permits(2);
+    pump_until(cx, |cx| settled(cx, 5));
+    settle(cx);
+    assert!(
+        !commits(&agent).contains(&4),
+        "the superseded pass committed: {:?}",
+        commits(&agent)
+    );
+}
+
+/// The catalogue mirror is shared by everything on a runtime's transport, but
+/// only the focal pump drives the overview that consumes it. The pooled
+/// sidebar pump refreshes the multi-runtime sidebar from its own reads, so it
+/// subscribes plainly and sees every `sidebar` event (the client test
+/// `only_the_catalogue_consumer_skips_held_sidebar_events` pins what each
+/// subscription passes on).
+#[test]
+fn only_the_focal_pump_may_skip_held_sidebar_events() {
+    let source = include_str!("app.rs");
+    let body = |start: &str| {
+        let tail = source
+            .split_once(start)
+            .map(|(_, tail)| tail)
+            .expect("the pump should remain inspectable");
+        &tail[..tail.find("\n    fn ").unwrap_or(tail.len())]
+    };
+    let pooled = body("    fn ensure_pooled_sidebar_pump(");
+    assert!(pooled.contains("pump_backend.subscribe()"));
+    assert!(!pooled.contains("subscribe_session_catalog_consumer"));
+    let focal = body("    fn attach_remote_event_stream(");
+    assert!(focal.contains("pump_backend.subscribe_session_catalog_consumer()"));
 }
 
 /// A pairing with Direct and Relay candidates is not relay-only, yet it fails

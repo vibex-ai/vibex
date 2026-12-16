@@ -119,6 +119,12 @@ pub struct SessionCatalogSync {
     pub sidebar_changed: bool,
     /// Projects or workspaces changed; re-read them.
     pub workspaces_changed: bool,
+    /// Passed to [`AgentBackend::commit_session_catalog`] once the caller has
+    /// installed the rows and every projection flagged above. Until then the
+    /// backend does not trust the revision it read: the next sync reads whole
+    /// and no event is held back, so a failed, cancelled, or superseded caller
+    /// cannot leave a projection stale. `None` has nothing to commit.
+    pub commit_token: Option<u64>,
 }
 
 impl SessionCatalogSync {
@@ -132,6 +138,7 @@ impl SessionCatalogSync {
             sessions_changed: true,
             sidebar_changed: true,
             workspaces_changed: true,
+            commit_token: None,
         }
     }
 }
@@ -287,10 +294,25 @@ pub trait AgentBackend: BackendBound {
         Box::pin(async move { Ok(SessionCatalogSync::full(self.list_sessions(false).await?)) })
     }
 
-    /// Forgets the catalogue revision, so the next sync reads everything. A
-    /// caller that could not re-read a projection a sync told it to calls this,
-    /// rather than leave that projection stale until the next change.
+    /// Confirms that the caller of the sync that returned `token` installed
+    /// everything it flagged; see [`SessionCatalogSync::commit_token`].
+    fn commit_session_catalog(&self, token: u64) {
+        let _ = token;
+    }
+
+    /// Forgets the catalogue revision, so the next sync reads everything.
     fn reset_session_catalog(&self) {}
+
+    /// Subscribes as the consumer of [`Self::sync_session_catalog`]: a backend
+    /// with catalogue revisions may drop a `sidebar` event naming a revision
+    /// its committed catalogue already holds, because this consumer's next
+    /// sync would read nothing. Any other consumer uses [`Self::subscribe`],
+    /// which never drops one.
+    fn subscribe_session_catalog_consumer(
+        &self,
+    ) -> BackendResult<Box<dyn BackendEventSubscription>> {
+        self.subscribe()
+    }
 
     fn open_session(&self, session_id: VibexSessionId) -> BackendFuture<'_, AgentSession>;
 
