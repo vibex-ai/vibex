@@ -1823,7 +1823,7 @@ impl RemoteGateway {
             selected_protocol,
             server_ephemeral_public_key: session_crypto.server_ephemeral_public_key,
             session_key_confirmation: session_crypto.session_key_confirmation,
-            capabilities: gateway_capabilities(),
+            capabilities: relay_gateway_capabilities(),
             enabled_features: gateway_features(&state),
             device_permissions: remote_permissions_for_device(
                 auth.permission_level,
@@ -1951,6 +1951,12 @@ impl RemoteGateway {
                 )])
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(_)) => {
+                self.relay_authenticated_proof(context, authenticated_proof)?;
+                Ok(Vec::new())
+            }
+            // The desktop's Relay writer consumes `flow_ack_v1` before the
+            // frame reaches the gateway; one that gets here has nothing to do.
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::FlowAck(_)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
                 Ok(Vec::new())
             }
@@ -5227,6 +5233,9 @@ async fn handle_control(
             .await;
         }
         RemoteControlMessageV2::Pong(_) => {}
+        // `flow_ack_v1` paces the Relay writer only; a Direct socket has
+        // TCP backpressure and nothing to release.
+        RemoteControlMessageV2::FlowAck(_) => {}
         RemoteControlMessageV2::Subscribe(request) => {
             let (accepted, replay) =
                 subscribe_with_replay(state, subscriptions, request, &ticket.auth, true).await;
@@ -8219,6 +8228,15 @@ fn gateway_capabilities() -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// What a Relay session's `ServerInfo` advertises: everything a Direct
+/// connection gets, plus `flow_ack_v1`, which only the desktop's Relay writer
+/// implements.
+fn relay_gateway_capabilities() -> Vec<String> {
+    let mut capabilities = gateway_capabilities();
+    capabilities.push(vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string());
+    capabilities
 }
 
 /// The pairing features one runtime advertises.
@@ -11856,6 +11874,17 @@ mod tests {
             device.payload
         );
         assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()));
+    }
+
+    /// `flow_ack_v1` is a promise about the desktop's Relay writer, so only a
+    /// Relay session's `ServerInfo` makes it; a Direct client never acks.
+    #[test]
+    fn only_relay_server_info_advertises_flow_ack() {
+        let flow_ack = vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string();
+        assert!(!gateway_capabilities().contains(&flow_ack));
+        let relay = relay_gateway_capabilities();
+        assert!(relay.contains(&flow_ack));
+        assert!(gateway_capabilities().iter().all(|cap| relay.contains(cap)));
     }
 
     /// A workspace mutation the dispatcher records reaches connected clients
