@@ -14111,6 +14111,10 @@ pub struct VibexWorkbench {
     command_palette_host_filter: Option<String>,
     /// Cross-instance session focus queued while switching focal authority.
     pending_scoped_session_focus: Option<(String, VibexSessionId)>,
+    /// Whether `pending_scoped_session_focus` should push a navigation history entry on arrival.
+    pending_scoped_session_record_history: bool,
+    /// Whether `pending_scoped_session_focus` should locate & scroll the session row in the sidebar on arrival.
+    pending_scoped_session_locate: bool,
     /// Cross-instance new-session composer request queued while switching focal authority.
     pending_scoped_new_session_runtime: Option<String>,
     /// Optional project target paired with `pending_scoped_new_session_runtime`.
@@ -14123,6 +14127,12 @@ pub struct VibexWorkbench {
     sidebar_multi_instance_selected_tab_id: Option<String>,
     /// Horizontal scroll handle for the multi-instance tab strip row.
     sidebar_instance_tabs_scroll: ScrollHandle,
+    /// Scroll anchor bound to the selected instance tab chip for horizontal reveal.
+    sidebar_selected_instance_tab_anchor: gpui::ScrollAnchor,
+    /// Defers horizontal scrolling of the selected instance tab chip to the next render.
+    pending_sidebar_tab_scroll: bool,
+    /// Defers a full `locate_selected_session` reveal & vertical scroll to the next render.
+    pending_sidebar_locate_selected: bool,
     /// Last compatibility report per remote runtime id, captured on connect.
     runtime_compatibility: BTreeMap<String, crate::ssh_connection::compat::CompatibilityReport>,
     /// Persisted SSH profiles cached in memory to avoid disk reads on render.
@@ -16393,10 +16403,12 @@ impl VibexWorkbench {
         };
         let sidebar_scroll = gpui::ScrollHandle::new();
         let selected_session_scroll_anchor = gpui::ScrollAnchor::for_handle(sidebar_scroll.clone());
-        let navigation_history = NavigationHistory::new(
-            workbench_route(&ui_state, selected_session_id.as_ref()),
-            WORKBENCH_NAVIGATION_LIMIT,
-        );
+        let sidebar_instance_tabs_scroll = ScrollHandle::new();
+        let sidebar_selected_instance_tab_anchor =
+            gpui::ScrollAnchor::for_handle(sidebar_instance_tabs_scroll.clone());
+        let mut initial_route = workbench_route(&ui_state, selected_session_id.as_ref());
+        initial_route.runtime_id = Some(runtime_registry.active_runtime_id().to_string());
+        let navigation_history = NavigationHistory::new(initial_route, WORKBENCH_NAVIGATION_LIMIT);
         let agent_streaming_surface_visible =
             Arc::new(AtomicBool::new(ui_state.workbench.active_tab == "agent"));
         // The view store is built from the persisted content width before
@@ -16596,12 +16608,17 @@ impl VibexWorkbench {
             usage_runtime_filter: UsageRuntimeFilter::All,
             command_palette_host_filter: None,
             pending_scoped_session_focus: None,
+            pending_scoped_session_record_history: false,
+            pending_scoped_session_locate: false,
             pending_scoped_new_session_runtime: None,
             pending_scoped_new_session_project: None,
             local_sidebar_pump_task: None,
             sidebar_runtime_drop_target: None,
             sidebar_multi_instance_selected_tab_id: None,
-            sidebar_instance_tabs_scroll: ScrollHandle::new(),
+            sidebar_instance_tabs_scroll,
+            sidebar_selected_instance_tab_anchor,
+            pending_sidebar_tab_scroll: false,
+            pending_sidebar_locate_selected: false,
             runtime_compatibility: BTreeMap::new(),
             ssh_profiles,
             wsl_profiles,
@@ -26611,6 +26628,14 @@ impl VibexWorkbench {
         self.worktree_assistance_task = None;
         self.worktree_assistance_operation_id = None;
         self.session_search_index_task = None;
+        self.session_search_index.clear();
+        self.session_search_index_loading = false;
+        self.session_search_generation = self.session_search_generation.wrapping_add(1);
+        self.session_search_scan_generation = self.session_search_scan_generation.wrapping_add(1);
+        self.session_search_scan_task = None;
+        self.session_search_results = Rc::new(Vec::new());
+        self.session_search_results_query = None;
+        self.pending_sidebar_locate_selected = false;
         self.new_session_eligibility_task = None;
         self.computer_runtime = None;
         self.computer_tokio = None;
@@ -26757,6 +26782,7 @@ impl VibexWorkbench {
 
     /// Records which runtime is authoritative and persists the registry.
     fn mark_runtime_active(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sync_sidebar_tab_to_runtime(id);
         if id != LOCAL_RUNTIME_ID {
             self.runtime_registry
                 .touch_connected(id, unix_timestamp_ms());
@@ -29655,6 +29681,8 @@ impl VibexWorkbench {
         self.boot_task = None;
         self.ssh_restore_fallback = None;
         self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
         self.runtime_pool.release_loopback_port(&pending_id);
@@ -29896,6 +29924,69 @@ impl VibexWorkbench {
         self.switch_to_runtime(id, cx);
     }
 
+    /// Keeps the selected instance tab in `SidebarMultiInstanceLayout::Tabs`
+    /// aligned with `runtime_id` and schedules a horizontal scroll so the tab
+    /// chip stays visible in the strip.
+    fn sync_sidebar_tab_to_runtime(&mut self, runtime_id: &str) -> bool {
+        let target = runtime_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let changed = self.sidebar_multi_instance_selected_tab_id.as_deref() != Some(target);
+        if changed {
+            self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
+            if self.ui_state.sidebar.runtime_scope.is_aggregated()
+                && self.ui_state.sidebar.multi_instance_layout.is_tabs()
+            {
+                self.pending_sidebar_tab_scroll = true;
+            }
+        }
+        changed
+    }
+
+    /// Makes `runtime_id`'s section visible in the sidebar: switches to its tab
+    /// in `Tabs` view (and scrolls the tab strip), expands its collapsed
+    /// section in `Grouped` view, aligns a mismatched `Single` scope, and
+    /// optionally widens `Online -> All` when locating an offline runtime.
+    fn reveal_runtime_in_sidebar(&mut self, runtime_id: &str, widen_online_scope: bool) -> bool {
+        let target = runtime_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let mut changed = self.sync_sidebar_tab_to_runtime(target);
+        if self.ui_state.sidebar.runtime_scope.is_aggregated()
+            && self.ui_state.sidebar.multi_instance_layout.is_tabs()
+        {
+            self.pending_sidebar_tab_scroll = true;
+        }
+        let mut ui_state_changed = false;
+        if self.ui_state.sidebar.collapsed_runtime_ids.remove(target) {
+            ui_state_changed = true;
+            changed = true;
+        }
+        match &self.ui_state.sidebar.runtime_scope {
+            SidebarRuntimeScope::Single {
+                runtime_id: scoped_id,
+            } if scoped_id != target => {
+                self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::single(target);
+                ui_state_changed = true;
+                changed = true;
+            }
+            SidebarRuntimeScope::Online
+                if widen_online_scope && !self.is_runtime_online(target) =>
+            {
+                self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::All;
+                ui_state_changed = true;
+                changed = true;
+            }
+            _ => {}
+        }
+        if ui_state_changed {
+            self.queue_ui_state();
+        }
+        changed
+    }
+
     /// Selects a session owned by `runtime_id` from an aggregated sidebar or
     /// cross-instance "Waiting for you" list. Swaps focal authority on demand
     /// without altering the user's chosen `All` / `Online` sidebar scope.
@@ -29905,14 +29996,48 @@ impl VibexWorkbench {
         session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime_registry.active_runtime_id() == runtime_id.as_str() {
-            self.pending_scoped_session_focus = None;
-            self.select_session(session_id, cx);
+        self.select_scoped_session_with_options(runtime_id, session_id, true, false, cx);
+    }
+
+    /// Selects a session owned by `runtime_id` with explicit control over
+    /// browser-style navigation history recording and sidebar reveal/scroll.
+    fn select_scoped_session_with_options(
+        &mut self,
+        runtime_id: String,
+        session_id: VibexSessionId,
+        record_history: bool,
+        locate_in_sidebar: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_switch_pending.is_some() {
             return;
+        }
+        let already_active = self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some());
+        self.reveal_runtime_in_sidebar(&runtime_id, locate_in_sidebar);
+        if already_active {
+            self.pending_scoped_session_focus = None;
+            self.pending_scoped_session_record_history = false;
+            self.pending_scoped_session_locate = false;
+            if record_history {
+                self.select_session(session_id, cx);
+            } else {
+                self.select_session_with_history(session_id, false, cx);
+            }
+            if locate_in_sidebar {
+                self.pending_sidebar_locate_selected = true;
+                cx.notify();
+            }
+            return;
+        }
+        if record_history {
+            self.sync_current_navigation_entry();
         }
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
         self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
+        self.pending_scoped_session_record_history = record_history;
+        self.pending_scoped_session_locate = locate_in_sidebar;
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -29927,6 +30052,7 @@ impl VibexWorkbench {
         if self.runtime_switch_pending.is_some() {
             return;
         }
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
         if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
             && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
         {
@@ -29942,6 +30068,8 @@ impl VibexWorkbench {
             self.queue_ui_state();
         }
         self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = None;
         self.switch_to_runtime(runtime_id, cx);
@@ -29959,6 +30087,7 @@ impl VibexWorkbench {
         if self.runtime_switch_pending.is_some() {
             return;
         }
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
         if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
             && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
         {
@@ -29974,6 +30103,8 @@ impl VibexWorkbench {
             self.queue_ui_state();
         }
         self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = Some(project_id);
         self.switch_to_runtime(runtime_id, cx);
@@ -30865,7 +30996,13 @@ impl VibexWorkbench {
                         })
                         .hover(|s| s.bg(theme::hover_wash(is_dark)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_scoped_session(rt_id.clone(), sid.clone(), cx);
+                            this.select_scoped_session_with_options(
+                                rt_id.clone(),
+                                sid.clone(),
+                                true,
+                                true,
+                                cx,
+                            );
                         }))
                         .child(div().flex_none().child(sidebar_agent_logo(
                             &item.agent_id,
@@ -31492,6 +31629,7 @@ impl VibexWorkbench {
 
             let chip = h_flex()
                 .id(scoped_element_id("agg-tab", &rt_id, "chip"))
+                .anchor_scroll(is_selected.then(|| self.sidebar_selected_instance_tab_anchor.clone()))
                 .flex_none()
                 .h(px(28.0))
                 .items_center()
@@ -31519,6 +31657,7 @@ impl VibexWorkbench {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sidebar_multi_instance_selected_tab_id = Some(click_rt_id.clone());
+                    this.pending_sidebar_tab_scroll = true;
                     cx.notify();
                 }))
                 .context_menu(move |menu, window, cx| {
@@ -32833,6 +32972,7 @@ impl VibexWorkbench {
 
         div()
             .id(scoped_element_id("agg-sess", &rt_id, &sid_str))
+            .anchor_scroll(selected.then(|| self.selected_session_scroll_anchor.clone()))
             .group(hover_group.clone())
             .relative()
             .w_full()
@@ -33652,27 +33792,58 @@ impl VibexWorkbench {
                                 sessions.insert(0, pending_session);
                             }
                             let sessions_empty = sessions.is_empty();
+                            let mut scoped_focus_record_history = false;
+                            let mut scoped_focus_locate = false;
                             if let Some((target_rt, reveal_sid)) =
                                 this.pending_clone_reveal_session.as_ref()
                                 && this.runtime_registry.active_runtime_id() == target_rt.as_str()
                             {
+                                let target_rt = target_rt.clone();
                                 let reveal_sid = reveal_sid.clone();
                                 this.pending_clone_reveal_session = None;
-                                if sessions.iter().any(|s| s.id == reveal_sid) {
+                                if let Some(session) = sessions.iter().find(|s| s.id == reveal_sid) {
+                                    if this.bot_shell.bot_mode
+                                        && !this.is_bot_session_record(session)
+                                    {
+                                        this.bot_shell.bot_mode = false;
+                                        this.bot_shell.nsh_subview = None;
+                                        this.bot_shell.nsh_file_preview = None;
+                                        this.bot_shell.nsh_idle_review_open = false;
+                                        this.stop_bot_nsh_host(cx);
+                                    }
                                     this.selected_session_id = Some(reveal_sid);
                                     this.new_session_open = false;
+                                    this.reveal_runtime_in_sidebar(&target_rt, true);
+                                    scoped_focus_locate = true;
                                 }
                             }
                             if let Some((target_rt, focus_sid)) =
                                 this.pending_scoped_session_focus.as_ref()
                                 && this.runtime_registry.active_runtime_id() == target_rt.as_str()
                             {
+                                let target_rt = target_rt.clone();
                                 let focus_sid = focus_sid.clone();
                                 this.pending_scoped_session_focus = None;
-                                if sessions.iter().any(|s| s.id == focus_sid) {
+                                let record_history =
+                                    std::mem::take(&mut this.pending_scoped_session_record_history);
+                                let locate_in_sidebar =
+                                    std::mem::take(&mut this.pending_scoped_session_locate);
+                                if let Some(session) = sessions.iter().find(|s| s.id == focus_sid) {
+                                    if this.bot_shell.bot_mode
+                                        && !this.is_bot_session_record(session)
+                                    {
+                                        this.bot_shell.bot_mode = false;
+                                        this.bot_shell.nsh_subview = None;
+                                        this.bot_shell.nsh_file_preview = None;
+                                        this.bot_shell.nsh_idle_review_open = false;
+                                        this.stop_bot_nsh_host(cx);
+                                    }
                                     this.selected_session_id = Some(focus_sid);
                                     this.new_session_open = false;
                                     this.ui_state.workbench.active_tab = "agent".to_string();
+                                    this.reveal_runtime_in_sidebar(&target_rt, locate_in_sidebar);
+                                    scoped_focus_record_history = record_history;
+                                    scoped_focus_locate = locate_in_sidebar;
                                     this.queue_ui_state();
                                 }
                             }
@@ -33928,6 +34099,12 @@ impl VibexWorkbench {
                                 this.finish_startup_loading(cx);
                             } else if let Some(session_id) = preferred {
                                 this.select_session_with_history(session_id, false, cx);
+                                if scoped_focus_record_history {
+                                    this.push_current_navigation_entry();
+                                }
+                                if scoped_focus_locate {
+                                    this.pending_sidebar_locate_selected = true;
+                                }
                             } else {
                                 this.selected_session_id = None;
                                 this.timeline = TimelineModel::default();
@@ -44217,6 +44394,8 @@ impl VibexWorkbench {
             self.stop_bot_nsh_host(cx);
         }
         self.dismiss_sidebar_for_navigation();
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        self.sync_sidebar_tab_to_runtime(&active_id);
         // Selecting a delegated session from anywhere — a result, search, a
         // pane, a notification — reveals it in the ownership tree. A branch the
         // user closed stays closed until they open it, but a branch that only
@@ -44259,10 +44438,33 @@ impl VibexWorkbench {
         let Ok(session_id) = VibexSessionId::parse(session_id) else {
             return;
         };
-        if self.registered_session(session_id.as_str()).is_none() {
+        if self.registered_session(session_id.as_str()).is_some() {
+            self.select_session(session_id, cx);
+            self.pending_sidebar_locate_selected = true;
+            cx.notify();
             return;
         }
-        self.select_session(session_id, cx);
+        let active_id = self.runtime_registry.active_runtime_id();
+        let candidate_runtime = std::iter::once(LOCAL_RUNTIME_ID)
+            .chain(
+                self.runtime_registry
+                    .runtimes
+                    .iter()
+                    .map(|rt| rt.id.as_str()),
+            )
+            .filter(|rt_id| *rt_id != active_id)
+            .find(|rt_id| {
+                self.sidebar_mirrors.get(rt_id).is_some_and(|mirror| {
+                    mirror
+                        .sessions
+                        .iter()
+                        .any(|candidate| candidate.id == session_id)
+                })
+            })
+            .map(str::to_string);
+        if let Some(target_rt) = candidate_runtime {
+            self.select_scoped_session_with_options(target_rt, session_id, true, true, cx);
+        }
     }
 
     fn clear_child_agent_context(&mut self) {
@@ -64908,12 +65110,20 @@ impl VibexWorkbench {
         self.close_command_palette(window, cx);
         let active_id = self.runtime_registry.active_runtime_id();
         if let Some(runtime_id) = result.runtime_id
-            && runtime_id != active_id
+            && (runtime_id != active_id
+                || (runtime_id != LOCAL_RUNTIME_ID && self.remote_client.is_none()))
         {
-            self.select_scoped_session(runtime_id, result.session_id, cx);
+            self.select_scoped_session_with_options(
+                runtime_id,
+                result.session_id,
+                true,
+                true,
+                cx,
+            );
         } else {
             self.select_session(result.session_id, cx);
             self.apply_pending_session_search_jump(cx);
+            self.locate_selected_session(window, cx);
         }
     }
 
@@ -65239,8 +65449,25 @@ impl VibexWorkbench {
 
     fn locate_selected_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.selected_session().cloned() else {
+            if let Some((pending_rt, _)) = self.pending_scoped_session_focus.clone()
+                && self.reveal_runtime_in_sidebar(&pending_rt, true)
+            {
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
             return;
         };
+        let mut revealed = false;
+        if self.bot_shell.bot_mode && !self.is_bot_session_record(&session) {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
+            revealed = true;
+        }
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        revealed |= self.reveal_runtime_in_sidebar(&active_id, true);
         // The button promises to bring the open session's row into view, so a
         // filter that hides it is cleared rather than silently leaving the
         // reader on a column with no row to scroll to. Every other frame keeps
@@ -65255,8 +65482,9 @@ impl VibexWorkbench {
         {
             self.sidebar_session_filter = SidebarSessionFilters::default();
             self.publish_sidebar_invalidation();
+            revealed = true;
         }
-        let mut revealed = reveal_sidebar_session(
+        revealed |= reveal_sidebar_session(
             &mut self.sidebar_state.collapsed_ids,
             &mut self.ui_state.sidebar.collapsed_workspace_ids,
             session.project_id.as_str(),
@@ -65269,6 +65497,10 @@ impl VibexWorkbench {
         revealed |= self.reveal_sidebar_organization_ancestors(SidebarOrganizationItem::Session(
             session.id.as_str().to_string(),
         ));
+        if self.delegated_sessions.contains_key(session.id.as_str()) {
+            self.reveal_delegated_session(session.id.as_str(), cx);
+            revealed = true;
+        }
         if revealed {
             self.collapsed_project_restore = None;
             self.queue_agent_ui_state();
@@ -65286,7 +65518,7 @@ impl VibexWorkbench {
             });
         };
         if revealed {
-            // Let the expanded project/workspace render before reading the row anchor.
+            // Let the expanded project/workspace/instance render before reading the row anchor.
             window.on_next_frame(scroll_to_selected);
         } else {
             scroll_to_selected(window, cx);
@@ -65393,6 +65625,7 @@ impl VibexWorkbench {
 
     fn current_workbench_route(&self) -> WorkbenchRoute {
         let mut route = workbench_route(&self.ui_state, self.selected_session_id.as_ref());
+        route.runtime_id = Some(self.runtime_registry.active_runtime_id().to_string());
         route.usage_session_id = self
             .usage_session_filter
             .as_ref()
@@ -65453,16 +65686,33 @@ impl VibexWorkbench {
                 .update(cx, |right_rail, cx| right_rail.set_mode(mode, cx));
         }
 
-        if let Some(session_id) = route
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let parsed_session_id = route
             .session_id
             .as_deref()
-            .and_then(|session_id| VibexSessionId::parse(session_id).ok())
-            .filter(|session_id| {
-                self.sessions
-                    .iter()
-                    .any(|session| &session.id == session_id)
-            })
+            .and_then(|session_id| VibexSessionId::parse(session_id).ok());
+        if let Some(target_rt) = route.runtime_id.as_ref()
+            && (target_rt != &active_id
+                || (target_rt != LOCAL_RUNTIME_ID && self.remote_client.is_none()))
         {
+            if let Some(session_id) = parsed_session_id {
+                self.select_scoped_session_with_options(
+                    target_rt.clone(),
+                    session_id,
+                    false,
+                    true,
+                    cx,
+                );
+            } else {
+                self.reveal_runtime_in_sidebar(target_rt, true);
+                self.switch_to_runtime(target_rt.clone(), cx);
+            }
+        } else if let Some(session_id) = parsed_session_id.filter(|session_id| {
+            self.sessions
+                .iter()
+                .any(|session| &session.id == session_id)
+        }) {
+            self.reveal_runtime_in_sidebar(&active_id, false);
             self.select_session_with_history(session_id, false, cx);
         }
         self.code_workbench.update(cx, |workbench, cx| {
@@ -72323,6 +72573,16 @@ impl VibexWorkbench {
                                                 .sidebar
                                                 .multi_instance_layout
                                                 .toggled();
+                                            if this.ui_state.sidebar.multi_instance_layout.is_tabs()
+                                            {
+                                                let active_id = this
+                                                    .runtime_registry
+                                                    .active_runtime_id()
+                                                    .to_string();
+                                                this.sidebar_multi_instance_selected_tab_id =
+                                                    Some(active_id);
+                                                this.pending_sidebar_tab_scroll = true;
+                                            }
                                             this.queue_ui_state();
                                             cx.notify();
                                         })),
@@ -108337,6 +108597,7 @@ fn workbench_route(
     selected_session_id: Option<&VibexSessionId>,
 ) -> WorkbenchRoute {
     WorkbenchRoute {
+        runtime_id: None,
         workspace_id: ui_state.workbench.selected_workspace_id.clone(),
         session_id: selected_session_id.map(|session_id| session_id.as_str().to_string()),
         usage_session_id: None,
@@ -122732,6 +122993,27 @@ impl Render for VibexWorkbench {
                     if this.new_session_open {
                         this.select_new_session_target(target, window, cx);
                     }
+                });
+            });
+        }
+        if self.pending_sidebar_locate_selected {
+            self.pending_sidebar_locate_selected = false;
+            let workbench = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = workbench.update(cx, |this, cx| {
+                    this.locate_selected_session(window, cx);
+                });
+            });
+        }
+        if self.pending_sidebar_tab_scroll {
+            self.pending_sidebar_tab_scroll = false;
+            let tab_anchor = self.sidebar_selected_instance_tab_anchor.clone();
+            let tabs_scroll = self.sidebar_instance_tabs_scroll.clone();
+            window.on_next_frame(move |window, cx| {
+                tab_anchor.scroll_to(window, cx);
+                window.on_next_frame(move |_, _| {
+                    let offset = tabs_scroll.offset();
+                    tabs_scroll.set_offset(point(offset.x, px(0.0)));
                 });
             });
         }
@@ -157467,6 +157749,65 @@ Intro paragraph.
         assert!(
             !select_fn.contains("switch_to_runtime"),
             "switching in-page configuration target must not disturb active_authority_id"
+        );
+    }
+
+    #[test]
+    fn multi_instance_sidebar_tabs_locate_search_and_history_stay_in_sync() {
+        let source = include_str!("app.rs");
+
+        let locator = source
+            .split_once("    fn locate_selected_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn toggle_sidebar_hierarchy_mode("))
+            .map(|(body, _)| body)
+            .expect("locate_selected_session should remain inspectable");
+        assert!(
+            locator.contains("self.reveal_runtime_in_sidebar("),
+            "locate button must switch instance tab, expand collapsed runtime section, and align scope"
+        );
+
+        let palette_activate = source
+            .split_once("    fn activate_command_palette_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Opens Settings on a matched entry"))
+            .map(|(body, _)| body)
+            .expect("activate_command_palette_session should remain inspectable");
+        assert!(
+            palette_activate.contains("self.select_scoped_session_with_options("),
+            "cross-instance global search must switch runtime and reveal the session in the sidebar"
+        );
+        assert!(
+            palette_activate.contains("self.locate_selected_session(window, cx);"),
+            "same-instance global search must also switch back from another instance tab and reveal the session"
+        );
+
+        let tabs_fn = source
+            .split_once("    fn render_aggregated_instance_tabs(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Renders the body of one instance"))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_instance_tabs should remain inspectable");
+        assert!(
+            tabs_fn.contains("self.sidebar_selected_instance_tab_anchor.clone()"),
+            "instance tab strip must attach a scroll anchor to the selected tab"
+        );
+
+        let route_fn = source
+            .split_once("    fn apply_workbench_route(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn navigate_back("))
+            .map(|(body, _)| body)
+            .expect("apply_workbench_route should remain inspectable");
+        assert!(
+            route_fn.contains("route.runtime_id"),
+            "back/forward navigation must follow cross-instance routes"
+        );
+
+        let notif_fn = source
+            .split_once("    pub(crate) fn focus_session_from_notification(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn clear_child_agent_context("))
+            .map(|(body, _)| body)
+            .expect("focus_session_from_notification should remain inspectable");
+        assert!(
+            notif_fn.contains("self.select_scoped_session_with_options("),
+            "clicking a notification for another instance's session must switch instances and reveal it"
         );
     }
 

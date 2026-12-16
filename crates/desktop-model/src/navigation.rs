@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkbenchRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
     pub workspace_id: Option<String>,
     pub session_id: Option<String>,
     #[serde(default)]
@@ -244,6 +246,7 @@ mod tests {
     #[test]
     fn usage_session_filter_round_trips_with_navigation_history() {
         let mut usage = route("usage");
+        usage.runtime_id = Some("rt_remote_1".to_string());
         usage.usage_session_id = Some("session_usage_filter".to_string());
         let encoded = serde_json::to_string(&usage).unwrap();
         let decoded: WorkbenchRoute = serde_json::from_str(&encoded).unwrap();
@@ -253,6 +256,7 @@ mod tests {
             r#"{"workspaceId":null,"sessionId":null,"primaryTab":"usage","rightRail":"","selectedFilePath":null,"selectedGitPath":null,"selectedTerminalId":null}"#,
         )
         .unwrap();
+        assert_eq!(legacy.runtime_id, None);
         assert_eq!(legacy.usage_session_id, None);
     }
 
