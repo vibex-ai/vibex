@@ -300,6 +300,58 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     `catalog_delta_v1` (an older one rejects the unknown variant) and keeps
     `ListSessions` otherwise. The optional `session_summary` push topic is not
     part of this revision.
+- Event replay (`event_replay_v1`, advertised by the gateway):
+  - A subscription may carry `replay: RemoteReplayCursors { timelines:
+    [(session_id, after_sequence)], catalog?: (catalog_epoch, revision) }`, the
+    positions the client already holds. A client sends it only to a gateway
+    advertising the capability; an older gateway never sees the field
+    (`replay` is omitted when absent).
+  - With `replay`, the `agent_session` topic is not answered with the
+    handoff `ResyncRequired`. For each named session in the subscription's
+    scope (at most 16), the gateway reads the stored timeline after the
+    cursor and sends the items as ordinary `agent_session` live events,
+    through the connection's timeline pump, so they share the live events'
+    sequence. One budget covers the whole replay (256 KiB, at most 500 items
+    per session) and a session is replayed whole or not at all. A session the
+    gateway cannot answer (unknown, a cursor past the stored end, or a backlog
+    over the budget) puts one `ResyncRequired { domain: "agent_session",
+    reason: "replay_out_of_range" }` in the `Subscribed` answer itself, never
+    as a loose control frame.
+  - With a catalogue position still inside the change log, `sidebar` is not
+    resynced: the client's own `ListSessionsSince` reads what it missed. A
+    position outside it is answered with a `sidebar` resync with the same
+    reason. Every other topic keeps its handoff resync; those domains carry no
+    replayable state.
+  - The transport fills `replay` on every handshake to a replaying gateway:
+    the timeline cursors the app set (`RemoteTransport::set_replay_timelines`)
+    and the committed catalogue position of the connection's
+    `SessionCatalogMirror` (Auto hands its own mirror's position to each
+    route).
+- Bounded reads. Every remote read that can grow with the runtime is bounded
+  on the server, for every client, without a capability, keeping the "at least
+  one item" rule:
+  - `FetchTimeline`: each page ≤ 256 KiB (`AgentManager::fetch_timeline_remote`).
+  - `CatchUp { cursors, limit, max_bytes? }`: one budget for the whole answer,
+    `max_bytes` clamped to 256 KiB; only the answer's first item may exceed
+    it. A cursor the budget did not reach comes back unchanged in
+    `next_cursors`, and `has_more: Some(true)` says to ask again from there.
+    An older runtime omits `has_more`; a reader then continues until a page is
+    empty.
+  - `ListSessions { timeline_limit > 0 }`: the per-session previews share one
+    1 MiB budget; a session past it gets the omitted preview `timeline_limit:
+    0` asks for. Current clients ask for no previews.
+  - `TerminalSnapshot`: the newest 1 MiB of scrollback (the newest chunk
+    always); the live stream continues from `next_sequence`.
+  - `FileRead`: `max_bytes` clamped to 8 MiB (the desktop editor's limit); the
+    response says `truncated` past it, as it does past the 1 MiB default.
+  - Already bounded: `GetSessionTree` (40 rows by default, at most 100, with
+    `next_cursor`), `FetchTurnIndex` (≤ 1000), `ListArchivedSessions` (≤ 500),
+    `GitDiff` / `GitCommitDetail` patches (≤ 512 KiB), `GitHistory` (≤ 100),
+    `ReadUiSurfaceHtml` (≤ 256 KiB).
+  - Not bounded here, because the response has no field to say it was cut:
+    `GitStatus.changes`, `GitBranchList`, `GitCommitDetail.files`, the full
+    payload of `FetchTimelineItem`, `ExportSessionCloneBundle`, and the Forge
+    PR file list. Chunked responses (#61 P4) are the place for those.
 - Terminal binary frames carry raw bytes and sequence/generation. File binary
   framing is frozen but upload remains capability-gated until its transactional
   sink is implemented. Live attachments reauthenticate and validate their

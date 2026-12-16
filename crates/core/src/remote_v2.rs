@@ -50,6 +50,12 @@ pub const REMOTE_DISPLAY_NAME_MAX_CHARS: usize = 64;
 /// screens of history.
 pub const REMOTE_TIMELINE_PAGE_MAX_BYTES: u32 = 256 * 1024;
 
+/// The most timeline bytes one `ListSessions` answer spends on its per-session
+/// previews, together. Each preview is still one page at most; a session past
+/// the shared budget gets the explicitly omitted preview `timeline_limit: 0`
+/// asks for. Current clients ask for no previews at all.
+pub const REMOTE_SESSION_LIST_PREVIEW_MAX_BYTES: u32 = 4 * REMOTE_TIMELINE_PAGE_MAX_BYTES;
+
 /// Normalizes an operator-supplied runtime or device name.
 ///
 /// A name is trimmed and bounded; an empty result, an over-long one, or one
@@ -479,6 +485,38 @@ pub struct RemoteSubscribeRequestV2 {
     pub session_ids: Option<Vec<VibexSessionId>>,
     #[serde(default)]
     pub cursors: Vec<RemoteStreamCursor>,
+    /// What the client already holds, for a server with
+    /// [`REMOTE_CAPABILITY_EVENT_REPLAY_V1`] to replay from instead of
+    /// answering `ResyncRequired`. A client sends it only to a server that
+    /// advertises the capability; an older server ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<RemoteReplayCursors>,
+}
+
+/// The positions a (re)subscribing client holds (`event_replay_v1`).
+///
+/// With it, the server answers the `agent_session` topic by replaying the
+/// timeline items each named session gained after its cursor, as ordinary
+/// live events, and the `sidebar` topic by checking the catalogue revision.
+/// Only a position the server can no longer answer within
+/// [`REMOTE_REPLAY_MAX_BYTES`] / [`REMOTE_REPLAY_MAX_ITEMS`] (or a revision
+/// outside its change log) still gets a `ResyncRequired`, with
+/// [`REMOTE_REPLAY_OUT_OF_RANGE`] as its reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteReplayCursors {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<crate::RemoteAgentTimelineCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<RemoteCatalogCursor>,
+}
+
+/// A catalogue position, as `ListSessionsSince` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCatalogCursor {
+    pub catalog_epoch: u64,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,6 +814,24 @@ pub const REMOTE_CAPABILITY_CATALOG_DELTA_V1: &str = "catalog_delta_v1";
 /// gateway strips the payload for every connection that did not ask, so an
 /// older client sees exactly the payload-less invalidation it always did.
 pub const REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1: &str = "sidebar_event_payload_v1";
+
+/// The server replays missed live events to a subscription that carries
+/// [`RemoteReplayCursors`]. Advertised by the server; a client never sends
+/// `replay` to a server without it.
+pub const REMOTE_CAPABILITY_EVENT_REPLAY_V1: &str = "event_replay_v1";
+
+/// Most timeline bytes one subscription's replay sends, across its sessions.
+/// A backlog that does not fit is answered with a resync instead.
+pub const REMOTE_REPLAY_MAX_BYTES: u32 = REMOTE_TIMELINE_PAGE_MAX_BYTES;
+
+/// Most timeline items one session's replay sends.
+pub const REMOTE_REPLAY_MAX_ITEMS: u32 = 500;
+
+/// Most sessions one subscription asks to replay; the rest are out of range.
+pub const REMOTE_REPLAY_MAX_SESSIONS: usize = 16;
+
+/// The `ResyncRequired` reason for a replay the server cannot answer.
+pub const REMOTE_REPLAY_OUT_OF_RANGE: &str = "replay_out_of_range";
 
 /// Most session ids one `sidebar` event names in each of its lists. A
 /// coalescing window that saw more sets `overflow` instead.

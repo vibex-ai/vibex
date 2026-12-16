@@ -1509,6 +1509,15 @@ pub trait RemoteTransport: BackendBound {
     fn apply_lifecycle_signal(&self, signal: RemoteLifecycleSignal);
     fn cursors(&self) -> Vec<RemoteStreamCursor>;
     fn seed_cursors(&self, _cursors: Vec<RemoteStreamCursor>) {}
+    /// The timeline positions the next handshake asks a server with
+    /// `event_replay_v1` to replay from, instead of resyncing the
+    /// `agent_session` topic. A caller sets the sessions it holds windows of
+    /// (usually the open one) before a reconnect; an empty list asks for no
+    /// timeline replay. Transports without a handshake ignore it.
+    fn set_replay_timelines(&self, _cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {}
+    /// Hands a route transport the replay request of the transport that owns
+    /// it (Auto), catalogue position included, for its next handshake only.
+    fn seed_replay(&self, _replay: vibex_core::RemoteReplayCursors) {}
     fn clear_unknown_mutation(&self, _request_id: &RequestId) {}
     fn acknowledge_domain_resync(&self, _domain: &str, _generation: u64, _sequence: u64) {}
     fn set_device_rpc_handler(&self, _handler: Option<DeviceRpcHandler>) {}
@@ -1748,6 +1757,40 @@ struct TransportInner {
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
     session_catalog: Arc<crate::SessionCatalogMirror>,
+    /// What the next handshake asks to replay (`event_replay_v1`). The
+    /// catalogue position is set only by an owner that seeds it (Auto); this
+    /// transport's own mirror answers otherwise.
+    replay: Shared<Mutex<vibex_core::RemoteReplayCursors>>,
+}
+
+impl TransportInner {
+    /// The `replay` field of a handshake subscription, or `None` for a server
+    /// that does not replay: it would resync regardless, and an older one
+    /// must never be sent a field it does not know.
+    fn replay_request(&self, info: &RemoteServerInfoV2) -> Option<vibex_core::RemoteReplayCursors> {
+        if !info
+            .capabilities
+            .iter()
+            .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1)
+        {
+            return None;
+        }
+        let mut stored = self.replay.lock().ok()?;
+        let catalog = stored
+            .catalog
+            .take()
+            .or_else(|| match self.session_catalog.cursor() {
+                (Some(catalog_epoch), Some(revision)) => Some(vibex_core::RemoteCatalogCursor {
+                    catalog_epoch,
+                    revision,
+                }),
+                _ => None,
+            });
+        Some(vibex_core::RemoteReplayCursors {
+            timelines: stored.timelines.clone(),
+            catalog,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -1837,6 +1880,7 @@ impl TransportInner {
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: Arc::new(RemoteRpcGate::default()),
             session_catalog: Arc::default(),
+            replay: Shared::new(Mutex::new(Default::default())),
         }
     }
 }
@@ -2440,6 +2484,7 @@ impl DirectWebSocketTransport {
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
         }
+        let replay = self.inner.replay_request(&server_info);
         let subscription = self
             .subscribe(RemoteSubscribeRequestV2 {
                 subscription_id: format!("subscription_{}", self.config.client_id),
@@ -2458,6 +2503,7 @@ impl DirectWebSocketTransport {
                 ],
                 session_ids: None,
                 cursors,
+                replay,
             })
             .await;
         let subscription = match subscription {
@@ -3301,6 +3347,7 @@ impl RelayE2eeTransport {
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
         }
+        let replay = self.inner.replay_request(&server_info);
         let subscription = self
             .subscribe(RemoteSubscribeRequestV2 {
                 subscription_id: format!("subscription_{}", self.config.remote.client_id),
@@ -3319,6 +3366,7 @@ impl RelayE2eeTransport {
                 ],
                 session_ids: None,
                 cursors,
+                replay,
             })
             .await;
         let subscription = match subscription {
@@ -3724,6 +3772,18 @@ impl RemoteTransport for DirectWebSocketTransport {
         }
     }
 
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            replay.timelines = cursors;
+        }
+    }
+
+    fn seed_replay(&self, seeded: vibex_core::RemoteReplayCursors) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            *replay = seeded;
+        }
+    }
+
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
         if let Ok(mut pending) = self.inner.pending_mutations.lock() {
             pending.remove(request_id.as_str());
@@ -4097,6 +4157,18 @@ impl RemoteTransport for RelayE2eeTransport {
     fn seed_cursors(&self, cursors: Vec<RemoteStreamCursor>) {
         if let Ok(mut sync) = self.inner.sync.lock() {
             sync.seed_cursors(&cursors);
+        }
+    }
+
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            replay.timelines = cursors;
+        }
+    }
+
+    fn seed_replay(&self, seeded: vibex_core::RemoteReplayCursors) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            *replay = seeded;
         }
     }
 
@@ -6265,6 +6337,9 @@ pub struct AutoRemoteTransport {
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
     session_catalog: Arc<crate::SessionCatalogMirror>,
+    /// Handed to each route's handshake, with this transport's catalogue
+    /// position (`event_replay_v1`).
+    replay_timelines: Shared<Mutex<Vec<vibex_core::RemoteAgentTimelineCursor>>>,
 }
 
 impl fmt::Debug for AutoRemoteTransport {
@@ -6314,7 +6389,28 @@ impl AutoRemoteTransport {
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: Arc::new(RemoteRpcGate::default()),
             session_catalog: Arc::default(),
+            replay_timelines: Shared::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// What a route's handshake asks to replay: the timelines the caller set
+    /// and the catalogue position of the mirror the backends on this
+    /// transport share (each route has a mirror of its own nobody reads).
+    fn route_replay(&self) -> vibex_core::RemoteReplayCursors {
+        vibex_core::RemoteReplayCursors {
+            timelines: self
+                .replay_timelines
+                .lock()
+                .map(|timelines| timelines.clone())
+                .unwrap_or_default(),
+            catalog: match self.session_catalog.cursor() {
+                (Some(catalog_epoch), Some(revision)) => Some(vibex_core::RemoteCatalogCursor {
+                    catalog_epoch,
+                    revision,
+                }),
+                _ => None,
+            },
+        }
     }
 
     pub fn active_route(&self) -> ActiveRemoteRoute {
@@ -6518,6 +6614,7 @@ impl AutoRemoteTransport {
         direct.seed_gateway_info(candidate.info);
         let transport = Shared::new(direct) as Shared<dyn RemoteTransport>;
         transport.seed_cursors(handoff_cursors);
+        transport.seed_replay(self.route_replay());
         let mut cancel_guard = PendingRouteDisconnectGuard::new(transport.clone());
         let info = transport.connect().await?;
         cancel_guard.disarm();
@@ -6531,6 +6628,7 @@ impl AutoRemoteTransport {
     ) -> BackendResult<(Shared<dyn RemoteTransport>, RemoteServerInfoV2)> {
         let transport = Shared::new(RelayE2eeTransport::new(relay)?) as Shared<dyn RemoteTransport>;
         transport.seed_cursors(handoff_cursors);
+        transport.seed_replay(self.route_replay());
         let mut cancel_guard = PendingRouteDisconnectGuard::new(transport.clone());
         let info = transport.connect().await?;
         cancel_guard.disarm();
@@ -7244,6 +7342,12 @@ impl RemoteTransport for AutoRemoteTransport {
         }
     }
 
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        if let Ok(mut stored) = self.replay_timelines.lock() {
+            *stored = cursors;
+        }
+    }
+
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
         let transport = self.clone();
         let request_id = request_id.clone();
@@ -7338,6 +7442,95 @@ mod tests {
                 auth_token: "token".to_string(),
             },
         )
+    }
+
+    fn replay_server_info(capabilities: &[&str]) -> RemoteServerInfoV2 {
+        RemoteServerInfoV2 {
+            server_id: "srv-test".to_string(),
+            server_identity_public_key: "pub-test".to_string(),
+            desktop_version: "0.1.16".to_string(),
+            protocol_range: vibex_core::RemoteProtocolVersionRange::v2(),
+            selected_protocol: vibex_core::RemoteProtocolVersion::foundation(),
+            server_ephemeral_public_key: "eph-test".to_string(),
+            session_key_confirmation: "conf-test".to_string(),
+            capabilities: capabilities.iter().map(|value| value.to_string()).collect(),
+            enabled_features: Vec::new(),
+            device_permissions: Vec::new(),
+            server_kind: vibex_core::RemoteServerKind::Desktop,
+            server_display_name: "Test Server".to_string(),
+            device_display_name: "Test Device".to_string(),
+            session_epoch: 1,
+            connection_id: vibex_core::RequestId::new(),
+            server_time_ms: 0,
+        }
+    }
+
+    /// A handshake names what it holds only to a server that replays; an
+    /// older one is sent the subscription it always was, without the field.
+    #[test]
+    fn a_handshake_asks_for_replay_only_from_a_server_that_replays() {
+        let config = test_config("http://127.0.0.1:1");
+        let transport = DirectWebSocketTransport {
+            inner: Shared::new(TransportInner::new(&config)),
+            config,
+        };
+        let session = vibex_core::VibexSessionId::new();
+        let cursor = vibex_core::RemoteAgentTimelineCursor {
+            session_id: session,
+            after_sequence: 41,
+        };
+        transport.set_replay_timelines(vec![cursor.clone()]);
+
+        let old_server = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1]);
+        assert_eq!(transport.inner.replay_request(&old_server), None);
+        let request = RemoteSubscribeRequestV2 {
+            subscription_id: "s".to_string(),
+            topics: Vec::new(),
+            session_ids: None,
+            cursors: Vec::new(),
+            replay: transport.inner.replay_request(&old_server),
+        };
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("replay")
+                .is_none()
+        );
+
+        let new_server = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1]);
+        let replay = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(replay.timelines, vec![cursor.clone()]);
+        assert_eq!(replay.catalog, None, "no committed catalogue yet");
+
+        transport
+            .session_catalog()
+            .unwrap()
+            .seed(vibex_backend::SessionCatalogSnapshot {
+                catalog_epoch: 9,
+                revision: 12,
+                sessions: Vec::new(),
+            });
+        let replay = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(
+            replay.catalog,
+            Some(vibex_core::RemoteCatalogCursor {
+                catalog_epoch: 9,
+                revision: 12
+            })
+        );
+
+        // An owner's seed (Auto) names the catalogue for one handshake only.
+        transport.seed_replay(vibex_core::RemoteReplayCursors {
+            timelines: vec![cursor],
+            catalog: Some(vibex_core::RemoteCatalogCursor {
+                catalog_epoch: 3,
+                revision: 4,
+            }),
+        });
+        let seeded = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(seeded.catalog.map(|catalog| catalog.revision), Some(4));
+        let next = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(next.catalog.map(|catalog| catalog.revision), Some(12));
     }
 
     #[test]
@@ -8372,6 +8565,7 @@ mod tests {
                         topics: vec!["agent_session".to_string()],
                         session_ids: None,
                         cursors: Vec::new(),
+                        replay: None,
                     },
                 )),
                 Duration::from_millis(80),
