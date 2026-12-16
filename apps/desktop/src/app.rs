@@ -20211,7 +20211,8 @@ impl VibexWorkbench {
                         self.invalidate_sidebar_projection_cache();
                         self.publish_sidebar_invalidation();
                         cx.notify();
-                        let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                        let mut snapshot =
+                            self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
                         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
@@ -20223,7 +20224,8 @@ impl VibexWorkbench {
                     // invalidation round trip and just hand back the current
                     // snapshot for the client to resynchronize with.
                     Ok(SidebarMutationOutcome::AlreadyApplied) => {
-                        let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                        let mut snapshot =
+                            self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
                         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
@@ -27606,13 +27608,12 @@ impl VibexWorkbench {
             return div().into_any_element();
         };
 
-        let sidebar_width = if self.last_visibility.sidebar_docked
-            && self.ui_state.workbench.sidebar_visible
-        {
-            self.sidebar_panel_width(self.last_visibility)
-        } else {
-            sidebar_floating_width(self.last_visibility.layout.viewport_width)
-        };
+        let sidebar_width =
+            if self.last_visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible {
+                self.sidebar_panel_width(self.last_visibility)
+            } else {
+                sidebar_floating_width(self.last_visibility.layout.viewport_width)
+            };
         let single_host =
             self.runtime_registry.runtimes.is_empty() && self.local_attached.is_none();
         let list_width = runtime_manager_list_panel_width(
@@ -31745,7 +31746,9 @@ impl VibexWorkbench {
 
             let chip = h_flex()
                 .id(scoped_element_id("agg-tab", &rt_id, "chip"))
-                .anchor_scroll(is_selected.then(|| self.sidebar_selected_instance_tab_anchor.clone()))
+                .anchor_scroll(
+                    is_selected.then(|| self.sidebar_selected_instance_tab_anchor.clone()),
+                )
                 .flex_none()
                 .h(px(28.0))
                 .items_center()
@@ -33992,7 +33995,8 @@ impl VibexWorkbench {
                                 let target_rt = target_rt.clone();
                                 let reveal_sid = reveal_sid.clone();
                                 this.pending_clone_reveal_session = None;
-                                if let Some(session) = sessions.iter().find(|s| s.id == reveal_sid) {
+                                if let Some(session) = sessions.iter().find(|s| s.id == reveal_sid)
+                                {
                                     if this.bot_shell.bot_mode
                                         && !this.is_bot_session_record(session)
                                     {
@@ -65334,13 +65338,7 @@ impl VibexWorkbench {
             && (runtime_id != active_id
                 || (runtime_id != LOCAL_RUNTIME_ID && self.remote_client.is_none()))
         {
-            self.select_scoped_session_with_options(
-                runtime_id,
-                result.session_id,
-                true,
-                true,
-                cx,
-            );
+            self.select_scoped_session_with_options(runtime_id, result.session_id, true, true, cx);
         } else {
             self.select_session(result.session_id, cx);
             self.apply_pending_session_search_jump(cx);
@@ -66058,8 +66056,8 @@ impl VibexWorkbench {
         let agent_workbench_active = self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
-        let forge_open = self.ui_state.developer.repo_hub_beta
-            && self.ui_state.workbench.active_tab == "forge";
+        let forge_open =
+            self.ui_state.developer.repo_hub_beta && self.ui_state.workbench.active_tab == "forge";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
             && self.ui_state.workbench.preview_visible
@@ -72618,7 +72616,9 @@ impl VibexWorkbench {
                         .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
                         .child(div().flex_1())
                         .on_click(
-                            cx.listener(|this, _, _, cx| this.open_forge_hub(None, None, false, cx)),
+                            cx.listener(|this, _, _, cx| {
+                                this.open_forge_hub(None, None, false, cx)
+                            }),
                         ),
                 )
             });
@@ -92720,9 +92720,10 @@ impl VibexWorkbench {
                 continue;
             }
             if let Some(range) = range
-                && let Some(text) = entry.source.get(
-                    crate::markdown::map_prepared_source_range(&entry.prepared_edits, range),
-                )
+                && let Some(text) = entry.source.get(crate::markdown::map_prepared_source_range(
+                    &entry.prepared_edits,
+                    range,
+                ))
             {
                 source = Some(text.to_string());
             }
@@ -158284,11 +158285,14 @@ Intro paragraph.
 
         let mirrored_fn = source
             .split_once("    fn render_mirrored_session(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Remote twin of [`Self::attach_event_stream`]"))
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Remote twin of [`Self::attach_event_stream`]")
+            })
             .map(|(body, _)| body)
             .expect("render_mirrored_session should remain inspectable");
         assert!(
-            mirrored_fn.contains(".auto_continue_session_enabled(&sid_str, session.project_id.as_str())"),
+            mirrored_fn
+                .contains(".auto_continue_session_enabled(&sid_str, session.project_id.as_str())"),
             "mirrored session rows must read auto_continue_enabled from org_view so the running spinner uses the right color"
         );
         assert!(
@@ -158347,8 +158351,14 @@ Intro paragraph.
 
     #[test]
     fn instance_list_popover_width_tracks_trigger_box_and_unread_counts_sync_with_live_state() {
-        assert_eq!(runtime_manager_list_panel_width(Some(368.0), 400.0, false), 368.0);
-        assert_eq!(runtime_manager_list_panel_width(Some(248.0), 280.0, false), 248.0);
+        assert_eq!(
+            runtime_manager_list_panel_width(Some(368.0), 400.0, false),
+            368.0
+        );
+        assert_eq!(
+            runtime_manager_list_panel_width(Some(248.0), 280.0, false),
+            248.0
+        );
         assert_eq!(
             runtime_manager_list_panel_width(Some(180.0), 256.0, true),
             RUNTIME_MANAGER_SWITCHER_MIN_WIDTH
@@ -158395,11 +158405,21 @@ Intro paragraph.
             "projects_unread_count must include visible mirrored runtimes in multi-instance scopes"
         );
 
-        assert!(session_display_state_suppresses_unread(AgentSessionState::Running));
-        assert!(session_display_state_suppresses_unread(AgentSessionState::Initializing));
-        assert!(session_display_state_suppresses_unread(AgentSessionState::NeedsInput));
-        assert!(session_display_state_suppresses_unread(AgentSessionState::Error));
-        assert!(!session_display_state_suppresses_unread(AgentSessionState::Idle));
+        assert!(session_display_state_suppresses_unread(
+            AgentSessionState::Running
+        ));
+        assert!(session_display_state_suppresses_unread(
+            AgentSessionState::Initializing
+        ));
+        assert!(session_display_state_suppresses_unread(
+            AgentSessionState::NeedsInput
+        ));
+        assert!(session_display_state_suppresses_unread(
+            AgentSessionState::Error
+        ));
+        assert!(!session_display_state_suppresses_unread(
+            AgentSessionState::Idle
+        ));
     }
 
     /// The SSH remote home-in-use dialog rides borderless NSH, remembers the
