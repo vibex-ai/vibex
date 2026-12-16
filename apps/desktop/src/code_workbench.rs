@@ -15541,11 +15541,6 @@ impl CodeWorkbench {
         } else {
             "Ctrl+P"
         };
-        let search_shortcut = if cfg!(target_os = "macos") {
-            "⌘⇧F"
-        } else {
-            "Ctrl+Shift+F"
-        };
         let command_palette_shortcut = if cfg!(target_os = "macos") {
             "⌘K"
         } else {
@@ -15561,7 +15556,6 @@ impl CodeWorkbench {
         let open_file_entity = cx.weak_entity();
         let open_file_pane_id = pane_id.to_string();
         let files_entity = cx.weak_entity();
-        let search_entity = cx.weak_entity();
         let git_entity = cx.weak_entity();
         let palette_entity = cx.weak_entity();
 
@@ -15663,23 +15657,6 @@ impl CodeWorkbench {
                     cx,
                 ))
                 .child(Self::render_preview_empty_action_row(
-                    format!("preview-empty-search-workspace:{pane_id}"),
-                    Icon::new(IconName::Search),
-                    locale::text("Search workspace", "搜索工作区", "搜尋工作區"),
-                    if workspace_available {
-                        PreviewEmptyTrailing::Shortcut(search_shortcut)
-                    } else {
-                        PreviewEmptyTrailing::Hint(no_workspace_hint)
-                    },
-                    workspace_available,
-                    Rc::new(move |_, cx| {
-                        let _ = search_entity.update(cx, |this, cx| {
-                            this.request_focus_workspace_search(cx);
-                        });
-                    }),
-                    cx,
-                ))
-                .child(Self::render_preview_empty_action_row(
                     format!("preview-empty-open-git:{pane_id}"),
                     Icon::default().path("icons/vibex/git-branch.svg"),
                     "Git",
@@ -15704,8 +15681,8 @@ impl CodeWorkbench {
                 ))
                 .child(Self::render_preview_empty_action_row(
                     format!("preview-empty-command-palette:{pane_id}"),
-                    Icon::default().path("icons/vibex/keyboard.svg"),
-                    locale::text("Command palette", "命令面板", "命令面板"),
+                    Icon::new(IconName::Search),
+                    locale::text("Global search", "全局搜索", "全域搜尋"),
                     PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
                     true,
                     Rc::new(move |_, cx| {
@@ -21316,8 +21293,8 @@ impl CodeRightRail {
         let workbench_event_subscription = cx.subscribe_in(
             &workbench,
             window,
-            |this, _, event: &CodeWorkbenchEvent, window, cx| {
-                if matches!(event, CodeWorkbenchEvent::FocusWorkspaceSearchRequested) {
+            |this, _, event: &CodeWorkbenchEvent, window, cx| match event {
+                CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
                     this.set_mode(RightRailMode::Files, cx);
                     this.set_file_search_mode(FileSearchMode::Content, cx);
                     let search_input = this.file_search_input.clone();
@@ -21325,6 +21302,14 @@ impl CodeRightRail {
                         search_input.update(cx, |input, cx| input.focus(window, cx));
                     });
                 }
+                CodeWorkbenchEvent::OpenRightRailRequested(RightRailMode::Files) => {
+                    this.set_mode(RightRailMode::Files, cx);
+                    let search_input = this.file_search_input.clone();
+                    window.defer(cx, move |window, cx| {
+                        search_input.update(cx, |input, cx| input.focus(window, cx));
+                    });
+                }
+                _ => {}
             },
         );
         let file_search_subscription = cx.subscribe_in(
