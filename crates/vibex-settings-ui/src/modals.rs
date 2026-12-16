@@ -568,10 +568,25 @@ fn render_browser_import_modal(
 
     let body = view()
         .w_full()
-        .h(px(280.0))
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .child(scroll().size_full().child(body_content))
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .h(px(230.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(scroll().size_full().child(body_content)),
+        )
+        .child(
+            text(loc.tr(
+                "After the import the Agent can act on these sites as you. Cookies and localStorage are copied into the Vibex browser only: your browser's own profile is not changed and nothing is synced back. Pages that are already open need a reload, and Clear browser data removes the imported state again.",
+                "导入后，Agent 可以在这些站点上以你的身份操作。Cookie 与 localStorage 只复制到 Vibex 浏览器，不会改动或同步回你的浏览器；已打开的页面需要重新加载，随时可以用“清除浏览器数据”删除导入的状态。",
+                "匯入後，Agent 可以在這些站點上以你的身分操作。Cookie 與 localStorage 只複製到 Vibex 瀏覽器，不會變更或同步回你的瀏覽器；已開啟的頁面需要重新載入，隨時可以用「清除瀏覽器資料」刪除匯入的狀態。",
+            ))
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted),
+        )
         .into_element();
 
     let b_footer = bridge.clone();

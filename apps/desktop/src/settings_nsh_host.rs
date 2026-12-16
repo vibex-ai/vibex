@@ -315,6 +315,8 @@ pub(crate) struct OperatorAccessController {
     issuing_token: bool,
     busy_principal_id: Option<String>,
     error: Option<String>,
+    config_sync_seq: u64,
+    token_form_close_seq: u64,
     task: Option<Task<()>>,
 }
 
@@ -359,6 +361,7 @@ impl OperatorAccessController {
             ctrl.loading = true;
             ctrl.error = None;
         }
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let status = backend
                 .management()
@@ -407,6 +410,7 @@ impl OperatorAccessController {
                         ctrl.principals = payload.principals;
                         ctrl.audit = payload.audit;
                         ctrl.error = None;
+                        ctrl.config_sync_seq = ctrl.config_sync_seq.wrapping_add(1);
                     }
                     Err(err) => {
                         ctrl.error = Some(err.clone());
@@ -474,6 +478,7 @@ impl OperatorAccessController {
         };
         host.operator_access_mut().saving_config = true;
         host.operator_access_mut().error = None;
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -490,8 +495,10 @@ impl OperatorAccessController {
                 host.operator_access_mut().saving_config = false;
                 match outcome {
                     Ok(status) => {
-                        host.operator_access_mut().status = Some(status);
-                        host.operator_access_mut().error = None;
+                        let ctrl = host.operator_access_mut();
+                        ctrl.status = Some(status);
+                        ctrl.error = None;
+                        ctrl.config_sync_seq = ctrl.config_sync_seq.wrapping_add(1);
                         host.notify_hint(
                             NotificationType::Success,
                             locale::text(
@@ -519,7 +526,7 @@ impl OperatorAccessController {
         host: &mut H,
         name: String,
         scopes: Vec<String>,
-        ttl_hours: Option<u64>,
+        ttl_days: u32,
         default_approval_policy: Option<OperatorApprovalDefault>,
         allowed_workspaces_csv: String,
         allowed_agents_csv: String,
@@ -558,9 +565,7 @@ impl OperatorAccessController {
             cx.notify();
             return;
         }
-        let ttl_days = ttl_hours
-            .map(|h| h.div_ceil(24).max(1).min(u32::MAX as u64) as u32)
-            .unwrap_or(90);
+        let ttl_days = ttl_days.max(1);
         let decision = default_approval_policy
             .map(approval_default_to_core)
             .unwrap_or(OperatorApprovalDecision::Escalate);
@@ -593,6 +598,7 @@ impl OperatorAccessController {
         };
         host.operator_access_mut().issuing_token = true;
         host.operator_access_mut().error = None;
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -696,6 +702,7 @@ impl OperatorAccessController {
             return;
         };
         host.operator_access_mut().busy_principal_id = Some(principal_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -712,6 +719,12 @@ impl OperatorAccessController {
                 host.operator_access_mut().busy_principal_id = None;
                 match outcome {
                     Ok(updated) => {
+                        {
+                            let ctrl = host.operator_access_mut();
+                            ctrl.token_form_close_seq = ctrl.token_form_close_seq.wrapping_add(1);
+                            ctrl.loaded = false;
+                            ctrl.loading = false;
+                        }
                         host.notify_hint(
                             NotificationType::Success,
                             format!(
@@ -726,8 +739,6 @@ impl OperatorAccessController {
                             None,
                             cx,
                         );
-                        host.operator_access_mut().loaded = false;
-                        host.operator_access_mut().loading = false;
                         Self::reload(host, cx);
                     }
                     Err(err) => {
@@ -762,6 +773,7 @@ impl OperatorAccessController {
             return;
         };
         host.operator_access_mut().revealing_principal = Some(pid.clone());
+        cx.notify();
         let req_pid = pid.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -782,6 +794,80 @@ impl OperatorAccessController {
                         host.operator_access_mut()
                             .revealed_secrets
                             .insert(pid, token.secret);
+                    }
+                    Err(err) => {
+                        host.notify_hint(NotificationType::Error, err, None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn copy_secret<H: SettingsHostAccess>(
+        host: &mut H,
+        principal_id: String,
+        cx: &mut Context<H>,
+    ) {
+        let Ok(pid) = OperatorPrincipalId::parse(principal_id) else {
+            return;
+        };
+        if let Some(secret) = host
+            .operator_access_mut()
+            .revealed_secrets
+            .get(&pid)
+            .cloned()
+        {
+            host.notify_hint(
+                NotificationType::Success,
+                locale::text(
+                    "Access token copied to clipboard.",
+                    "已复制访问令牌到剪贴板。",
+                    "已複製存取權杖至剪貼簿。",
+                )
+                .to_string(),
+                Some(secret),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if host.operator_access_mut().revealing_principal.is_some() {
+            return;
+        }
+        let Some(backend) = host.backend(cx) else {
+            return;
+        };
+        host.operator_access_mut().revealing_principal = Some(pid.clone());
+        cx.notify();
+        let req_pid = pid.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .management()
+                .reveal_operator_token_secret(req_pid)
+                .await
+                .map_err(backend_error)
+        });
+        host.operator_access_mut().task = Some(cx.spawn(async move |weak: WeakEntity<H>, cx| {
+            let outcome = match runner.await {
+                Ok(res) => res,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = weak.update(cx, |host, cx| {
+                host.operator_access_mut().revealing_principal = None;
+                match outcome {
+                    Ok(token) => {
+                        host.notify_hint(
+                            NotificationType::Success,
+                            locale::text(
+                                "Access token copied to clipboard.",
+                                "已复制访问令牌到剪贴板。",
+                                "已複製存取權杖至剪貼簿。",
+                            )
+                            .to_string(),
+                            Some(token.secret),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         host.notify_hint(NotificationType::Error, err, None, cx);
@@ -814,6 +900,7 @@ impl OperatorAccessController {
             return;
         };
         host.operator_access_mut().busy_principal_id = Some(principal_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -859,6 +946,7 @@ impl OperatorAccessController {
             return;
         };
         host.operator_access_mut().busy_principal_id = Some(principal_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -917,6 +1005,7 @@ impl OperatorAccessController {
             return;
         };
         host.operator_access_mut().busy_principal_id = Some(principal_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1014,6 +1103,9 @@ impl OperatorAccessController {
                 mcp_endpoint: endpoint,
                 is_rotation: rotated,
             });
+            if !rotated {
+                ctrl.token_form_close_seq = ctrl.token_form_close_seq.wrapping_add(1);
+            }
             ctrl.loaded = false;
             ctrl.loading = false;
         }
@@ -1029,6 +1121,7 @@ impl OperatorAccessController {
             .unwrap_or_default();
         let listener_state = match self.status.as_ref() {
             Some(s) if s.running => OperatorListenerState::Running,
+            Some(s) if s.config.enabled && !s.running => OperatorListenerState::SavedNotRunning,
             Some(_) if self.error.is_some() => OperatorListenerState::Error,
             _ => OperatorListenerState::Stopped,
         };
@@ -1072,7 +1165,7 @@ impl OperatorAccessController {
                         .unwrap_or_else(|| "vbx_op_••••".to_string()),
                     created_at_ms: p.created_at_ms,
                     expires_at_ms: (p.expires_at_ms > 0).then_some(p.expires_at_ms),
-                    last_used_at_ms: (p.updated_at_ms > p.created_at_ms).then_some(p.updated_at_ms),
+                    last_used_at_ms: None,
                     revoked: p.status == OperatorPrincipalStatus::Revoked,
                     default_approval_policy: p
                         .approval_policy
@@ -1103,19 +1196,13 @@ impl OperatorAccessController {
                     OperatorAuditOutcome::Denied => "denied".to_string(),
                     OperatorAuditOutcome::Error => "error".to_string(),
                 };
-                let detail = rec.error_code.clone().or_else(|| {
-                    if rec.duration_ms > 0 {
-                        Some(format!("{}ms", rec.duration_ms))
-                    } else {
-                        None
-                    }
-                });
                 OperatorAuditRow {
                     timestamp_ms: rec.created_at_ms,
                     principal_name,
                     action: rec.tool_name.clone(),
                     outcome,
-                    detail,
+                    detail: rec.error_code.clone(),
+                    duration_ms: rec.duration_ms,
                 }
             })
             .collect();
@@ -1144,6 +1231,8 @@ impl OperatorAccessController {
             principals,
             audit,
             issued_banner: self.issued_banner.clone(),
+            config_sync_seq: self.config_sync_seq,
+            token_form_close_seq: self.token_form_close_seq,
         }
     }
 }
@@ -1211,6 +1300,8 @@ pub(crate) struct ImChannelsController {
     creating: bool,
     busy_channel_id: Option<String>,
     error: Option<String>,
+    create_close_seq: u64,
+    last_created_channel_id: Option<String>,
     task: Option<Task<()>>,
 }
 
@@ -1254,6 +1345,7 @@ impl ImChannelsController {
             ctrl.loading = true;
             ctrl.error = None;
         }
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let channels = backend
                 .management()
@@ -1345,6 +1437,7 @@ impl ImChannelsController {
         };
         host.im_channels_mut().creating = true;
         host.im_channels_mut().error = None;
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let draft = ImChannelDraft {
                 display_name: name.trim().to_string(),
@@ -1393,7 +1486,14 @@ impl ImChannelsController {
             let _ = weak.update(cx, |host, cx| {
                 host.im_channels_mut().creating = false;
                 match outcome {
-                    Ok(_) => {
+                    Ok(channel_id) => {
+                        {
+                            let ctrl = host.im_channels_mut();
+                            ctrl.create_close_seq = ctrl.create_close_seq.wrapping_add(1);
+                            ctrl.last_created_channel_id = Some(channel_id.as_str().to_string());
+                            ctrl.loaded = false;
+                            ctrl.loading = false;
+                        }
                         host.notify_hint(
                             NotificationType::Success,
                             locale::text(
@@ -1405,8 +1505,6 @@ impl ImChannelsController {
                             None,
                             cx,
                         );
-                        host.im_channels_mut().loaded = false;
-                        host.im_channels_mut().loading = false;
                         Self::reload(host, cx);
                     }
                     Err(err) => {
@@ -1432,6 +1530,7 @@ impl ImChannelsController {
             return;
         };
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1479,6 +1578,7 @@ impl ImChannelsController {
         };
         let cid_store = cid.clone();
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1542,6 +1642,7 @@ impl ImChannelsController {
         };
         let cid_drop = cid.clone();
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1586,6 +1687,7 @@ impl ImChannelsController {
         };
         let cid_store = cid.clone();
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1643,6 +1745,7 @@ impl ImChannelsController {
             return;
         };
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1683,6 +1786,7 @@ impl ImChannelsController {
             return;
         };
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1730,6 +1834,7 @@ impl ImChannelsController {
                 .cloned()
         });
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let default_session = if let Some(session) = session {
                 let selection = backend
@@ -1800,6 +1905,7 @@ impl ImChannelsController {
             ImReplyLanguage::Zh => Some("zh-CN".to_string()),
         };
         host.im_channels_mut().busy_channel_id = Some(channel_id);
+        cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .management()
@@ -1867,6 +1973,12 @@ impl ImChannelsController {
                     Some("zh") | Some("zh-CN") | Some("zh-TW") => ImReplyLanguage::Zh,
                     _ => ImReplyLanguage::Host,
                 };
+                let default_session_id = ch.default_session.as_ref().and_then(|d| {
+                    self.recent_sessions
+                        .iter()
+                        .find(|s| s.workspace_root == d.workspace_root && s.agent_id == d.agent_id)
+                        .map(|s| s.id.as_str().to_string())
+                });
                 let default_session_title = ch.default_session.as_ref().map(|d| {
                     let leaf = std::path::Path::new(&d.workspace_root)
                         .file_name()
@@ -1930,6 +2042,7 @@ impl ImChannelsController {
                     kind_label,
                     enabled: ch.enabled,
                     connected,
+                    secret_configured: ch.configured,
                     status_detail,
                     bot_token_masked: if ch.configured {
                         "••••••••".to_string()
@@ -1939,7 +2052,8 @@ impl ImChannelsController {
                     chat_id: String::new(),
                     telegram_topic_mode: false,
                     reply_language,
-                    default_session_id: None,
+                    has_default_session: ch.default_session.is_some(),
+                    default_session_id,
                     default_session_title,
                     pairing_code: pairing.map(|p| p.code.clone()),
                     pairing_expires_at_ms: pairing.map(|p| p.expires_at_ms),
@@ -1973,6 +2087,8 @@ impl ImChannelsController {
             error: self.error.clone(),
             channels,
             recent_sessions,
+            create_close_seq: self.create_close_seq,
+            last_created_channel_id: self.last_created_channel_id.clone(),
         }
     }
 }
@@ -1988,6 +2104,9 @@ fn backend_error(error: BackendError) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_archived_snapshot(
     loading: bool,
+    loading_more: bool,
+    error: Option<String>,
+    pending_restore_ids: BTreeSet<String>,
     total_session_count: usize,
     has_more: bool,
     auto_archive_status_text: Option<String>,
@@ -2047,6 +2166,7 @@ pub(crate) fn build_archived_snapshot(
         ArchivedSessionItem {
             id: session.id.as_str().to_string(),
             title: session.title.clone(),
+            workspace_root: session.workspace_root.clone(),
             agent_id,
             agent_label,
             agent_brand_identity,
@@ -2222,6 +2342,9 @@ pub(crate) fn build_archived_snapshot(
 
     ArchivedSnapshot {
         loading,
+        loading_more,
+        error,
+        pending_restore_ids,
         total_session_count,
         total_container_count,
         has_more,

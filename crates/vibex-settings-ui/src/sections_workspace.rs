@@ -1,6 +1,7 @@
 //! Session, Archived, and Helper AI settings pages for the NSH Settings surface.
 //! Strictly borderless tonal color-block design.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nsh_base::button;
@@ -583,7 +584,7 @@ pub fn render_session_page(
         secondary_btn(
             locale.tr("Clear defaults", "清除覆盖", "清除覆蓋"),
             None,
-            ac_ov == 0,
+            !ac_default && ac_ov == 0,
             true,
             30.0,
             theme,
@@ -793,11 +794,86 @@ pub fn render_session_page(
 // 6. Archived
 // ---------------------------------------------------------------------------
 
-fn matches_archived_query(q: &str, text: &str, project: &str) -> bool {
+fn archived_sort_timestamp(
+    sort_order: ArchivedSortOrder,
+    archived_at_ms: i64,
+    active_at_ms: i64,
+    created_at_ms: i64,
+) -> i64 {
+    match sort_order {
+        ArchivedSortOrder::ArchivedAt => archived_at_ms,
+        ArchivedSortOrder::LastActiveAt => active_at_ms,
+        ArchivedSortOrder::CreatedAt => created_at_ms,
+    }
+}
+
+fn text_matches_query(q: &str, value: &str) -> bool {
+    !value.is_empty() && value.to_lowercase().contains(q)
+}
+
+fn session_matches_archived_query(q: &str, item: &ArchivedSessionItem) -> bool {
     if q.is_empty() {
         return true;
     }
-    text.to_lowercase().contains(q) || project.to_lowercase().contains(q)
+    text_matches_query(q, &item.title)
+        || text_matches_query(q, &item.workspace_root)
+        || text_matches_query(q, &item.project_name)
+        || text_matches_query(q, &item.agent_id)
+        || text_matches_query(q, &item.agent_label)
+}
+
+fn group_self_matches_archived_query(q: &str, group: &ArchivedGroupItem) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    text_matches_query(q, &group.name) || text_matches_query(q, &group.project_name)
+}
+
+fn group_matches_archived_query(q: &str, group: &ArchivedGroupItem) -> bool {
+    group_self_matches_archived_query(q, group)
+        || group
+            .sessions
+            .iter()
+            .any(|s| session_matches_archived_query(q, s))
+}
+
+fn folder_self_matches_archived_query(q: &str, folder: &ArchivedFolderItem) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    text_matches_query(q, &folder.name) || text_matches_query(q, &folder.project_name)
+}
+
+fn folder_matches_archived_query(q: &str, folder: &ArchivedFolderItem) -> bool {
+    folder_self_matches_archived_query(q, folder)
+        || folder
+            .folders
+            .iter()
+            .any(|f| folder_matches_archived_query(q, f))
+        || folder
+            .groups
+            .iter()
+            .any(|g| group_matches_archived_query(q, g))
+        || folder
+            .sessions
+            .iter()
+            .any(|s| session_matches_archived_query(q, s))
+}
+
+fn group_has_pending_restore(group: &ArchivedGroupItem, pending: &BTreeSet<String>) -> bool {
+    group.sessions.iter().any(|s| pending.contains(&s.id))
+}
+
+fn folder_has_pending_restore(folder: &ArchivedFolderItem, pending: &BTreeSet<String>) -> bool {
+    folder.sessions.iter().any(|s| pending.contains(&s.id))
+        || folder
+            .groups
+            .iter()
+            .any(|g| group_has_pending_restore(g, pending))
+        || folder
+            .folders
+            .iter()
+            .any(|f| folder_has_pending_restore(f, pending))
 }
 
 fn folder_session_count(folder: &ArchivedFolderItem) -> usize {
@@ -868,6 +944,7 @@ fn render_archived_checkbox(
 fn render_archived_session_row(
     item: &ArchivedSessionItem,
     indent: f32,
+    pending_restore_ids: &BTreeSet<String>,
     locale: SettingsLocale,
     signals: SettingsUiSignals,
     theme: SettingsTheme,
@@ -875,6 +952,7 @@ fn render_archived_session_row(
 ) -> AnyElement {
     let key = ArchivedSelectionKey::Session(item.id.clone());
     let selected = signals.archived_selected.get().contains(&key);
+    let restoring = pending_restore_ids.contains(&item.id);
     let key_toggle = key.clone();
     let id_preview = item.id.clone();
     let id_restore_open = item.id.clone();
@@ -1030,7 +1108,7 @@ fn render_archived_session_row(
                         .child(secondary_btn(
                             locale.tr("Restore & open", "恢复并打开", "還原並開啟"),
                             None,
-                            false,
+                            restoring,
                             false,
                             26.0,
                             theme,
@@ -1041,10 +1119,14 @@ fn render_archived_session_row(
                             },
                         ))
                         .child(ghost_btn(
-                            locale.tr("Restore", "恢复", "還原"),
+                            if restoring {
+                                locale.tr("Restoring", "恢复中", "還原中")
+                            } else {
+                                locale.tr("Restore", "恢复", "還原")
+                            },
                             None,
                             false,
-                            false,
+                            restoring,
                             26.0,
                             theme,
                             move || {
@@ -1058,7 +1140,7 @@ fn render_archived_session_row(
                             26.0,
                             12.0,
                             theme.danger,
-                            false,
+                            restoring,
                             theme,
                             move || {
                                 signals.active_modal.set(Some(
@@ -1078,6 +1160,9 @@ fn render_archived_session_row(
 fn render_archived_group_tree(
     group: &ArchivedGroupItem,
     indent: f32,
+    query: &str,
+    sort_order: ArchivedSortOrder,
+    pending_restore_ids: &BTreeSet<String>,
     locale: SettingsLocale,
     signals: SettingsUiSignals,
     theme: SettingsTheme,
@@ -1085,7 +1170,9 @@ fn render_archived_group_tree(
 ) -> AnyElement {
     let key = ArchivedSelectionKey::Group(group.id.clone());
     let selected = signals.archived_selected.get().contains(&key);
-    let expanded = signals.archived_expanded.get().contains(&group.id);
+    let force_expand = !query.is_empty();
+    let expanded = force_expand || signals.archived_expanded.get().contains(&group.id);
+    let restoring = group_has_pending_restore(group, pending_restore_ids);
     let gid_exp = group.id.clone();
     let key_toggle = key.clone();
     let gid_restore = group.id.clone();
@@ -1231,10 +1318,14 @@ fn render_archived_group_tree(
                         .gap(px(4.0))
                         .flex_shrink_0()
                         .child(ghost_btn(
-                            locale.tr("Restore", "恢复", "還原"),
+                            if restoring {
+                                locale.tr("Restoring", "恢复中", "還原中")
+                            } else {
+                                locale.tr("Restore", "恢复", "還原")
+                            },
                             None,
                             false,
-                            false,
+                            restoring,
                             26.0,
                             theme,
                             move || {
@@ -1248,7 +1339,7 @@ fn render_archived_group_tree(
                             26.0,
                             12.0,
                             theme.danger,
-                            false,
+                            restoring,
                             theme,
                             move || {
                                 signals.active_modal.set(Some(
@@ -1264,10 +1355,35 @@ fn render_archived_group_tree(
         );
 
     if expanded {
-        for s in &group.sessions {
+        let child_q = if group_self_matches_archived_query(query, group) {
+            ""
+        } else {
+            query
+        };
+        let mut child_sessions: Vec<_> = group
+            .sessions
+            .iter()
+            .filter(|s| session_matches_archived_query(child_q, s))
+            .collect();
+        child_sessions.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+        for s in child_sessions {
             container = container.child(render_archived_session_row(
                 s,
                 20.0,
+                pending_restore_ids,
                 locale,
                 signals,
                 theme,
@@ -1283,6 +1399,9 @@ fn render_archived_group_tree(
 fn render_archived_folder_tree(
     folder: &ArchivedFolderItem,
     indent: f32,
+    query: &str,
+    sort_order: ArchivedSortOrder,
+    pending_restore_ids: &BTreeSet<String>,
     locale: SettingsLocale,
     signals: SettingsUiSignals,
     theme: SettingsTheme,
@@ -1290,7 +1409,9 @@ fn render_archived_folder_tree(
 ) -> AnyElement {
     let key = ArchivedSelectionKey::Folder(folder.id.clone());
     let selected = signals.archived_selected.get().contains(&key);
-    let expanded = signals.archived_expanded.get().contains(&folder.id);
+    let force_expand = !query.is_empty();
+    let expanded = force_expand || signals.archived_expanded.get().contains(&folder.id);
+    let restoring = folder_has_pending_restore(folder, pending_restore_ids);
     let fid_exp = folder.id.clone();
     let key_toggle = key.clone();
     let fid_restore = folder.id.clone();
@@ -1436,10 +1557,14 @@ fn render_archived_folder_tree(
                         .gap(px(4.0))
                         .flex_shrink_0()
                         .child(ghost_btn(
-                            locale.tr("Restore", "恢复", "還原"),
+                            if restoring {
+                                locale.tr("Restoring", "恢复中", "還原中")
+                            } else {
+                                locale.tr("Restore", "恢复", "還原")
+                            },
                             None,
                             false,
-                            false,
+                            restoring,
                             26.0,
                             theme,
                             move || {
@@ -1453,7 +1578,7 @@ fn render_archived_folder_tree(
                             26.0,
                             12.0,
                             theme.danger,
-                            false,
+                            restoring,
                             theme,
                             move || {
                                 signals.active_modal.set(Some(
@@ -1469,30 +1594,99 @@ fn render_archived_folder_tree(
         );
 
     if expanded {
-        for sub in &folder.folders {
+        let child_q = if folder_self_matches_archived_query(query, folder) {
+            ""
+        } else {
+            query
+        };
+        let mut child_folders: Vec<_> = folder
+            .folders
+            .iter()
+            .filter(|f| folder_matches_archived_query(child_q, f))
+            .collect();
+        let mut child_groups: Vec<_> = folder
+            .groups
+            .iter()
+            .filter(|g| group_matches_archived_query(child_q, g))
+            .collect();
+        let mut child_sessions: Vec<_> = folder
+            .sessions
+            .iter()
+            .filter(|s| session_matches_archived_query(child_q, s))
+            .collect();
+        child_folders.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+        child_groups.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+        child_sessions.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+        for sub in child_folders {
             container = container.child(render_archived_folder_tree(
                 sub,
                 20.0,
+                child_q,
+                sort_order,
+                pending_restore_ids,
                 locale,
                 signals,
                 theme,
                 bridge.clone(),
             ));
         }
-        for grp in &folder.groups {
+        for grp in child_groups {
             container = container.child(render_archived_group_tree(
                 grp,
                 20.0,
+                child_q,
+                sort_order,
+                pending_restore_ids,
                 locale,
                 signals,
                 theme,
                 bridge.clone(),
             ));
         }
-        for s in &folder.sessions {
+        for s in child_sessions {
             container = container.child(render_archived_session_row(
                 s,
                 20.0,
+                pending_restore_ids,
                 locale,
                 signals,
                 theme,
@@ -1505,343 +1699,398 @@ fn render_archived_folder_tree(
 }
 
 pub fn render_archived_page(
-    snap: &SettingsSnapshot,
-    stacked: bool,
+    snap_sig: Signal<SettingsSnapshot>,
+    stacked_sig: Memo<bool>,
+    locale: SettingsLocale,
     signals: SettingsUiSignals,
     theme: SettingsTheme,
     bridge: Arc<SettingsBridge>,
 ) -> AnyElement {
-    let locale = snap.locale;
-    let arch = &snap.archived;
-    let auto_days = snap.session.auto_archive_after_days;
-    let auto_expanded = signals.archived_auto_expanded.get();
+    let b_auto_card = bridge.clone();
+    let auto_card = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let arch = &snap.archived;
+        let auto_days = snap.session.auto_archive_after_days;
+        let auto_expanded = signals.archived_auto_expanded.get();
 
-    // -- Auto-archive collapsible card --
-    let auto_status_text = match auto_days {
-        None => locale.tr("Off", "已关闭", "已關閉").to_string(),
-        Some(d) => locale.tr_fmt(
-            "After {d} days",
-            "{d} 天无活动后归档",
-            "{d} 天無活動後封存",
-            &[("d", d.to_string())],
-        ),
-    };
-    let mut auto_rows = vec![setting_row(
-        locale.tr("Auto-archive inactive sessions", "自动归档非活跃会话", "自動封存非活躍工作階段"),
-        Some(
-            locale
-                .tr(
-                    "Automatically archive top-level sessions that have been inactive. Pinned or active turns are never touched.",
-                    "自动归档长时间无活动的顶层会话。置顶会话与正在运行的会话不会被归档。",
-                    "自動封存長時間無活動的頂層工作階段。置頂與執行中的工作階段不會被封存。",
-                )
-                .to_string(),
-        ),
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(status_badge(
-                auto_status_text,
-                if auto_days.is_some() {
-                    theme.primary
-                } else {
-                    theme.fg_muted
-                },
-            ))
-            .child(ghost_btn(
-                if auto_expanded {
-                    locale.tr("Hide", "收起", "收合")
-                } else {
-                    locale.tr("Configure", "配置", "設定")
-                },
-                Some(if auto_expanded {
-                    icons::chevron_up()
-                } else {
-                    icons::chevron_down()
-                }),
-                false,
-                false,
-                28.0,
-                theme,
-                move || signals.archived_auto_expanded.set(!auto_expanded),
-            ))
-            .into_element(),
-        stacked,
-        false,
-        theme,
-    )];
-
-    if let Some(status_text) = arch.auto_archive_status_text.as_ref() {
-        auto_rows.push(
-            view()
-                .px(px(16.0))
-                .pb(px(10.0))
-                .child(
-                    text(status_text.clone())
-                        .text_size(px(12.0))
-                        .text_color(theme.fg_muted),
-                )
-                .into_element(),
-        );
-    }
-
-    if auto_expanded {
-        let day_choices: [Option<u8>; 5] = [None, Some(7), Some(14), Some(30), Some(90)];
-        let active_idx = day_choices
-            .iter()
-            .position(|c| *c == auto_days)
-            .unwrap_or(0);
-        let b_auto = bridge.clone();
-        auto_rows.push(card_block(
-            segmented_control(
-                vec![
-                    SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
-                    SegmentItem::text("7d"),
-                    SegmentItem::text("14d"),
-                    SegmentItem::text("30d"),
-                    SegmentItem::text("90d"),
-                ],
-                active_idx,
-                true,
-                30.0,
-                false,
-                theme,
-                move |idx| {
-                    let chosen = day_choices.get(idx).copied().flatten();
-                    b_auto.send(SettingsCommand::SetAutoArchiveAfterDays(chosen));
-                },
+        let auto_status_text = match auto_days {
+            None => locale.tr("Off", "已关闭", "已關閉").to_string(),
+            Some(d) => locale.tr_fmt(
+                "After {d} days",
+                "{d} 天无活动后归档",
+                "{d} 天無活動後封存",
+                &[("d", d.to_string())],
             ),
-            false,
-            theme,
-        ));
-    }
-
-    let auto_card = settings_card(
-        Some(locale.tr("Auto-archive", "自动归档策略", "自動封存策略")),
-        None,
-        None,
-        auto_rows,
-        theme,
-    );
-
-    // -- Filters & actions bar --
-    let q = signals.archived_search.get().trim().to_lowercase();
-    let proj_filter = signals.archived_project_filter.get();
-    let type_filter = signals.archived_type_filter.get();
-    let sort_order = signals.archived_sort.get();
-
-    let mut proj_opts = vec![DropdownOption::new(
-        "",
-        locale.tr("All projects", "全部项目", "全部專案"),
-    )];
-    for p in &arch.projects {
-        proj_opts.push(DropdownOption::new(p.id.clone(), p.name.clone()));
-    }
-    let proj_label = proj_filter
-        .as_deref()
-        .and_then(|id| arch.projects.iter().find(|p| p.id == id))
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| {
-            locale
-                .tr("All projects", "全部项目", "全部專案")
-                .to_string()
-        });
-
-    let sort_opts = vec![
-        DropdownOption::new(
-            "archived",
-            locale.tr("Archived time", "按归档时间", "依封存時間"),
-        ),
-        DropdownOption::new(
-            "active",
-            locale.tr("Last active", "按最后活跃", "依最後活躍"),
-        ),
-        DropdownOption::new(
-            "created",
-            locale.tr("Created time", "按创建时间", "依建立時間"),
-        ),
-    ];
-    let (sort_key, sort_label) = match sort_order {
-        ArchivedSortOrder::ArchivedAt => (
-            "archived",
-            locale.tr("Archived time", "按归档时间", "依封存時間"),
-        ),
-        ArchivedSortOrder::LastActiveAt => (
-            "active",
-            locale.tr("Last active", "按最后活跃", "依最後活躍"),
-        ),
-        ArchivedSortOrder::CreatedAt => (
-            "created",
-            locale.tr("Created time", "按创建时间", "依建立時間"),
-        ),
-    };
-
-    let type_idx = match type_filter {
-        ArchivedTypeFilter::All => 0,
-        ArchivedTypeFilter::Folders => 1,
-        ArchivedTypeFilter::Groups => 2,
-        ArchivedTypeFilter::Sessions => 3,
-    };
-
-    // Filter & sort items
-    let mut folders: Vec<_> = if matches!(
-        type_filter,
-        ArchivedTypeFilter::All | ArchivedTypeFilter::Folders
-    ) {
-        arch.folders
-            .iter()
-            .filter(|f| {
-                proj_filter
-                    .as_ref()
-                    .is_none_or(|pid| f.project_id.as_deref() == Some(pid.as_str()))
-            })
-            .filter(|f| matches_archived_query(&q, &f.name, &f.project_name))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut groups: Vec<_> = if matches!(
-        type_filter,
-        ArchivedTypeFilter::All | ArchivedTypeFilter::Groups
-    ) {
-        arch.groups
-            .iter()
-            .filter(|g| {
-                proj_filter
-                    .as_ref()
-                    .is_none_or(|pid| g.project_id.as_deref() == Some(pid.as_str()))
-            })
-            .filter(|g| matches_archived_query(&q, &g.name, &g.project_name))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut sessions: Vec<_> = if matches!(
-        type_filter,
-        ArchivedTypeFilter::All | ArchivedTypeFilter::Sessions
-    ) {
-        arch.sessions
-            .iter()
-            .filter(|s| {
-                proj_filter
-                    .as_ref()
-                    .is_none_or(|pid| s.project_id.as_deref() == Some(pid.as_str()))
-            })
-            .filter(|s| matches_archived_query(&q, &s.title, &s.project_name))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let sort_key_fn = |a: i64, b: i64, c: i64| match sort_order {
-        ArchivedSortOrder::ArchivedAt => a,
-        ArchivedSortOrder::LastActiveAt => b,
-        ArchivedSortOrder::CreatedAt => c,
-    };
-    folders.sort_by(|x, y| {
-        sort_key_fn(y.archived_at_ms, y.active_at_ms, y.created_at_ms).cmp(&sort_key_fn(
-            x.archived_at_ms,
-            x.active_at_ms,
-            x.created_at_ms,
-        ))
-    });
-    groups.sort_by(|x, y| {
-        sort_key_fn(y.archived_at_ms, y.active_at_ms, y.created_at_ms).cmp(&sort_key_fn(
-            x.archived_at_ms,
-            x.active_at_ms,
-            x.created_at_ms,
-        ))
-    });
-    sessions.sort_by(|x, y| {
-        sort_key_fn(y.archived_at_ms, y.active_at_ms, y.created_at_ms).cmp(&sort_key_fn(
-            x.archived_at_ms,
-            x.active_at_ms,
-            x.created_at_ms,
-        ))
-    });
-
-    let mut visible_keys: Vec<ArchivedSelectionKey> = Vec::new();
-    for f in &folders {
-        visible_keys.push(ArchivedSelectionKey::Folder(f.id.clone()));
-    }
-    for g in &groups {
-        visible_keys.push(ArchivedSelectionKey::Group(g.id.clone()));
-    }
-    for s in &sessions {
-        visible_keys.push(ArchivedSelectionKey::Session(s.id.clone()));
-    }
-
-    let selected_set = signals.archived_selected.get();
-    let all_selected =
-        !visible_keys.is_empty() && visible_keys.iter().all(|k| selected_set.contains(k));
-    let keys_for_all = visible_keys.clone();
-
-    let b_ref = bridge.clone();
-    let total_sessions = arch.total_session_count;
-    let total_containers = arch.total_container_count;
-
-    let toolbar = view()
-        .flex_col()
-        .w_full()
-        .gap(px(10.0))
-        .child(
+        };
+        let mut auto_rows = vec![setting_row(
+            locale.tr(
+                "Auto-archive inactive sessions",
+                "自动归档非活跃会话",
+                "自動封存非活躍工作階段",
+            ),
+            Some(
+                locale
+                    .tr(
+                        "Automatically archive top-level sessions that have been inactive. Pinned or active turns are never touched.",
+                        "自动归档长时间无活动的顶层会话。置顶会话与正在运行的会话不会被归档。",
+                        "自動封存長時間無活動的頂層工作階段。置頂與執行中的工作階段不會被封存。",
+                    )
+                    .to_string(),
+            ),
             view()
                 .flex_row()
                 .items_center()
-                .flex_wrap()
                 .gap(px(8.0))
-                .child(view().flex_1().min_w(px(180.0)).child(text_field(
-                    signals.archived_search.get(),
-                    locale.tr("Search archived items…", "搜索归档项…", "搜尋封存項目…"),
-                    false,
-                    false,
-                    false,
-                    None,
-                    theme,
-                    move |v| signals.archived_search.set(v),
-                )))
-                .child(select_dropdown(
-                    "archived-project-filter",
-                    proj_label,
-                    proj_filter.as_deref().unwrap_or(""),
-                    proj_opts,
-                    false,
-                    false,
-                    150.0,
-                    signals.open_dropdown,
-                    signals.dropdown_search,
-                    locale,
-                    theme,
-                    move |v| {
-                        signals
-                            .archived_project_filter
-                            .set((!v.is_empty()).then_some(v));
+                .child(status_badge(
+                    auto_status_text,
+                    if auto_days.is_some() {
+                        theme.primary
+                    } else {
+                        theme.fg_muted
                     },
                 ))
-                .child(select_dropdown(
-                    "archived-sort-order",
-                    sort_label,
-                    sort_key,
-                    sort_opts,
-                    false,
-                    false,
-                    140.0,
-                    signals.open_dropdown,
-                    signals.dropdown_search,
-                    locale,
-                    theme,
-                    move |v| {
-                        let next = match v.as_str() {
-                            "active" => ArchivedSortOrder::LastActiveAt,
-                            "created" => ArchivedSortOrder::CreatedAt,
-                            _ => ArchivedSortOrder::ArchivedAt,
-                        };
-                        signals.archived_sort.set(next);
+                .child(ghost_btn(
+                    if auto_expanded {
+                        locale.tr("Hide", "收起", "收合")
+                    } else {
+                        locale.tr("Configure", "配置", "設定")
                     },
-                )),
+                    Some(if auto_expanded {
+                        icons::chevron_up()
+                    } else {
+                        icons::chevron_down()
+                    }),
+                    false,
+                    false,
+                    28.0,
+                    theme,
+                    move || signals.archived_auto_expanded.set(!auto_expanded),
+                ))
+                .into_element(),
+            stacked,
+            is_highlighted(
+                signals,
+                locale.tr("Archived sessions", "已归档会话", "已封存工作階段"),
+            ),
+            theme,
+        )];
+
+        if let Some(status_text) = arch.auto_archive_status_text.as_ref() {
+            auto_rows.push(
+                view()
+                    .px(px(16.0))
+                    .pb(px(10.0))
+                    .child(
+                        text(status_text.clone())
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                    )
+                    .into_element(),
+            );
+        }
+
+        if auto_expanded {
+            let day_choices: [Option<u8>; 5] = [None, Some(7), Some(14), Some(30), Some(90)];
+            let active_idx = day_choices
+                .iter()
+                .position(|c| *c == auto_days)
+                .unwrap_or(0);
+            let b_auto = b_auto_card.clone();
+            auto_rows.push(card_block(
+                segmented_control(
+                    vec![
+                        SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                        SegmentItem::text("7d"),
+                        SegmentItem::text("14d"),
+                        SegmentItem::text("30d"),
+                        SegmentItem::text("90d"),
+                    ],
+                    active_idx,
+                    true,
+                    30.0,
+                    false,
+                    theme,
+                    move |idx| {
+                        let chosen = day_choices.get(idx).copied().flatten();
+                        b_auto.send(SettingsCommand::SetAutoArchiveAfterDays(chosen));
+                    },
+                ),
+                false,
+                theme,
+            ));
+        }
+
+        settings_card(
+            Some(locale.tr("Auto-archive", "自动归档策略", "自動封存策略")),
+            None,
+            None,
+            auto_rows,
+            theme,
         )
-        .child(
+    })
+    .into_element();
+
+    let count_pill = dynamic(move || {
+        let snap = snap_sig.get();
+        let arch = &snap.archived;
+        muted_pill(
+            locale.tr_fmt(
+                "{s} sessions · {c} containers",
+                "{s} 个会话 · {c} 个容器",
+                "{s} 個工作階段 · {c} 個容器",
+                &[
+                    ("s", arch.total_session_count.to_string()),
+                    ("c", arch.total_container_count.to_string()),
+                ],
+            ),
+            false,
+            theme,
+        )
+    })
+    .into_element();
+
+    // Keep the search field stably mounted so typing never loses focus.
+    let search_input = view().flex_1().min_w(px(180.0)).child(text_field(
+        move || signals.archived_search.get(),
+        locale.tr("Search archived items…", "搜索归档项…", "搜尋封存項目…"),
+        false,
+        false,
+        false,
+        None,
+        theme,
+        move |v| signals.archived_search.set(v),
+    ));
+
+    let filter_dropdowns = dynamic(move || {
+        let snap = snap_sig.get();
+        let arch = &snap.archived;
+        let proj_filter = signals.archived_project_filter.get();
+        let sort_order = signals.archived_sort.get();
+
+        let mut proj_opts = vec![DropdownOption::new(
+            "",
+            locale.tr("All projects", "全部项目", "全部專案"),
+        )];
+        for p in &arch.projects {
+            proj_opts.push(DropdownOption::new(p.id.clone(), p.name.clone()));
+        }
+        let proj_label = proj_filter
+            .as_deref()
+            .and_then(|id| arch.projects.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| {
+                locale
+                    .tr("All projects", "全部项目", "全部專案")
+                    .to_string()
+            });
+
+        let sort_opts = vec![
+            DropdownOption::new(
+                "archived",
+                locale.tr("Archived time", "按归档时间", "依封存時間"),
+            ),
+            DropdownOption::new(
+                "active",
+                locale.tr("Last active", "按最后活跃", "依最後活躍"),
+            ),
+            DropdownOption::new(
+                "created",
+                locale.tr("Created time", "按创建时间", "依建立時間"),
+            ),
+        ];
+        let (sort_key, sort_label) = match sort_order {
+            ArchivedSortOrder::ArchivedAt => (
+                "archived",
+                locale.tr("Archived time", "按归档时间", "依封存時間"),
+            ),
+            ArchivedSortOrder::LastActiveAt => (
+                "active",
+                locale.tr("Last active", "按最后活跃", "依最後活躍"),
+            ),
+            ArchivedSortOrder::CreatedAt => (
+                "created",
+                locale.tr("Created time", "按创建时间", "依建立時間"),
+            ),
+        };
+
+        view()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(select_dropdown(
+                "archived-project-filter",
+                proj_label,
+                proj_filter.as_deref().unwrap_or(""),
+                proj_opts,
+                false,
+                false,
+                150.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |v| {
+                    signals
+                        .archived_project_filter
+                        .set((!v.is_empty()).then_some(v));
+                },
+            ))
+            .child(select_dropdown(
+                "archived-sort-order",
+                sort_label,
+                sort_key,
+                sort_opts,
+                false,
+                false,
+                140.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |v| {
+                    let next = match v.as_str() {
+                        "active" => ArchivedSortOrder::LastActiveAt,
+                        "created" => ArchivedSortOrder::CreatedAt,
+                        _ => ArchivedSortOrder::ArchivedAt,
+                    };
+                    signals.archived_sort.set(next);
+                },
+            ))
+            .into_element()
+    })
+    .into_element();
+
+    let b_list = bridge.clone();
+    let list_body = dynamic(move || {
+        let snap = snap_sig.get();
+        let arch = &snap.archived;
+        let q = signals.archived_search.get().trim().to_lowercase();
+        let proj_filter = signals.archived_project_filter.get();
+        let type_filter = signals.archived_type_filter.get();
+        let sort_order = signals.archived_sort.get();
+
+        let type_idx = match type_filter {
+            ArchivedTypeFilter::All => 0,
+            ArchivedTypeFilter::Folders => 1,
+            ArchivedTypeFilter::Groups => 2,
+            ArchivedTypeFilter::Sessions => 3,
+        };
+
+        let mut folders: Vec<_> = if matches!(
+            type_filter,
+            ArchivedTypeFilter::All | ArchivedTypeFilter::Folders
+        ) {
+            arch.folders
+                .iter()
+                .filter(|f| {
+                    proj_filter
+                        .as_ref()
+                        .is_none_or(|pid| f.project_id.as_deref() == Some(pid.as_str()))
+                })
+                .filter(|f| folder_matches_archived_query(&q, f))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut groups: Vec<_> = if matches!(
+            type_filter,
+            ArchivedTypeFilter::All | ArchivedTypeFilter::Groups
+        ) {
+            arch.groups
+                .iter()
+                .filter(|g| {
+                    proj_filter
+                        .as_ref()
+                        .is_none_or(|pid| g.project_id.as_deref() == Some(pid.as_str()))
+                })
+                .filter(|g| group_matches_archived_query(&q, g))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut sessions: Vec<_> = if matches!(
+            type_filter,
+            ArchivedTypeFilter::All | ArchivedTypeFilter::Sessions
+        ) {
+            arch.sessions
+                .iter()
+                .filter(|s| {
+                    proj_filter
+                        .as_ref()
+                        .is_none_or(|pid| s.project_id.as_deref() == Some(pid.as_str()))
+                })
+                .filter(|s| session_matches_archived_query(&q, s))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        folders.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+        groups.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+        sessions.sort_by(|x, y| {
+            archived_sort_timestamp(
+                sort_order,
+                y.archived_at_ms,
+                y.active_at_ms,
+                y.created_at_ms,
+            )
+            .cmp(&archived_sort_timestamp(
+                sort_order,
+                x.archived_at_ms,
+                x.active_at_ms,
+                x.created_at_ms,
+            ))
+        });
+
+        let mut visible_keys: Vec<ArchivedSelectionKey> = Vec::new();
+        for f in &folders {
+            visible_keys.push(ArchivedSelectionKey::Folder(f.id.clone()));
+        }
+        for g in &groups {
+            visible_keys.push(ArchivedSelectionKey::Group(g.id.clone()));
+        }
+        for s in &sessions {
+            visible_keys.push(ArchivedSelectionKey::Session(s.id.clone()));
+        }
+
+        let selected_set = signals.archived_selected.get();
+        let all_selected =
+            !visible_keys.is_empty() && visible_keys.iter().all(|k| selected_set.contains(k));
+        let keys_for_all = visible_keys.clone();
+
+        let b_ref = b_list.clone();
+        let total_sessions = arch.total_session_count;
+        let total_containers = arch.total_container_count;
+
+        let mut col = view().flex_col().w_full().gap(px(10.0)).child(
             view()
                 .flex_row()
                 .items_center()
@@ -1924,199 +2173,225 @@ pub fn render_archived_page(
                 ),
         );
 
-    let mut list_rows: Vec<AnyElement> = vec![card_block(toolbar.into_element(), false, theme)];
+        if let Some(err) = arch.error.as_deref() {
+            col = col.child(callout_banner(
+                icons::alert_triangle(),
+                err,
+                theme.danger,
+                None,
+                theme,
+            ));
+        }
 
-    if !selected_set.is_empty() {
-        let sel_count = selected_set.len();
-        let sel_vec: Vec<_> = selected_set.iter().cloned().collect();
-        let b_batch_restore = bridge.clone();
-        let batch_bar = view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(9.0))
-            .bg(theme.tinted_surface(theme.primary))
-            .child(
-                text(locale.tr_fmt(
-                    "{n} selected",
-                    "已选择 {n} 项",
-                    "已選取 {n} 項",
-                    &[("n", sel_count.to_string())],
-                ))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg),
-            )
-            .child(
+        if !selected_set.is_empty() {
+            let sel_count = selected_set.len();
+            let sel_vec: Vec<_> = selected_set.iter().cloned().collect();
+            let b_batch_restore = b_list.clone();
+            col = col.child(
                 view()
+                    .w_full()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(primary_btn(
-                        locale.tr("Restore selected", "恢复所选", "還原所選"),
-                        None,
-                        false,
-                        28.0,
-                        theme,
-                        move || {
-                            signals.archived_selected.set(Default::default());
-                            b_batch_restore
-                                .send(SettingsCommand::RestoreSelectedArchived(sel_vec.clone()));
-                        },
-                    ))
-                    .child(danger_btn(
-                        locale.tr("Delete selected", "删除所选", "刪除所選"),
-                        None,
-                        true,
-                        false,
-                        28.0,
-                        theme,
-                        move || {
-                            signals.active_modal.set(Some(
-                                ActiveSettingsModal::ArchivedConfirmDeleteSelected {
-                                    count: sel_count,
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(theme.tinted_surface(theme.primary))
+                    .child(
+                        text(locale.tr_fmt(
+                            "{n} selected",
+                            "已选择 {n} 项",
+                            "已選取 {n} 項",
+                            &[("n", sel_count.to_string())],
+                        ))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(primary_btn(
+                                locale.tr("Restore selected", "恢复所选", "還原所選"),
+                                None,
+                                false,
+                                28.0,
+                                theme,
+                                move || {
+                                    signals.archived_selected.set(Default::default());
+                                    b_batch_restore.send(SettingsCommand::RestoreSelectedArchived(
+                                        sel_vec.clone(),
+                                    ));
                                 },
-                            ));
-                        },
-                    ))
-                    .child(ghost_btn(
-                        locale.tr("Clear", "取消", "取消"),
-                        None,
-                        false,
-                        false,
-                        28.0,
-                        theme,
-                        move || signals.archived_selected.set(Default::default()),
-                    )),
-            )
-            .into_element();
-        list_rows.push(card_block(batch_bar, false, theme));
-    }
+                            ))
+                            .child(danger_btn(
+                                locale.tr("Delete selected", "删除所选", "刪除所選"),
+                                None,
+                                true,
+                                false,
+                                28.0,
+                                theme,
+                                move || {
+                                    signals.active_modal.set(Some(
+                                        ActiveSettingsModal::ArchivedConfirmDeleteSelected {
+                                            count: sel_count,
+                                        },
+                                    ));
+                                },
+                            ))
+                            .child(ghost_btn(
+                                locale.tr("Clear", "取消", "取消"),
+                                None,
+                                false,
+                                false,
+                                28.0,
+                                theme,
+                                move || signals.archived_selected.set(Default::default()),
+                            )),
+                    ),
+            );
+        }
 
-    if folders.is_empty() && groups.is_empty() && sessions.is_empty() {
-        let empty_msg = if arch.loading {
-            locale.tr(
-                "Loading archived items…",
-                "正在加载归档列表…",
-                "正在載入封存清單…",
-            )
-        } else if !q.is_empty() || proj_filter.is_some() || type_filter != ArchivedTypeFilter::All {
-            locale.tr(
-                "No archived items match the current filters.",
-                "没有符合当前筛选条件的归档项。",
-                "沒有符合目前篩選條件的封存項目。",
-            )
+        if folders.is_empty() && groups.is_empty() && sessions.is_empty() {
+            let empty_msg = if arch.loading {
+                locale.tr(
+                    "Loading archived items…",
+                    "正在加载归档列表…",
+                    "正在載入封存清單…",
+                )
+            } else if !q.is_empty()
+                || proj_filter.is_some()
+                || type_filter != ArchivedTypeFilter::All
+            {
+                locale.tr(
+                    "No archived items match the current filters.",
+                    "没有符合当前筛选条件的归档项。",
+                    "沒有符合目前篩選條件的封存項目。",
+                )
+            } else {
+                locale.tr(
+                    "No archived sessions, groups, or folders.",
+                    "暂无已归档的会话、会话组或文件夹。",
+                    "暫無已封存的工作階段、群組或資料夾。",
+                )
+            };
+            col = col.child(
+                view()
+                    .w_full()
+                    .py(px(28.0))
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::archive())
+                            .size(px(20.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(empty_msg)
+                            .text_size(px(12.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            );
         } else {
-            locale.tr(
-                "No archived sessions, groups, or folders.",
-                "暂无已归档的会话、会话组或文件夹。",
-                "暫無已封存的工作階段、群組或資料夾。",
-            )
-        };
-        list_rows.push(card_block(
-            view()
-                .w_full()
-                .py(px(28.0))
-                .flex_col()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    svg(icons::archive())
-                        .size(px(20.0))
-                        .flex_shrink_0()
-                        .text_color(theme.fg_muted),
-                )
-                .child(
-                    text(empty_msg)
-                        .text_size(px(12.5))
-                        .text_color(theme.fg_muted),
-                )
-                .into_element(),
-            false,
-            theme,
-        ));
-    } else {
-        let mut tree = view().flex_col().w_full().gap(px(5.0));
-        for f in folders {
-            tree = tree.child(render_archived_folder_tree(
-                f,
-                0.0,
-                locale,
-                signals,
-                theme,
-                bridge.clone(),
-            ));
-        }
-        for g in groups {
-            tree = tree.child(render_archived_group_tree(
-                g,
-                0.0,
-                locale,
-                signals,
-                theme,
-                bridge.clone(),
-            ));
-        }
-        for s in sessions {
-            tree = tree.child(render_archived_session_row(
-                s,
-                0.0,
-                locale,
-                signals,
-                theme,
-                bridge.clone(),
-            ));
-        }
-        list_rows.push(card_block(tree.into_element(), false, theme));
-    }
-
-    if arch.has_more {
-        let b_more = bridge.clone();
-        list_rows.push(card_block(
-            view()
-                .w_full()
-                .flex_row()
-                .justify_center()
-                .child(secondary_btn(
-                    locale.tr("Load more", "加载更多", "載入更多"),
-                    None,
-                    arch.loading,
-                    true,
-                    30.0,
+            let mut tree = view().flex_col().w_full().gap(px(5.0));
+            for f in folders {
+                tree = tree.child(render_archived_folder_tree(
+                    f,
+                    0.0,
+                    &q,
+                    sort_order,
+                    &arch.pending_restore_ids,
+                    locale,
+                    signals,
                     theme,
-                    move || b_more.send(SettingsCommand::LoadMoreArchived),
-                ))
-                .into_element(),
-            false,
-            theme,
-        ));
-    }
+                    b_list.clone(),
+                ));
+            }
+            for g in groups {
+                tree = tree.child(render_archived_group_tree(
+                    g,
+                    0.0,
+                    &q,
+                    sort_order,
+                    &arch.pending_restore_ids,
+                    locale,
+                    signals,
+                    theme,
+                    b_list.clone(),
+                ));
+            }
+            for s in sessions {
+                tree = tree.child(render_archived_session_row(
+                    s,
+                    0.0,
+                    &arch.pending_restore_ids,
+                    locale,
+                    signals,
+                    theme,
+                    b_list.clone(),
+                ));
+            }
+            col = col.child(tree);
+        }
+
+        if arch.has_more {
+            let b_more = b_list.clone();
+            let loading_more = arch.loading_more || arch.loading;
+            col = col.child(
+                view()
+                    .w_full()
+                    .pt(px(4.0))
+                    .flex_row()
+                    .justify_center()
+                    .child(secondary_btn(
+                        if arch.loading_more {
+                            locale.tr("Loading more", "正在加载更多", "正在載入更多")
+                        } else {
+                            locale.tr("Load more", "加载更多", "載入更多")
+                        },
+                        None,
+                        loading_more,
+                        true,
+                        30.0,
+                        theme,
+                        move || b_more.send(SettingsCommand::LoadMoreArchived),
+                    )),
+            );
+        }
+
+        col.into_element()
+    })
+    .into_element();
 
     let archive_card = settings_card(
         Some(locale.tr("Archived items", "归档列表", "封存清單")),
         None,
-        Some(
-            muted_pill(
-                locale.tr_fmt(
-                    "{s} sessions · {c} containers",
-                    "{s} 个会话 · {c} 个容器",
-                    "{s} 個工作階段 · {c} 個容器",
-                    &[
-                        ("s", total_sessions.to_string()),
-                        ("c", total_containers.to_string()),
-                    ],
-                ),
-                false,
-                theme,
-            )
-            .into_element(),
-        ),
-        list_rows,
+        Some(count_pill),
+        vec![card_block(
+            view()
+                .flex_col()
+                .w_full()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(search_input)
+                        .child(filter_dropdowns),
+                )
+                .child(list_body)
+                .into_element(),
+            false,
+            theme,
+        )],
         theme,
     );
 
@@ -2215,6 +2490,22 @@ pub fn render_helper_ai_page(
                     false,
                     theme,
                 ));
+            } else if cat.loaded && cat.gateway_models.is_empty() {
+                source_rows.push(card_block(
+                    callout_banner(
+                        icons::info(),
+                        locale.tr(
+                            "The Model Gateway serves no models yet. Create a route group in the Config Center first.",
+                            "模型网关尚未提供任何模型。请先在配置中心创建路由分组。",
+                            "模型閘道尚未提供任何模型。請先在設定中心建立路由群組。",
+                        ),
+                        theme.fg_muted,
+                        None,
+                        theme,
+                    ),
+                    false,
+                    theme,
+                ));
             }
             let gw_opts: Vec<DropdownOption> = cat
                 .gateway_models
@@ -2281,6 +2572,23 @@ pub fn render_helper_ai_page(
                             "先前選擇的供應商已不存在，請於下方重新選擇。",
                         ),
                         theme.warning,
+                        None,
+                        theme,
+                    ),
+                    false,
+                    theme,
+                ));
+            }
+            if cat.providers_loaded && cat.providers.is_empty() {
+                source_rows.push(card_block(
+                    callout_banner(
+                        icons::info(),
+                        locale.tr(
+                            "No Provider is configured yet. Add one in the Config Center first.",
+                            "尚未配置任何供应商。请先在配置中心添加。",
+                            "尚未設定任何供應商。請先在設定中心新增。",
+                        ),
+                        theme.fg_muted,
                         None,
                         theme,
                     ),
@@ -2561,6 +2869,22 @@ pub fn render_helper_ai_page(
         }
         HelperAiTestSnapshot::Idle | HelperAiTestSnapshot::Running => {}
     }
+
+    run_rows.push(card_block(
+        callout_banner(
+            icons::info(),
+            locale.tr(
+                "Privacy: drafts are sent to the selected provider. Helper requests carry only the text a helper works on, and nothing is sent while the source is Off.",
+                "隐私：草稿会发送给所选的供应商。辅助请求只包含该辅助功能处理的文本；来源为“关闭”时不会发送任何内容。",
+                "隱私：草稿會傳送給所選的供應商。輔助請求只包含該輔助功能處理的文字；來源為「關閉」時不會傳送任何內容。",
+            ),
+            theme.fg_muted,
+            None,
+            theme,
+        ),
+        false,
+        theme,
+    ));
 
     let run_card = settings_card(
         Some(locale.tr("Run options", "运行参数", "執行參數")),

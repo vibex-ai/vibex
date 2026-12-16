@@ -6,9 +6,9 @@ use std::sync::Arc;
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::{
-    BackgroundImageFit, CloseBehavior, EditorAutosaveMode, LocaleMode, NetworkProxyMode,
-    NewSessionLocation, PreviewWindowMode, SidebarHierarchyMode, StartupDestination, ThemeMode,
-    WorkspaceStateScope,
+    BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit, CloseBehavior, EditorAutosaveMode,
+    LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode, NewSessionLocation,
+    PreviewWindowMode, SidebarHierarchyMode, StartupDestination, ThemeMode, WorkspaceStateScope,
 };
 
 use crate::{
@@ -89,279 +89,403 @@ fn locale_mode_from_key(key: &str) -> LocaleMode {
 // 1. General
 // ---------------------------------------------------------------------------
 
+fn proxy_url_is_valid(raw: &str) -> bool {
+    const MAX_PROXY_URL_CHARS: usize = 2_048;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_PROXY_URL_CHARS
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let after_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "socks5" | "socks5h"
+        ) {
+            return false;
+        }
+        rest
+    } else {
+        trimmed
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        if tail.is_empty() {
+            true
+        } else if let Some(port) = tail.strip_prefix(':') {
+            !port.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
+        } else {
+            false
+        }
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        true
+    }
+}
+
+fn proxy_url_validation_error(raw: &str, locale: SettingsLocale) -> Option<&'static str> {
+    if raw.trim().is_empty() {
+        Some(locale.tr(
+            "Enter a proxy address to use a custom proxy.",
+            "使用自定义代理前请输入代理地址。",
+            "使用自訂代理前請輸入代理位址。",
+        ))
+    } else if !proxy_url_is_valid(raw) {
+        Some(locale.tr(
+            "Enter a valid http(s) or socks5 proxy address.",
+            "请输入有效的 http(s) 或 socks5 代理地址。",
+            "請輸入有效的 http(s) 或 socks5 代理位址。",
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn render_general_page(
-    snap: &SettingsSnapshot,
-    stacked: bool,
+    snap_sig: Signal<SettingsSnapshot>,
+    stacked_sig: Memo<bool>,
+    locale: SettingsLocale,
     signals: SettingsUiSignals,
     theme: SettingsTheme,
     bridge: Arc<SettingsBridge>,
 ) -> AnyElement {
-    let locale = snap.locale;
-    let behavior = &snap.desktop_behavior;
-    let proxy = &snap.network_proxy;
+    let proxy_is_custom =
+        computed(move || snap_sig.get().network_proxy.mode == NetworkProxyMode::Custom);
 
-    // -- Basics card --
-    let lang_opts = locale_options(locale);
-    let current_lang_label = lang_opts
-        .iter()
-        .find(|(m, _)| *m == snap.appearance.locale)
-        .map(|(_, l)| *l)
-        .unwrap_or("English");
-    let lang_dropdown_opts: Vec<DropdownOption> = lang_opts
-        .iter()
-        .map(|(m, l)| DropdownOption::new(locale_mode_key(*m), *l))
-        .collect();
-    let b_lang = bridge.clone();
-    let lang_title = locale.tr("Language", "语言", "語言");
-    let lang_row = setting_row(
-        lang_title,
-        Some(
-            locale
-                .tr(
-                    "Display language used across menus, settings, and prompts.",
-                    "菜单、设置与提示使用的界面语言。",
-                    "選單、設定與提示使用的介面語言。",
-                )
-                .to_string(),
-        ),
-        select_dropdown(
-            "general-language",
-            current_lang_label,
-            locale_mode_key(snap.appearance.locale),
-            lang_dropdown_opts,
-            false,
-            false,
-            190.0,
-            signals.open_dropdown,
-            signals.dropdown_search,
-            locale,
-            theme,
-            move |val| b_lang.send(SettingsCommand::SetLocale(locale_mode_from_key(&val))),
-        ),
-        stacked,
-        is_highlighted(signals, lang_title),
-        theme,
-    );
+    // -- Basics & Notifications cards (reactive to snapshot) --
+    let b_top = bridge.clone();
+    let top_cards = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let behavior = &snap.desktop_behavior;
 
-    let close_idx = match behavior.close_behavior {
-        CloseBehavior::RunInBackground => 0,
-        CloseBehavior::Quit => 1,
-    };
-    let b_close = bridge.clone();
-    let close_title = locale.tr("When closing the window", "关闭窗口时", "關閉視窗時");
-    let close_row = setting_row(
-        close_title,
-        Some(
-            locale
-                .tr(
-                    "Keep Vibex running in the system tray or quit the application.",
-                    "让 Vibex 保留在系统托盘后台运行，或直接退出应用。",
-                    "讓 Vibex 保留在系統匣背景執行，或直接結束應用程式。",
-                )
-                .to_string(),
-        ),
-        segmented_control(
-            vec![
-                SegmentItem::text(locale.tr("Run in background", "后台运行", "背景執行")),
-                SegmentItem::text(locale.tr("Quit Vibex", "退出 Vibex", "結束 Vibex")),
-            ],
-            close_idx,
-            true,
-            30.0,
-            false,
-            theme,
-            move |idx| {
-                let next = if idx == 0 {
-                    CloseBehavior::RunInBackground
-                } else {
-                    CloseBehavior::Quit
-                };
-                b_close.send(SettingsCommand::SetCloseBehavior(next));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, close_title),
-        theme,
-    );
-
-    let startup_idx = match behavior.startup_destination {
-        StartupDestination::RestoreWorkbench => 0,
-        StartupDestination::NewSession => 1,
-    };
-    let b_startup = bridge.clone();
-    let startup_title = locale.tr("On startup", "启动时", "啟動時");
-    let startup_row = setting_row(
-        startup_title,
-        Some(
-            locale
-                .tr(
-                    "Choose whether Vibex restores your previous workspace or opens a fresh session.",
-                    "选择启动时恢复上次工作区还是打开新建会话页。",
-                    "選擇啟動時還原上次工作區或是開啟新工作階段頁。",
-                )
-                .to_string(),
-        ),
-        segmented_control(
-            vec![
-                SegmentItem::text(locale.tr("Restore workspace", "恢复工作区", "還原工作區")),
-                SegmentItem::text(locale.tr("New session", "新建会话", "新增工作階段")),
-            ],
-            startup_idx,
-            true,
-            30.0,
-            false,
-            theme,
-            move |idx| {
-                let next = if idx == 0 {
-                    StartupDestination::RestoreWorkbench
-                } else {
-                    StartupDestination::NewSession
-                };
-                b_startup.send(SettingsCommand::SetStartupDestination(next));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, startup_title),
-        theme,
-    );
-
-    let b_login = bridge.clone();
-    let launch_login = behavior.launch_at_login;
-    let login_title = locale.tr("Launch at login", "开机自动启动", "登入時自動啟動");
-    let login_row = setting_row(
-        login_title,
-        Some(
-            locale
-                .tr(
-                    "Start Vibex automatically when you sign in to your computer.",
-                    "登录系统时自动启动 Vibex。",
-                    "登入系統時自動啟動 Vibex。",
-                )
-                .to_string(),
-        ),
-        toggle_switch(launch_login, false, theme, move || {
-            b_login.send(SettingsCommand::SetLaunchAtLogin(!launch_login));
-        }),
-        stacked,
-        is_highlighted(signals, login_title),
-        theme,
-    );
-
-    let b_onboard = bridge.clone();
-    let guide_title = locale.tr("Setup guide", "新手引导", "設定指南");
-    let guide_row = setting_row(
-        guide_title,
-        Some(
-            locale
-                .tr(
-                    "Revisit the first-launch walkthrough for themes, agents, and providers.",
-                    "重新查看外观、Agent 与模型供应商初始化引导。",
-                    "重新檢視外觀、Agent 與模型供應商初始化引導。",
-                )
-                .to_string(),
-        ),
-        secondary_btn(
-            locale.tr("Open guide", "打开引导", "開啟引導"),
-            Some(icons::external_link()),
-            false,
-            true,
-            30.0,
-            theme,
-            move || b_onboard.send(SettingsCommand::OpenOnboarding),
-        ),
-        stacked,
-        is_highlighted(signals, guide_title),
-        theme,
-    );
-
-    let basics_card = settings_card(
-        Some(locale.tr("Application", "应用基础", "應用程式基礎")),
-        None,
-        None,
-        vec![lang_row, close_row, startup_row, login_row, guide_row],
-        theme,
-    );
-
-    // -- Notifications card --
-    let b_notif = bridge.clone();
-    let notif_enabled = behavior.notifications_enabled;
-    let notif_title = locale.tr("System notifications", "系统通知", "系統通知");
-    let notif_card = settings_card(
-        Some(locale.tr("Notifications", "通知", "通知")),
-        None,
-        None,
-        vec![setting_row(
-            notif_title,
+        let lang_opts = locale_options(locale);
+        let current_lang_label = lang_opts
+            .iter()
+            .find(|(m, _)| *m == snap.appearance.locale)
+            .map(|(_, l)| *l)
+            .unwrap_or("English");
+        let lang_dropdown_opts: Vec<DropdownOption> = lang_opts
+            .iter()
+            .map(|(m, l)| DropdownOption::new(locale_mode_key(*m), *l))
+            .collect();
+        let b_lang = b_top.clone();
+        let lang_title = locale.tr("Language", "语言", "語言");
+        let lang_row = setting_row(
+            lang_title,
             Some(
                 locale
                     .tr(
-                        "Master switch for desktop notifications. Fine-grained Agent alerts live in Session.",
-                        "桌面通知总开关。具体的 Agent 事件提醒可在“会话”中分别配置。",
-                        "桌面通知總開關。細部 Agent 事件提醒可在「工作階段」中個別設定。",
+                        "Display language used across menus, settings, and prompts.",
+                        "菜单、设置与提示使用的界面语言。",
+                        "選單、設定與提示使用的介面語言。",
                     )
                     .to_string(),
             ),
-            toggle_switch(notif_enabled, false, theme, move || {
-                b_notif.send(SettingsCommand::SetNotificationsEnabled(!notif_enabled));
+            select_dropdown(
+                "general-language",
+                current_lang_label,
+                locale_mode_key(snap.appearance.locale),
+                lang_dropdown_opts,
+                false,
+                false,
+                190.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |val| b_lang.send(SettingsCommand::SetLocale(locale_mode_from_key(&val))),
+            ),
+            stacked,
+            is_highlighted(signals, lang_title),
+            theme,
+        );
+
+        let close_idx = match behavior.close_behavior {
+            CloseBehavior::RunInBackground => 0,
+            CloseBehavior::Quit => 1,
+        };
+        let b_close = b_top.clone();
+        let close_title = locale.tr("When closing the window", "关闭窗口时", "關閉視窗時");
+        let close_row = setting_row(
+            close_title,
+            Some(
+                locale
+                    .tr(
+                        "Keep Vibex running in the system tray or quit the application.",
+                        "让 Vibex 保留在系统托盘后台运行，或直接退出应用。",
+                        "讓 Vibex 保留在系統匣背景執行，或直接結束應用程式。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Run in background", "后台运行", "背景執行")),
+                    SegmentItem::text(locale.tr("Quit Vibex", "退出 Vibex", "結束 Vibex")),
+                ],
+                close_idx,
+                true,
+                30.0,
+                false,
+                theme,
+                move |idx| {
+                    let next = if idx == 0 {
+                        CloseBehavior::RunInBackground
+                    } else {
+                        CloseBehavior::Quit
+                    };
+                    b_close.send(SettingsCommand::SetCloseBehavior(next));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, close_title),
+            theme,
+        );
+
+        let startup_idx = match behavior.startup_destination {
+            StartupDestination::RestoreWorkbench => 0,
+            StartupDestination::NewSession => 1,
+        };
+        let b_startup = b_top.clone();
+        let startup_title = locale.tr("On startup", "启动时", "啟動時");
+        let startup_row = setting_row(
+            startup_title,
+            Some(
+                locale
+                    .tr(
+                        "Choose whether Vibex restores your previous workspace or opens a fresh session.",
+                        "选择启动时恢复上次工作区还是打开新建会话页。",
+                        "選擇啟動時還原上次工作區或是開啟新工作階段頁。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Restore workspace", "恢复工作区", "還原工作區")),
+                    SegmentItem::text(locale.tr("New session", "新建会话", "新增工作階段")),
+                ],
+                startup_idx,
+                true,
+                30.0,
+                false,
+                theme,
+                move |idx| {
+                    let next = if idx == 0 {
+                        StartupDestination::RestoreWorkbench
+                    } else {
+                        StartupDestination::NewSession
+                    };
+                    b_startup.send(SettingsCommand::SetStartupDestination(next));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, startup_title),
+            theme,
+        );
+
+        let b_login = b_top.clone();
+        let launch_login = behavior.launch_at_login;
+        let login_title = locale.tr("Launch at login", "开机自动启动", "登入時自動啟動");
+        let login_row = setting_row(
+            login_title,
+            Some(
+                locale
+                    .tr(
+                        "Start Vibex automatically when you sign in to your computer.",
+                        "登录系统时自动启动 Vibex。",
+                        "登入系統時自動啟動 Vibex。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(launch_login, false, theme, move || {
+                b_login.send(SettingsCommand::SetLaunchAtLogin(!launch_login));
             }),
             stacked,
-            is_highlighted(signals, notif_title),
+            is_highlighted(signals, login_title),
             theme,
-        )],
-        theme,
-    );
+        );
 
-    // -- Network proxy card --
-    let proxy_idx = match proxy.mode {
-        NetworkProxyMode::System => 0,
-        NetworkProxyMode::Direct => 1,
-        NetworkProxyMode::Custom => 2,
-    };
-    let b_proxy_mode = bridge.clone();
-    let proxy_title = locale.tr("Network proxy", "网络代理", "網路代理");
-    let mut proxy_rows = vec![setting_row(
-        proxy_title,
-        Some(
-            locale
-                .tr(
-                    "Outbound proxy used by the desktop runtime and Agent HTTP traffic.",
-                    "桌面运行时与 Agent 出站 HTTP 请求使用的网络代理。",
-                    "桌面執行階段與 Agent 出站 HTTP 請求使用的網路代理。",
-                )
-                .to_string(),
-        ),
-        segmented_control(
-            vec![
-                SegmentItem::text(locale.tr("System", "系统", "系統")),
-                SegmentItem::text(locale.tr("Direct", "直连", "直連")),
-                SegmentItem::text(locale.tr("Custom", "自定义", "自訂")),
-            ],
-            proxy_idx,
-            true,
-            30.0,
-            false,
+        let b_onboard = b_top.clone();
+        let guide_title = locale.tr("Setup guide", "新手引导", "設定指南");
+        let guide_row = setting_row(
+            guide_title,
+            Some(
+                locale
+                    .tr(
+                        "Revisit the first-launch walkthrough for themes, agents, and providers.",
+                        "重新查看外观、Agent 与模型供应商初始化引导。",
+                        "重新檢視外觀、Agent 與模型供應商初始化引導。",
+                    )
+                    .to_string(),
+            ),
+            secondary_btn(
+                locale.tr("Open guide", "打开引导", "開啟引導"),
+                Some(icons::external_link()),
+                false,
+                true,
+                30.0,
+                theme,
+                move || b_onboard.send(SettingsCommand::OpenOnboarding),
+            ),
+            stacked,
+            is_highlighted(signals, guide_title),
             theme,
-            move |idx| {
-                let mode = match idx {
-                    1 => NetworkProxyMode::Direct,
-                    2 => NetworkProxyMode::Custom,
-                    _ => NetworkProxyMode::System,
-                };
-                b_proxy_mode.send(SettingsCommand::SetNetworkProxyMode(mode));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, proxy_title),
-        theme,
-    )];
+        );
 
-    if proxy.mode == NetworkProxyMode::Custom {
-        let url_val = signals.proxy_url_draft.get();
-        let bypass_val = signals.proxy_bypass_draft.get();
-        let b_url = bridge.clone();
-        let b_bypass = bridge.clone();
-        let b_test = bridge.clone();
-        let testing = snap.proxy_testing;
+        let basics_card = settings_card(
+            Some(locale.tr("Application", "应用基础", "應用程式基礎")),
+            None,
+            None,
+            vec![lang_row, close_row, startup_row, login_row, guide_row],
+            theme,
+        );
+
+        let b_notif = b_top.clone();
+        let notif_enabled = behavior.notifications_enabled;
+        let notif_title = locale.tr("System notifications", "系统通知", "系統通知");
+        let notif_card = settings_card(
+            Some(locale.tr("Notifications", "通知", "通知")),
+            None,
+            None,
+            vec![setting_row(
+                notif_title,
+                Some(
+                    locale
+                        .tr(
+                            "Master switch for desktop notifications. Fine-grained Agent alerts live in Session.",
+                            "桌面通知总开关。具体的 Agent 事件提醒可在“会话”中分别配置。",
+                            "桌面通知總開關。細部 Agent 事件提醒可在「工作階段」中個別設定。",
+                        )
+                        .to_string(),
+                ),
+                toggle_switch(notif_enabled, false, theme, move || {
+                    b_notif.send(SettingsCommand::SetNotificationsEnabled(!notif_enabled));
+                }),
+                stacked,
+                is_highlighted(signals, notif_title),
+                theme,
+            )],
+            theme,
+        );
+
+        view()
+            .flex_col()
+            .w_full()
+            .gap(px(20.0))
+            .child(basics_card)
+            .child(notif_card)
+            .into_element()
+    })
+    .into_element();
+
+    // -- Network proxy card (stably mounted custom URL & bypass inputs) --
+    let b_proxy_row = bridge.clone();
+    let proxy_mode_row = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let proxy_idx = match snap.network_proxy.mode {
+            NetworkProxyMode::System => 0,
+            NetworkProxyMode::Direct => 1,
+            NetworkProxyMode::Custom => 2,
+        };
+        let b_proxy_mode = b_proxy_row.clone();
+        let proxy_title = locale.tr("Network proxy", "网络代理", "網路代理");
+        setting_row(
+            proxy_title,
+            Some(
+                locale
+                    .tr(
+                        "Outbound proxy used by the desktop runtime and Agent HTTP traffic.",
+                        "桌面运行时与 Agent 出站 HTTP 请求使用的网络代理。",
+                        "桌面執行階段與 Agent 出站 HTTP 請求使用的網路代理。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("System", "系统", "系統")),
+                    SegmentItem::text(locale.tr("Direct", "直连", "直連")),
+                    SegmentItem::text(locale.tr("Custom", "自定义", "自訂")),
+                ],
+                proxy_idx,
+                true,
+                30.0,
+                false,
+                theme,
+                move |idx| {
+                    let mode = match idx {
+                        1 => NetworkProxyMode::Direct,
+                        2 => NetworkProxyMode::Custom,
+                        _ => NetworkProxyMode::System,
+                    };
+                    b_proxy_mode.send(SettingsCommand::SetNetworkProxyMode(mode));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, proxy_title),
+            theme,
+        )
+    })
+    .into_element();
+
+    let b_proxy_custom = bridge.clone();
+    let proxy_custom_block = dynamic(move || {
+        if !proxy_is_custom.get() {
+            return view().into_element();
+        }
+        let b_url = b_proxy_custom.clone();
+        let b_bypass = b_proxy_custom.clone();
+        let b_test_outer = b_proxy_custom.clone();
+
+        let test_btn = dynamic(move || {
+            let testing = snap_sig.get().proxy_testing;
+            let draft = signals.proxy_url_draft.get();
+            let invalid = proxy_url_validation_error(&draft, locale).is_some();
+            let b_test = b_test_outer.clone();
+            secondary_btn(
+                if testing {
+                    locale.tr("Testing", "测试中", "測試中")
+                } else {
+                    locale.tr("Test", "测试", "測試")
+                },
+                Some(icons::plug()),
+                testing || invalid,
+                true,
+                32.0,
+                theme,
+                move || b_test.send(SettingsCommand::TestNetworkProxy),
+            )
+        });
+
+        let validation_msg = dynamic(move || {
+            let draft = signals.proxy_url_draft.get();
+            if let Some(err) = proxy_url_validation_error(&draft, locale) {
+                text(err)
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        });
 
         let custom_form = view()
             .flex_col()
@@ -383,7 +507,7 @@ pub fn render_general_page(
                             .items_center()
                             .gap(px(8.0))
                             .child(view().flex_1().min_w(px(0.0)).child(text_field(
-                                url_val,
+                                move || signals.proxy_url_draft.get(),
                                 "http://127.0.0.1:7890",
                                 true,
                                 false,
@@ -395,20 +519,9 @@ pub fn render_general_page(
                                     b_url.send(SettingsCommand::SetNetworkProxyUrl(v));
                                 },
                             )))
-                            .child(secondary_btn(
-                                if testing {
-                                    locale.tr("Testing", "测试中", "測試中")
-                                } else {
-                                    locale.tr("Test", "测试", "測試")
-                                },
-                                Some(icons::plug()),
-                                testing,
-                                true,
-                                32.0,
-                                theme,
-                                move || b_test.send(SettingsCommand::TestNetworkProxy),
-                            )),
-                    ),
+                            .child(test_btn),
+                    )
+                    .child(validation_msg),
             )
             .child(
                 view()
@@ -421,7 +534,7 @@ pub fn render_general_page(
                             .text_color(theme.fg_secondary),
                     )
                     .child(text_field(
-                        bypass_val,
+                        move || signals.proxy_bypass_draft.get(),
                         "localhost,127.0.0.1,::1,<local>",
                         true,
                         false,
@@ -435,155 +548,165 @@ pub fn render_general_page(
                     )),
             )
             .into_element();
-        proxy_rows.push(card_block(custom_form, false, theme));
-    }
+        card_block(custom_form, false, theme)
+    })
+    .into_element();
 
     let proxy_card = settings_card(
         Some(locale.tr("Network", "网络", "網路")),
         None,
         None,
-        proxy_rows,
+        vec![proxy_mode_row, proxy_custom_block],
         theme,
     );
 
     // -- Vibex TUI local clients card --
-    let tui_title = locale.tr(
-        "Vibex TUI local clients",
-        "Vibex TUI 本地客户端",
-        "Vibex TUI 本地用戶端",
-    );
-    let b_tui_refresh = bridge.clone();
-    let mut tui_rows = Vec::new();
-    match &snap.local_clients {
-        LocalClientsStatusSnapshot::Loading => {
-            tui_rows.push(setting_row(
-                tui_title,
-                Some(
-                    locale
-                        .tr(
-                            "Checking local TUI listener status…",
-                            "正在读取本地 TUI 监听状态…",
-                            "正在讀取本地 TUI 監聽狀態…",
-                        )
-                        .to_string(),
-                ),
-                status_badge(locale.tr("Checking", "检查中", "檢查中"), theme.fg_muted)
-                    .into_element(),
-                stacked,
-                is_highlighted(signals, tui_title),
-                theme,
-            ));
-        }
-        LocalClientsStatusSnapshot::Unavailable => {
-            tui_rows.push(setting_row(
-                tui_title,
-                Some(
-                    locale
-                        .tr(
-                            "Local TUI client listener is unavailable in this runtime mode.",
-                            "当前运行时模式下本地 TUI 监听不可用。",
-                            "目前執行階段模式下本地 TUI 監聽不可用。",
-                        )
-                        .to_string(),
-                ),
-                status_badge(locale.tr("Unavailable", "不可用", "不可用"), theme.fg_muted)
-                    .into_element(),
-                stacked,
-                is_highlighted(signals, tui_title),
-                theme,
-            ));
-        }
-        LocalClientsStatusSnapshot::Ready {
-            enabled,
-            running,
-            address,
-            port_conflict,
-            error,
-        } => {
-            let is_enabled = *enabled;
-            let b_toggle = bridge.clone();
-            let status_el = if *running {
-                let label = address
-                    .as_deref()
-                    .map(|a| format!("{} · {a}", locale.tr("Listening", "监听中", "監聽中")))
-                    .unwrap_or_else(|| locale.tr("Listening", "监听中", "監聽中").to_string());
-                status_badge(label, theme.success).into_element()
-            } else if is_enabled {
-                status_badge(locale.tr("Stopped", "未运行", "未執行"), theme.warning).into_element()
-            } else {
-                status_badge(locale.tr("Off", "已关闭", "已關閉"), theme.fg_muted).into_element()
-            };
-
-            tui_rows.push(setting_row(
-                tui_title,
-                Some(
-                    locale
-                        .tr(
-                            "Allow `vibex-tui` running on this machine to attach to the desktop runtime over loopback.",
-                            "允许本机运行的 `vibex-tui` 通过回环地址连接到桌面运行时。",
-                            "允許本機執行的 `vibex-tui` 透過本機回環位址連線至桌面執行階段。",
-                        )
-                        .to_string(),
-                ),
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(status_el)
-                    .child(toggle_switch(is_enabled, false, theme, move || {
-                        b_toggle.send(SettingsCommand::SetLocalClientsEnabled(!is_enabled));
-                    }))
-                    .into_element(),
-                stacked,
-                is_highlighted(signals, tui_title),
-                theme,
-            ));
-
-            if let Some(conflict) = port_conflict {
-                tui_rows.push(card_block(
-                    callout_banner(
-                        icons::alert_triangle(),
-                        conflict,
-                        theme.warning,
-                        None,
-                        theme,
+    let b_tui_card = bridge.clone();
+    let tui_card = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let tui_title = locale.tr(
+            "Vibex TUI local clients",
+            "Vibex TUI 本地客户端",
+            "Vibex TUI 本地用戶端",
+        );
+        let b_tui_refresh = b_tui_card.clone();
+        let mut tui_rows = Vec::new();
+        match &snap.local_clients {
+            LocalClientsStatusSnapshot::Loading => {
+                tui_rows.push(setting_row(
+                    tui_title,
+                    Some(
+                        locale
+                            .tr(
+                                "Checking local TUI listener status…",
+                                "正在读取本地 TUI 监听状态…",
+                                "正在讀取本地 TUI 監聽狀態…",
+                            )
+                            .to_string(),
                     ),
-                    false,
+                    status_badge(locale.tr("Checking", "检查中", "檢查中"), theme.fg_muted)
+                        .into_element(),
+                    stacked,
+                    is_highlighted(signals, tui_title),
                     theme,
                 ));
             }
-            if let Some(err) = error {
-                tui_rows.push(card_block(
-                    callout_banner(icons::x_circle(), err, theme.danger, None, theme),
-                    false,
+            LocalClientsStatusSnapshot::Unavailable => {
+                tui_rows.push(setting_row(
+                    tui_title,
+                    Some(
+                        locale
+                            .tr(
+                                "Local TUI client listener is unavailable in this runtime mode.",
+                                "当前运行时模式下本地 TUI 监听不可用。",
+                                "目前執行階段模式下本地 TUI 監聽不可用。",
+                            )
+                            .to_string(),
+                    ),
+                    status_badge(locale.tr("Unavailable", "不可用", "不可用"), theme.fg_muted)
+                        .into_element(),
+                    stacked,
+                    is_highlighted(signals, tui_title),
                     theme,
                 ));
+            }
+            LocalClientsStatusSnapshot::Ready {
+                enabled,
+                running,
+                busy,
+                address,
+                port_conflict,
+                error,
+            } => {
+                let is_enabled = *enabled;
+                let is_busy = *busy;
+                let b_toggle = b_tui_card.clone();
+                let status_el = if *running {
+                    let label = address
+                        .as_deref()
+                        .map(|a| format!("{} · {a}", locale.tr("Listening", "监听中", "監聽中")))
+                        .unwrap_or_else(|| locale.tr("Listening", "监听中", "監聽中").to_string());
+                    status_badge(label, theme.success).into_element()
+                } else if is_enabled {
+                    status_badge(locale.tr("Stopped", "未运行", "未執行"), theme.warning)
+                        .into_element()
+                } else {
+                    status_badge(locale.tr("Off", "已关闭", "已關閉"), theme.fg_muted)
+                        .into_element()
+                };
+
+                tui_rows.push(setting_row(
+                    tui_title,
+                    Some(
+                        locale
+                            .tr(
+                                "Allow `vibex-tui` running on this machine to attach to the desktop runtime over loopback.",
+                                "允许本机运行的 `vibex-tui` 通过回环地址连接到桌面运行时。",
+                                "允許本機執行的 `vibex-tui` 透過本機回環位址連線至桌面執行階段。",
+                            )
+                            .to_string(),
+                    ),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(status_el)
+                        .child(toggle_switch(is_enabled, is_busy, theme, move || {
+                            b_toggle.send(SettingsCommand::SetLocalClientsEnabled(!is_enabled));
+                        }))
+                        .into_element(),
+                    stacked,
+                    is_highlighted(signals, tui_title),
+                    theme,
+                ));
+
+                if let Some(conflict) = port_conflict {
+                    tui_rows.push(card_block(
+                        callout_banner(
+                            icons::alert_triangle(),
+                            conflict,
+                            theme.warning,
+                            None,
+                            theme,
+                        ),
+                        false,
+                        theme,
+                    ));
+                }
+                if let Some(err) = error {
+                    tui_rows.push(card_block(
+                        callout_banner(icons::x_circle(), err, theme.danger, None, theme),
+                        false,
+                        theme,
+                    ));
+                }
             }
         }
-    }
 
-    let tui_card = settings_card(
-        Some(locale.tr("Local clients", "本地客户端", "本地用戶端")),
-        None,
-        Some(ghost_btn(
-            locale.tr("Refresh", "刷新", "重新整理"),
-            Some(icons::refresh()),
-            false,
-            false,
-            26.0,
+        settings_card(
+            Some(locale.tr("Local clients", "本地客户端", "本地用戶端")),
+            None,
+            Some(ghost_btn(
+                locale.tr("Refresh", "刷新", "重新整理"),
+                Some(icons::refresh()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || b_tui_refresh.send(SettingsCommand::RefreshLocalClients),
+            )),
+            tui_rows,
             theme,
-            move || b_tui_refresh.send(SettingsCommand::RefreshLocalClients),
-        )),
-        tui_rows,
-        theme,
-    );
+        )
+    })
+    .into_element();
 
     view()
         .flex_col()
         .w_full()
         .gap(px(20.0))
-        .child(basics_card)
-        .child(notif_card)
+        .child(top_cards)
         .child(proxy_card)
         .child(tui_card)
         .into_element()
@@ -1094,7 +1217,7 @@ pub fn render_appearance_page(
 
     // -- 3. Background image --
     let bg_title = locale.tr("Background image", "背景图片", "背景圖片");
-    let has_bg = snap.background_image_resolved_path.is_some();
+    let has_bg = snap.appearance.background_image.is_configured();
     let thumb = if let Some(path) = &snap.background_image_resolved_path {
         view()
             .size(px(36.0))
@@ -1206,7 +1329,11 @@ pub fn render_appearance_page(
             theme,
         ));
 
-        let dim = app.background_image.dim_percent;
+        let max_dim = f32::from(BACKGROUND_IMAGE_MAX_DIM_PERCENT);
+        let dim = app
+            .background_image
+            .dim_percent
+            .min(BACKGROUND_IMAGE_MAX_DIM_PERCENT);
         let b_dim = bridge.clone();
         bg_rows.push(setting_row(
             locale.tr("Image veil", "背景遮罩", "背景遮罩"),
@@ -1222,14 +1349,14 @@ pub fn render_appearance_page(
             slider_control(
                 f32::from(dim),
                 0.0,
-                95.0,
+                max_dim,
                 5.0,
                 format!("{dim}%"),
                 false,
                 theme,
                 move |v| {
                     b_dim.send(SettingsCommand::SetBackgroundImageDimPercent(
-                        v.round().clamp(0.0, 95.0) as u8,
+                        v.round().clamp(0.0, max_dim) as u8,
                     ));
                 },
             ),
@@ -2004,7 +2131,7 @@ pub fn render_workbench_page(
             number_stepper(
                 format!("{delay} ms"),
                 delay > 250,
-                delay < 10_000,
+                delay < MAX_EDITOR_AUTOSAVE_DELAY_MS,
                 theme,
                 move || {
                     b_d_dec.send(SettingsCommand::SetEditorAutosaveDelayMs(
@@ -2013,7 +2140,7 @@ pub fn render_workbench_page(
                 },
                 move || {
                     b_d_inc.send(SettingsCommand::SetEditorAutosaveDelayMs(
-                        (delay + 250).min(10_000),
+                        (delay + 250).min(MAX_EDITOR_AUTOSAVE_DELAY_MS),
                     ));
                 },
             ),
@@ -2044,6 +2171,99 @@ pub fn render_workbench_page(
 // 4. Shortcuts
 // ---------------------------------------------------------------------------
 
+fn format_shortcut_keycaps(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_macos = cfg!(target_os = "macos");
+    let chords: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|chord| {
+            let mut ctrl = false;
+            let mut alt = false;
+            let mut shift = false;
+            let mut platform = false;
+            let mut key: Option<String> = None;
+
+            // Split on '-' while preserving a trailing literal '-' key (e.g. `cmd--`).
+            let tokens: Vec<&str> = chord.split('-').collect();
+            let mut idx = 0;
+            while idx < tokens.len() {
+                let tok = tokens[idx];
+                let is_last = idx + 1 == tokens.len();
+                if tok.is_empty() && idx + 1 < tokens.len() && tokens[idx + 1].is_empty() {
+                    key = Some("-".to_string());
+                    idx += 2;
+                    continue;
+                }
+                match tok.to_ascii_lowercase().as_str() {
+                    "ctrl" | "control" if !is_last => ctrl = true,
+                    "alt" | "opt" | "option" if !is_last => alt = true,
+                    "shift" if !is_last => shift = true,
+                    "cmd" | "super" | "win" | "meta" | "platform" if !is_last => platform = true,
+                    "secondary" if !is_last => {
+                        if is_macos {
+                            platform = true;
+                        } else {
+                            ctrl = true;
+                        }
+                    }
+                    other => {
+                        let label = match other {
+                            "enter" | "return" => "↵".to_string(),
+                            "escape" | "esc" => "Esc".to_string(),
+                            "backspace" => "⌫".to_string(),
+                            "delete" | "del" => "Del".to_string(),
+                            "tab" => "Tab".to_string(),
+                            "space" => "Space".to_string(),
+                            "left" => "←".to_string(),
+                            "right" => "→".to_string(),
+                            "up" => "↑".to_string(),
+                            "down" => "↓".to_string(),
+                            "comma" => ",".to_string(),
+                            "period" => ".".to_string(),
+                            "slash" => "/".to_string(),
+                            "backslash" => "\\".to_string(),
+                            "minus" => "-".to_string(),
+                            "equal" | "equals" => "=".to_string(),
+                            "" => "-".to_string(),
+                            k => k.to_uppercase(),
+                        };
+                        key = Some(label);
+                    }
+                }
+                idx += 1;
+            }
+
+            let mut parts: Vec<String> = Vec::new();
+            if ctrl {
+                parts.push(if is_macos { "⌃" } else { "Ctrl" }.to_string());
+            }
+            if alt {
+                parts.push(if is_macos { "⌥" } else { "Alt" }.to_string());
+            }
+            if shift {
+                parts.push(if is_macos { "⇧" } else { "Shift" }.to_string());
+            }
+            if platform {
+                parts.push(if is_macos { "⌘" } else { "Super" }.to_string());
+            }
+            if let Some(k) = key {
+                parts.push(k);
+            }
+            if parts.is_empty() {
+                chord.to_uppercase()
+            } else if is_macos {
+                parts.concat()
+            } else {
+                parts.join("+")
+            }
+        })
+        .collect();
+    chords.join(" ")
+}
+
 pub fn render_shortcuts_page(
     snap: &SettingsSnapshot,
     stacked: bool,
@@ -2061,12 +2281,16 @@ pub fn render_shortcuts_page(
         if items.is_empty() {
             continue;
         }
+        let is_first_category = category == ShortcutCategory::ALL[0];
+        let kb_search_title = locale.tr("Keyboard shortcuts", "键盘快捷键", "鍵盤快捷鍵");
         let mut rows = Vec::with_capacity(items.len());
-        for item in items {
+        for (item_idx, item) in items.into_iter().enumerate() {
             let action_edit = item.action.clone();
             let label_edit = item.label.clone();
             let default_edit = item.default_binding.clone();
             let current_edit = item.current_binding.clone();
+            let display_keycap = format_shortcut_keycaps(&item.current_binding);
+            let default_keycap = format_shortcut_keycaps(&item.default_binding);
             let b_clear_err = bridge.clone();
 
             let mut ctrl = view().flex_row().items_center().gap(px(8.0)).child(
@@ -2095,7 +2319,7 @@ pub fn render_shortcuts_page(
                     .gap(px(6.0))
                     .hover(move |s| s.bg(theme.surface_hover))
                     .child(
-                        text(item.current_binding.clone())
+                        text(display_keycap)
                             .text_size(px(11.5))
                             .font_family(SharedString::from("monospace"))
                             .font_weight(FontWeight::MEDIUM)
@@ -2127,6 +2351,8 @@ pub fn render_shortcuts_page(
                 ));
             }
 
+            let row_highlighted = is_highlighted(signals, &item.label)
+                || (is_first_category && item_idx == 0 && is_highlighted(signals, kb_search_title));
             rows.push(setting_row(
                 item.label.clone(),
                 if item.is_overridden {
@@ -2134,14 +2360,14 @@ pub fn render_shortcuts_page(
                         "Default: {binding}",
                         "默认：{binding}",
                         "預設：{binding}",
-                        &[("binding", item.default_binding.clone())],
+                        &[("binding", default_keycap)],
                     ))
                 } else {
                     None
                 },
                 ctrl.into_element(),
                 stacked,
-                is_highlighted(signals, &item.label),
+                row_highlighted,
                 theme,
             ));
         }

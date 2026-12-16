@@ -5,7 +5,7 @@
 //! `Arc` for large collections). NSH → Host emits strongly-typed
 //! [`SettingsCommand`] actions executed on GPUI / Tokio by the desktop host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -291,6 +291,7 @@ pub enum LocalClientsStatusSnapshot {
     Ready {
         enabled: bool,
         running: bool,
+        busy: bool,
         address: Option<String>,
         port_conflict: Option<String>,
         error: Option<String>,
@@ -497,6 +498,7 @@ pub struct ConnectionsSnapshot {
 pub enum OperatorListenerState {
     #[default]
     Stopped,
+    SavedNotRunning,
     Running,
     Error,
 }
@@ -534,6 +536,7 @@ pub struct OperatorAuditRow {
     pub action: String,
     pub outcome: String,
     pub detail: Option<String>,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,6 +565,8 @@ pub struct OperatorAccessSnapshot {
     pub allowed_hosts_csv: String,
     pub allowed_origins_csv: String,
     pub default_rate_limit_per_minute: u32,
+    pub config_sync_seq: u64,
+    pub token_form_close_seq: u64,
     pub principals: Vec<OperatorPrincipalRow>,
     pub audit: Vec<OperatorAuditRow>,
     pub issued_banner: Option<OperatorIssuedSecretBanner>,
@@ -609,11 +614,13 @@ pub struct ImChannelRow {
     pub kind_label: String,
     pub enabled: bool,
     pub connected: bool,
+    pub secret_configured: bool,
     pub status_detail: Option<String>,
     pub bot_token_masked: String,
     pub chat_id: String,
     pub telegram_topic_mode: bool,
     pub reply_language: ImReplyLanguage,
+    pub has_default_session: bool,
     pub default_session_id: Option<String>,
     pub default_session_title: Option<String>,
     pub pairing_code: Option<String>,
@@ -630,6 +637,8 @@ pub struct ImChannelsSnapshot {
     pub creating: bool,
     pub busy_channel_id: Option<String>,
     pub error: Option<String>,
+    pub create_close_seq: u64,
+    pub last_created_channel_id: Option<String>,
     pub channels: Vec<ImChannelRow>,
     pub recent_sessions: Vec<ImRecentSessionOption>,
 }
@@ -666,6 +675,7 @@ pub enum ArchivedSelectionKey {
 pub struct ArchivedSessionItem {
     pub id: String,
     pub title: String,
+    pub workspace_root: String,
     pub agent_id: String,
     pub agent_label: String,
     pub agent_brand_identity: String,
@@ -744,6 +754,9 @@ pub struct ArchivedProjectOption {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArchivedSnapshot {
     pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub pending_restore_ids: BTreeSet<String>,
     pub total_session_count: usize,
     pub total_container_count: usize,
     pub has_more: bool,
@@ -993,9 +1006,11 @@ pub struct SettingsSnapshot {
     pub helper_ai_test: HelperAiTestSnapshot,
     pub browser_meta: Arc<BrowserSettingsSnapshot>,
     pub computer_meta: Arc<ComputerSettingsSnapshot>,
+    pub relay_server_allows_live_preview: bool,
     pub shortcuts: Arc<ShortcutsSnapshot>,
     pub storage_usage: StorageUsageSnapshot,
     pub storage_pending: bool,
+    pub has_data_dir: bool,
     pub rc_import_available: bool,
     pub about: Arc<AboutSettingsSnapshot>,
 }
@@ -1052,9 +1067,11 @@ impl Default for SettingsSnapshot {
             helper_ai_test: HelperAiTestSnapshot::Idle,
             browser_meta: Arc::new(BrowserSettingsSnapshot::default()),
             computer_meta: Arc::new(ComputerSettingsSnapshot::default()),
+            relay_server_allows_live_preview: true,
             shortcuts: Arc::new(ShortcutsSnapshot::default()),
             storage_usage: StorageUsageSnapshot::Unloaded,
             storage_pending: false,
+            has_data_dir: true,
             rc_import_available: false,
             about: Arc::new(AboutSettingsSnapshot::default()),
         }
@@ -1293,7 +1310,7 @@ pub enum SettingsCommand {
     OperatorIssueToken {
         name: String,
         scopes: Vec<String>,
-        ttl_hours: Option<u64>,
+        ttl_days: u32,
         default_approval_policy: Option<OperatorApprovalDefault>,
         allowed_workspaces_csv: String,
         allowed_agents_csv: String,
@@ -1309,6 +1326,7 @@ pub enum SettingsCommand {
         rate_limit_per_minute: Option<u32>,
     },
     OperatorRevealSecret(String),
+    OperatorCopySecret(String),
     OperatorHideSecret(String),
     OperatorRotateToken(String),
     OperatorRevokePrincipal(String),

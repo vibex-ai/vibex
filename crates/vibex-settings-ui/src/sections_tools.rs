@@ -11,7 +11,9 @@ use vibex_desktop_model::{
 };
 
 use crate::{
-    bridge::{ComputerReadinessKind, SettingsBridge, SettingsCommand, SettingsSnapshot},
+    bridge::{
+        ComputerReadinessKind, SettingsBridge, SettingsCommand, SettingsLocale, SettingsSnapshot,
+    },
     controls::{
         DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, primary_btn,
         secondary_btn, segmented_control, select_dropdown, setting_row, settings_card,
@@ -221,76 +223,102 @@ pub fn render_terminal_page(
 // ---------------------------------------------------------------------------
 
 pub fn render_browser_page(
-    snap: &SettingsSnapshot,
-    stacked: bool,
+    snap_sig: Signal<SettingsSnapshot>,
+    stacked_sig: Memo<bool>,
+    locale: SettingsLocale,
     signals: SettingsUiSignals,
     theme: SettingsTheme,
     bridge: Arc<SettingsBridge>,
 ) -> AnyElement {
-    let locale = snap.locale;
-    let br = &snap.browser;
-    let meta = &snap.browser_meta;
+    let start_is_custom =
+        computed(move || snap_sig.get().browser.start_page == BrowserStartPage::Custom);
+    let search_is_custom =
+        computed(move || snap_sig.get().browser.search_engine == BrowserSearchEngine::Custom);
 
-    // -- Navigation & search card --
-    let start_opts = vec![
-        DropdownOption::new("google", "Google"),
-        DropdownOption::new("bing", "Bing"),
-        DropdownOption::new("baidu", "Baidu"),
-        DropdownOption::new("custom", locale.tr("Custom", "自定义", "自訂")),
-    ];
-    let start_label = match br.start_page {
-        BrowserStartPage::Google => "Google",
-        BrowserStartPage::Bing => "Bing",
-        BrowserStartPage::Baidu => "Baidu",
-        BrowserStartPage::Custom => locale.tr("Custom", "自定义", "自訂"),
-    };
-    let b_sp = bridge.clone();
-    let sp_title = locale.tr("Start page", "起始页", "起始頁");
-    let mut nav_rows = vec![setting_row(
-        sp_title,
-        Some(
-            locale
-                .tr(
-                    "Default web page opened for every new embedded browser tab.",
-                    "新建内置浏览器标签页时默认打开的网页。",
-                    "新增內建瀏覽器分頁時預設開啟的網頁。",
-                )
-                .to_string(),
-        ),
-        select_dropdown(
-            "browser-start-page",
-            start_label,
-            br.start_page.storage_value(),
-            start_opts,
-            false,
-            false,
-            170.0,
-            signals.open_dropdown,
-            signals.dropdown_search,
-            locale,
+    let b_sp_row = bridge.clone();
+    let start_page_row = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let br = &snap.browser;
+        let start_opts = vec![
+            DropdownOption::new("google", "Google"),
+            DropdownOption::new("bing", "Bing"),
+            DropdownOption::new("baidu", "Baidu"),
+            DropdownOption::new("custom", locale.tr("Custom", "自定义", "自訂")),
+        ];
+        let start_label = match br.start_page {
+            BrowserStartPage::Google => "Google",
+            BrowserStartPage::Bing => "Bing",
+            BrowserStartPage::Baidu => "Baidu",
+            BrowserStartPage::Custom => locale.tr("Custom", "自定义", "自訂"),
+        };
+        let b_sp = b_sp_row.clone();
+        let sp_title = locale.tr("Start page", "起始页", "起始頁");
+        setting_row(
+            sp_title,
+            Some(
+                locale
+                    .tr(
+                        "Default web page opened for every new embedded browser tab.",
+                        "新建内置浏览器标签页时默认打开的网页。",
+                        "新增內建瀏覽器分頁時預設開啟的網頁。",
+                    )
+                    .to_string(),
+            ),
+            select_dropdown(
+                "browser-start-page",
+                start_label,
+                br.start_page.storage_value(),
+                start_opts,
+                false,
+                false,
+                170.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |v| {
+                    if let Some(sp) = BrowserStartPage::from_storage_value(&v) {
+                        b_sp.send(SettingsCommand::SetBrowserStartPage(sp));
+                    }
+                },
+            ),
+            stacked,
+            is_highlighted(signals, sp_title),
             theme,
-            move |v| {
-                if let Some(sp) = BrowserStartPage::from_storage_value(&v) {
-                    b_sp.send(SettingsCommand::SetBrowserStartPage(sp));
-                }
-            },
-        ),
-        stacked,
-        is_highlighted(signals, sp_title),
-        theme,
-    )];
+        )
+    })
+    .into_element();
 
-    if br.start_page == BrowserStartPage::Custom {
-        let draft = signals.browser_start_url_draft.get();
-        let valid = vibex_desktop_model::browser_start_page_is_usable(&draft);
-        let b_sp_url = bridge.clone();
-        nav_rows.push(card_block(
+    let b_sp_url_outer = bridge.clone();
+    let start_custom_block = dynamic(move || {
+        if !start_is_custom.get() {
+            return view().into_element();
+        }
+        let b_sp_url = b_sp_url_outer.clone();
+        let warning = dynamic(move || {
+            let draft = signals.browser_start_url_draft.get();
+            let valid = vibex_desktop_model::browser_start_page_is_usable(&draft);
+            if !draft.trim().is_empty() && !valid {
+                text(locale.tr(
+                    "Enter a valid http:// or https:// URL; otherwise Google is used as fallback.",
+                    "请输入有效的 http:// 或 https:// 地址，否则将回退到默认起始页。",
+                    "請輸入有效的 http:// 或 https:// 網址，否則將回退至預設起始頁。",
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.warning)
+                .into_element()
+            } else {
+                view().into_element()
+            }
+        });
+        card_block(
             view()
                 .flex_col()
                 .w_full()
                 .gap(px(6.0))
                 .child(text_field(
-                    draft.clone(),
+                    move || signals.browser_start_url_draft.get(),
                     "https://example.com/",
                     true,
                     false,
@@ -302,82 +330,100 @@ pub fn render_browser_page(
                         b_sp_url.send(SettingsCommand::SetBrowserStartPageUrl(v));
                     },
                 ))
-                .children((!draft.trim().is_empty() && !valid).then(|| {
-                    text(locale.tr(
-                        "Enter a valid http:// or https:// URL; otherwise Google is used as fallback.",
-                        "请输入有效的 http:// 或 https:// 地址，否则将回退到默认起始页。",
-                        "請輸入有效的 http:// 或 https:// 網址，否則將回退至預設起始頁。",
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(theme.warning)
-                }))
+                .child(warning)
                 .into_element(),
             false,
             theme,
-        ));
-    }
+        )
+    })
+    .into_element();
 
-    let engine_opts = vec![
-        DropdownOption::new("google", "Google"),
-        DropdownOption::new("bing", "Bing"),
-        DropdownOption::new("baidu", "Baidu"),
-        DropdownOption::new("duck_duck_go", "DuckDuckGo"),
-        DropdownOption::new("custom", locale.tr("Custom", "自定义", "自訂")),
-    ];
-    let engine_label = match br.search_engine {
-        BrowserSearchEngine::Google => "Google",
-        BrowserSearchEngine::Bing => "Bing",
-        BrowserSearchEngine::Baidu => "Baidu",
-        BrowserSearchEngine::DuckDuckGo => "DuckDuckGo",
-        BrowserSearchEngine::Custom => locale.tr("Custom", "自定义", "自訂"),
-    };
-    let b_se = bridge.clone();
-    let se_title = locale.tr("Search engine", "搜索引擎", "搜尋引擎");
-    nav_rows.push(setting_row(
-        se_title,
-        Some(
-            locale
-                .tr(
-                    "Search engine used when typing keywords into the address bar.",
-                    "在浏览器地址栏输入关键词搜索时使用的引擎。",
-                    "於瀏覽器網址列輸入關鍵字搜尋時使用的引擎。",
-                )
-                .to_string(),
-        ),
-        select_dropdown(
-            "browser-search-engine",
-            engine_label,
-            br.search_engine.storage_value(),
-            engine_opts,
-            false,
-            false,
-            170.0,
-            signals.open_dropdown,
-            signals.dropdown_search,
-            locale,
+    let b_se_row = bridge.clone();
+    let search_engine_row = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let br = &snap.browser;
+        let engine_opts = vec![
+            DropdownOption::new("google", "Google"),
+            DropdownOption::new("bing", "Bing"),
+            DropdownOption::new("baidu", "Baidu"),
+            DropdownOption::new("duck_duck_go", "DuckDuckGo"),
+            DropdownOption::new("custom", locale.tr("Custom", "自定义", "自訂")),
+        ];
+        let engine_label = match br.search_engine {
+            BrowserSearchEngine::Google => "Google",
+            BrowserSearchEngine::Bing => "Bing",
+            BrowserSearchEngine::Baidu => "Baidu",
+            BrowserSearchEngine::DuckDuckGo => "DuckDuckGo",
+            BrowserSearchEngine::Custom => locale.tr("Custom", "自定义", "自訂"),
+        };
+        let b_se = b_se_row.clone();
+        let se_title = locale.tr("Search engine", "搜索引擎", "搜尋引擎");
+        setting_row(
+            se_title,
+            Some(
+                locale
+                    .tr(
+                        "Search engine used when typing keywords into the address bar.",
+                        "在浏览器地址栏输入关键词搜索时使用的引擎。",
+                        "於瀏覽器網址列輸入關鍵字搜尋時使用的引擎。",
+                    )
+                    .to_string(),
+            ),
+            select_dropdown(
+                "browser-search-engine",
+                engine_label,
+                br.search_engine.storage_value(),
+                engine_opts,
+                false,
+                false,
+                170.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |v| {
+                    if let Some(se) = BrowserSearchEngine::from_storage_value(&v) {
+                        b_se.send(SettingsCommand::SetBrowserSearchEngine(se));
+                    }
+                },
+            ),
+            stacked,
+            is_highlighted(signals, se_title),
             theme,
-            move |v| {
-                if let Some(se) = BrowserSearchEngine::from_storage_value(&v) {
-                    b_se.send(SettingsCommand::SetBrowserSearchEngine(se));
-                }
-            },
-        ),
-        stacked,
-        is_highlighted(signals, se_title),
-        theme,
-    ));
+        )
+    })
+    .into_element();
 
-    if br.search_engine == BrowserSearchEngine::Custom {
-        let draft = signals.browser_search_url_draft.get();
-        let valid = vibex_desktop_model::browser_search_url_is_usable(&draft);
-        let b_se_url = bridge.clone();
-        nav_rows.push(card_block(
+    let b_se_url_outer = bridge.clone();
+    let search_custom_block = dynamic(move || {
+        if !search_is_custom.get() {
+            return view().into_element();
+        }
+        let b_se_url = b_se_url_outer.clone();
+        let warning = dynamic(move || {
+            let draft = signals.browser_search_url_draft.get();
+            let valid = vibex_desktop_model::browser_search_url_is_usable(&draft);
+            if !draft.trim().is_empty() && !valid {
+                text(locale.tr(
+                    "Custom search URL must be http(s):// and include `{query}`.",
+                    "自定义搜索模板必须是 http(s):// 链接且包含 `{query}` 占位符。",
+                    "自訂搜尋範本必須為 http(s):// 連結且包含 `{query}` 預留位置。",
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.warning)
+                .into_element()
+            } else {
+                view().into_element()
+            }
+        });
+        card_block(
             view()
                 .flex_col()
                 .w_full()
                 .gap(px(6.0))
                 .child(text_field(
-                    draft.clone(),
+                    move || signals.browser_search_url_draft.get(),
                     "https://example.com/search?q={query}",
                     true,
                     false,
@@ -389,178 +435,222 @@ pub fn render_browser_page(
                         b_se_url.send(SettingsCommand::SetBrowserSearchEngineUrl(v));
                     },
                 ))
-                .children((!draft.trim().is_empty() && !valid).then(|| {
-                    text(locale.tr(
-                        "Custom search URL must be http(s):// and include `{query}`.",
-                        "自定义搜索模板必须是 http(s):// 链接且包含 `{query}` 占位符。",
-                        "自訂搜尋範本必須為 http(s):// 連結且包含 `{query}` 預留位置。",
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(theme.warning)
-                }))
+                .child(warning)
                 .into_element(),
             false,
             theme,
-        ));
-    }
+        )
+    })
+    .into_element();
 
     let nav_card = settings_card(
         Some(locale.tr("Navigation", "导航与搜索", "導覽與搜尋")),
         None,
         None,
-        nav_rows,
+        vec![
+            start_page_row,
+            start_custom_block,
+            search_engine_row,
+            search_custom_block,
+        ],
         theme,
     );
 
-    // -- Rendering & Data card --
-    let lossless = br.capture_quality == BrowserCaptureQuality::High;
-    let b_lossless = bridge.clone();
-    let downloads = br.downloads_enabled;
-    let b_dl = bridge.clone();
-    let b_scan = bridge.clone();
+    let b_data = bridge.clone();
+    let data_card = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let br = &snap.browser;
+        let meta = &snap.browser_meta;
 
-    let mut data_rows = vec![
-        setting_row(
-            locale.tr("Lossless frames", "无损画面传输", "無損畫面傳輸"),
-            Some(
-                locale
-                    .tr(
-                        "Use lossless PNG frames when HD mode is enabled (higher bandwidth).",
-                        "开启高清模式时使用无损画面帧（占用更多带宽）。",
-                        "開啟高畫質模式時使用無損畫面幀（佔用較多頻寬）。",
-                    )
-                    .to_string(),
-            ),
-            toggle_switch(lossless, false, theme, move || {
-                let next = if lossless {
-                    BrowserCaptureQuality::Standard
-                } else {
-                    BrowserCaptureQuality::High
-                };
-                b_lossless.send(SettingsCommand::SetBrowserCaptureQuality(next));
-            }),
-            stacked,
-            false,
-            theme,
-        ),
-        setting_row(
-            locale.tr("Allow downloads", "允许网页下载", "允許網頁下載"),
-            Some(
-                locale
-                    .tr(
-                        "Allow pages in the embedded browser to save files to the runtime download directory.",
-                        "允许内置浏览器中的网页向运行时下载目录写入文件。",
-                        "允許內建瀏覽器中的網頁向執行階段下載目錄寫入檔案。",
-                    )
-                    .to_string(),
-            ),
-            toggle_switch(downloads, false, theme, move || {
-                b_dl.send(SettingsCommand::SetBrowserDownloadsEnabled(!downloads));
-            }),
-            stacked,
-            false,
-            theme,
-        ),
-    ];
+        let lossless = br.capture_quality == BrowserCaptureQuality::High;
+        let b_lossless = b_data.clone();
+        let downloads = br.downloads_enabled;
+        let b_dl = b_data.clone();
+        let b_scan = b_data.clone();
+        let site_data_disabled = meta.remote_runtime_degraded || meta.importing || meta.clearing;
 
-    if meta.remote_runtime_degraded {
-        data_rows.push(card_block(
-            callout_banner(
-                icons::info(),
-                locale.tr(
-                    "Connected to a remote runtime. Local browser profile import only scans browsers on this machine.",
-                    "当前连接到远端运行时，本地浏览器登录态导入仅适用于本机浏览器。",
-                    "目前連線至遠端執行階段，本機瀏覽器登入狀態匯入僅適用於本機瀏覽器。",
+        let mut data_rows = vec![
+            setting_row(
+                locale.tr("Lossless frames", "无损画面传输", "無損畫面傳輸"),
+                Some(
+                    locale
+                        .tr(
+                            "Use lossless PNG frames when HD mode is enabled (higher bandwidth).",
+                            "开启高清模式时使用无损画面帧（占用更多带宽）。",
+                            "開啟高畫質模式時使用無損畫面幀（佔用較多頻寬）。",
+                        )
+                        .to_string(),
                 ),
-                theme.info,
-                None,
+                toggle_switch(lossless, false, theme, move || {
+                    let next = if lossless {
+                        BrowserCaptureQuality::Standard
+                    } else {
+                        BrowserCaptureQuality::High
+                    };
+                    b_lossless.send(SettingsCommand::SetBrowserCaptureQuality(next));
+                }),
+                stacked,
+                is_highlighted(
+                    signals,
+                    locale.tr("Lossless frames", "无损画面传输", "無損畫面傳輸"),
+                ),
                 theme,
             ),
-            false,
-            theme,
-        ));
-    }
+            setting_row(
+                locale.tr("Allow downloads", "允许网页下载", "允許網頁下載"),
+                Some(
+                    locale
+                        .tr(
+                            "Allow pages in the embedded browser to save files to the runtime download directory.",
+                            "允许内置浏览器中的网页向运行时下载目录写入文件。",
+                            "允許內建瀏覽器中的網頁向執行階段下載目錄寫入檔案。",
+                        )
+                        .to_string(),
+                ),
+                toggle_switch(downloads, false, theme, move || {
+                    b_dl.send(SettingsCommand::SetBrowserDownloadsEnabled(!downloads));
+                }),
+                stacked,
+                is_highlighted(
+                    signals,
+                    locale.tr("Allow downloads", "允许网页下载", "允許網頁下載"),
+                ),
+                theme,
+            ),
+        ];
 
-    let import_title = locale.tr(
-        "Browser login state & data",
-        "浏览器登录态与数据",
-        "瀏覽器登入狀態與資料",
-    );
-    data_rows.push(setting_row(
-        locale.tr(
+        if meta.remote_runtime_degraded {
+            data_rows.push(card_block(
+                callout_banner(
+                    icons::info(),
+                    locale.tr(
+                        "Connected to a remote runtime. Local browser profile import only scans browsers on this machine.",
+                        "当前连接到远端运行时，本地浏览器登录态导入仅适用于本机浏览器。",
+                        "目前連線至遠端執行階段，本機瀏覽器登入狀態匯入僅適用於本機瀏覽器。",
+                    ),
+                    theme.info,
+                    None,
+                    theme,
+                ),
+                false,
+                theme,
+            ));
+        }
+
+        let import_row_title = locale.tr(
             "Import browser login state",
             "导入浏览器登录态",
             "匯入瀏覽器登入狀態",
-        ),
-        Some(
-            locale
-                .tr(
-                    "Copy cookies and site logins from a local Chrome, Edge, or Brave profile.",
-                    "从本机 Chrome、Edge 或 Brave 配置文件导入 Cookie 与站点登录状态。",
-                    "從本機 Chrome、Edge 或 Brave 設定檔匯入 Cookie 與網站登入狀態。",
-                )
-                .to_string(),
-        ),
-        secondary_btn(
-            locale.tr("Import profile", "导入配置文件", "匯入設定檔"),
-            Some(icons::download()),
-            meta.importing,
-            true,
-            30.0,
+        );
+        data_rows.push(setting_row(
+            import_row_title,
+            Some(
+                locale
+                    .tr(
+                        "Copy cookies and site logins from a local Chrome, Edge, or Brave profile.",
+                        "从本机 Chrome、Edge 或 Brave 配置文件导入 Cookie 与站点登录状态。",
+                        "從本機 Chrome、Edge 或 Brave 設定檔匯入 Cookie 與網站登入狀態。",
+                    )
+                    .to_string(),
+            ),
+            secondary_btn(
+                locale.tr("Import profile", "导入配置文件", "匯入設定檔"),
+                Some(icons::download()),
+                site_data_disabled,
+                true,
+                30.0,
+                theme,
+                move || {
+                    signals.browser_import_choice.set(None);
+                    b_scan.send(SettingsCommand::ScanBrowserProfiles);
+                    signals
+                        .active_modal
+                        .set(Some(ActiveSettingsModal::BrowserProfileImport));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, import_row_title)
+                || is_highlighted(
+                    signals,
+                    locale.tr(
+                        "Browser login state & data",
+                        "浏览器登录态与数据",
+                        "瀏覽器登入狀態與資料",
+                    ),
+                ),
             theme,
-            move || {
-                signals.browser_import_choice.set(None);
-                b_scan.send(SettingsCommand::ScanBrowserProfiles);
-                signals
-                    .active_modal
-                    .set(Some(ActiveSettingsModal::BrowserProfileImport));
-            },
-        ),
-        stacked,
-        is_highlighted(signals, import_title),
-        theme,
-    ));
+        ));
 
-    data_rows.push(setting_row(
-        locale.tr("Clear browser data", "清除浏览器数据", "清除瀏覽器資料"),
-        Some(
-            locale
-                .tr(
-                    "Delete cookies, cache, and local storage stored by the embedded browser.",
-                    "清除内置浏览器中保存的 Cookie、缓存与站点存储数据。",
-                    "清除內建瀏覽器中儲存的 Cookie、快取與網站儲存資料。",
-                )
-                .to_string(),
-        ),
-        danger_btn(
-            if meta.clearing {
-                locale.tr("Clearing", "清理中", "清理中")
-            } else {
-                locale.tr("Clear data", "清除数据", "清除資料")
-            },
-            Some(icons::trash()),
-            false,
-            meta.clearing,
-            30.0,
+        let clear_row_title = locale.tr("Clear browser data", "清除浏览器数据", "清除瀏覽器資料");
+        data_rows.push(setting_row(
+            clear_row_title,
+            Some(
+                locale
+                    .tr(
+                        "Delete cookies, cache, and local storage stored by the embedded browser.",
+                        "清除内置浏览器中保存的 Cookie、缓存与站点存储数据。",
+                        "清除內建瀏覽器中儲存的 Cookie、快取與網站儲存資料。",
+                    )
+                    .to_string(),
+            ),
+            danger_btn(
+                if meta.clearing {
+                    locale.tr("Clearing", "清理中", "清理中")
+                } else {
+                    locale.tr("Clear data", "清除数据", "清除資料")
+                },
+                Some(icons::trash()),
+                false,
+                site_data_disabled,
+                30.0,
+                theme,
+                move || {
+                    signals
+                        .active_modal
+                        .set(Some(ActiveSettingsModal::ConfirmClearBrowserData));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, clear_row_title),
             theme,
-            move || {
-                signals
-                    .active_modal
-                    .set(Some(ActiveSettingsModal::ConfirmClearBrowserData));
-            },
-        ),
-        stacked,
-        false,
-        theme,
-    ));
+        ));
 
-    let data_card = settings_card(
-        Some(locale.tr("Capture & data", "渲染与数据", "渲染與資料")),
-        None,
-        None,
-        data_rows,
-        theme,
-    );
+        if meta.importing || meta.clearing {
+            data_rows.push(card_block(
+                callout_banner(
+                    icons::refresh(),
+                    if meta.importing {
+                        locale.tr(
+                            "Importing login state. A large profile can take a few minutes, so keep this window open.",
+                            "正在导入登录状态。配置较大时可能需要几分钟，请保持窗口打开。",
+                            "正在匯入登入狀態。設定檔較大時可能需要幾分鐘，請保持視窗開啟。",
+                        )
+                    } else {
+                        locale.tr(
+                            "Clearing the browser profile…",
+                            "正在清除浏览器配置…",
+                            "正在清除瀏覽器設定…",
+                        )
+                    },
+                    theme.info,
+                    None,
+                    theme,
+                ),
+                false,
+                theme,
+            ));
+        }
+
+        settings_card(
+            Some(locale.tr("Capture & data", "渲染与数据", "渲染與資料")),
+            None,
+            None,
+            data_rows,
+            theme,
+        )
+    })
+    .into_element();
 
     view()
         .flex_col()
@@ -1110,7 +1200,23 @@ pub fn render_phone_page(
         ),
     ];
 
-    if live && ph.live_preview_route == PhoneLivePreviewRoute::DirectOnly {
+    if !snap.relay_server_allows_live_preview {
+        bw_rows.push(card_block(
+            callout_banner(
+                icons::alert_triangle(),
+                locale.tr(
+                    "The active Relay server currently disables live preview, so live preview only works over Direct connections even when set to Any route.",
+                    "当前连接的中继服务器已禁用实时预览，即便选择「任意链路」也仅在直连时可用。",
+                    "目前連線的中繼伺服器已停用即時預覽，即使選擇「任意鏈路」也僅在直連時可用。",
+                ),
+                theme.warning,
+                None,
+                theme,
+            ),
+            false,
+            theme,
+        ));
+    } else if live && ph.live_preview_route == PhoneLivePreviewRoute::DirectOnly {
         bw_rows.push(card_block(
             callout_banner(
                 icons::info(),

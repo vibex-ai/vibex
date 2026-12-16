@@ -86,7 +86,7 @@ pub struct OperatorTokenConfirm {
 pub struct OperatorTokenDraft {
     pub editing_principal_id: Option<String>,
     pub name: String,
-    pub ttl_hours_str: String,
+    pub ttl_days_str: String,
     pub scopes: BTreeSet<String>,
     pub default_approval_policy: Option<OperatorApprovalDefault>,
     pub allowed_workspaces_csv: String,
@@ -104,9 +104,9 @@ impl Default for OperatorTokenDraft {
         Self {
             editing_principal_id: None,
             name: String::new(),
-            ttl_hours_str: "720".to_string(),
+            ttl_days_str: "90".to_string(),
             scopes,
-            default_approval_policy: None,
+            default_approval_policy: Some(OperatorApprovalDefault::Ask),
             allowed_workspaces_csv: String::new(),
             allowed_agents_csv: String::new(),
             rate_limit_str: String::new(),
@@ -238,7 +238,9 @@ pub struct SettingsUiSignals {
     // Operator Access
     pub op_create_open: Signal<bool>,
     pub op_draft: Signal<OperatorTokenDraft>,
+    pub op_form_error: Signal<Option<String>>,
     pub op_listener_draft: Signal<OperatorListenerDraft>,
+    pub op_listener_error: Signal<Option<String>>,
     pub op_open_row_menu: Signal<Option<String>>,
     pub op_confirm: Signal<Option<OperatorTokenConfirm>>,
 
@@ -249,6 +251,7 @@ pub struct SettingsUiSignals {
     pub im_token_draft: Signal<String>,
     pub im_chat_id_draft: Signal<String>,
     pub im_topic_mode_draft: Signal<bool>,
+    pub im_create_error: Signal<Option<String>>,
 
     // About
     pub nightly_confirm_open: Signal<bool>,
@@ -293,7 +296,9 @@ impl SettingsUiSignals {
             archived_selected: signal(BTreeSet::new()),
             op_create_open: signal(false),
             op_draft: signal(OperatorTokenDraft::default()),
+            op_form_error: signal(None),
             op_listener_draft: signal(OperatorListenerDraft::default()),
+            op_listener_error: signal(None),
             op_open_row_menu: signal(None),
             op_confirm: signal(None),
             im_selected_channel_id: signal(None),
@@ -302,6 +307,7 @@ impl SettingsUiSignals {
             im_token_draft: signal(String::new()),
             im_chat_id_draft: signal(String::new()),
             im_topic_mode_draft: signal(false),
+            im_create_error: signal(None),
             nightly_confirm_open: signal(false),
         }
     }

@@ -118864,8 +118864,12 @@ impl FoundationSettings {
     }
 
     fn set_terminal_shell(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
+        let trimmed = shell.unwrap_or_default().trim().to_string();
+        if !trimmed.is_empty() && !Path::new(&trimmed).is_file() {
+            return;
+        }
         let _ = self.workbench.update(cx, |this, cx| {
-            this.set_terminal_shell(shell.unwrap_or_default().trim().to_string(), cx);
+            this.set_terminal_shell(trimmed, cx);
         });
         cx.notify();
     }
@@ -120800,6 +120804,18 @@ impl FoundationSettings {
                 let computer_status = wb.computer_status();
                 let computer_local = wb.computer_runtime.is_some();
                 let phone = wb.ui_state.phone.clone();
+                let relay_server_allows_live_preview = wb
+                    .local_authority()
+                    .is_none_or(|runtime| runtime.relay_server_allows_live_preview());
+                let has_data_dir = wb.config.is_some();
+                let rc_import_available = wb.config.as_ref().is_some_and(|config| {
+                    config.mode == DesktopRuntimeMode::ReleaseStable
+                        && config
+                            .home_dir
+                            .parent()
+                            .and_then(vibex_desktop_runtime::rc_import_source)
+                            .is_some()
+                });
                 let helper_ai = wb.ui_state.helper_ai.clone();
                 let developer = wb.ui_state.developer.clone();
                 let shortcuts_overrides = wb.ui_state.keyboard.shortcuts.clone();
@@ -120809,6 +120825,13 @@ impl FoundationSettings {
                 let remote_runtime_degraded = wb.browser_panel_is_degraded(cx);
                 let has_backend = wb.backend.is_some();
                 let archived_loading = wb.archived_sessions_loading;
+                let archived_loading_more = wb.archived_sessions_loading_more;
+                let archived_error = wb.archived_sessions_error.clone();
+                let pending_restore_ids: BTreeSet<String> = wb
+                    .pending_session_restore_ids
+                    .iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect();
                 let archived_has_more = wb.archived_sessions_has_more;
                 let archived_total_count = wb.archived_sessions_total_count;
                 let auto_archive_status_text = wb
@@ -120853,6 +120876,9 @@ impl FoundationSettings {
                     computer_status,
                     computer_local,
                     phone,
+                    relay_server_allows_live_preview,
+                    has_data_dir,
+                    rc_import_available,
                     helper_ai,
                     developer,
                     shortcuts_overrides,
@@ -120860,6 +120886,9 @@ impl FoundationSettings {
                     remote_runtime_degraded,
                     has_backend,
                     archived_loading,
+                    archived_loading_more,
+                    archived_error,
+                    pending_restore_ids,
                     archived_has_more,
                     archived_total_count,
                     auto_archive_status_text,
@@ -120894,6 +120923,9 @@ impl FoundationSettings {
             computer_status,
             computer_local,
             phone,
+            relay_server_allows_live_preview,
+            has_data_dir,
+            rc_import_available,
             helper_ai,
             developer,
             shortcuts_overrides,
@@ -120901,6 +120933,9 @@ impl FoundationSettings {
             remote_runtime_degraded,
             has_backend,
             archived_loading,
+            archived_loading_more,
+            archived_error,
+            pending_restore_ids,
             archived_has_more,
             archived_total_count,
             auto_archive_status_text,
@@ -120937,14 +120972,25 @@ impl FoundationSettings {
         let active_light_swatch = swatch_for_definition(active_light_def);
         let active_dark_swatch = swatch_for_definition(active_dark_def);
 
+        let local_clients_busy = self.local_clients_task.is_some();
         let local_clients = match &self.local_clients_status {
             LocalClientsSettingsState::Unloaded => LocalClientsStatusSnapshot::Loading,
             LocalClientsSettingsState::Unavailable => LocalClientsStatusSnapshot::Unavailable,
             LocalClientsSettingsState::Ready(status) => LocalClientsStatusSnapshot::Ready {
                 enabled: status.enabled,
                 running: status.listening,
+                busy: local_clients_busy,
                 address: status.bound_addr.map(|addr| addr.to_string()),
-                port_conflict: None,
+                port_conflict: (status.enabled && !status.listening && !local_clients_busy).then(
+                    || {
+                        locale::text(
+                            "The port may be in use.",
+                            "端口可能已被占用。",
+                            "連接埠可能已被占用。",
+                        )
+                        .to_string()
+                    },
+                ),
                 error: None,
             },
         };
@@ -121071,6 +121117,8 @@ impl FoundationSettings {
             .unwrap_or_else(vibex_computer::driver::detect_platform);
         let show_wayland_setting =
             computer_local && runtime_platform == vibex_core::ComputerPlatform::LinuxWayland;
+        let wayland_from_env =
+            std::env::var_os(vibex_core::ComputerPlatform::wayland_opt_in_variable()).is_some();
         let computer_meta = Arc::new(ComputerSettingsSnapshot {
             readiness: readiness_kind,
             readiness_badge,
@@ -121083,8 +121131,18 @@ impl FoundationSettings {
             )),
             platform_note: computer_platform_note_text(computer_status.availability.as_ref()),
             show_wayland_setting,
-            wayland_detail: show_wayland_setting
-                .then(|| computer_wayland_detail(computer.wayland_opt_in, computer_status.wayland)),
+            wayland_detail: show_wayland_setting.then(|| {
+                if wayland_from_env {
+                    locale::text(
+                        "Set by the environment (CUA_DRIVER_RS_ENABLE_WAYLAND), which outranks this row: the driver's experimental Wayland backend is on.",
+                        "由环境变量 CUA_DRIVER_RS_ENABLE_WAYLAND 指定，优先级高于本行设置：驱动的实验性 Wayland 后端处于开启状态。",
+                        "由環境變數 CUA_DRIVER_RS_ENABLE_WAYLAND 指定，優先級高於本列設定：驅動的實驗性 Wayland 後端處於開啟狀態。",
+                    )
+                    .to_string()
+                } else {
+                    computer_wayland_detail(computer.wayland_opt_in, computer_status.wayland)
+                }
+            }),
             capabilities: computer_capability_rows(computer_status.availability.as_ref())
                 .into_iter()
                 .map(|row| vibex_settings_ui::bridge::ComputerCapabilityRow {
@@ -121129,6 +121187,9 @@ impl FoundationSettings {
             .collect();
         let archived = Arc::new(build_archived_snapshot(
             archived_loading,
+            archived_loading_more,
+            archived_error,
+            pending_restore_ids,
             archived_total_count,
             archived_has_more,
             auto_archive_status_text,
@@ -121200,10 +121261,12 @@ impl FoundationSettings {
             helper_ai_test,
             browser_meta,
             computer_meta,
+            relay_server_allows_live_preview,
             shortcuts,
             storage_usage,
             storage_pending: self.storage_cleanup_task.is_some(),
-            rc_import_available: true,
+            has_data_dir,
+            rc_import_available,
             about,
         }
     }
@@ -121737,8 +121800,14 @@ impl FoundationSettings {
             SettingsCommand::OpenArchivedSessionPreview(id) => {
                 self.open_archived_session_preview(id, cx);
             }
-            SettingsCommand::LoadOlderArchivedPreview(_id) => {
-                self.load_older_archived_preview_items(cx);
+            SettingsCommand::LoadOlderArchivedPreview(id) => {
+                if self
+                    .archived_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.session.id.as_str() == id)
+                {
+                    self.load_older_archived_preview_items(cx);
+                }
             }
             SettingsCommand::CloseArchivedSessionPreview => {
                 self.archived_preview = None;
@@ -122053,10 +122122,16 @@ impl FoundationSettings {
                     let _ = workbench.update(cx, |wb, cx| wb.cancel_ssh_provisioning(cx));
                 });
             }
-            SettingsCommand::ConnectionsOpenSshProgress(_profile_id) => {
-                self.connections_progress_dismissed = None;
-                self.connections_progress_open = true;
-                cx.notify();
+            SettingsCommand::ConnectionsOpenSshProgress(profile_id) => {
+                if self
+                    .connections_snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.profile_id == profile_id)
+                {
+                    self.connections_progress_dismissed = None;
+                    self.connections_progress_open = true;
+                    cx.notify();
+                }
             }
             SettingsCommand::ConnectionsCloseSshProgress => {
                 self.close_connections_progress_dialog();
@@ -122118,7 +122193,7 @@ impl FoundationSettings {
             SettingsCommand::OperatorIssueToken {
                 name,
                 scopes,
-                ttl_hours,
+                ttl_days,
                 default_approval_policy,
                 allowed_workspaces_csv,
                 allowed_agents_csv,
@@ -122128,7 +122203,7 @@ impl FoundationSettings {
                     self,
                     name,
                     scopes,
-                    ttl_hours,
+                    ttl_days,
                     default_approval_policy,
                     allowed_workspaces_csv,
                     allowed_agents_csv,
@@ -122159,6 +122234,9 @@ impl FoundationSettings {
             }
             SettingsCommand::OperatorRevealSecret(principal_id) => {
                 OperatorAccessController::reveal_secret(self, principal_id, cx);
+            }
+            SettingsCommand::OperatorCopySecret(principal_id) => {
+                OperatorAccessController::copy_secret(self, principal_id, cx);
             }
             SettingsCommand::OperatorHideSecret(principal_id) => {
                 self.operator_access.hide_secret(&principal_id);
@@ -154883,7 +154961,10 @@ mod tests {
         assert!(!general.contains("network-proxy-enabled"));
 
         // The address, bypass list, and test belong to Custom only.
-        assert!(general.contains("if proxy.mode == NetworkProxyMode::Custom {"));
+        assert!(
+            general.contains("network_proxy.mode == NetworkProxyMode::Custom")
+                && general.contains("if !proxy_is_custom.get() {")
+        );
         assert!(general.contains("SettingsCommand::TestNetworkProxy"));
 
         let test = source

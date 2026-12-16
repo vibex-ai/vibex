@@ -232,6 +232,9 @@ pub fn SettingsRoot() -> impl IntoElement {
     let last_shortcut_close_seq = signal(initial.shortcuts.modal_close_seq);
     let last_wsl_close_seq = signal(initial.connections.wsl_dialog_close_seq);
     let last_pair_close_seq = signal(initial.connections.pairing_dialog_close_seq);
+    let last_op_config_sync_seq = signal(initial.operator_access.config_sync_seq);
+    let last_op_token_close_seq = signal(initial.operator_access.token_form_close_seq);
+    let last_im_create_close_seq = signal(initial.im_channels.create_close_seq);
     let last_proxy_url = signal(initial_proxy_url);
     let last_proxy_bypass = signal(initial.network_proxy.bypass.clone());
     let last_browser_start = signal(initial.browser.start_page_url.clone());
@@ -255,11 +258,14 @@ pub fn SettingsRoot() -> impl IntoElement {
                 signals.close_popovers();
                 signals.active_modal.set(None);
                 signals.op_create_open.set(false);
+                signals.op_form_error.set(None);
                 signals.op_confirm.set(None);
                 signals
                     .op_listener_draft
                     .set(OperatorListenerDraft::default());
+                signals.op_listener_error.set(None);
                 signals.im_create_open.set(false);
+                signals.im_create_error.set(None);
                 signals.nightly_confirm_open.set(false);
             }
 
@@ -313,6 +319,49 @@ pub fn SettingsRoot() -> impl IntoElement {
                     Some(ActiveSettingsModal::ConnectionsPairLink)
                 ) {
                     signals.active_modal.set(None);
+                }
+            }
+
+            let op_sync_changed =
+                snap.operator_access.config_sync_seq != last_op_config_sync_seq.get_untracked();
+            if op_sync_changed
+                || (!signals.op_listener_draft.get_untracked().initialized
+                    && snap.operator_access.has_backend)
+            {
+                last_op_config_sync_seq.set(snap.operator_access.config_sync_seq);
+                let prev_expanded = signals.op_listener_draft.get_untracked().advanced_expanded;
+                let op = &snap.operator_access;
+                signals.op_listener_draft.set(OperatorListenerDraft {
+                    initialized: true,
+                    enabled: op.enabled,
+                    bind_address: op.bind_address.clone(),
+                    port_str: op.port.to_string(),
+                    public_mode: op.public_mode,
+                    allowed_hosts_csv: op.allowed_hosts_csv.clone(),
+                    allowed_origins_csv: op.allowed_origins_csv.clone(),
+                    default_rate_limit_str: op.default_rate_limit_per_minute.to_string(),
+                    advanced_expanded: prev_expanded,
+                });
+                signals.op_listener_error.set(None);
+            }
+
+            if snap.operator_access.token_form_close_seq != last_op_token_close_seq.get_untracked()
+            {
+                last_op_token_close_seq.set(snap.operator_access.token_form_close_seq);
+                signals.op_create_open.set(false);
+                signals.op_form_error.set(None);
+            }
+
+            if snap.im_channels.create_close_seq != last_im_create_close_seq.get_untracked() {
+                last_im_create_close_seq.set(snap.im_channels.create_close_seq);
+                signals.im_create_open.set(false);
+                signals.im_create_error.set(None);
+                signals.im_name_draft.set(String::new());
+                signals.im_token_draft.set(String::new());
+                signals.im_chat_id_draft.set(String::new());
+                signals.im_topic_mode_draft.set(false);
+                if let Some(cid) = &snap.im_channels.last_created_channel_id {
+                    signals.im_selected_channel_id.set(Some(cid.clone()));
                 }
             }
 
@@ -530,133 +579,204 @@ pub fn SettingsRoot() -> impl IntoElement {
         }
 
         // Main page body with smooth section-switch entrance transition
+        let wide_channels_sig = computed(move || {
+            let width = root_width.get();
+            let page_width = (width
+                - if wide_layout {
+                    SETTINGS_NAVIGATION_WIDTH
+                } else {
+                    0.0
+                })
+            .max(320.0);
+            page_width >= 560.0
+        });
+        let stacked_sig = computed(move || root_width.get() < 640.0);
         let b_page = b_shell.clone();
         let make_page_content = move || {
             let b_page = b_page.clone();
             dynamic(move || {
-                let snap = snap_sig.get();
-                let width = root_width.get();
-                let stacked_rows = width < 640.0;
-                let page_width = (width
-                    - if wide_layout {
-                        SETTINGS_NAVIGATION_WIDTH
-                    } else {
-                        0.0
-                    })
-                .max(320.0);
-                let active_section = effective_section_for(&snap);
-
-                let reveal_seq = signals.highlight_reveal_seq.get();
-                let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
-                if should_reveal {
-                    last_consumed_reveal_seq.set(reveal_seq);
-                }
-                begin_page_render(section_index(active_section) as u32, should_reveal);
-
+                let active_section = active_section_sig.get();
                 match active_section {
-                    SettingsSection::General => sections_general::render_general_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Appearance => sections_general::render_appearance_page(
-                        &snap,
-                        page_width,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Shortcuts => sections_general::render_shortcuts_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Workbench => sections_general::render_workbench_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Session => sections_workspace::render_session_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Archived => sections_workspace::render_archived_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::HelperAi => sections_workspace::render_helper_ai_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Terminal => sections_tools::render_terminal_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Browser => sections_tools::render_browser_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Computer => sections_tools::render_computer_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Phone => sections_tools::render_phone_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Connections => {
-                        sections_connections::render_connections_section(
-                            &snap, signals, &b_page, theme,
+                    SettingsSection::General => {
+                        let reveal_seq = signals.highlight_reveal_seq.get_untracked();
+                        let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                        if should_reveal {
+                            last_consumed_reveal_seq.set(reveal_seq);
+                        }
+                        begin_page_render(section_index(active_section) as u32, should_reveal);
+                        sections_general::render_general_page(
+                            snap_sig,
+                            stacked_sig,
+                            loc,
+                            signals,
+                            theme,
+                            b_page.clone(),
+                        )
+                    }
+                    SettingsSection::Archived => {
+                        let reveal_seq = signals.highlight_reveal_seq.get_untracked();
+                        let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                        if should_reveal {
+                            last_consumed_reveal_seq.set(reveal_seq);
+                        }
+                        begin_page_render(section_index(active_section) as u32, should_reveal);
+                        sections_workspace::render_archived_page(
+                            snap_sig,
+                            stacked_sig,
+                            loc,
+                            signals,
+                            theme,
+                            b_page.clone(),
+                        )
+                    }
+                    SettingsSection::Browser => {
+                        let reveal_seq = signals.highlight_reveal_seq.get_untracked();
+                        let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                        if should_reveal {
+                            last_consumed_reveal_seq.set(reveal_seq);
+                        }
+                        begin_page_render(section_index(active_section) as u32, should_reveal);
+                        sections_tools::render_browser_page(
+                            snap_sig,
+                            stacked_sig,
+                            loc,
+                            signals,
+                            theme,
+                            b_page.clone(),
                         )
                     }
                     SettingsSection::OperatorAccess => {
                         sections_connections::render_operator_access_section(
-                            &snap, signals, &b_page, theme,
+                            snap_sig,
+                            loc,
+                            signals,
+                            &b_page,
+                            theme,
+                            last_consumed_reveal_seq,
                         )
                     }
                     SettingsSection::Channels => sections_connections::render_channels_section(
-                        &snap,
+                        snap_sig,
+                        loc,
                         signals,
                         &b_page,
                         theme,
-                        page_width >= 560.0,
+                        wide_channels_sig,
                     ),
-                    SettingsSection::Data => {
-                        sections_system::render_data_section(&snap, signals, &b_page, theme)
-                    }
-                    SettingsSection::Developer => {
-                        sections_system::render_developer_section(&snap, signals, &b_page, theme)
-                    }
-                    SettingsSection::About => {
-                        sections_system::render_about_section(&snap, signals, &b_page, theme)
+                    other => {
+                        let b_inner = b_page.clone();
+                        dynamic(move || {
+                            let snap = snap_sig.get();
+                            let width = root_width.get();
+                            let stacked_rows = width < 640.0;
+                            let page_width = (width
+                                - if wide_layout {
+                                    SETTINGS_NAVIGATION_WIDTH
+                                } else {
+                                    0.0
+                                })
+                            .max(320.0);
+
+                            let reveal_seq = signals.highlight_reveal_seq.get();
+                            let should_reveal =
+                                reveal_seq != last_consumed_reveal_seq.get_untracked();
+                            if should_reveal {
+                                last_consumed_reveal_seq.set(reveal_seq);
+                            }
+                            begin_page_render(section_index(other) as u32, should_reveal);
+
+                            match other {
+                                SettingsSection::Appearance => {
+                                    sections_general::render_appearance_page(
+                                        &snap,
+                                        page_width,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Shortcuts => {
+                                    sections_general::render_shortcuts_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Workbench => {
+                                    sections_general::render_workbench_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Session => {
+                                    sections_workspace::render_session_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::HelperAi => {
+                                    sections_workspace::render_helper_ai_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Terminal => sections_tools::render_terminal_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Computer => sections_tools::render_computer_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Phone => sections_tools::render_phone_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Connections => {
+                                    sections_connections::render_connections_section(
+                                        &snap, signals, &b_inner, theme,
+                                    )
+                                }
+                                SettingsSection::Data => sections_system::render_data_section(
+                                    &snap, signals, &b_inner, theme,
+                                ),
+                                SettingsSection::Developer => {
+                                    sections_system::render_developer_section(
+                                        &snap, signals, &b_inner, theme,
+                                    )
+                                }
+                                SettingsSection::About => sections_system::render_about_section(
+                                    &snap, signals, &b_inner, theme,
+                                ),
+                                SettingsSection::General
+                                | SettingsSection::Archived
+                                | SettingsSection::Browser
+                                | SettingsSection::OperatorAccess
+                                | SettingsSection::Channels => view().into_element(),
+                            }
+                        })
+                        .into_element()
                     }
                 }
             })
@@ -1830,5 +1950,47 @@ mod tests {
             !folder_fn.contains("icon_btn(\n                            if expanded"),
             "folder expand must wrap the full row body, not only a chevron icon_btn"
         );
+    }
+
+    #[test]
+    fn search_candidate_titles_align_with_section_highlights() {
+        let all_sections_src = [
+            include_str!("sections_general.rs"),
+            include_str!("sections_workspace.rs"),
+            include_str!("sections_tools.rs"),
+            include_str!("sections_connections.rs"),
+            include_str!("sections_system.rs"),
+        ]
+        .join("\n");
+
+        // Dynamic shortcut row titles are supplied by the desktop shortcut registry.
+        let dynamic_shortcut_titles = [
+            "Toggle sidebar",
+            "切换侧栏",
+            "切換側邊欄",
+            "Toggle conversation / terminal",
+            "切换对话/终端模式",
+            "切換對話/終端機模式",
+        ];
+
+        for locale in [
+            SettingsLocale::En,
+            SettingsLocale::ZhCn,
+            SettingsLocale::ZhTw,
+        ] {
+            for candidate in search::settings_search_candidates(locale, true) {
+                if dynamic_shortcut_titles.contains(&candidate.title) {
+                    continue;
+                }
+                let quoted = format!("\"{}\"", candidate.title);
+                assert!(
+                    all_sections_src.contains(&quoted),
+                    "search candidate {:?} ({:?}, {:?}) must match a rendered section highlight title",
+                    candidate.title,
+                    candidate.section,
+                    locale,
+                );
+            }
+        }
     }
 }
