@@ -1962,6 +1962,21 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn switch_home_session(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn list_home_sessions(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotHomeSessionSummary>> {
+        disconnected_future!()
+    }
+
     fn list_bot_sessions(
         &self,
         _bot_id: vibex_core::BotId,

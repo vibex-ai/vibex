@@ -35,30 +35,30 @@ use vibex_core::{
     BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS,
     BOT_FIRST_LOOK_GREETING_POLICY_ID, BOT_NOOP_CORRELATION_PREFIX,
     BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwRequest, BotBtwResponse,
-    BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId,
-    BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion,
-    BotItemStatus, BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
-    BotManagedSessionSummary, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot,
-    BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
-    BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension,
-    BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomRouteOutcome,
-    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution, BotStallReason,
-    BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal,
-    BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait,
-    BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
-    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode,
-    HandOverSessionRequest, HandOverSessionResult, HandOverTarget, HandOverWorkspaceRequest,
-    HandOverWorkspaceResult, MessageAttachment, MessageProvenance, PermissionMode, ProjectId,
-    ProviderKind, RuntimeOptionAvailability, RuntimeSelectionInteraction, ScheduledTask,
-    ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskPrecheckKind, ScheduledTaskSchedule,
-    ScheduledTaskStatus, ScheduledTaskTarget, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
-    SetDesiredAgentSessionRuntimeRequest, SystemNoticeLevel, SystemNoticePayload, TimelineItem,
-    TimelinePayload, TimelineRedactionState, TimelineSource, UpdateBotRequest,
-    UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
-    WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
-    split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState,
+    BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem,
+    BotItemId, BotItemQuestion, BotItemStatus, BotManagedSessionOrigin, BotManagedSessionRecord,
+    BotManagedSessionState, BotManagedSessionSummary, BotMemoryJournalEntry, BotMemoryScope,
+    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome,
+    BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
+    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
+    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
+    BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary,
+    CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    DelegationWakeMode, HandOverSessionRequest, HandOverSessionResult, HandOverTarget,
+    HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment, MessageProvenance,
+    PermissionMode, ProjectId, ProviderKind, RuntimeOptionAvailability,
+    RuntimeSelectionInteraction, ScheduledTask, ScheduledTaskBotRoutineMode,
+    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskPrecheckKind, ScheduledTaskSchedule, ScheduledTaskStatus, ScheduledTaskTarget,
+    ScheduledTaskUpdateRequest, SendAgentMessageRequest, SendBotMessageRequest,
+    SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
+    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
+    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
+    VibexResult, VibexSessionId, WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
+    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository,
@@ -212,6 +212,18 @@ impl BotHandle {
 
     pub async fn start_fresh_home_chat(&self, bot_id: &BotId) -> VibexResult<AgentSession> {
         self.service.start_fresh_home_chat(bot_id).await
+    }
+
+    pub fn switch_home_session(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<AgentSession> {
+        self.service.switch_home_session(bot_id, session_id)
+    }
+
+    pub fn list_home_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotHomeSessionSummary>> {
+        self.service.list_home_sessions(bot_id)
     }
 
     pub fn list_bot_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotSessionLink>> {
@@ -932,6 +944,12 @@ impl BotHandle {
             RemoteBotAction::StartFreshHomeChat { bot_id } => encode(serde_json::to_value(
                 self.start_fresh_home_chat(&bot_id).await?,
             )),
+            RemoteBotAction::SwitchHomeSession { bot_id, session_id } => encode(
+                serde_json::to_value(self.switch_home_session(&bot_id, &session_id)?),
+            ),
+            RemoteBotAction::ListHomeSessions { bot_id } => {
+                encode(serde_json::to_value(self.list_home_sessions(&bot_id)?))
+            }
             RemoteBotAction::ListBotSessions { bot_id } => {
                 encode(serde_json::to_value(self.list_bot_sessions(&bot_id)?))
             }
@@ -2333,6 +2351,28 @@ impl BotService {
             BotRepository::set_home_session(&conn, &bot.id, Some(&session.id))?;
         }
         Ok(session)
+    }
+
+    fn switch_home_session(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<AgentSession> {
+        let mut conn = self.open()?;
+        let updated = BotSessionRepository::switch_home_session(&mut conn, bot_id, session_id)?;
+        let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "bot_session_not_found",
+                format!("session `{session_id}` not found"),
+            )
+        })?;
+        self.emit(BotEvent::BotUpdated { bot: updated });
+        Ok(session)
+    }
+
+    fn list_home_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotHomeSessionSummary>> {
+        let conn = self.open()?;
+        BotSessionRepository::list_home_session_summaries(&conn, bot_id)
     }
 
     fn list_bot_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotSessionLink>> {
@@ -11338,5 +11378,223 @@ mod tests {
                 .any(|m| m.sender_kind == BotRoomSenderKind::Bot && m.text == "第一部分，第二部分"),
             "expected settled bot reply persisted in room messages, got {messages:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn switch_home_session_emits_update_validates_ownership_and_supports_rpc() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let agent_id = AgentId::parse("claude").expect("agent id");
+        let profile = vibex_config_switch::ProviderConfigService::new(&bots.service.db_path)
+            .create_agent_model_provider_profile(
+                vibex_core::AgentModelProviderProfileCreateRequest {
+                    agent_id: agent_id.clone(),
+                    display_name: "Offline Test Provider".to_string(),
+                    account_alias: None,
+                    base_url: None,
+                    default_model: Some("test-model".to_string()),
+                    small_model: None,
+                    large_model: None,
+                    configured_models: vec![vibex_core::ProviderConfiguredModel {
+                        id: "test-model".to_string(),
+                        display_name: Some("Test Model".to_string()),
+                        enabled: true,
+                        wire_api: None,
+                        capabilities: Default::default(),
+                    }],
+                    reasoning_effort: None,
+                    sandbox_defaults: None,
+                    network_defaults: None,
+                    permission_defaults: None,
+                    provider_options: None,
+                    secret_references: Vec::new(),
+                },
+            )
+            .expect("create offline test provider profile");
+        let test_runtime_selection =
+            SessionRuntimeSelection::provider(agent_id, profile.id, "test-model");
+
+        let bot_a = bots
+            .create_bot(CreateBotRequest {
+                name: "Switch Alpha".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(test_runtime_selection.clone()),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot A");
+        let bot_b = bots
+            .create_bot(CreateBotRequest {
+                name: "Switch Beta".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(test_runtime_selection),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot B");
+
+        let home_a1 = match bot_a.home_session_id.clone() {
+            Some(id) => id,
+            None => {
+                bots.start_fresh_home_chat(&bot_a.id)
+                    .await
+                    .expect("create bot A initial home session")
+                    .id
+            }
+        };
+        let home_b1 = match bot_b.home_session_id.clone() {
+            Some(id) => id,
+            None => {
+                bots.start_fresh_home_chat(&bot_b.id)
+                    .await
+                    .expect("create bot B initial home session")
+                    .id
+            }
+        };
+
+        // Start a fresh home chat for bot A.
+        let home_a2_session = bots
+            .start_fresh_home_chat(&bot_a.id)
+            .await
+            .expect("start fresh chat");
+        assert_ne!(home_a2_session.id, home_a1);
+        assert_eq!(
+            bots.get_bot(&bot_a.id)
+                .expect("get bot A")
+                .home_session_id
+                .as_ref(),
+            Some(&home_a2_session.id)
+        );
+
+        // Subscribe before switching back so we can assert BotEvent::BotUpdated.
+        let mut events = bots.subscribe_events();
+        let switched = bots
+            .switch_home_session(&bot_a.id, &home_a1)
+            .expect("switch back to home_a1");
+        assert_eq!(switched.id, home_a1);
+        assert_eq!(
+            bots.get_bot(&bot_a.id)
+                .expect("get bot A after switch")
+                .home_session_id
+                .as_ref(),
+            Some(&home_a1)
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("BotUpdated event within timeout")
+            .expect("broadcast recv ok");
+        match ev {
+            BotEvent::BotUpdated { bot } => {
+                assert_eq!(bot.id, bot_a.id);
+                assert_eq!(bot.home_session_id.as_ref(), Some(&home_a1));
+            }
+            other => panic!("expected BotEvent::BotUpdated, got {other:?}"),
+        }
+
+        // Summaries reflect both home sessions with only home_a1 marked active.
+        let summaries = bots
+            .list_home_sessions(&bot_a.id)
+            .expect("list home sessions");
+        assert_eq!(summaries.len(), 2);
+        let active_ids: Vec<_> = summaries
+            .iter()
+            .filter(|s| s.is_home)
+            .map(|s| &s.session_id)
+            .collect();
+        assert_eq!(active_ids, vec![&home_a1]);
+
+        // Idempotent switch to already active home_a1 succeeds and emits BotUpdated.
+        let again = bots
+            .switch_home_session(&bot_a.id, &home_a1)
+            .expect("idempotent switch");
+        assert_eq!(again.id, home_a1);
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("idempotent BotUpdated")
+            .expect("broadcast recv ok");
+        assert!(matches!(ev2, BotEvent::BotUpdated { bot } if bot.id == bot_a.id));
+
+        // Remote RPC dispatch works for both SwitchHomeSession and ListHomeSessions.
+        let rpc_switched: AgentSession = serde_json::from_value(
+            bots.execute_remote_action(
+                RemoteBotAction::SwitchHomeSession {
+                    bot_id: bot_a.id.clone(),
+                    session_id: home_a2_session.id.clone(),
+                },
+                "Owner".to_string(),
+            )
+            .await
+            .expect("rpc switch_home_session"),
+        )
+        .expect("decode switched session");
+        assert_eq!(rpc_switched.id, home_a2_session.id);
+
+        let rpc_summaries: Vec<BotHomeSessionSummary> = serde_json::from_value(
+            bots.execute_remote_action(
+                RemoteBotAction::ListHomeSessions {
+                    bot_id: bot_a.id.clone(),
+                },
+                "Owner".to_string(),
+            )
+            .await
+            .expect("rpc list_home_sessions"),
+        )
+        .expect("decode home summaries");
+        assert!(
+            rpc_summaries
+                .iter()
+                .any(|s| s.session_id == home_a2_session.id && s.is_home)
+        );
+
+        // Reject switching bot A to bot B's session.
+        let cross_err = bots
+            .switch_home_session(&bot_a.id, &home_b1)
+            .expect_err("cross-bot session must fail");
+        assert_eq!(cross_err.code, "bot_session_not_owned");
+
+        // Reject switching to a non-home (thread) session belonging to bot A.
+        let room_session = bots
+            .service
+            .create_bot_thread(
+                &bot_a.id,
+                BotSessionKind::Thread,
+                Some("Room Thread".to_string()),
+                Some("room-1".to_string()),
+            )
+            .await
+            .expect("create room thread");
+        let non_home_err = bots
+            .switch_home_session(&bot_a.id, &room_session.id)
+            .expect_err("thread session must not become home");
+        assert_eq!(non_home_err.code, "bot_session_not_home");
+
+        // Reject switching to a nonexistent session.
+        let missing_err = bots
+            .switch_home_session(&bot_a.id, &VibexSessionId::new())
+            .expect_err("unknown session must fail");
+        assert_eq!(missing_err.code, "bot_session_not_owned");
     }
 }

@@ -9714,6 +9714,21 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::StartFreshHomeChat { bot_id })
     }
 
+    fn switch_home_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SwitchHomeSession { bot_id, session_id })
+    }
+
+    fn list_home_sessions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotHomeSessionSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListHomeSessions { bot_id })
+    }
+
     fn list_bot_sessions(
         &self,
         bot_id: vibex_core::BotId,

@@ -251,6 +251,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let main_stage_size = signal((960.0_f32, 720.0_f32));
     let quick_menu_open = signal(false);
     let runtime_menu_open = signal(false);
+    let history_menu_open = signal(false);
     let chat_runtime_picker = BotRuntimePickerSignals::new();
     let inspector_open = signal(false);
     let initial_inspector_width = snapshot.with_untracked(|s| {
@@ -276,10 +277,13 @@ pub fn BotMainRoot() -> impl IntoElement {
     let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
     spawn(async move {
         while let Some(scope) = dismiss_rx.next().await {
-            if matches!(scope, OverlayDismissScope::Main | OverlayDismissScope::All)
-                && bubble_context_menu.get_untracked().is_some()
-            {
-                bubble_context_menu.set(None);
+            if matches!(scope, OverlayDismissScope::Main | OverlayDismissScope::All) {
+                if bubble_context_menu.get_untracked().is_some() {
+                    bubble_context_menu.set(None);
+                }
+                if history_menu_open.get_untracked() {
+                    history_menu_open.set(false);
+                }
             }
         }
     });
@@ -363,6 +367,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                 bubble_context_menu.set(None);
                 quick_menu_open.set(false);
                 runtime_menu_open.set(false);
+                history_menu_open.set(false);
                 chat_runtime_picker.reset();
                 inspector_signals.runtime_edit_open.set(false);
                 inspector_resizing.set(false);
@@ -492,6 +497,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                             bubble_context_menu,
                             quick_menu_open,
                             runtime_menu_open,
+                            history_menu_open,
                             chat_runtime_picker,
                             inspector_open,
                             inspector_signals.tab,
