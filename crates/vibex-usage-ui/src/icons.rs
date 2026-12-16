@@ -49,6 +49,20 @@ pub fn chevron_up() -> ImageSrc {
     make(r#"<path d="m18 15-6-6-6 6"/>"#)
 }
 
+pub fn chevron_left() -> ImageSrc {
+    make(r#"<path d="m15 18-6-6 6-6"/>"#)
+}
+
+pub fn chevron_right() -> ImageSrc {
+    make(r#"<path d="m9 18 6-6-6-6"/>"#)
+}
+
+pub fn calendar() -> ImageSrc {
+    make(
+        r#"<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>"#,
+    )
+}
+
 pub fn bar_chart() -> ImageSrc {
     make(r#"<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>"#)
 }

@@ -248,6 +248,10 @@ impl Default for UsageSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UsageCommand {
     ChooseRange(AgentUsageRange),
+    ChooseCustomRange {
+        start_date: String,
+        end_date: String,
+    },
     ChooseDimension(AgentUsageDimension),
     ToggleFilter {
         kind: UsageFilterKind,

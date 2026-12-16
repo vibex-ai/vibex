@@ -402,6 +402,7 @@ pub enum AgentUsageRange {
     Last7Days,
     Last30Days,
     AllTime,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,6 +471,14 @@ impl AgentUsageTimeZone {
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentUsageStatisticsRequest {
     pub range: AgentUsageRange,
+    /// Inclusive start calendar date (`YYYY-MM-DD`, interpreted in `time_zone`)
+    /// when `range == AgentUsageRange::Custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_start_date: Option<String>,
+    /// Inclusive end calendar date (`YYYY-MM-DD`, interpreted in `time_zone`)
+    /// when `range == AgentUsageRange::Custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_end_date: Option<String>,
     pub agent_ids: Vec<AgentId>,
     pub project_ids: Vec<ProjectId>,
     /// The authentication source a turn ran through, as an id.
@@ -748,9 +757,31 @@ mod tests {
     fn request_defaults_to_honest_seven_day_total_view() {
         let request = AgentUsageStatisticsRequest::default();
         assert_eq!(request.range, AgentUsageRange::Last7Days);
+        assert_eq!(request.custom_start_date, None);
+        assert_eq!(request.custom_end_date, None);
         assert_eq!(request.dimension, AgentUsageDimension::Time);
         assert_eq!(request.trend_metric, AgentUsageTrendMetric::TotalTokens);
         assert!(request.time_zone.validate());
+
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert!(encoded.get("customStartDate").is_none());
+        assert!(encoded.get("customEndDate").is_none());
+    }
+
+    #[test]
+    fn custom_range_request_round_trips_dates() {
+        let request = AgentUsageStatisticsRequest {
+            range: AgentUsageRange::Custom,
+            custom_start_date: Some("2026-12-01".to_string()),
+            custom_end_date: Some("2026-12-10".to_string()),
+            ..AgentUsageStatisticsRequest::default()
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["range"], "custom");
+        assert_eq!(encoded["customStartDate"], "2026-12-01");
+        assert_eq!(encoded["customEndDate"], "2026-12-10");
+        let decoded: AgentUsageStatisticsRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, request);
     }
 
     #[test]

@@ -4,13 +4,14 @@
 
 use std::sync::Arc;
 
+use chrono::{Duration, NaiveDate};
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     AgentQuotaWindow, AgentSubscriptionQuota, AgentUsageAggregate, AgentUsageDimension,
-    AgentUsageDimensionRow, AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRankedEntry,
-    AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics, AgentUsageTrendBucket,
-    AgentUsageTrendMetric,
+    AgentUsageDimensionRow, AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRange,
+    AgentUsageRankedEntry, AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
+    AgentUsageTrendBucket, AgentUsageTrendMetric,
 };
 
 use crate::{
@@ -23,17 +24,18 @@ use crate::{
         render_token_composition_donut, render_trend_bar_chart, trend_series_catalog,
     },
     controls::{
-        SegmentItem, active_filter_chips_bar, filter_dropdown_popover, filter_trigger_btn,
-        ghost_btn, secondary_btn, segmented_control, skeleton_bar, status_badge, usage_card,
-        usage_tooltip,
+        SegmentItem, active_filter_chips_bar, custom_range_popover, filter_dropdown_popover,
+        filter_trigger_btn, ghost_btn, secondary_btn, segmented_control, skeleton_bar,
+        status_badge, usage_card, usage_tooltip,
     },
     format::{
         cache_hit_detail, compute_period_trend_delta, coverage_compact_label, coverage_detail,
         dimension_label, dimension_tab_label, format_balance_amount, format_basis_points,
-        format_compact_number, format_full_number, format_reset_countdown, format_timestamp,
-        metric_coverage_label, metric_detail, metric_full_value, quota_grid_columns,
-        quota_is_active, quota_status_label, sorted_visible_quotas, summary_columns,
-        usage_metric_compact_text, usage_range_index, usage_range_label,
+        format_compact_number, format_custom_range_trigger_label, format_full_number,
+        format_iso_date, format_reset_countdown, format_timestamp, metric_coverage_label,
+        metric_detail, metric_full_value, month_first_day, parse_iso_date, quota_grid_columns,
+        quota_is_active, quota_status_label, resolve_today_date, sorted_visible_quotas,
+        summary_columns, usage_metric_compact_text, usage_range_label,
         visible_output_tokens_without_thought_double_count,
     },
     icons,
@@ -45,6 +47,12 @@ use crate::{
 pub struct UsageUiSignals {
     pub open_filter: Signal<Option<UsageFilterKind>>,
     pub filter_search: Signal<String>,
+    pub custom_range_open: Signal<bool>,
+    pub custom_range_month: Signal<NaiveDate>,
+    pub custom_draft_start: Signal<Option<NaiveDate>>,
+    pub custom_draft_end: Signal<Option<NaiveDate>>,
+    pub custom_start_text: Signal<String>,
+    pub custom_end_text: Signal<String>,
     pub trend_view: Signal<UsageTrendView>,
     pub enabled_trend_metrics: Signal<Vec<AgentUsageTrendMetric>>,
     pub heatmap_metric: Signal<UsageHeatmapMetric>,
@@ -74,38 +82,257 @@ pub fn render_toolbar(
     signals: UsageUiSignals,
     bridge: Arc<UsageBridge>,
 ) -> View {
-    // Range segmented control updates reactively without rebuilding filter triggers/popovers
+    // Unified range segmented track: preset ranges + stably anchored Custom date range trigger
+    let custom_range_ref = element_ref();
+    let custom_open_sig = signals.custom_range_open;
+    let open_filter_for_range = signals.open_filter;
+    let filter_search_for_range = signals.filter_search;
+
     let b_range_outer = bridge.clone();
-    let range_ctrl = dynamic(move || {
-        let (locale, active_range_idx, theme) = snapshot.with(|snap| {
+    let preset_segments = dynamic(move || {
+        let (locale, active_range, theme) = snapshot.with(|snap| {
             (
                 snap.locale,
-                usage_range_index(snap.request.range),
+                snap.request.range,
                 UsageTheme::from_snapshot(snap),
             )
         });
-        let range_items: Vec<SegmentItem> = USAGE_RANGES
-            .iter()
-            .map(|r| SegmentItem {
-                label: usage_range_label(*r, locale).to_string(),
-                icon: None,
-            })
-            .collect();
-        let b_range = b_range_outer.clone();
-        segmented_control(
-            range_items,
-            active_range_idx,
-            false,
-            28.0,
-            theme,
-            move |idx| {
-                if let Some(&range) = USAGE_RANGES.get(idx) {
+        let mut row = view().flex_row().items_center().flex_shrink_0();
+        for &range in &USAGE_RANGES {
+            let selected = active_range == range;
+            let bg = if selected {
+                theme.surface_tile
+            } else {
+                rgba(0x00000000).into()
+            };
+            let hover_bg = if selected {
+                theme.surface_tile
+            } else {
+                theme.surface_hover
+            };
+            let fg = if selected { theme.fg } else { theme.fg_muted };
+            let b_range = b_range_outer.clone();
+
+            let mut seg = button()
+                .on_press(move || {
+                    custom_open_sig.set(false);
+                    open_filter_for_range.set(None);
+                    filter_search_for_range.set(String::new());
                     b_range.send(UsageCommand::ChooseRange(range));
-                }
-            },
-        )
-        .into_element()
+                })
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .bg(bg)
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
+                .active(|s| s.opacity(0.86));
+
+            if selected {
+                seg = seg.shadow_sm();
+            }
+
+            seg = seg.child(
+                text(usage_range_label(range, locale))
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(fg)
+                    .truncate(),
+            );
+            row = row.child(seg);
+        }
+        row.into_element()
     });
+
+    let custom_month_sig = signals.custom_range_month;
+    let custom_draft_start_sig = signals.custom_draft_start;
+    let custom_draft_end_sig = signals.custom_draft_end;
+    let custom_start_text_sig = signals.custom_start_text;
+    let custom_end_text_sig = signals.custom_end_text;
+
+    let custom_segment_btn = dynamic(move || {
+        let is_open = custom_open_sig.get();
+        let (is_custom_active, label, tooltip_text, theme) = snapshot.with(|snap| {
+            let theme = UsageTheme::from_snapshot(snap);
+            let is_custom = snap.request.range == AgentUsageRange::Custom;
+            let today = resolve_today_date(snap.now_ms);
+            let label = if is_custom {
+                format_custom_range_trigger_label(
+                    snap.request.custom_start_date.as_deref(),
+                    snap.request.custom_end_date.as_deref(),
+                    today,
+                    snap.locale,
+                )
+            } else {
+                usage_range_label(AgentUsageRange::Custom, snap.locale).to_string()
+            };
+            let tooltip_text = if is_custom {
+                match (
+                    snap.request.custom_start_date.as_deref(),
+                    snap.request.custom_end_date.as_deref(),
+                ) {
+                    (Some(s), Some(e)) => Some(format!("{s} ~ {e}")),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (is_custom, label, tooltip_text, theme)
+        });
+
+        let bg = if is_custom_active {
+            theme.surface_tile
+        } else if is_open {
+            theme.surface_hover
+        } else {
+            rgba(0x00000000).into()
+        };
+        let hover_bg = if is_custom_active {
+            theme.surface_tile
+        } else {
+            theme.surface_hover
+        };
+        let fg = if is_custom_active || is_open {
+            theme.fg
+        } else {
+            theme.fg_muted
+        };
+
+        let mut seg = button()
+            .on_press(move || {
+                open_filter_for_range.set(None);
+                filter_search_for_range.set(String::new());
+                if custom_open_sig.get_untracked() {
+                    custom_open_sig.set(false);
+                } else {
+                    let (start, end, month) = snapshot.with_untracked(|snap| {
+                        let today = resolve_today_date(snap.now_ms);
+                        let existing = if snap.request.range == AgentUsageRange::Custom {
+                            snap.request
+                                .custom_start_date
+                                .as_deref()
+                                .and_then(parse_iso_date)
+                                .zip(
+                                    snap.request
+                                        .custom_end_date
+                                        .as_deref()
+                                        .and_then(parse_iso_date),
+                                )
+                                .filter(|(s, e)| s <= e)
+                        } else {
+                            None
+                        };
+                        let (s, e) = existing.unwrap_or((today - Duration::days(6), today));
+                        (s, e, month_first_day(e))
+                    });
+                    custom_draft_start_sig.set(Some(start));
+                    custom_draft_end_sig.set(Some(end));
+                    custom_start_text_sig.set(format_iso_date(start));
+                    custom_end_text_sig.set(format_iso_date(end));
+                    custom_month_sig.set(month);
+                    custom_open_sig.set(true);
+                }
+            })
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .h(px(24.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .flex_shrink_0()
+            .bg(bg)
+            .transition_all()
+            .duration(120.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover_bg))
+            .active(|s| s.opacity(0.86))
+            .child(
+                svg(icons::calendar())
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(fg),
+            )
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .font_weight(if is_custom_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .tabular_nums()
+                    .text_color(fg)
+                    .truncate(),
+            );
+
+        if is_custom_active {
+            seg = seg.shadow_sm();
+        }
+        if let Some(tip) = tooltip_text {
+            seg = seg.tooltip(usage_tooltip(tip, theme));
+        }
+
+        seg.into_element()
+    });
+
+    // Keep the anchor wrapper stably mounted across snapshot & popover changes
+    // so NSH's root overlay stays locked to the Custom segment trigger.
+    let custom_segment_anchor = view()
+        .element_ref(&custom_range_ref)
+        .flex_shrink_0()
+        .child(custom_segment_btn);
+
+    let b_custom = bridge.clone();
+    let custom_popover_slot = dynamic(move || {
+        if !custom_open_sig.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        custom_range_popover(
+            &custom_range_ref,
+            snapshot,
+            custom_month_sig,
+            custom_draft_start_sig,
+            custom_draft_end_sig,
+            custom_start_text_sig,
+            custom_end_text_sig,
+            b_custom.clone(),
+            move || custom_open_sig.set(false),
+        )
+    });
+
+    let range_ctrl = view()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .p(px(2.0))
+                .rounded(px(8.0))
+                .bg(move || {
+                    snapshot
+                        .with(UsageTheme::from_snapshot)
+                        .segmented_track(false)
+                })
+                .child(preset_segments)
+                .child(custom_segment_anchor),
+        )
+        .child(custom_popover_slot);
 
     let filter_kinds = [
         UsageFilterKind::Agent,
@@ -124,6 +351,7 @@ pub fn render_toolbar(
         let b_popover = bridge.clone();
 
         let trigger = filter_trigger_btn(&trigger_ref, kind, snapshot, open_sig, move || {
+            custom_open_sig.set(false);
             search_sig.set(String::new());
             if open_sig.get_untracked() == Some(kind) {
                 open_sig.set(None);

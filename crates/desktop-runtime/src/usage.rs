@@ -155,18 +155,19 @@ impl AgentUsageService {
     ) -> VibexResult<AgentUsageStatistics> {
         validate_request(&request)?;
         let time_zone = ResolvedUsageTimeZone::resolve(&request.time_zone)?;
-        let bounds = query_bounds(request.range, &time_zone, generated_at_ms)?;
+        let bounds = query_bounds(&request, &time_zone, generated_at_ms)?;
         let annual_buckets = build_annual_time_buckets(&time_zone, generated_at_ms)?;
         let annual_start_at_ms = annual_buckets
             .first()
             .map(|bucket| bucket.start_at_ms)
             .unwrap_or(bounds.start_at_ms);
+        let annual_end_at_ms = generated_at_ms.saturating_add(1);
         let mut connection = open_database(&self.db_path)?;
         apply_migrations(&mut connection)?;
         let all_facts = AgentUsageRepository::list_facts_in_range(
             &connection,
             bounds.start_at_ms.min(annual_start_at_ms),
-            bounds.end_at_ms,
+            bounds.end_at_ms.max(annual_end_at_ms),
             MAX_AGENT_USAGE_QUERY_ROWS.saturating_add(1),
         )?;
         if all_facts.len() > MAX_AGENT_USAGE_QUERY_ROWS {
@@ -185,12 +186,11 @@ impl AgentUsageService {
             .iter()
             .filter(|projection| {
                 projection.fact.dispatched_at_ms >= annual_start_at_ms
-                    && projection.fact.dispatched_at_ms < bounds.end_at_ms
+                    && projection.fact.dispatched_at_ms < annual_end_at_ms
             })
             .filter(|projection| matches_filters(projection, &request))
             .collect::<Vec<_>>();
-        let buckets =
-            build_time_buckets(request.range, &time_zone, generated_at_ms, facts.as_slice())?;
+        let buckets = build_time_buckets(&request, &time_zone, generated_at_ms, facts.as_slice())?;
         let trend_buckets = buckets
             .iter()
             .map(|bucket| {
@@ -222,7 +222,7 @@ impl AgentUsageService {
             request.sort_direction,
         );
         let annual =
-            build_annual_projection(annual_buckets, annual_facts.as_slice(), bounds.end_at_ms)?;
+            build_annual_projection(annual_buckets, annual_facts.as_slice(), annual_end_at_ms)?;
         let breakdowns = build_breakdowns(facts.as_slice(), &time_zone)?;
 
         Ok(AgentUsageStatistics {
@@ -255,6 +255,44 @@ fn token_usage_from_fact(fact: AgentTurnUsageFact) -> AgentTokenUsage {
     }
 }
 
+const MAX_CUSTOM_USAGE_RANGE_DAYS: i64 = 3_660;
+const MAX_CUSTOM_DAILY_BUCKET_DAYS: i64 = 93;
+
+fn parse_custom_date_range(
+    request: &AgentUsageStatisticsRequest,
+) -> VibexResult<Option<(NaiveDate, NaiveDate)>> {
+    if request.range != AgentUsageRange::Custom {
+        return Ok(None);
+    }
+    let parse_date = |value: Option<&str>| -> VibexResult<NaiveDate> {
+        let raw = value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "agent_usage_custom_range_invalid",
+                    "Custom usage range requires both start and end dates in YYYY-MM-DD format",
+                )
+            })?;
+        NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+            VibexError::validation(
+                "agent_usage_custom_range_invalid",
+                "Custom usage range dates must be valid YYYY-MM-DD calendar dates",
+            )
+        })
+    };
+    let start = parse_date(request.custom_start_date.as_deref())?;
+    let end = parse_date(request.custom_end_date.as_deref())?;
+    let span_days = end.signed_duration_since(start).num_days();
+    if !(0..=MAX_CUSTOM_USAGE_RANGE_DAYS).contains(&span_days) {
+        return Err(VibexError::validation(
+            "agent_usage_custom_range_invalid",
+            "Custom usage range start date must not be after end date and must stay within 10 years",
+        ));
+    }
+    Ok(Some((start, end)))
+}
+
 fn validate_request(request: &AgentUsageStatisticsRequest) -> VibexResult<()> {
     if !request.time_zone.validate() {
         return Err(VibexError::validation(
@@ -262,6 +300,7 @@ fn validate_request(request: &AgentUsageStatisticsRequest) -> VibexResult<()> {
             "Agent usage time zone offset is invalid",
         ));
     }
+    parse_custom_date_range(request)?;
     if request.model_ids.iter().any(|model| {
         model.trim().is_empty() || model.len() > 512 || model.chars().any(char::is_control)
     }) {
@@ -371,7 +410,7 @@ fn fact_is_in_bounds(projection: &AgentUsageFactProjection, bounds: &QueryBounds
 }
 
 fn query_bounds(
-    range: AgentUsageRange,
+    request: &AgentUsageStatisticsRequest,
     time_zone: &ResolvedUsageTimeZone,
     now_ms: i64,
 ) -> VibexResult<QueryBounds> {
@@ -382,23 +421,53 @@ fn query_bounds(
         ));
     }
     let today = time_zone.local_datetime(now_ms)?.date();
-    let (start_at_ms, bucket_kind) = match range {
-        AgentUsageRange::Today => (local_midnight(*time_zone, today)?, "hour"),
-        AgentUsageRange::Last7Days => (
-            local_midnight(*time_zone, today - Duration::days(6))?,
-            "day",
-        ),
-        AgentUsageRange::Last30Days => (
-            local_midnight(*time_zone, today - Duration::days(29))?,
-            "day",
-        ),
-        AgentUsageRange::AllTime => (0, "month"),
-    };
-    Ok(QueryBounds {
-        start_at_ms,
-        end_at_ms: now_ms.saturating_add(1),
-        bucket_kind,
-    })
+    let default_end_at_ms = now_ms.saturating_add(1);
+    match request.range {
+        AgentUsageRange::Today => Ok(QueryBounds {
+            start_at_ms: local_midnight(*time_zone, today)?,
+            end_at_ms: default_end_at_ms,
+            bucket_kind: "hour",
+        }),
+        AgentUsageRange::Last7Days => Ok(QueryBounds {
+            start_at_ms: local_midnight(*time_zone, today - Duration::days(6))?,
+            end_at_ms: default_end_at_ms,
+            bucket_kind: "day",
+        }),
+        AgentUsageRange::Last30Days => Ok(QueryBounds {
+            start_at_ms: local_midnight(*time_zone, today - Duration::days(29))?,
+            end_at_ms: default_end_at_ms,
+            bucket_kind: "day",
+        }),
+        AgentUsageRange::AllTime => Ok(QueryBounds {
+            start_at_ms: 0,
+            end_at_ms: default_end_at_ms,
+            bucket_kind: "month",
+        }),
+        AgentUsageRange::Custom => {
+            let (start_date, end_date) = parse_custom_date_range(request)?.ok_or_else(|| {
+                VibexError::validation(
+                    "agent_usage_custom_range_invalid",
+                    "Custom usage range requires valid start and end dates",
+                )
+            })?;
+            let start_at_ms = local_midnight(*time_zone, start_date)?;
+            let exclusive_end_ms = local_midnight(*time_zone, next_date(end_date)?)?;
+            let end_at_ms = exclusive_end_ms.min(default_end_at_ms).max(start_at_ms);
+            let day_count = end_date.signed_duration_since(start_date).num_days() + 1;
+            let bucket_kind = if day_count <= 1 {
+                "hour"
+            } else if day_count <= MAX_CUSTOM_DAILY_BUCKET_DAYS {
+                "day"
+            } else {
+                "month"
+            };
+            Ok(QueryBounds {
+                start_at_ms,
+                end_at_ms,
+                bucket_kind,
+            })
+        }
+    }
 }
 
 struct TimeBucket {
@@ -407,50 +476,93 @@ struct TimeBucket {
     end_at_ms: i64,
 }
 
+fn build_hourly_buckets_for_date(
+    date: NaiveDate,
+    time_zone: &ResolvedUsageTimeZone,
+) -> VibexResult<Vec<TimeBucket>> {
+    let start = local_midnight(*time_zone, date)?;
+    let end = local_midnight(*time_zone, next_date(date)?)?;
+    let mut buckets = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let next = cursor.saturating_add(3_600_000).min(end);
+        buckets.push(TimeBucket {
+            label: time_zone
+                .local_datetime(cursor)?
+                .format("%H:00")
+                .to_string(),
+            start_at_ms: cursor,
+            end_at_ms: next,
+        });
+        cursor = next;
+    }
+    Ok(buckets)
+}
+
+fn build_daily_buckets_for_span(
+    first: NaiveDate,
+    day_count: i64,
+    time_zone: &ResolvedUsageTimeZone,
+) -> VibexResult<Vec<TimeBucket>> {
+    (0..day_count)
+        .map(|index| {
+            let date = first + Duration::days(index);
+            Ok(TimeBucket {
+                label: date.format("%Y-%m-%d").to_string(),
+                start_at_ms: local_midnight(*time_zone, date)?,
+                end_at_ms: local_midnight(*time_zone, next_date(date)?)?,
+            })
+        })
+        .collect()
+}
+
+fn build_monthly_buckets_for_dates(
+    first_date: NaiveDate,
+    last_date: NaiveDate,
+    time_zone: &ResolvedUsageTimeZone,
+) -> VibexResult<Vec<TimeBucket>> {
+    let mut month = first_date.with_day(1).ok_or_else(|| {
+        VibexError::validation(
+            "agent_usage_month_invalid",
+            "Agent usage month boundary is invalid",
+        )
+    })?;
+    let final_month = last_date.with_day(1).ok_or_else(|| {
+        VibexError::validation(
+            "agent_usage_month_invalid",
+            "Agent usage month boundary is invalid",
+        )
+    })?;
+    let mut buckets = Vec::new();
+    while month <= final_month {
+        let next = next_month(month)?;
+        buckets.push(TimeBucket {
+            label: month.format("%Y-%m").to_string(),
+            start_at_ms: local_midnight(*time_zone, month)?,
+            end_at_ms: local_midnight(*time_zone, next)?,
+        });
+        month = next;
+    }
+    Ok(buckets)
+}
+
 fn build_time_buckets(
-    range: AgentUsageRange,
+    request: &AgentUsageStatisticsRequest,
     time_zone: &ResolvedUsageTimeZone,
     now_ms: i64,
     facts: &[&AgentUsageFactProjection],
 ) -> VibexResult<Vec<TimeBucket>> {
     let today = time_zone.local_datetime(now_ms)?.date();
-    match range {
-        AgentUsageRange::Today => {
-            let start = local_midnight(*time_zone, today)?;
-            let end = local_midnight(*time_zone, next_date(today)?)?;
-            let mut buckets = Vec::new();
-            let mut cursor = start;
-            while cursor < end {
-                let next = cursor.saturating_add(3_600_000).min(end);
-                buckets.push(TimeBucket {
-                    label: time_zone
-                        .local_datetime(cursor)?
-                        .format("%H:00")
-                        .to_string(),
-                    start_at_ms: cursor,
-                    end_at_ms: next,
-                });
-                cursor = next;
-            }
-            Ok(buckets)
-        }
+    match request.range {
+        AgentUsageRange::Today => build_hourly_buckets_for_date(today, time_zone),
         AgentUsageRange::Last7Days | AgentUsageRange::Last30Days => {
-            let day_count = if range == AgentUsageRange::Last7Days {
+            let day_count = if request.range == AgentUsageRange::Last7Days {
                 7
             } else {
                 30
             };
             let first = today - Duration::days(day_count - 1);
-            (0..day_count)
-                .map(|index| {
-                    let date = first + Duration::days(index);
-                    Ok(TimeBucket {
-                        label: date.format("%Y-%m-%d").to_string(),
-                        start_at_ms: local_midnight(*time_zone, date)?,
-                        end_at_ms: local_midnight(*time_zone, next_date(date)?)?,
-                    })
-                })
-                .collect()
+            build_daily_buckets_for_span(first, day_count, time_zone)
         }
         AgentUsageRange::AllTime => {
             let first_date = facts
@@ -464,29 +576,23 @@ fn build_time_buckets(
                 })
                 .transpose()?
                 .unwrap_or(today);
-            let mut month = first_date.with_day(1).ok_or_else(|| {
+            build_monthly_buckets_for_dates(first_date, today, time_zone)
+        }
+        AgentUsageRange::Custom => {
+            let (start_date, end_date) = parse_custom_date_range(request)?.ok_or_else(|| {
                 VibexError::validation(
-                    "agent_usage_month_invalid",
-                    "Agent usage month boundary is invalid",
+                    "agent_usage_custom_range_invalid",
+                    "Custom usage range requires valid start and end dates",
                 )
             })?;
-            let final_month = today.with_day(1).ok_or_else(|| {
-                VibexError::validation(
-                    "agent_usage_month_invalid",
-                    "Agent usage month boundary is invalid",
-                )
-            })?;
-            let mut buckets = Vec::new();
-            while month <= final_month {
-                let next = next_month(month)?;
-                buckets.push(TimeBucket {
-                    label: month.format("%Y-%m").to_string(),
-                    start_at_ms: local_midnight(*time_zone, month)?,
-                    end_at_ms: local_midnight(*time_zone, next)?,
-                });
-                month = next;
+            let day_count = end_date.signed_duration_since(start_date).num_days() + 1;
+            if day_count <= 1 {
+                build_hourly_buckets_for_date(start_date, time_zone)
+            } else if day_count <= MAX_CUSTOM_DAILY_BUCKET_DAYS {
+                build_daily_buckets_for_span(start_date, day_count, time_zone)
+            } else {
+                build_monthly_buckets_for_dates(start_date, end_date, time_zone)
             }
-            Ok(buckets)
         }
     }
 }
@@ -1959,6 +2065,86 @@ mod tests {
                 "range {range:?}"
             );
         }
+
+        // Single-day custom range -> 24 hourly buckets
+        let single_day = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    range: AgentUsageRange::Custom,
+                    custom_start_date: Some("2026-07-25".to_string()),
+                    custom_end_date: Some("2026-07-25".to_string()),
+                    ..fixed_request(AgentUsageRange::Custom)
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(single_day.totals.requests, 1);
+        assert_eq!(single_day.trend_buckets.len(), 24);
+        assert_eq!(single_day.effective_range.bucket_kind, "hour");
+        // Annual projection still includes events after the custom end date.
+        assert_eq!(
+            single_day
+                .annual
+                .as_ref()
+                .unwrap()
+                .days
+                .iter()
+                .map(|day| day.requests)
+                .sum::<u64>(),
+            7
+        );
+
+        // Multi-day custom range -> daily buckets
+        let multi_day = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    range: AgentUsageRange::Custom,
+                    custom_start_date: Some("2026-07-02".to_string()),
+                    custom_end_date: Some("2026-07-25".to_string()),
+                    ..fixed_request(AgentUsageRange::Custom)
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(multi_day.totals.requests, 3);
+        assert_eq!(multi_day.trend_buckets.len(), 24);
+        assert_eq!(multi_day.effective_range.bucket_kind, "day");
+
+        // Long custom range (> 93 days) -> monthly buckets
+        let long_span = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    range: AgentUsageRange::Custom,
+                    custom_start_date: Some("2026-04-01".to_string()),
+                    custom_end_date: Some("2026-07-31".to_string()),
+                    ..fixed_request(AgentUsageRange::Custom)
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(long_span.totals.requests, 7);
+        assert_eq!(long_span.trend_buckets.len(), 4);
+        assert_eq!(long_span.effective_range.bucket_kind, "month");
+
+        // Invalid custom ranges are rejected with validation errors
+        assert!(
+            service
+                .query_statistics_at(fixed_request(AgentUsageRange::Custom), now)
+                .is_err()
+        );
+        assert!(
+            service
+                .query_statistics_at(
+                    AgentUsageStatisticsRequest {
+                        range: AgentUsageRange::Custom,
+                        custom_start_date: Some("2026-07-30".to_string()),
+                        custom_end_date: Some("2026-07-25".to_string()),
+                        ..fixed_request(AgentUsageRange::Custom)
+                    },
+                    now,
+                )
+                .is_err()
+        );
     }
 
     #[test]

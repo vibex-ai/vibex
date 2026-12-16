@@ -312,8 +312,38 @@ impl UsageView {
     }
 
     fn choose_range(&mut self, range: AgentUsageRange, cx: &mut Context<Self>) {
-        if self.request.range != range {
+        let clears_custom = range != AgentUsageRange::Custom
+            && (self.request.custom_start_date.is_some() || self.request.custom_end_date.is_some());
+        if self.request.range != range || clears_custom {
             self.request.range = range;
+            if range != AgentUsageRange::Custom {
+                self.request.custom_start_date = None;
+                self.request.custom_end_date = None;
+            }
+            self.refresh(cx);
+        }
+    }
+
+    fn choose_custom_range(
+        &mut self,
+        start_date: String,
+        end_date: String,
+        cx: &mut Context<Self>,
+    ) {
+        let start = start_date.trim().to_string();
+        let end = end_date.trim().to_string();
+        if start.is_empty() || end.is_empty() {
+            return;
+        }
+        let next_start = Some(start);
+        let next_end = Some(end);
+        if self.request.range != AgentUsageRange::Custom
+            || self.request.custom_start_date != next_start
+            || self.request.custom_end_date != next_end
+        {
+            self.request.range = AgentUsageRange::Custom;
+            self.request.custom_start_date = next_start;
+            self.request.custom_end_date = next_end;
             self.refresh(cx);
         }
     }
@@ -413,6 +443,10 @@ impl UsageView {
     fn handle_nsh_command(&mut self, cmd: UsageCommand, cx: &mut Context<Self>) {
         match cmd {
             UsageCommand::ChooseRange(range) => self.choose_range(range, cx),
+            UsageCommand::ChooseCustomRange {
+                start_date,
+                end_date,
+            } => self.choose_custom_range(start_date, end_date, cx),
             UsageCommand::ChooseDimension(dim) => self.choose_dimension(dim, cx),
             UsageCommand::ToggleFilter { kind, id } => self.toggle_filter(kind, id, cx),
             UsageCommand::ClearFilter(kind) => self.clear_filter(kind, cx),
@@ -1314,8 +1348,24 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| UsageView::new());
 
         view.update(cx, |this, cx| {
+            this.handle_nsh_command(
+                UsageCommand::ChooseCustomRange {
+                    start_date: "2026-03-01".to_string(),
+                    end_date: "2026-03-15".to_string(),
+                },
+                cx,
+            );
+            assert_eq!(this.request.range, AgentUsageRange::Custom);
+            assert_eq!(
+                this.request.custom_start_date.as_deref(),
+                Some("2026-03-01")
+            );
+            assert_eq!(this.request.custom_end_date.as_deref(), Some("2026-03-15"));
+
             this.handle_nsh_command(UsageCommand::ChooseRange(AgentUsageRange::Last7Days), cx);
             assert_eq!(this.request.range, AgentUsageRange::Last7Days);
+            assert_eq!(this.request.custom_start_date, None);
+            assert_eq!(this.request.custom_end_date, None);
 
             this.handle_nsh_command(
                 UsageCommand::ChooseDimension(AgentUsageDimension::Model),

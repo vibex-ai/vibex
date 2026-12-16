@@ -29,7 +29,7 @@ pub use crate::bridge::{
 use crate::{
     charts::render_weekday_hour_heatmap,
     controls::{centered_message, empty_usage_state, loading_skeleton_dashboard, status_banner},
-    format::usage_content_state,
+    format::{month_first_day, resolve_today_date, usage_content_state},
     sections::{
         UsageUiSignals, render_dimensions_table_card, render_insights_grid,
         render_subscription_quotas_card, render_summary_grid, render_toolbar, render_trend_card,
@@ -63,9 +63,18 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
 
     let viewport_width = signal(1160.0_f32);
+    let initial_month = month_first_day(resolve_today_date(
+        snapshot.with_untracked(|snap| snap.now_ms),
+    ));
     let signals = UsageUiSignals {
         open_filter: signal(None),
         filter_search: signal(String::new()),
+        custom_range_open: signal(false),
+        custom_range_month: signal(initial_month),
+        custom_draft_start: signal(None),
+        custom_draft_end: signal(None),
+        custom_start_text: signal(String::new()),
+        custom_end_text: signal(String::new()),
         trend_view: signal(UsageTrendView::Bars),
         enabled_trend_metrics: signal(vec![
             AgentUsageTrendMetric::InputTokens,
@@ -302,6 +311,18 @@ mod tests {
             rx.try_recv().ok(),
             Some(UsageCommand::ChooseRange(AgentUsageRange::Last30Days))
         );
+
+        bridge.send(UsageCommand::ChooseCustomRange {
+            start_date: "2026-03-01".to_string(),
+            end_date: "2026-03-15".to_string(),
+        });
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(UsageCommand::ChooseCustomRange {
+                start_date: "2026-03-01".to_string(),
+                end_date: "2026-03-15".to_string(),
+            })
+        );
     }
 
     #[test]
@@ -339,6 +360,11 @@ mod tests {
         assert!(
             controls_src.contains(".value(move || search_signal.get())"),
             "Dropdown filter search input must bind a reactive value closure to avoid losing focus"
+        );
+        assert!(
+            controls_src.contains(".value(move || start_text.get())")
+                && controls_src.contains(".value(move || end_text.get())"),
+            "Custom range popover date inputs must bind reactive value closures to avoid losing focus"
         );
         assert!(
             sections_src.contains(".value(move || table_search.get())"),

@@ -4,6 +4,7 @@
 
 use std::{cell::Cell, sync::Arc};
 
+use chrono::{Datelike as _, Duration, NaiveDate};
 use nsh_base::{button, input};
 use nsh_core::{
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
@@ -18,7 +19,10 @@ use crate::{
     format::{
         USAGE_CHART_HEIGHT, USAGE_LOADING_TABLE_ROWS, USAGE_SESSION_FILTER_MENU_WIDTH,
         USAGE_SUMMARY_METRIC_COUNT, USAGE_SUMMARY_TILE_HEIGHT, bounded_usage_session_filter_label,
-        summary_columns, usage_filter_trigger_label,
+        calendar_month_cells, calendar_weekday_headers, format_calendar_month_title,
+        format_custom_range_summary, format_iso_date, month_first_day, parse_iso_date,
+        previous_month_range, resolve_today_date, shift_calendar_month, summary_columns,
+        usage_filter_trigger_label,
     },
     icons,
     theme::{UsageTheme, mix_hsla, with_alpha},
@@ -830,6 +834,580 @@ pub fn filter_dropdown_popover(
         .anchor(anchor)
         .placement(Placement::Bottom)
         .align(align)
+        .offset(px(5.0))
+        .margin(px(10.0))
+        .on_press_outside(move |_: &Point<Points>| close_out())
+        .on_cancel(move || close_esc())
+        .child(popover)
+        .into_element()
+}
+
+/// Anchored borderless custom date range picker popover rendered in NSH's root
+/// overlay layer, supporting quick presets, direct `YYYY-MM-DD` input, and
+/// interactive month calendar range selection.
+#[allow(clippy::too_many_arguments)]
+pub fn custom_range_popover(
+    anchor: &ElementRef,
+    snapshot: Signal<UsageSnapshot>,
+    display_month: Signal<NaiveDate>,
+    draft_start: Signal<Option<NaiveDate>>,
+    draft_end: Signal<Option<NaiveDate>>,
+    start_text: Signal<String>,
+    end_text: Signal<String>,
+    bridge: Arc<UsageBridge>,
+    on_close: impl Fn() + 'static,
+) -> AnyElement {
+    const POPOVER_WIDTH: f32 = 304.0;
+    const MAX_SPAN_DAYS: i64 = 3_660;
+
+    let (initial_locale, initial_theme, reduced_motion, initial_today) =
+        snapshot.with_untracked(|snap| {
+            (
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+                snap.appearance.reduced_motion,
+                resolve_today_date(snap.now_ms),
+            )
+        });
+
+    let on_close = Arc::new(on_close);
+    let close_out = on_close.clone();
+    let close_esc = on_close.clone();
+
+    let mut popover = view()
+        .flex_col()
+        .w(px(POPOVER_WIDTH))
+        .max_w(px(POPOVER_WIDTH))
+        .rounded(px(12.0))
+        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_elevated)
+        .shadow_lg()
+        .p(px(10.0))
+        .gap(px(8.0));
+
+    if !reduced_motion {
+        let enter_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(140.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.97, 1.0])
+            .values(MotionChannel::ScaleY, [0.97, 1.0])
+            .values(MotionChannel::TranslateY, [-4.0, 0.0]),
+        );
+        popover = popover.bind_motion(&enter_motion);
+    }
+
+    // 1. Quick relative range presets
+    let (prev_m_start, prev_m_end) = previous_month_range(initial_today);
+    let presets: [(&'static str, NaiveDate, NaiveDate); 5] = [
+        (
+            initial_locale.tr("Yesterday", "昨天", "昨天"),
+            initial_today - Duration::days(1),
+            initial_today - Duration::days(1),
+        ),
+        (
+            initial_locale.tr("14d", "近 14 天", "近 14 天"),
+            initial_today - Duration::days(13),
+            initial_today,
+        ),
+        (
+            initial_locale.tr("This month", "本月", "本月"),
+            month_first_day(initial_today),
+            initial_today,
+        ),
+        (
+            initial_locale.tr("Last month", "上月", "上月"),
+            prev_m_start,
+            prev_m_end,
+        ),
+        (
+            initial_locale.tr("90d", "近 90 天", "近 90 天"),
+            initial_today - Duration::days(89),
+            initial_today,
+        ),
+    ];
+
+    let mut presets_row = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+    for (label, p_start, p_end) in presets {
+        let b_preset = bridge.clone();
+        let close_preset = on_close.clone();
+        let pill = button()
+            .on_press(move || {
+                let s_str = format_iso_date(p_start);
+                let e_str = format_iso_date(p_end);
+                draft_start.set(Some(p_start));
+                draft_end.set(Some(p_end));
+                start_text.set(s_str.clone());
+                end_text.set(e_str.clone());
+                display_month.set(month_first_day(p_end));
+                b_preset.send(UsageCommand::ChooseCustomRange {
+                    start_date: s_str,
+                    end_date: e_str,
+                });
+                close_preset();
+            })
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+            .hover(move |s| s.bg(initial_theme.surface_hover))
+            .active(|s| s.opacity(0.84))
+            .child(
+                text(label)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_secondary),
+            );
+        presets_row = presets_row.child(pill);
+    }
+    popover = popover.child(presets_row);
+
+    // 2. Direct YYYY-MM-DD start / end inputs (stay stably mounted across typing)
+    let start_input = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+        .items_center()
+        .child(
+            input()
+                .w_full()
+                .value(move || start_text.get())
+                .placeholder(initial_locale.tr("Start date", "开始日期", "開始日期"))
+                .placeholder_color(initial_theme.fg_muted)
+                .caret_color(initial_theme.fg)
+                .text_size(px(11.5))
+                .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg)
+                .on_change(move |val: &str| {
+                    start_text.set(val.to_string());
+                    let today = snapshot.with_untracked(|s| resolve_today_date(s.now_ms));
+                    if let Some(parsed) = parse_iso_date(val)
+                        && parsed <= today
+                    {
+                        draft_start.set(Some(parsed));
+                        display_month.set(month_first_day(parsed));
+                    } else if val.trim().is_empty() {
+                        draft_start.set(None);
+                    }
+                }),
+        );
+
+    let end_input = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+        .items_center()
+        .child(
+            input()
+                .w_full()
+                .value(move || end_text.get())
+                .placeholder(initial_locale.tr("End date", "结束日期", "結束日期"))
+                .placeholder_color(initial_theme.fg_muted)
+                .caret_color(initial_theme.fg)
+                .text_size(px(11.5))
+                .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg)
+                .on_change(move |val: &str| {
+                    end_text.set(val.to_string());
+                    let today = snapshot.with_untracked(|s| resolve_today_date(s.now_ms));
+                    if let Some(parsed) = parse_iso_date(val)
+                        && parsed <= today
+                    {
+                        draft_end.set(Some(parsed));
+                        display_month.set(month_first_day(parsed));
+                    } else if val.trim().is_empty() {
+                        draft_end.set(None);
+                    }
+                }),
+        );
+
+    let inputs_row = view()
+        .flex_row()
+        .w_full()
+        .items_center()
+        .gap(px(6.0))
+        .child(start_input)
+        .child(
+            text("–")
+                .text_size(px(11.5))
+                .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_muted),
+        )
+        .child(end_input);
+    popover = popover.child(inputs_row);
+
+    // 3. Interactive Month Calendar
+    let calendar_slot = dynamic(move || {
+        let month = month_first_day(display_month.get());
+        let sel_start = draft_start.get();
+        let sel_end = draft_end.get();
+        let (locale, theme, today) = snapshot.with(|snap| {
+            (
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+                resolve_today_date(snap.now_ms),
+            )
+        });
+        let this_month = month_first_day(today);
+        let next_month_first = shift_calendar_month(month, 1);
+        let can_next = next_month_first <= this_month;
+
+        let mut header = view()
+            .flex_row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px(px(2.0))
+            .child(
+                button()
+                    .on_press(move || display_month.set(shift_calendar_month(month, -1)))
+                    .size(px(26.0))
+                    .rounded(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .active(|s| s.opacity(0.8))
+                    .child(
+                        svg(icons::chevron_left())
+                            .size(px(14.0))
+                            .text_color(theme.fg_secondary),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(format_calendar_month_title(month, locale))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums()
+                            .text_color(theme.fg),
+                    )
+                    .child(if month != this_month {
+                        button()
+                            .on_press(move || display_month.set(this_month))
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(theme.surface_card)
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(
+                                text(locale.tr("Today", "今天", "今天"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary),
+                            )
+                            .into_element()
+                    } else {
+                        view().w(px(0.0)).into_element()
+                    }),
+            );
+
+        header = header.child(
+            button()
+                .disabled(!can_next)
+                .on_press(move || {
+                    if can_next {
+                        display_month.set(next_month_first);
+                    }
+                })
+                .size(px(26.0))
+                .rounded(px(6.0))
+                .items_center()
+                .justify_center()
+                .opacity(if can_next { 1.0 } else { 0.35 })
+                .hover(move |s| s.bg(theme.surface_hover))
+                .active(|s| s.opacity(0.8))
+                .child(
+                    svg(icons::chevron_right())
+                        .size(px(14.0))
+                        .text_color(theme.fg_secondary),
+                ),
+        );
+
+        // Weekday labels
+        let mut weekday_row = view().flex_row().w_full().gap(px(2.0));
+        for wd in calendar_weekday_headers(locale) {
+            weekday_row = weekday_row.child(
+                view()
+                    .flex_1()
+                    .h(px(22.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(wd)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+
+        // 6x7 day grid
+        let cells = calendar_month_cells(month);
+        let mut grid = view().flex_col().w_full().gap(px(2.0));
+        for week in cells.chunks(7) {
+            let mut row = view().flex_row().w_full().gap(px(2.0));
+            for &day in week {
+                let is_future = day > today;
+                let is_outside = day.month() != month.month();
+                let is_today = day == today;
+                let is_start = sel_start == Some(day);
+                let is_end = sel_end == Some(day);
+                let is_endpoint = is_start || is_end;
+                let is_between = matches!(
+                    (sel_start, sel_end),
+                    (Some(s), Some(e)) if s <= e && day > s && day < e
+                );
+
+                let bg = if is_endpoint {
+                    theme.primary
+                } else if is_between {
+                    with_alpha(theme.primary, if theme.dark { 0.20 } else { 0.13 })
+                } else if is_today {
+                    theme.surface_subtle
+                } else {
+                    rgba(0x00000000).into()
+                };
+                let hover_bg = if is_endpoint {
+                    theme.primary
+                } else if is_between {
+                    with_alpha(theme.primary, if theme.dark { 0.28 } else { 0.20 })
+                } else {
+                    theme.surface_hover
+                };
+                let fg = if is_endpoint {
+                    theme.primary_fg
+                } else if is_between {
+                    theme.fg
+                } else if is_today {
+                    theme.primary
+                } else if is_outside {
+                    with_alpha(theme.fg_muted, 0.5)
+                } else {
+                    theme.fg
+                };
+
+                let cell = button()
+                    .disabled(is_future)
+                    .on_press(move || {
+                        if is_future {
+                            return;
+                        }
+                        match (draft_start.get_untracked(), draft_end.get_untracked()) {
+                            (Some(s), None) => {
+                                let (start, end) = if day < s { (day, s) } else { (s, day) };
+                                draft_start.set(Some(start));
+                                draft_end.set(Some(end));
+                                start_text.set(format_iso_date(start));
+                                end_text.set(format_iso_date(end));
+                            }
+                            _ => {
+                                draft_start.set(Some(day));
+                                draft_end.set(None);
+                                start_text.set(format_iso_date(day));
+                                end_text.set(String::new());
+                            }
+                        }
+                        if day.month() != month.month() {
+                            display_month.set(month_first_day(day));
+                        }
+                    })
+                    .flex_1()
+                    .h(px(28.0))
+                    .rounded(px(if is_between { 4.0 } else { 7.0 }))
+                    .items_center()
+                    .justify_center()
+                    .bg(bg)
+                    .opacity(if is_future { 0.30 } else { 1.0 })
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(|s| s.opacity(0.84))
+                    .child(
+                        text(day.day().to_string())
+                            .text_size(px(11.5))
+                            .font_weight(if is_endpoint || is_today {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .tabular_nums()
+                            .text_color(fg),
+                    );
+                row = row.child(cell);
+            }
+            grid = grid.child(row);
+        }
+
+        view()
+            .flex_col()
+            .w_full()
+            .gap(px(4.0))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_card)
+            .child(header)
+            .child(weekday_row)
+            .child(grid)
+            .into_element()
+    });
+    popover = popover.child(calendar_slot);
+
+    // 4. Footer: summary / validation + Cancel / Apply
+    let b_apply = bridge;
+    let close_cancel = on_close.clone();
+    let close_apply = on_close;
+    let footer_slot = dynamic(move || {
+        let s_raw = start_text.get();
+        let e_raw = end_text.get();
+        let _ds = draft_start.get();
+        let _de = draft_end.get();
+        let (locale, theme, today) = snapshot.with(|snap| {
+            (
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+                resolve_today_date(snap.now_ms),
+            )
+        });
+
+        let s_trimmed = s_raw.trim();
+        let e_trimmed = e_raw.trim();
+
+        let resolved: Result<(NaiveDate, NaiveDate, bool), &'static str> = if s_trimmed.is_empty() {
+            Err(locale.tr("Select start date", "请选择开始日期", "請選擇開始日期"))
+        } else if let Some(s_date) = parse_iso_date(s_trimmed) {
+            if s_date > today {
+                Err(locale.tr("Cannot be in future", "不能晚于今天", "不能晚於今天"))
+            } else if e_trimmed.is_empty() {
+                Ok((s_date, s_date, true))
+            } else if let Some(e_date) = parse_iso_date(e_trimmed) {
+                if e_date > today {
+                    Err(locale.tr("Cannot be in future", "不能晚于今天", "不能晚於今天"))
+                } else if e_date < s_date {
+                    Err(locale.tr(
+                        "End before start",
+                        "结束日期不能早于开始",
+                        "結束日期不能早於開始",
+                    ))
+                } else if e_date.signed_duration_since(s_date).num_days() > MAX_SPAN_DAYS {
+                    Err(locale.tr("Max 10 years", "最多选择 10 年", "最多選擇 10 年"))
+                } else {
+                    Ok((s_date, e_date, false))
+                }
+            } else {
+                Err(locale.tr("Use YYYY-MM-DD", "格式: YYYY-MM-DD", "格式: YYYY-MM-DD"))
+            }
+        } else {
+            Err(locale.tr("Use YYYY-MM-DD", "格式: YYYY-MM-DD", "格式: YYYY-MM-DD"))
+        };
+
+        let (summary_text, is_warning, apply_range) = match resolved {
+            Ok((s, e, half_picked)) => {
+                let summary = if half_picked {
+                    format!(
+                        "{:02}-{:02} · {}",
+                        s.month(),
+                        s.day(),
+                        locale.tr("Pick end or apply", "选结束日或应用", "選結束日或套用")
+                    )
+                } else {
+                    format_custom_range_summary(s, e, locale)
+                };
+                (summary, false, Some((s, e)))
+            }
+            Err(msg) => (msg.to_string(), !s_trimmed.is_empty(), None),
+        };
+
+        let can_apply = apply_range.is_some();
+        let b_apply = b_apply.clone();
+        let close_cancel = close_cancel.clone();
+        let close_apply = close_apply.clone();
+
+        view()
+            .flex_row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .pt(px(2.0))
+            .child(
+                text(summary_text)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(10.5))
+                    .tabular_nums()
+                    .text_color(if is_warning {
+                        theme.warning
+                    } else {
+                        theme.fg_muted
+                    })
+                    .truncate(),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(4.0))
+                    .child(
+                        button()
+                            .on_press(move || close_cancel())
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(
+                                text(locale.tr("Cancel", "取消", "取消"))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_secondary),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .disabled(!can_apply)
+                            .on_press(move || {
+                                if let Some((s, e)) = apply_range {
+                                    b_apply.send(UsageCommand::ChooseCustomRange {
+                                        start_date: format_iso_date(s),
+                                        end_date: format_iso_date(e),
+                                    });
+                                    close_apply();
+                                }
+                            })
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(theme.primary)
+                            .opacity(if can_apply { 1.0 } else { 0.42 })
+                            .active(|s| s.opacity(0.84))
+                            .child(
+                                text(locale.tr("Apply", "应用", "套用"))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary_fg),
+                            ),
+                    ),
+            )
+            .into_element()
+    });
+    popover = popover.child(footer_slot);
+
+    overlay()
+        .anchor(anchor)
+        .placement(Placement::Bottom)
+        .align(Align::Start)
         .offset(px(5.0))
         .margin(px(10.0))
         .on_press_outside(move |_: &Point<Points>| close_out())

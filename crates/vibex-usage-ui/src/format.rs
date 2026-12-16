@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Datelike as _, NaiveDate};
+use chrono::{Datelike as _, Duration, Local, NaiveDate, TimeZone as _};
 use vibex_core::{
     AgentQuotaStatus, AgentSubscriptionQuota, AgentUsageAggregate, AgentUsageAnnualDay,
     AgentUsageAnnualProjection, AgentUsageCacheHitRate, AgentUsageCoverageSummary,
@@ -67,6 +67,144 @@ pub fn usage_range_label(range: AgentUsageRange, locale: UsageLocale) -> &'stati
         AgentUsageRange::Last7Days => locale.tr("7 days", "7 天", "7 天"),
         AgentUsageRange::Last30Days => locale.tr("30 days", "30 天", "30 天"),
         AgentUsageRange::AllTime => locale.tr("All", "全部", "全部"),
+        AgentUsageRange::Custom => locale.tr("Custom", "自定义", "自訂"),
+    }
+}
+
+pub fn parse_iso_date(raw: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()
+}
+
+pub fn format_iso_date(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
+pub fn resolve_today_date(now_ms: i64) -> NaiveDate {
+    if now_ms > 0
+        && let Some(dt) = Local.timestamp_millis_opt(now_ms).single()
+    {
+        return dt.date_naive();
+    }
+    Local::now().date_naive()
+}
+
+pub fn month_first_day(date: NaiveDate) -> NaiveDate {
+    date.with_day(1).unwrap_or(date)
+}
+
+pub fn shift_calendar_month(month_first: NaiveDate, delta_months: i32) -> NaiveDate {
+    let base = month_first_day(month_first);
+    let total_months = base.year() * 12 + (base.month() as i32 - 1) + delta_months;
+    let year = total_months.div_euclid(12);
+    let month = (total_months.rem_euclid(12) + 1) as u32;
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(base)
+}
+
+pub fn previous_month_range(today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    let this_month_start = month_first_day(today);
+    let prev_month_end = this_month_start - Duration::days(1);
+    let prev_month_start = month_first_day(prev_month_end);
+    (prev_month_start, prev_month_end)
+}
+
+/// Returns a stable 42-day (6-week, Monday-first) grid covering `month_first`.
+pub fn calendar_month_cells(month_first: NaiveDate) -> Vec<NaiveDate> {
+    let first = month_first_day(month_first);
+    let offset = first.weekday().num_days_from_monday() as i64;
+    let grid_start = first - Duration::days(offset);
+    (0..42).map(|i| grid_start + Duration::days(i)).collect()
+}
+
+pub fn calendar_weekday_headers(locale: UsageLocale) -> [&'static str; 7] {
+    match locale {
+        UsageLocale::ZhCn | UsageLocale::ZhTw => ["一", "二", "三", "四", "五", "六", "日"],
+        UsageLocale::Ja => ["月", "火", "水", "木", "金", "土", "日"],
+        UsageLocale::Ko => ["월", "화", "수", "목", "금", "토", "일"],
+        _ => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+    }
+}
+
+pub fn format_calendar_month_title(month_first: NaiveDate, locale: UsageLocale) -> String {
+    match locale {
+        UsageLocale::ZhCn | UsageLocale::ZhTw | UsageLocale::Ja => {
+            format!("{}年{}月", month_first.year(), month_first.month())
+        }
+        UsageLocale::Ko => format!("{}년 {}월", month_first.year(), month_first.month()),
+        _ => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let m = MONTHS
+                .get((month_first.month().saturating_sub(1)) as usize)
+                .copied()
+                .unwrap_or("Jan");
+            format!("{m} {}", month_first.year())
+        }
+    }
+}
+
+pub fn format_custom_range_trigger_label(
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    today: NaiveDate,
+    locale: UsageLocale,
+) -> String {
+    let (Some(start), Some(end)) = (
+        start_date.and_then(parse_iso_date),
+        end_date.and_then(parse_iso_date),
+    ) else {
+        return usage_range_label(AgentUsageRange::Custom, locale).to_string();
+    };
+    if start == end {
+        if start.year() == today.year() {
+            format!("{:02}-{:02}", start.month(), start.day())
+        } else {
+            format_iso_date(start)
+        }
+    } else if start.year() == end.year() && start.year() == today.year() {
+        format!(
+            "{:02}-{:02} ~ {:02}-{:02}",
+            start.month(),
+            start.day(),
+            end.month(),
+            end.day()
+        )
+    } else {
+        format!("{} ~ {}", format_iso_date(start), format_iso_date(end))
+    }
+}
+
+pub fn format_custom_range_summary(
+    start: NaiveDate,
+    end: NaiveDate,
+    locale: UsageLocale,
+) -> String {
+    let days = (end.signed_duration_since(start).num_days() + 1).max(1);
+    let span = if start == end {
+        format_iso_date(start)
+    } else if start.year() == end.year() {
+        format!(
+            "{:02}-{:02} ~ {:02}-{:02}",
+            start.month(),
+            start.day(),
+            end.month(),
+            end.day()
+        )
+    } else {
+        format!("{} ~ {}", format_iso_date(start), format_iso_date(end))
+    };
+    match locale {
+        UsageLocale::ZhCn => format!("{span} · {days} 天"),
+        UsageLocale::ZhTw => format!("{span} · {days} 天"),
+        UsageLocale::Ja => format!("{span} · {days}日間"),
+        UsageLocale::Ko => format!("{span} · {days}일"),
+        _ => {
+            if days == 1 {
+                format!("{span} · 1 day")
+            } else {
+                format!("{span} · {days} days")
+            }
+        }
     }
 }
 
@@ -1358,5 +1496,57 @@ mod tests {
 
         let shares = normalized_shares(&[Some(1), Some(1), Some(1)]);
         assert_eq!(shares.iter().sum::<f32>(), 1.0);
+    }
+
+    #[test]
+    fn custom_range_calendar_and_label_helpers_handle_boundaries() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        assert_eq!(
+            format_custom_range_trigger_label(None, None, today, UsageLocale::ZhCn),
+            "自定义"
+        );
+        assert_eq!(
+            format_custom_range_trigger_label(
+                Some("2026-12-01"),
+                Some("2026-12-16"),
+                today,
+                UsageLocale::ZhCn
+            ),
+            "12-01 ~ 12-16"
+        );
+        assert_eq!(
+            format_custom_range_trigger_label(
+                Some("2026-12-10"),
+                Some("2026-12-10"),
+                today,
+                UsageLocale::ZhCn
+            ),
+            "12-10"
+        );
+        assert_eq!(
+            format_custom_range_trigger_label(
+                Some("2025-12-20"),
+                Some("2026-01-05"),
+                today,
+                UsageLocale::En
+            ),
+            "2025-12-20 ~ 2026-01-05"
+        );
+        assert_eq!(
+            previous_month_range(NaiveDate::from_ymd_opt(2026, 1, 15).unwrap()),
+            (
+                NaiveDate::from_ymd_opt(2025, 12, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            )
+        );
+        assert_eq!(
+            shift_calendar_month(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), -1),
+            NaiveDate::from_ymd_opt(2025, 12, 1).unwrap()
+        );
+        let cells = calendar_month_cells(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
+        assert_eq!(cells.len(), 42);
+        assert_eq!(cells[0].weekday(), chrono::Weekday::Mon);
+        assert!(cells.contains(&NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()));
+        assert!(cells.contains(&NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()));
     }
 }
