@@ -7445,6 +7445,26 @@ fn backend_event_invalidates_sidebar(event: &BackendEvent) -> bool {
     )
 }
 
+/// Whether a backend event should refresh a background runtime's L1 sidebar
+/// mirror. Unlike [`backend_event_invalidates_sidebar`], a background mirror
+/// does not run a full workbench event loop, so session lifecycle changes
+/// (starting/finishing a turn, terminal activity, removals, interruptions,
+/// lagged streams, and non-streaming timeline transitions) must also trigger
+/// a debounced mirror snapshot.
+fn backend_event_invalidates_sidebar_mirror(event: &BackendEvent) -> bool {
+    match event {
+        BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+        | BackendEvent::SessionUpdated(_)
+        | BackendEvent::SessionsRemoved(_)
+        | BackendEvent::SessionInterrupted(_)
+        | BackendEvent::MessageSubmission(_)
+        | BackendEvent::Notification(_)
+        | BackendEvent::Lagged { .. } => true,
+        BackendEvent::Timeline(live) => !timeline_live_event_is_streaming_only(live),
+        _ => false,
+    }
+}
+
 /// Whether a backend event says the authority's git state moved.
 ///
 /// The authority publishes this after a git mutation from any client — a
@@ -29474,7 +29494,7 @@ impl VibexWorkbench {
                             return;
                         }
                     }
-                    Ok(Some(event)) if backend_event_invalidates_sidebar(&event) => {
+                    Ok(Some(event)) if backend_event_invalidates_sidebar_mirror(&event) => {
                         let elapsed = last_refresh.elapsed();
                         let min_gap = Duration::from_millis(400);
                         if elapsed < min_gap {
@@ -32904,7 +32924,6 @@ impl VibexWorkbench {
             session.needs_attention,
         );
         let pinned = ctx.org_view.pinned_session_ids.contains(&sid_str);
-        let unread = ctx.org_view.unread_session_ids.contains(&sid_str);
         let last_message_at_ms = session.last_message_at_ms.unwrap_or(session.updated_at_ms);
 
         let selected = self
@@ -32913,6 +32932,32 @@ impl VibexWorkbench {
             .is_some_and(|(rt, target_sid)| rt == &rt_id && target_sid == &sid)
             || (rt_id == self.runtime_registry.active_runtime_id()
                 && self.selected_session_id.as_ref() == Some(&sid));
+        let unread = !selected
+            && !matches!(
+                display_state,
+                AgentSessionState::Running
+                    | AgentSessionState::Initializing
+                    | AgentSessionState::NeedsInput
+                    | AgentSessionState::Error
+            )
+            && ctx.org_view.unread_session_ids.contains(&sid_str);
+        let auto_continue_enabled = ctx
+            .org_view
+            .auto_continue_session_enabled(&sid_str, session.project_id.as_str());
+        let auto_continue_paused = ctx
+            .org_view
+            .auto_continue_paused_session_ids
+            .contains(&sid_str);
+        let scheduled_at_ms = matches!(
+            display_state,
+            AgentSessionState::Initializing | AgentSessionState::Idle | AgentSessionState::Error
+        )
+        .then(|| {
+            ctx.org_view
+                .scheduled_send_for(&sid_str)
+                .map(|send| send.scheduled_at_ms)
+        })
+        .flatten();
 
         let row_background = if selected {
             sidebar_selected_session_background(cx.theme().sidebar_accent, is_dark)
@@ -32952,10 +32997,10 @@ impl VibexWorkbench {
                 prefix: "agg-sess",
                 session_id: format!("{rt_id}-{sid_str}"),
                 display_state,
-                auto_continue_enabled: false,
-                auto_continue_paused: false,
+                auto_continue_enabled,
+                auto_continue_paused,
                 last_message_at_ms,
-                scheduled_at_ms: None,
+                scheduled_at_ms,
                 has_unread_completion: unread,
                 pinned,
                 hover_group: None,
@@ -46545,7 +46590,10 @@ impl VibexWorkbench {
                 // mark only has to be raised.
                 let terminal_unread_changed = !hidden
                     && self.mark_terminal_completions_unread(std::slice::from_ref(&session));
-                if terminal_unread_changed {
+                let running_cleared_unread = !hidden
+                    && session.display_state() == AgentSessionState::Running
+                    && self.mark_project_session_read(&session.id);
+                if terminal_unread_changed || running_cleared_unread {
                     self.publish_sidebar_invalidation();
                 }
                 if changed {
@@ -79264,6 +79312,11 @@ impl VibexWorkbench {
         let awaiting_user = display_state == AgentSessionState::NeedsInput;
         let generating = display_state == AgentSessionState::Running;
         let has_error = display_state == AgentSessionState::Error;
+        let has_unread_completion = has_unread_completion
+            && !awaiting_user
+            && !generating
+            && display_state != AgentSessionState::Initializing
+            && !has_error;
         let state_label = if scheduled_at_ms.is_some() {
             None
         } else {
@@ -79800,6 +79853,13 @@ impl VibexWorkbench {
         };
         let session_generating = display_state == AgentSessionState::Running;
         let has_unread_completion = !selected
+            && !matches!(
+                display_state,
+                AgentSessionState::Running
+                    | AgentSessionState::Initializing
+                    | AgentSessionState::NeedsInput
+                    | AgentSessionState::Error
+            )
             && self
                 .unread_agent_completion_session_ids
                 .contains(session.id.as_str());
@@ -115046,6 +115106,9 @@ fn mirrored_session_matches_filter(
         || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
             && display_state == AgentSessionState::NeedsInput)
         || (posture_filters.contains(SidebarSessionFilter::Unread)
+            && !running
+            && display_state != AgentSessionState::NeedsInput
+            && display_state != AgentSessionState::Error
             && unread.contains(session.id.as_str()))
         || (posture_filters.contains(SidebarSessionFilter::Failed)
             && display_state == AgentSessionState::Error)
@@ -157808,6 +157871,73 @@ Intro paragraph.
         assert!(
             notif_fn.contains("self.select_scoped_session_with_options("),
             "clicking a notification for another instance's session must switch instances and reveal it"
+        );
+    }
+
+    #[test]
+    fn mirrored_sessions_honor_auto_continue_live_state_and_refresh_on_session_events() {
+        let source = include_str!("app.rs");
+
+        let mirrored_fn = source
+            .split_once("    fn render_mirrored_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Remote twin of [`Self::attach_event_stream`]"))
+            .map(|(body, _)| body)
+            .expect("render_mirrored_session should remain inspectable");
+        assert!(
+            mirrored_fn.contains(".auto_continue_session_enabled(&sid_str, session.project_id.as_str())"),
+            "mirrored session rows must read auto_continue_enabled from org_view so the running spinner uses the right color"
+        );
+        assert!(
+            mirrored_fn.contains(".auto_continue_paused_session_ids"),
+            "mirrored session rows must mirror auto_continue_paused state"
+        );
+        assert!(
+            !mirrored_fn.contains("auto_continue_enabled: false"),
+            "mirrored session rows must not hardcode auto_continue_enabled to false"
+        );
+
+        let mirror_pump = source
+            .split_once("    fn ensure_pooled_sidebar_pump(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn schedule_sidebar_mirror_flush("))
+            .map(|(body, _)| body)
+            .expect("ensure_pooled_sidebar_pump should remain inspectable");
+        assert!(
+            mirror_pump.contains("backend_event_invalidates_sidebar_mirror(&event)"),
+            "remote sidebar mirror pump must refresh on session state updates, not only ProjectionInvalidated(Sidebar)"
+        );
+
+        let sid = VibexSessionId::parse("session_1").expect("session id");
+        assert!(backend_event_invalidates_sidebar_mirror(
+            &BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+        ));
+        assert!(backend_event_invalidates_sidebar_mirror(
+            &BackendEvent::SessionInterrupted(sid.clone())
+        ));
+        assert!(backend_event_invalidates_sidebar_mirror(
+            &BackendEvent::SessionsRemoved(vec![sid])
+        ));
+        assert!(!backend_event_invalidates_sidebar_mirror(
+            &BackendEvent::ProjectionInvalidated(BackendProjection::Git)
+        ));
+
+        let mirror_invalidator = source
+            .split_once("fn backend_event_invalidates_sidebar_mirror(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Whether a backend event says"))
+            .map(|(body, _)| body)
+            .expect("backend_event_invalidates_sidebar_mirror should remain inspectable");
+        assert!(mirror_invalidator.contains("BackendEvent::SessionUpdated(_)"));
+        assert!(mirror_invalidator.contains("BackendEvent::SessionsRemoved(_)"));
+        assert!(mirror_invalidator.contains("BackendEvent::SessionInterrupted(_)"));
+        assert!(mirror_invalidator.contains("BackendEvent::Lagged"));
+
+        let status_column = source
+            .split_once("    fn render_sidebar_status_column(")
+            .and_then(|(_, tail)| tail.split_once("\n    #[allow(clippy::too_many_arguments)]"))
+            .map(|(body, _)| body)
+            .expect("render_sidebar_status_column should remain inspectable");
+        assert!(
+            status_column.contains("let has_unread_completion = has_unread_completion"),
+            "live running/initializing/needs-input/error states must take precedence over stale unread completion dots"
         );
     }
 

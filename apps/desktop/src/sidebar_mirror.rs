@@ -73,15 +73,16 @@ pub struct SidebarSessionMirror {
 
 impl SidebarSessionMirror {
     pub fn from_session(session: &AgentSession) -> Self {
+        let display_state = session.display_state();
         let is_running = matches!(
-            session.state,
+            display_state,
             AgentSessionState::Initializing | AgentSessionState::Running
         );
         let needs_attention = matches!(
-            session.state,
+            display_state,
             AgentSessionState::NeedsInput | AgentSessionState::Error
         );
-        let state = match session.state {
+        let state = match display_state {
             AgentSessionState::Initializing => "initializing",
             AgentSessionState::Idle => "idle",
             AgentSessionState::Running => "running",

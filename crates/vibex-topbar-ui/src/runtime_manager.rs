@@ -863,28 +863,46 @@ fn render_list_stage(
         );
     }
 
-    // Footer CTA separated by a subtle tonal hairline
+    // Full-bleed footer CTA flush to the popover edges below the hairline.
     let b_add = bridge.clone();
+    let footer_bg = theme.footer_bg();
+    let footer_hover = mix_hsla(footer_bg, theme.fg, if theme.dark { 0.08 } else { 0.055 });
     let footer = view()
         .flex_col()
         .w_full()
         .flex_shrink_0()
         .child(view().w_full().h(px(1.0)).bg(hairline))
         .child(
-            view()
+            button()
+                .disabled(snap.switch_pending)
+                .on_press(move || b_add.send(RuntimeManagerCommand::OpenAddSettings))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .bg(theme.footer_bg())
-                .child(view().w_full().child(secondary_btn(
-                    locale.tr("Add instance", "添加实例", "新增執行個體"),
-                    Some(icons::plus()),
-                    snap.switch_pending,
-                    false,
-                    30.0,
-                    theme,
-                    move || b_add.send(RuntimeManagerCommand::OpenAddSettings),
-                ))),
+                .h(px(40.0))
+                .flex_shrink_0()
+                .bg(footer_bg)
+                .opacity(if snap.switch_pending { 0.48 } else { 1.0 })
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(footer_hover))
+                .active(|s| s.opacity(0.84))
+                .child(
+                    svg(icons::plus())
+                        .size(px(13.5))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    text(locale.tr("Add instance", "添加实例", "新增執行個體"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                ),
         );
 
     let mut root = view().flex_col().size_full().min_h(px(0.0)).child(header);
