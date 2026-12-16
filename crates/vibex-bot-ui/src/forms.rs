@@ -1483,15 +1483,28 @@ pub(crate) fn render_bot_ui_surface_card(
         };
         card = card.child(render_ui_node(&spec.root, &ctx));
     } else if !surface.fallback_markdown.trim().is_empty() {
+        let b_sel = bridge.clone();
+        let sel_key = format!("form-fallback:{sid_key}");
+        let normalized_fallback =
+            vibex_ui::markdown::normalize_emphasized_autolinks(&surface.fallback_markdown, false);
         card = card.child(
-            text_view()
-                .markdown(Some(SharedString::from(surface.fallback_markdown.clone())))
-                .options(MarkdownOptions::default())
-                .selectable(true)
+            view()
                 .w_full()
                 .min_w(px(0.0))
-                .text_size(px(13.0))
-                .text_color(theme.fg),
+                .selectable(true)
+                .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                    b_sel.set_active_bubble_selection(&sel_key, &ev.text);
+                })
+                .child(
+                    text_view()
+                        .markdown(Some(SharedString::from(normalized_fallback)))
+                        .options(MarkdownOptions::default())
+                        .selectable(false)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.fg),
+                ),
         );
     }
 

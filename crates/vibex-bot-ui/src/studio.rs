@@ -1399,6 +1399,10 @@ pub fn render_doc_editor(
     let b_save_key = bridge.clone();
     let b_open_ext = bridge.clone();
     let b_open_link = bridge.clone();
+    let b_doc_sel = bridge.clone();
+    let b_edit_clear_btn = bridge.clone();
+    let b_edit_clear_dbl = bridge.clone();
+    let b_edit_clear_footer = bridge.clone();
 
     let bot_id_save = doc.bot_id.clone();
     let target_save = doc.target.clone();
@@ -1469,7 +1473,10 @@ pub fn render_doc_editor(
                 )
                 .child(
                     button()
-                        .on_press(move || sig.edit_mode.set(true))
+                        .on_press(move || {
+                            b_edit_clear_btn.set_active_bubble_selection("studio:doc", "");
+                            sig.edit_mode.set(true);
+                        })
                         .px(px(9.0))
                         .h(px(24.0))
                         .rounded(px(6.0))
@@ -1590,6 +1597,7 @@ pub fn render_doc_editor(
                             hit
                         });
                         if is_double {
+                            b_edit_clear_dbl.set_active_bubble_selection("studio:doc", "");
                             sig.edit_mode.set(true);
                         }
                     })
@@ -1603,18 +1611,31 @@ pub fn render_doc_editor(
                         .text_color(theme.fg_muted)
                         .into_element()
                     } else {
-                        text_view()
+                        let normalized_doc = vibex_ui::markdown::normalize_emphasized_autolinks(
+                            &read_body_text,
+                            false,
+                        );
+                        view()
                             .w_full()
-                            .markdown(read_body_text)
                             .selectable(true)
-                            .text_size(px(13.5))
-                            .line_height(px(21.5))
-                            .text_color(theme.fg)
-                            .on_link_press(
-                                move |ev: &nsh_base::text_view::TextViewLinkPressEvent| {
-                                    b_open_link
-                                        .send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
-                                },
+                            .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                                b_doc_sel.set_active_bubble_selection("studio:doc", &ev.text);
+                            })
+                            .child(
+                                text_view()
+                                    .w_full()
+                                    .markdown(normalized_doc)
+                                    .selectable(false)
+                                    .text_size(px(13.5))
+                                    .line_height(px(21.5))
+                                    .text_color(theme.fg)
+                                    .on_link_press(
+                                        move |ev: &nsh_base::text_view::TextViewLinkPressEvent| {
+                                            b_open_link.send(BotSpaceCommand::OpenExternalUrl(
+                                                ev.url.to_string(),
+                                            ));
+                                        },
+                                    ),
                             )
                             .into_element()
                     }),
@@ -1693,7 +1714,10 @@ pub fn render_doc_editor(
             )
             .child(
                 button()
-                    .on_press(move || sig.edit_mode.set(true))
+                    .on_press(move || {
+                        b_edit_clear_footer.set_active_bubble_selection("studio:doc", "");
+                        sig.edit_mode.set(true);
+                    })
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(6.0))
@@ -1852,27 +1876,40 @@ pub fn render_inspector_file_preview(
     let b_copy = bridge.clone();
     let b_open_ext = bridge.clone();
     let b_open_link = bridge.clone();
+    let b_preview_sel = bridge.clone();
     let copy_body = preview.content.clone();
     let open_path = preview.path.clone();
 
     let body: AnyElement = if is_markdown {
+        let normalized_preview =
+            vibex_ui::markdown::normalize_emphasized_autolinks(&preview.content, false);
         scroll()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .child(
-                view().w_full().p(px(16.0)).child(
-                    text_view()
-                        .w_full()
-                        .markdown(preview.content.clone())
-                        .selectable(true)
-                        .text_size(px(13.5))
-                        .line_height(px(21.5))
-                        .text_color(theme.fg)
-                        .on_link_press(move |ev: &nsh_base::text_view::TextViewLinkPressEvent| {
-                            b_open_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
-                        }),
-                ),
+                view()
+                    .w_full()
+                    .p(px(16.0))
+                    .selectable(true)
+                    .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                        b_preview_sel.set_active_bubble_selection("studio:preview", &ev.text);
+                    })
+                    .child(
+                        text_view()
+                            .w_full()
+                            .markdown(normalized_preview)
+                            .selectable(false)
+                            .text_size(px(13.5))
+                            .line_height(px(21.5))
+                            .text_color(theme.fg)
+                            .on_link_press(
+                                move |ev: &nsh_base::text_view::TextViewLinkPressEvent| {
+                                    b_open_link
+                                        .send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
+                                },
+                            ),
+                    ),
             )
             .into_element()
     } else {
@@ -1881,15 +1918,21 @@ pub fn render_inspector_file_preview(
             .min_h(px(0.0))
             .w_full()
             .child(
-                view().w_full().p(px(14.0)).child(
-                    text(preview.content.clone())
-                        .selectable(true)
-                        .font_family(code_family.clone())
-                        .text_size(px(code_px))
-                        .line_height(px(code_px * 1.5))
-                        .font_weight(code_weight)
-                        .text_color(theme.fg_secondary),
-                ),
+                view()
+                    .w_full()
+                    .p(px(14.0))
+                    .selectable(true)
+                    .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                        b_preview_sel.set_active_bubble_selection("studio:preview", &ev.text);
+                    })
+                    .child(
+                        text(preview.content.clone())
+                            .font_family(code_family.clone())
+                            .text_size(px(code_px))
+                            .line_height(px(code_px * 1.5))
+                            .font_weight(code_weight)
+                            .text_color(theme.fg_secondary),
+                    ),
             )
             .into_element()
     };

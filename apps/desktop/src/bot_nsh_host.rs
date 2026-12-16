@@ -16,7 +16,7 @@ use gpui::{
     EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
     KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
-use gpui_component::ActiveTheme as _;
+use gpui_component::{ActiveTheme as _, WindowExt as _};
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
@@ -316,6 +316,10 @@ impl VibexWorkbench {
     /// in the background.
     pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.bot_shell.nsh_host.take() {
+            // Preserve any synchronous draft edits cached in the bridge before
+            // tearing down the NSH host so switching away from Bots never drops
+            // un-drained keystrokes.
+            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts;
             host.bridge.set_animations_paused(true);
             host.sidebar_view.read(cx).stop();
             host.main_view.read(cx).stop();
@@ -371,20 +375,8 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
-                let is_copy_shortcut = event.keystroke.key.eq_ignore_ascii_case("c")
-                    && !mods.alt
-                    && !mods.shift
-                    && if cfg!(target_os = "macos") {
-                        mods.platform && !mods.control
-                    } else {
-                        mods.control && !mods.platform
-                    };
-                if is_copy_shortcut && this.copy_active_bot_bubble_selection(window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
                 let primary_mod = mods.platform || mods.control;
                 if primary_mod
                     && !mods.alt
@@ -421,12 +413,15 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.bot_shell.bot_mode
+            || self.command_palette_open
             || self.settings_open
             || self.runtime_manager_open
             || self.conversation_find_open
             || self.onboarding.open
             || self.attachment_image_preview.is_some()
             || self.bot_shell.nsh_idle_review_open
+            || window.has_active_dialog(cx)
+            || window.has_active_sheet(cx)
         {
             return false;
         }
@@ -1199,7 +1194,14 @@ impl VibexWorkbench {
                         .composer_drafts
                         .insert(scope_key.clone(), text.clone());
                 }
-                if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+                if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+                    if let Some(last) = host.last_snapshot.as_mut() {
+                        if text.is_empty() {
+                            last.composer_drafts.remove(&scope_key);
+                        } else {
+                            last.composer_drafts.insert(scope_key.clone(), text.clone());
+                        }
+                    }
                     host.bridge.update_latest_composer_draft(&scope_key, &text);
                 }
             }
@@ -1236,7 +1238,7 @@ impl VibexWorkbench {
                         vibex_ui::markdown::markdown_link_kind(trimmed),
                         vibex_ui::markdown::MarkdownLinkKind::Local
                     ) {
-                        self.open_bot_path_external(trimmed, cx);
+                        self.open_bot_local_link(trimmed, cx);
                     } else {
                         cx.open_url(trimmed);
                     }
@@ -1541,7 +1543,10 @@ impl VibexWorkbench {
 
     fn clear_bot_composer_draft(&mut self, scope_key: &str) {
         self.bot_shell.composer_drafts.remove(scope_key);
-        if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+        if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            if let Some(last) = host.last_snapshot.as_mut() {
+                last.composer_drafts.remove(scope_key);
+            }
             host.bridge.update_latest_composer_draft(scope_key, "");
         }
     }
@@ -2263,10 +2268,7 @@ impl VibexWorkbench {
             } else {
                 target_trimmed
             };
-            let active_bot_id = match &self.bot_shell.space_target {
-                Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
-                _ => self.bot_shell.selected_bot_id.clone(),
-            };
+            let active_bot_id = self.active_direct_bot_id();
             let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
             let Some(resolved) = resolve_bot_local_path(raw_input, &search_roots) else {
                 return;
@@ -2289,6 +2291,13 @@ impl VibexWorkbench {
         }
     }
 
+    fn active_direct_bot_id(&self) -> Option<BotId> {
+        resolve_active_direct_bot_id(
+            self.bot_shell.space_target.as_ref(),
+            self.bot_shell.selected_bot_id.as_ref(),
+        )
+    }
+
     fn bot_file_search_roots(&self, bot_id: Option<&BotId>) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         let mut push_unique = |path: PathBuf| {
@@ -2297,23 +2306,42 @@ impl VibexWorkbench {
             }
         };
 
-        if let Some(memory) = self.bot_shell.selected_memory.as_ref()
-            && bot_id.is_none_or(|id| &memory.bot_id == id)
-        {
-            push_unique(PathBuf::from(&memory.home_dir));
-        }
-        if !self.bot_shell.nsh_workspace_dir.trim().is_empty() {
-            push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
-        }
-
         let mut relevant_bots: Vec<&BotRecord> = Vec::new();
         if let Some(target_bot_id) = bot_id {
+            if let Some(memory) = self.bot_shell.selected_memory.as_ref()
+                && &memory.bot_id == target_bot_id
+            {
+                push_unique(PathBuf::from(&memory.home_dir));
+            }
+            if !self.bot_shell.nsh_workspace_dir.trim().is_empty()
+                && self
+                    .bot_shell
+                    .nsh_workspace_bot_id
+                    .as_ref()
+                    .is_none_or(|id| id == target_bot_id)
+            {
+                push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
+            }
             if let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == target_bot_id) {
                 relevant_bots.push(bot);
             }
         } else if let Some(BotSpaceTarget::Room(room_id)) = self.bot_shell.space_target.as_ref()
             && let Some(room) = self.bot_shell.bot_rooms.iter().find(|r| &r.id == room_id)
         {
+            if let Some(memory) = self.bot_shell.selected_memory.as_ref()
+                && room.member_bot_ids.contains(&memory.bot_id)
+            {
+                push_unique(PathBuf::from(&memory.home_dir));
+            }
+            if !self.bot_shell.nsh_workspace_dir.trim().is_empty()
+                && self
+                    .bot_shell
+                    .nsh_workspace_bot_id
+                    .as_ref()
+                    .is_some_and(|id| room.member_bot_ids.contains(id))
+            {
+                push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
+            }
             for member_id in &room.member_bot_ids {
                 if let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == member_id) {
                     relevant_bots.push(bot);
@@ -2355,11 +2383,11 @@ impl VibexWorkbench {
         }
     }
 
-    fn open_bot_path_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
-        let active_bot_id = match &self.bot_shell.space_target {
-            Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
-            _ => self.bot_shell.selected_bot_id.clone(),
-        };
+    /// Opens a local link clicked inside Bot chat/doc Markdown: files confined
+    /// to the active direct Bot's home directory open in the in-app workspace
+    /// file preview, while other resolved paths open in the OS default app.
+    fn open_bot_local_link(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let active_bot_id = self.active_direct_bot_id();
         let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
         let Some(resolved) = resolve_bot_local_path(raw_path, &search_roots) else {
             return;
@@ -2377,6 +2405,18 @@ impl VibexWorkbench {
             self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
             return;
         }
+        self.open_bot_resolved_path(&resolved, cx);
+    }
+
+    /// Always opens a resolved local path in the OS default application
+    /// (used by explicit "Open Externally" actions in the doc editor and file
+    /// preview).
+    fn open_bot_path_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let active_bot_id = self.active_direct_bot_id();
+        let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
+        let Some(resolved) = resolve_bot_local_path(raw_path, &search_roots) else {
+            return;
+        };
         self.open_bot_resolved_path(&resolved, cx);
     }
 
@@ -4019,6 +4059,20 @@ fn format_room_message_with_attachments(
     parts.join("\n")
 }
 
+/// Returns the active direct Bot target, or `None` when the workspace is
+/// currently showing a multi-Bot room or the new-group flow (where a stale
+/// `selected_bot_id` must not hijack room-level path resolution).
+fn resolve_active_direct_bot_id(
+    space_target: Option<&BotSpaceTarget>,
+    selected_bot_id: Option<&BotId>,
+) -> Option<BotId> {
+    match space_target {
+        Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
+        Some(BotSpaceTarget::Room(_) | BotSpaceTarget::NewGroup) => None,
+        None => selected_bot_id.cloned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4243,5 +4297,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_active_direct_bot_id_excludes_room_and_new_group_targets() {
+        let stale = BotId::new();
+        let direct = BotId::new();
+
+        assert_eq!(
+            resolve_active_direct_bot_id(Some(&BotSpaceTarget::Bot(direct.clone())), Some(&stale)),
+            Some(direct)
+        );
+        assert_eq!(
+            resolve_active_direct_bot_id(
+                Some(&BotSpaceTarget::Room("room-1".to_string())),
+                Some(&stale)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_active_direct_bot_id(Some(&BotSpaceTarget::NewGroup), Some(&stale)),
+            None
+        );
+        assert_eq!(
+            resolve_active_direct_bot_id(None, Some(&stale)),
+            Some(stale)
+        );
+        assert_eq!(resolve_active_direct_bot_id(None, None), None);
     }
 }

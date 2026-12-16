@@ -265,7 +265,7 @@ pub fn link_spans(source: &str) -> Vec<MarkdownLinkSpan> {
     let mut definitions = BTreeMap::new();
     collect_definitions(&root, &mut definitions);
     let mut spans = Vec::new();
-    collect_link_spans(&root, &definitions, &mut spans);
+    collect_link_spans(source, &root, &definitions, &mut spans);
     spans
 }
 
@@ -529,8 +529,7 @@ fn normalize_emphasized_autolinks_line(line: &str, streaming_tail: bool, out: &m
     let bytes = line.as_bytes();
     let mut pos = 0usize;
     let mut modified = false;
-    let mut open_star = false;
-    let mut open_under = false;
+    let mut open_delims: Vec<(u8, usize)> = Vec::new();
 
     while pos < bytes.len() {
         match bytes[pos] {
@@ -592,55 +591,62 @@ fn normalize_emphasized_autolinks_line(line: &str, streaming_tail: bool, out: &m
                 let delim = bytes[pos];
                 let run_len = bytes[pos..].iter().take_while(|&&b| b == delim).count();
                 let after_open = pos + run_len;
-                if let Some((url_end, close_run)) =
-                    match_wrapped_autolink(line, after_open, delim, run_len, streaming_tail)
+                let (can_open, can_close) =
+                    emphasis_delimiter_flanking(line, pos, after_open, delim);
+                if can_open
+                    && let Some(wrapped) =
+                        match_wrapped_autolink(line, after_open, delim, run_len, streaming_tail)
                 {
-                    let matched_len = run_len.min(close_run);
-                    let url = &line[after_open..url_end];
+                    let matched_len = run_len.min(wrapped.close_run);
+                    let url = &line[after_open..wrapped.url_end];
+                    let trailing = &line[wrapped.url_end..wrapped.close_start];
                     for _ in 0..(run_len - matched_len) {
                         out.push(delim as char);
                     }
-                    out.push('[');
-                    for _ in 0..matched_len {
-                        out.push(delim as char);
-                    }
-                    push_escaped_url_label(out, url);
-                    for _ in 0..matched_len {
-                        out.push(delim as char);
-                    }
-                    out.push_str("](");
-                    push_markdown_link_dest(out, url);
-                    out.push(')');
-                    if run_len > matched_len {
-                        if delim == b'*' {
-                            open_star = !open_star;
-                        } else {
-                            open_under = !open_under;
+                    if trailing.is_empty() {
+                        out.push('[');
+                        for _ in 0..matched_len {
+                            out.push(delim as char);
+                        }
+                        push_escaped_url_label(out, url);
+                        for _ in 0..matched_len {
+                            out.push(delim as char);
+                        }
+                        out.push_str("](");
+                        push_markdown_link_dest(out, url);
+                        out.push(')');
+                    } else {
+                        for _ in 0..matched_len {
+                            out.push(delim as char);
+                        }
+                        out.push('[');
+                        push_escaped_url_label(out, url);
+                        out.push_str("](");
+                        push_markdown_link_dest(out, url);
+                        out.push(')');
+                        out.push_str(trailing);
+                        for _ in 0..matched_len {
+                            out.push(delim as char);
                         }
                     }
-                    pos = url_end + matched_len;
+                    if run_len > matched_len {
+                        open_delims.push((delim, run_len - matched_len));
+                    }
+                    pos = wrapped.close_start + matched_len;
                     modified = true;
                     continue;
                 }
-                if delim == b'*' {
-                    open_star = !open_star;
-                } else {
-                    open_under = !open_under;
-                }
+                update_open_emphasis_stack(&mut open_delims, delim, run_len, can_open, can_close);
                 out.push_str(&line[pos..after_open]);
                 pos = after_open;
             }
             b'h' if starts_with_http_scheme(&line[pos..])
-                && (open_star || open_under)
+                && !open_delims.is_empty()
                 && is_url_start_boundary(line, pos) =>
             {
-                if let Some(url_end) = match_autolink_before_closing_emphasis(
-                    line,
-                    pos,
-                    open_star,
-                    open_under,
-                    streaming_tail,
-                ) {
+                if let Some(url_end) =
+                    match_autolink_before_closing_emphasis(line, pos, &open_delims, streaming_tail)
+                {
                     let url = &line[pos..url_end];
                     out.push('[');
                     push_escaped_url_label(out, url);
@@ -663,6 +669,54 @@ fn normalize_emphasized_autolinks_line(line: &str, streaming_tail: bool, out: &m
     }
 
     modified
+}
+
+fn emphasis_delimiter_flanking(line: &str, start: usize, end: usize, delim: u8) -> (bool, bool) {
+    let before = line[..start].chars().next_back();
+    let after = line[end..].chars().next();
+    let before_ws = before.is_none_or(char::is_whitespace);
+    let after_ws = after.is_none_or(char::is_whitespace);
+    let before_punct = before.is_some_and(is_commonmark_punctuation);
+    let after_punct = after.is_some_and(is_commonmark_punctuation);
+
+    let left_flanking = !after_ws && (!after_punct || before_ws || before_punct);
+    let right_flanking = !before_ws && (!before_punct || after_ws || after_punct);
+
+    if delim == b'_' {
+        let can_open = left_flanking && (!right_flanking || before_punct);
+        let can_close = right_flanking && (!left_flanking || after_punct);
+        (can_open, can_close)
+    } else {
+        (left_flanking, right_flanking)
+    }
+}
+
+fn update_open_emphasis_stack(
+    open_delims: &mut Vec<(u8, usize)>,
+    delim: u8,
+    mut run_len: usize,
+    can_open: bool,
+    can_close: bool,
+) {
+    if can_close {
+        while run_len > 0 {
+            let Some(idx) = open_delims.iter().rposition(|&(d, _)| d == delim) else {
+                break;
+            };
+            let open_len = open_delims[idx].1;
+            if open_len <= run_len {
+                run_len -= open_len;
+                open_delims.truncate(idx);
+            } else {
+                open_delims[idx].1 -= run_len;
+                open_delims.truncate(idx + 1);
+                run_len = 0;
+            }
+        }
+    }
+    if run_len > 0 && can_open {
+        open_delims.push((delim, run_len));
+    }
 }
 
 fn starts_with_http_scheme(slice: &str) -> bool {
@@ -690,6 +744,59 @@ fn has_valid_http_host(url: &str) -> bool {
     first.is_ascii_alphanumeric() || first == b'['
 }
 
+fn is_cjk_url_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '…'
+    )
+}
+
+fn trim_trailing_url_punctuation(url: &str) -> &str {
+    let mut end = url.len();
+    loop {
+        let slice = &url[..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | '!' | '?' | ':' | ';' | '\'' | '"' | '~')
+            || is_cjk_url_stop_char(last)
+        {
+            end -= last.len_utf8();
+            continue;
+        }
+        if last == ')' {
+            let opens = slice.bytes().filter(|&b| b == b'(').count();
+            let closes = slice.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    &url[..end]
+}
+
 fn is_non_url_delimiter_terminator(rest: &str) -> bool {
     let Some(next) = rest.chars().next() else {
         return true;
@@ -715,13 +822,19 @@ fn is_non_url_delimiter_terminator(rest: &str) -> bool {
         )
 }
 
+struct WrappedAutolinkMatch {
+    url_end: usize,
+    close_start: usize,
+    close_run: usize,
+}
+
 fn match_wrapped_autolink(
     line: &str,
     url_start: usize,
     delim: u8,
     open_run: usize,
     streaming_tail: bool,
-) -> Option<(usize, usize)> {
+) -> Option<WrappedAutolinkMatch> {
     if !starts_with_http_scheme(&line[url_start..]) {
         return None;
     }
@@ -736,9 +849,14 @@ fn match_wrapped_autolink(
                 return None;
             }
             if close_run >= open_run || is_non_url_delimiter_terminator(&line[after_close..]) {
-                let url = &line[url_start..scan];
-                if has_valid_http_host(url) {
-                    return Some((scan, close_run));
+                let raw_url = &line[url_start..scan];
+                let trimmed = trim_trailing_url_punctuation(raw_url);
+                if has_valid_http_host(trimmed) {
+                    return Some(WrappedAutolinkMatch {
+                        url_end: url_start + trimmed.len(),
+                        close_start: scan,
+                        close_run,
+                    });
                 }
                 return None;
             }
@@ -757,38 +875,110 @@ fn match_wrapped_autolink(
     None
 }
 
+fn rest_has_closing_emphasis_before_ws(
+    line: &str,
+    start: usize,
+    open_delims: &[(u8, usize)],
+    streaming_tail: bool,
+) -> bool {
+    let bytes = line.as_bytes();
+    let mut scan = start;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if let Some(&(_, expected_run)) = open_delims.iter().rev().find(|&&(d, _)| d == b) {
+            let close_run = bytes[scan..].iter().take_while(|&&c| c == b).count();
+            let after_close = scan + close_run;
+            if streaming_tail && after_close == bytes.len() && close_run < expected_run {
+                return false;
+            }
+            if is_non_url_delimiter_terminator(&line[after_close..]) {
+                return true;
+            }
+            scan = after_close;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'"' | b'`') {
+            return false;
+        }
+        let Some(ch) = line[scan..].chars().next() else {
+            return false;
+        };
+        if ch.is_whitespace() {
+            return false;
+        }
+        scan += ch.len_utf8();
+    }
+    false
+}
+
 fn match_autolink_before_closing_emphasis(
     line: &str,
     url_start: usize,
-    open_star: bool,
-    open_under: bool,
+    open_delims: &[(u8, usize)],
     streaming_tail: bool,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut scan = url_start;
+    let mut paren_depth = 0usize;
     while scan < bytes.len() {
         let b = bytes[scan];
-        if (b == b'*' && open_star) || (b == b'_' && open_under) {
+        if let Some(&(_, expected_run)) = open_delims.iter().rev().find(|&&(d, _)| d == b) {
             let close_run = bytes[scan..].iter().take_while(|&&c| c == b).count();
             let after_close = scan + close_run;
-            if streaming_tail && after_close == bytes.len() && close_run == 1 {
+            if streaming_tail && after_close == bytes.len() && close_run < expected_run {
                 return None;
             }
             if is_non_url_delimiter_terminator(&line[after_close..]) {
-                let url = &line[url_start..scan];
-                if has_valid_http_host(url) {
-                    return Some(scan);
+                let raw_url = &line[url_start..scan];
+                let trimmed = trim_trailing_url_punctuation(raw_url);
+                if has_valid_http_host(trimmed) {
+                    return Some(url_start + trimmed.len());
                 }
                 return None;
             }
             scan = after_close;
             continue;
         }
+        if b == b'(' {
+            paren_depth += 1;
+            scan += 1;
+            continue;
+        }
+        if b == b')' {
+            if paren_depth > 0 {
+                paren_depth -= 1;
+                scan += 1;
+                continue;
+            }
+            if rest_has_closing_emphasis_before_ws(line, scan + 1, open_delims, streaming_tail) {
+                let raw_url = &line[url_start..scan];
+                let trimmed = trim_trailing_url_punctuation(raw_url);
+                if has_valid_http_host(trimmed) {
+                    return Some(url_start + trimmed.len());
+                }
+            }
+            return None;
+        }
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'"' | b'`') {
             return None;
         }
         let ch = line[scan..].chars().next()?;
         if ch.is_whitespace() {
+            return None;
+        }
+        if is_cjk_url_stop_char(ch) {
+            if rest_has_closing_emphasis_before_ws(
+                line,
+                scan + ch.len_utf8(),
+                open_delims,
+                streaming_tail,
+            ) {
+                let raw_url = &line[url_start..scan];
+                let trimmed = trim_trailing_url_punctuation(raw_url);
+                if has_valid_http_host(trimmed) {
+                    return Some(url_start + trimmed.len());
+                }
+            }
             return None;
         }
         scan += ch.len_utf8();
@@ -1111,6 +1301,7 @@ fn collect_resources(
 }
 
 fn collect_link_spans(
+    source: &str,
     node: &mdast::Node,
     definitions: &BTreeMap<String, String>,
     spans: &mut Vec<MarkdownLinkSpan>,
@@ -1118,7 +1309,7 @@ fn collect_link_spans(
     match node {
         mdast::Node::Link(link) => {
             if let Some(visible_range) =
-                link_visible_byte_range(&link.children, link.position.as_ref())
+                link_visible_byte_range(source, &link.children, link.position.as_ref())
             {
                 spans.push(MarkdownLinkSpan {
                     url: link.url.clone(),
@@ -1129,7 +1320,7 @@ fn collect_link_spans(
         mdast::Node::LinkReference(link) => {
             if let Some(url) = definitions.get(&normalize_identifier(&link.identifier))
                 && let Some(visible_range) =
-                    link_visible_byte_range(&link.children, link.position.as_ref())
+                    link_visible_byte_range(source, &link.children, link.position.as_ref())
             {
                 spans.push(MarkdownLinkSpan {
                     url: url.clone(),
@@ -1140,21 +1331,67 @@ fn collect_link_spans(
         _ => {}
     }
     for child in node.children().into_iter().flatten() {
-        collect_link_spans(child, definitions, spans);
+        collect_link_spans(source, child, definitions, spans);
+    }
+}
+
+fn collect_visible_leaf_bounds(
+    source: &str,
+    node: &mdast::Node,
+    start: &mut usize,
+    end: &mut usize,
+) {
+    match node {
+        mdast::Node::Text(text) => {
+            if let Some(position) = text.position.as_ref()
+                && position.start.offset < position.end.offset
+            {
+                *start = (*start).min(position.start.offset);
+                *end = (*end).max(position.end.offset);
+            }
+        }
+        mdast::Node::InlineCode(code) => {
+            if let Some(position) = code.position.as_ref()
+                && let Some(slice) = source.get(position.start.offset..position.end.offset)
+            {
+                let ticks = slice.bytes().take_while(|&b| b == b'`').count();
+                let inner_start = position.start.offset.saturating_add(ticks);
+                let inner_end = position.end.offset.saturating_sub(ticks);
+                if inner_start < inner_end {
+                    *start = (*start).min(inner_start);
+                    *end = (*end).max(inner_end);
+                } else if position.start.offset < position.end.offset {
+                    *start = (*start).min(position.start.offset);
+                    *end = (*end).max(position.end.offset);
+                }
+            }
+        }
+        _ => {
+            if let Some(children) = node.children()
+                && !children.is_empty()
+            {
+                for child in children {
+                    collect_visible_leaf_bounds(source, child, start, end);
+                }
+            } else if let Some(position) = node.position()
+                && position.start.offset < position.end.offset
+            {
+                *start = (*start).min(position.start.offset);
+                *end = (*end).max(position.end.offset);
+            }
+        }
     }
 }
 
 fn link_visible_byte_range(
+    source: &str,
     children: &[mdast::Node],
     fallback: Option<&::markdown::unist::Position>,
 ) -> Option<std::ops::Range<usize>> {
     let mut start = usize::MAX;
     let mut end = 0usize;
     for child in children {
-        if let Some(position) = child.position() {
-            start = start.min(position.start.offset);
-            end = end.max(position.end.offset);
-        }
+        collect_visible_leaf_bounds(source, child, &mut start, &mut end);
     }
     if start < end {
         return Some(start..end);
@@ -1883,6 +2120,17 @@ mod tests {
         );
         assert_eq!(spans[2].url, "docs/a.md");
         assert_eq!(&source[spans[2].visible_range.clone()], "Ref");
+
+        let formatted = "See [**https\\://example.com/a**](https://example.com/a) and [`code`](https://example.com/code).";
+        let formatted_spans = link_spans(formatted);
+        assert_eq!(formatted_spans.len(), 2);
+        assert_eq!(formatted_spans[0].url, "https://example.com/a");
+        assert_eq!(
+            &formatted[formatted_spans[0].visible_range.clone()],
+            "https\\://example.com/a"
+        );
+        assert_eq!(formatted_spans[1].url, "https://example.com/code");
+        assert_eq!(&formatted[formatted_spans[1].visible_range.clone()], "code");
     }
 
     #[test]
@@ -1912,6 +2160,31 @@ mod tests {
                 "**查看 https://example.com/a** (说明)",
                 "https://example.com/a",
                 "查看 https://example.com/a (说明)",
+            ),
+            (
+                "* **查看 https://example.com/a**后续中文",
+                "https://example.com/a",
+                "查看 https://example.com/a后续中文",
+            ),
+            (
+                "**见 (https://example.com/a)**",
+                "https://example.com/a",
+                "见 (https://example.com/a)",
+            ),
+            (
+                "**https://en.wikipedia.org/wiki/Rust_(programming_language)**后续",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)后续",
+            ),
+            (
+                "**查看 https://example.com/a，说明**后续",
+                "https://example.com/a",
+                "查看 https://example.com/a，说明后续",
+            ),
+            (
+                "**https://example.com/a。**后续",
+                "https://example.com/a",
+                "https://example.com/a。后续",
             ),
         ];
 
@@ -1944,6 +2217,8 @@ mod tests {
             "**[标题](https://example.com)**后续中文",
             "**<https://example.com>**",
             "![alt](https://example.com/a.png)",
+            "my_var https://example.com/foo_.png",
+            "a * b https://example.com/foo*.png",
         ];
         for sample in untouched {
             assert_eq!(

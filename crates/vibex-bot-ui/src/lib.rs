@@ -327,15 +327,15 @@ pub fn BotMainRoot() -> impl IntoElement {
                             if prev_saved == current_text {
                                 false
                             } else {
-                                if current_text.is_empty() {
-                                    cache.remove(&prev_scope_key);
-                                } else {
-                                    cache.insert(prev_scope_key.clone(), current_text.clone());
-                                }
+                                // Keep an explicit empty entry when cleared so a
+                                // stale host snapshot cannot resurrect the old draft.
+                                cache.insert(prev_scope_key.clone(), current_text.clone());
                                 true
                             }
                         });
                         if changed {
+                            bridge_stage_switch
+                                .update_latest_composer_draft(&prev_scope_key, &current_text);
                             bridge_stage_switch.send(BotSpaceCommand::SetComposerDraft {
                                 scope_key: prev_scope_key,
                                 text: current_text,
@@ -384,25 +384,28 @@ pub fn BotMainRoot() -> impl IntoElement {
             if prev == text {
                 false
             } else {
-                if text.is_empty() {
-                    cache.remove(&scope_key);
-                } else {
-                    cache.insert(scope_key.clone(), text.clone());
-                }
+                // Keep an explicit empty entry when cleared so switching scopes
+                // before the host drains SetComposerDraft never resurrects it.
+                cache.insert(scope_key.clone(), text.clone());
                 true
             }
         });
         if changed {
+            bridge_draft_sync.update_latest_composer_draft(&scope_key, &text);
             bridge_draft_sync.send(BotSpaceCommand::SetComposerDraft { scope_key, text });
         }
     });
 
     let bridge_inspector_close = bridge.clone();
+    let bridge_subview_sel = bridge.clone();
     let had_inspector_subview = stored(false);
     effect(move || {
         let has_subview =
             snapshot.with(|snap| snap.doc_editor.is_some() || snap.file_preview.is_some());
         let prev = had_inspector_subview.with(|slot| std::mem::replace(slot, has_subview));
+        if has_subview != prev {
+            bridge_subview_sel.clear_active_bubble_selection();
+        }
         if has_subview && !prev {
             inspector_open.set(true);
         }
