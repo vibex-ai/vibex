@@ -913,6 +913,8 @@ pub enum VibexUseTool {
     ReadSession,
     SearchSession,
     CreateSession,
+    ArchiveSession,
+    UnarchiveSession,
     Delegate,
     SendMessage,
     GetOperation,
@@ -950,13 +952,15 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 42] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
         Self::ReadSession,
         Self::SearchSession,
         Self::CreateSession,
+        Self::ArchiveSession,
+        Self::UnarchiveSession,
         Self::Delegate,
         Self::SendMessage,
         Self::GetOperation,
@@ -1001,6 +1005,8 @@ impl VibexUseTool {
             Self::ReadSession => "vibex_read_session",
             Self::SearchSession => "vibex_search_session",
             Self::CreateSession => "vibex_create_session",
+            Self::ArchiveSession => "vibex_archive_session",
+            Self::UnarchiveSession => "vibex_unarchive_session",
             Self::Delegate => "vibex_delegate",
             Self::SendMessage => "vibex_send_message",
             Self::GetOperation => "vibex_get_operation",
@@ -1231,6 +1237,15 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
             "Create a new logical Agent session from a discovery selection. The response carries \
              an operation reference; poll vibex_get_operation until it succeeds."
         }
+        VibexUseTool::ArchiveSession => {
+            "Archive an owned child session that is not currently running. Refuses to archive the \
+             caller's own session, sessions outside Owned scope, or sessions with an active \
+             execution (interrupt or cancel the active task first)."
+        }
+        VibexUseTool::UnarchiveSession => {
+            "Restore a previously archived owned child session back to the active list. Refuses \
+             to modify the caller's own session or sessions outside Owned scope."
+        }
         VibexUseTool::Delegate => {
             "Register a task and start it in a new or already controlled session. The response is \
              an acceptance, not a completion: task_ref, session_ref, operation_ref and \
@@ -1312,11 +1327,12 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              would be distracting."
         }
         VibexUseTool::SetSessionTitle => {
-            "Update the title of this session based on the user's latest message. Call this at \
-             the start of a turn when the conversation begins or shifts to a new task or topic; \
-             skip it on brief confirmations or follow-ups when the current title still fits. \
-             Keep the title short, descriptive, and in the user's language. Manually renamed \
-             session titles are preserved and will not be overwritten."
+            "Update the title of this session (or an owned child session when sessionRef is \
+             provided) based on the latest task or message. Call this at the start of a turn when \
+             the conversation begins or shifts to a new task or topic; skip it on brief \
+             confirmations or follow-ups when the current title still fits. Keep the title short, \
+             descriptive, and in the user's language. Manually renamed session titles are \
+             preserved and will not be overwritten."
         }
         VibexUseTool::PredictInput => {
             "Suggest one likely next user message for the composer placeholder as you finish \
@@ -1496,6 +1512,20 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "context": { "type": "array", "items": { "type": "object" } }
             },
             "required": ["idempotencyKey", "selectionRef"]
+        }),
+        VibexUseTool::ArchiveSession => json!({
+            "type": "object",
+            "properties": {
+                "sessionRef": string("vibex://session/... of an owned child session to archive.")
+            },
+            "required": ["sessionRef"]
+        }),
+        VibexUseTool::UnarchiveSession => json!({
+            "type": "object",
+            "properties": {
+                "sessionRef": string("vibex://session/... of an archived owned child session to restore.")
+            },
+            "required": ["sessionRef"]
         }),
         VibexUseTool::Delegate => json!({
             "type": "object",
@@ -1783,6 +1813,10 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "title": string(
                     "The concise session title summarizing what the user's latest message is about. \
                      Match the user's language and keep it short."
+                ),
+                "sessionRef": string(
+                    "Optional vibex://session/... reference. Defaults to the caller's own session; \
+                     when provided, may target the caller's session or an owned child session."
                 )
             },
             "required": ["title"]
@@ -3774,6 +3808,24 @@ mod tests {
         assert!(!names.contains(&"vibex_delegate".to_string()));
         assert!(!names.contains(&"vibex_create_session".to_string()));
         assert!(names.contains(&"vibex_send_message".to_string()));
+        assert!(names.contains(&"vibex_archive_session".to_string()));
+        assert!(names.contains(&"vibex_unarchive_session".to_string()));
+    }
+
+    #[test]
+    fn archive_and_set_session_title_schemas_expose_session_ref_contract() {
+        for tool in [VibexUseTool::ArchiveSession, VibexUseTool::UnarchiveSession] {
+            let schema = tool_input_schema(tool);
+            assert_eq!(schema["properties"]["sessionRef"]["type"], "string");
+            assert_eq!(schema["required"], json!(["sessionRef"]));
+            assert!(!tool.is_read_only());
+            assert!(!tool.is_bot_only());
+        }
+
+        let title_schema = tool_input_schema(VibexUseTool::SetSessionTitle);
+        assert_eq!(title_schema["properties"]["title"]["type"], "string");
+        assert_eq!(title_schema["properties"]["sessionRef"]["type"], "string");
+        assert_eq!(title_schema["required"], json!(["title"]));
     }
 
     #[test]

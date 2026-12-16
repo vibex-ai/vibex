@@ -1768,3 +1768,303 @@ async fn searching_a_session_needs_the_same_read_grant_as_reading_it() {
     assert_eq!(page.hits[0].sequence, 1);
     assert!(page.hits[0].snippet.contains("race in the relay"));
 }
+
+#[tokio::test]
+async fn archive_and_unarchive_owned_child_session_is_idempotent() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Manager Bot");
+    let child = fixture.session("Finished Worker");
+    let errored_child = fixture.session("Errored Worker");
+    fixture.own(&parent, &child);
+    fixture.own(&parent, &errored_child);
+    SessionRepository::update_state(
+        &fixture.service.open().unwrap(),
+        &errored_child.id,
+        AgentSessionState::Error,
+    )
+    .unwrap();
+    let actor = fixture.actor(&parent);
+    let child_ref = VibexUseRef::session(&child.id).as_uri();
+    let errored_ref = VibexUseRef::session(&errored_child.id).as_uri();
+
+    let archived = fixture
+        .call(
+            &actor,
+            VibexUseTool::ArchiveSession,
+            json!({ "sessionRef": child_ref }),
+        )
+        .await;
+    assert_eq!(archived["sessionRef"], child_ref);
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["alreadyArchived"], false);
+    {
+        let conn = fixture.service.open().unwrap();
+        let stored = SessionRepository::get(&conn, &child.id).unwrap().unwrap();
+        assert_eq!(stored.state, AgentSessionState::Archived);
+        assert!(stored.archived_at_ms.is_some());
+    }
+
+    let archived_again = fixture
+        .call(
+            &actor,
+            VibexUseTool::ArchiveSession,
+            json!({ "sessionRef": child_ref }),
+        )
+        .await;
+    assert_eq!(archived_again["archived"], true);
+    assert_eq!(archived_again["alreadyArchived"], true);
+
+    let unarchived = fixture
+        .call(
+            &actor,
+            VibexUseTool::UnarchiveSession,
+            json!({ "sessionRef": child_ref }),
+        )
+        .await;
+    assert_eq!(unarchived["sessionRef"], child_ref);
+    assert_eq!(unarchived["archived"], false);
+    assert_eq!(unarchived["alreadyActive"], false);
+    {
+        let conn = fixture.service.open().unwrap();
+        let stored = SessionRepository::get(&conn, &child.id).unwrap().unwrap();
+        assert_eq!(stored.state, AgentSessionState::Idle);
+        assert!(stored.archived_at_ms.is_none());
+    }
+
+    let unarchived_again = fixture
+        .call(
+            &actor,
+            VibexUseTool::UnarchiveSession,
+            json!({ "sessionRef": child_ref }),
+        )
+        .await;
+    assert_eq!(unarchived_again["archived"], false);
+    assert_eq!(unarchived_again["alreadyActive"], true);
+
+    let archived_errored = fixture
+        .call(
+            &actor,
+            VibexUseTool::ArchiveSession,
+            json!({ "sessionRef": errored_ref }),
+        )
+        .await;
+    assert_eq!(archived_errored["sessionRef"], errored_ref);
+    assert_eq!(archived_errored["archived"], true);
+    assert_eq!(archived_errored["alreadyArchived"], false);
+}
+
+#[tokio::test]
+async fn archive_and_unarchive_reject_self_and_non_owned_sessions() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Manager Bot");
+    let foreign = fixture.session("Foreign Session");
+    let controlled = fixture.session("Controlled Session");
+    let referenced = fixture.session("Referenced Session");
+    {
+        let conn = fixture.service.open().unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &parent.id,
+            &controlled.id,
+            "controlled",
+            "human:local",
+        )
+        .unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &parent.id,
+            &referenced.id,
+            "referenced",
+            "human:local",
+        )
+        .unwrap();
+    }
+    let actor = fixture.actor(&parent);
+
+    for tool in [VibexUseTool::ArchiveSession, VibexUseTool::UnarchiveSession] {
+        let self_err = fixture
+            .call_result(
+                &actor,
+                tool,
+                json!({ "sessionRef": VibexUseRef::session(&parent.id) }),
+            )
+            .await
+            .expect_err("actor must not archive/unarchive itself");
+        assert_eq!(self_err.code, use_codes::REQUEST_INVALID);
+
+        let foreign_err = fixture
+            .call_result(
+                &actor,
+                tool,
+                json!({ "sessionRef": VibexUseRef::session(&foreign.id) }),
+            )
+            .await
+            .expect_err("foreign session must be rejected");
+        assert_eq!(foreign_err.code, use_codes::NOT_FOUND_OR_NOT_AUTHORIZED);
+
+        let controlled_err = fixture
+            .call_result(
+                &actor,
+                tool,
+                json!({ "sessionRef": VibexUseRef::session(&controlled.id) }),
+            )
+            .await
+            .expect_err("controlled session outside Owned scope must be rejected");
+        assert_eq!(controlled_err.code, use_codes::SCOPE_DENIED);
+
+        let referenced_err = fixture
+            .call_result(
+                &actor,
+                tool,
+                json!({ "sessionRef": VibexUseRef::session(&referenced.id) }),
+            )
+            .await
+            .expect_err("referenced session outside Owned scope must be rejected");
+        assert_eq!(referenced_err.code, use_codes::SCOPE_DENIED);
+    }
+}
+
+#[tokio::test]
+async fn archive_session_rejects_running_or_active_execution_child() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Manager Bot");
+    let running_child = fixture.session("Running Worker");
+    let queued_child = fixture.session("Queued Worker");
+    fixture.own(&parent, &running_child);
+    fixture.own(&parent, &queued_child);
+    SessionRepository::update_state(
+        &fixture.service.open().unwrap(),
+        &running_child.id,
+        AgentSessionState::Running,
+    )
+    .unwrap();
+    let actor = fixture.actor(&parent);
+    let task = fixture.task(&parent, &queued_child, "active-exec-task", None);
+    let _execution = fixture.enqueue(&actor, &queued_child, Some(&task), "active-exec-msg");
+
+    let running_err = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::ArchiveSession,
+            json!({ "sessionRef": VibexUseRef::session(&running_child.id) }),
+        )
+        .await
+        .expect_err("running child session must not be archived");
+    assert_eq!(running_err.code, "session_running");
+
+    let active_exec_err = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::ArchiveSession,
+            json!({ "sessionRef": VibexUseRef::session(&queued_child.id) }),
+        )
+        .await
+        .expect_err("child session with an active execution must not be archived");
+    assert_eq!(active_exec_err.code, "session_running");
+}
+
+#[tokio::test]
+async fn set_session_title_supports_optional_session_ref_with_owned_scope() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Bot Home");
+    let child = fixture.session("Initial Child Title");
+    let foreign = fixture.session("Foreign Session");
+    let controlled = fixture.session("Controlled Session");
+    fixture.own(&parent, &child);
+    {
+        let conn = fixture.service.open().unwrap();
+        // Simulate a locked Bot Home title: parent itself cannot be auto-renamed,
+        // yet renaming an owned child via sessionRef must still succeed.
+        SessionRepository::update_title(&conn, &parent.id, "Bot Home Locked").unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &parent.id,
+            &controlled.id,
+            "controlled",
+            "human:local",
+        )
+        .unwrap();
+    }
+    let actor = fixture.actor(&parent);
+    let parent_ref = VibexUseRef::session(&parent.id).as_uri();
+    let child_ref = VibexUseRef::session(&child.id).as_uri();
+
+    // Omitting sessionRef targets actor.session_id (backward-compatible) and hits lock.
+    let default_target = fixture
+        .call(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({ "title": "Should hit parent lock" }),
+        )
+        .await;
+    assert_eq!(default_target["status"], "locked");
+    assert_eq!(default_target["sessionRef"], parent_ref);
+    assert_eq!(default_target["title"], "Bot Home Locked");
+
+    // Passing null sessionRef also falls back to actor.session_id.
+    let null_target = fixture
+        .call(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({ "title": "Still parent", "sessionRef": null }),
+        )
+        .await;
+    assert_eq!(null_target["status"], "locked");
+    assert_eq!(null_target["sessionRef"], parent_ref);
+
+    // Passing an owned child sessionRef renames the child and returns its sessionRef.
+    let child_renamed = fixture
+        .call(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({ "title": "Fix Batch 3 MCP tools", "sessionRef": child_ref }),
+        )
+        .await;
+    assert_eq!(child_renamed["status"], "updated");
+    assert_eq!(child_renamed["sessionRef"], child_ref);
+    assert_eq!(child_renamed["title"], "Fix Batch 3 MCP tools");
+    {
+        let conn = fixture.service.open().unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &child.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Fix Batch 3 MCP tools"
+        );
+        assert_eq!(
+            SessionRepository::get(&conn, &parent.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Bot Home Locked"
+        );
+    }
+
+    // Passing non-Owned targets is rejected.
+    let foreign_err = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({
+                "title": "Unauthorized",
+                "sessionRef": VibexUseRef::session(&foreign.id),
+            }),
+        )
+        .await
+        .expect_err("foreign sessionRef must be rejected");
+    assert_eq!(foreign_err.code, use_codes::NOT_FOUND_OR_NOT_AUTHORIZED);
+
+    let controlled_err = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({
+                "title": "Out of owned scope",
+                "sessionRef": VibexUseRef::session(&controlled.id),
+            }),
+        )
+        .await
+        .expect_err("controlled sessionRef outside Owned scope must be rejected");
+    assert_eq!(controlled_err.code, use_codes::SCOPE_DENIED);
+}

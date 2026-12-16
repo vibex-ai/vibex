@@ -1630,6 +1630,128 @@ impl VibexUseService {
     }
 
     // -----------------------------------------------------------------------
+    // archive_session / unarchive_session
+    // -----------------------------------------------------------------------
+
+    async fn archive_session(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let reference = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        let session_id = session_reference(&reference)?;
+        if session_id == actor.session_id {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "a session cannot archive itself",
+            ));
+        }
+
+        let already_archived = {
+            let conn = self.open()?;
+            let scope = self.resolve_scope(&conn, actor, &session_id)?;
+            if !scope.can_read_content() {
+                return Err(VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "that session is not visible to this caller",
+                ));
+            }
+            if scope != VibexUseScope::Owned {
+                return Err(VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::SCOPE_DENIED,
+                    "only owned child sessions may be archived",
+                ));
+            }
+            let session = SessionRepository::get(&conn, &session_id)?.ok_or_else(|| {
+                VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "that session is not visible to this caller",
+                )
+            })?;
+            let has_active_execution =
+                vibex_db::VibexUseInterruptRepository::current_execution(&conn, &session_id)?
+                    .is_some();
+            if matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::NeedsInput
+            ) || has_active_execution
+            {
+                return Err(VibexError::conflict(
+                    "session_running",
+                    "cannot archive a running session; interrupt or cancel its active task first",
+                )
+                .with_diagnostic("state", agent_session_state_name(session.state)));
+            }
+            session.archived_at_ms.is_some() || session.state == AgentSessionState::Archived
+        };
+
+        if !already_archived {
+            self.manager.archive_session(&session_id).await?;
+            self.notify_progress();
+        }
+        Ok(serde_json::json!({
+            "sessionRef": VibexUseRef::session(&session_id).as_uri(),
+            "archived": true,
+            "alreadyArchived": already_archived,
+        }))
+    }
+
+    async fn unarchive_session(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let reference = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        let session_id = session_reference(&reference)?;
+        if session_id == actor.session_id {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "a session cannot unarchive itself",
+            ));
+        }
+
+        let was_archived = {
+            let conn = self.open()?;
+            let scope = self.resolve_scope(&conn, actor, &session_id)?;
+            if !scope.can_read_content() {
+                return Err(VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "that session is not visible to this caller",
+                ));
+            }
+            if scope != VibexUseScope::Owned {
+                return Err(VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::SCOPE_DENIED,
+                    "only owned child sessions may be unarchived",
+                ));
+            }
+            let session = SessionRepository::get(&conn, &session_id)?.ok_or_else(|| {
+                VibexError::new(
+                    ErrorCategory::Permission,
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "that session is not visible to this caller",
+                )
+            })?;
+            session.archived_at_ms.is_some() || session.state == AgentSessionState::Archived
+        };
+
+        if was_archived {
+            self.manager.unarchive_session(&session_id).await?;
+            self.notify_progress();
+        }
+        Ok(serde_json::json!({
+            "sessionRef": VibexUseRef::session(&session_id).as_uri(),
+            "archived": false,
+            "alreadyActive": !was_archived,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
     // delegate
     // -----------------------------------------------------------------------
 
@@ -3040,7 +3162,8 @@ impl VibexUseService {
         }))
     }
 
-    /// Update the caller's session title based on the user's latest message.
+    /// Update the caller's session title (or an owned child session's title
+    /// when `sessionRef` is provided) based on the latest task or message.
     ///
     /// Leaves the title unlocked so later turns can keep updating it as the
     /// topic evolves, while respecting titles that the user manually locked.
@@ -3061,9 +3184,42 @@ impl VibexUseService {
             .ok_or_else(|| {
                 VibexError::validation(use_codes::REQUEST_INVALID, "title is required")
             })?;
+        let target_session_id = match arguments.get("sessionRef") {
+            None | Some(serde_json::Value::Null) => actor.session_id.clone(),
+            Some(_) => {
+                let reference = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+                let target_id = session_reference(&reference)?;
+                if target_id != actor.session_id {
+                    let conn = self.open()?;
+                    let scope = self.resolve_scope(&conn, actor, &target_id)?;
+                    if !scope.can_read_content() {
+                        return Err(VibexError::new(
+                            ErrorCategory::Permission,
+                            use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                            "that session is not visible to this caller",
+                        ));
+                    }
+                    if scope != VibexUseScope::Owned {
+                        return Err(VibexError::new(
+                            ErrorCategory::Permission,
+                            use_codes::SCOPE_DENIED,
+                            "only the caller's session or an owned child session may be renamed",
+                        ));
+                    }
+                    if SessionRepository::get(&conn, &target_id)?.is_none() {
+                        return Err(VibexError::new(
+                            ErrorCategory::Permission,
+                            use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                            "that session is not visible to this caller",
+                        ));
+                    }
+                }
+                target_id
+            }
+        };
         let outcome = self
             .manager
-            .apply_agent_session_title(&actor.session_id, title)?;
+            .apply_agent_session_title(&target_session_id, title)?;
         let (status, session) = match outcome {
             AgentSessionTitleOutcome::Updated(session) => ("updated", session),
             AgentSessionTitleOutcome::Unchanged(session) => ("unchanged", session),
@@ -3071,7 +3227,7 @@ impl VibexUseService {
         };
         Ok(serde_json::json!({
             "status": status,
-            "sessionRef": VibexUseRef::session(&actor.session_id).as_uri(),
+            "sessionRef": VibexUseRef::session(&target_session_id).as_uri(),
             "title": session.title,
         }))
     }
@@ -5880,6 +6036,8 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::ReadSession => self.read_session(&actor, &arguments),
                 VibexUseTool::SearchSession => self.search_session(&actor, &arguments),
                 VibexUseTool::CreateSession => self.create_session(&actor, &arguments).await,
+                VibexUseTool::ArchiveSession => self.archive_session(&actor, &arguments).await,
+                VibexUseTool::UnarchiveSession => self.unarchive_session(&actor, &arguments).await,
                 VibexUseTool::Delegate => self.delegate(&actor, &arguments).await,
                 VibexUseTool::SendMessage => self.send_message(&actor, &arguments),
                 VibexUseTool::GetOperation => self.get_operation(&actor, &arguments),

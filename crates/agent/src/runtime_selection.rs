@@ -844,7 +844,10 @@ impl RuntimeSelectionService {
                 "Agent session was not found",
             ));
         };
-        if session.state == AgentSessionState::Initializing {
+        if matches!(
+            session.state,
+            AgentSessionState::Initializing | AgentSessionState::Error
+        ) {
             SessionRepository::update_state(&conn, session_id, AgentSessionState::Idle)?;
         }
         Ok(())
