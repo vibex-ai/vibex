@@ -814,6 +814,56 @@ fn folder_session_count(folder: &ArchivedFolderItem) -> usize {
             .sum::<usize>()
 }
 
+fn render_archived_checkbox(
+    selected: bool,
+    row_bg: Hsla,
+    theme: SettingsTheme,
+    on_toggle: impl Fn() + 'static,
+) -> AnyElement {
+    // Derive the unchecked box directly from the hosting row background so
+    // checkboxes stay clearly visible on both white/tile session rows and
+    // subtle-tinted folder/group rows across all light and dark themes.
+    let unchecked_bg = mix_hsla(row_bg, theme.fg, if theme.dark { 0.22 } else { 0.20 });
+    let unchecked_hover = mix_hsla(row_bg, theme.fg, if theme.dark { 0.30 } else { 0.28 });
+    let checked_hover = mix_hsla(
+        theme.primary,
+        theme.fg,
+        if theme.dark { 0.10 } else { 0.08 },
+    );
+    button()
+        .on_press(on_toggle)
+        .size(px(18.0))
+        .rounded(px(5.0))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .bg(if selected {
+            theme.primary
+        } else {
+            unchecked_bg
+        })
+        .hover(move |s| {
+            s.bg(if selected {
+                checked_hover
+            } else {
+                unchecked_hover
+            })
+        })
+        .transition_all()
+        .duration(120.0)
+        .ease_out()
+        .active(|s| s.scale(0.92))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .children(selected.then(|| {
+            svg(icons::check())
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(theme.primary_fg)
+        }))
+        .into_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_archived_session_row(
     item: &ArchivedSessionItem,
@@ -891,7 +941,6 @@ fn render_archived_session_row(
                 .justify_between()
                 .gap(px(12.0))
                 .px(px(12.0))
-                .py(px(9.0))
                 .rounded(px(10.0))
                 .bg(row_bg)
                 .transition_colors()
@@ -905,37 +954,18 @@ fn render_archived_session_row(
                         .gap(px(10.0))
                         .min_w(px(0.0))
                         .flex_1()
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    let mut set = signals.archived_selected.get_untracked();
-                                    if !set.remove(&key_toggle) {
-                                        set.insert(key_toggle.clone());
-                                    }
-                                    signals.archived_selected.set(set);
-                                })
-                                .size(px(18.0))
-                                .rounded(px(5.0))
-                                .flex_shrink_0()
-                                .bg(if selected {
-                                    theme.primary
-                                } else {
-                                    theme.segmented_track(true)
-                                })
-                                .transition_all()
-                                .duration(120.0)
-                                .ease_out()
-                                .active(|s| s.scale(0.92))
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .children(selected.then(|| {
-                                    svg(icons::check())
-                                        .size(px(12.0))
-                                        .flex_shrink_0()
-                                        .text_color(theme.primary_fg)
-                                })),
-                        )
+                        .child(render_archived_checkbox(
+                            selected,
+                            row_bg,
+                            theme,
+                            move || {
+                                let mut set = signals.archived_selected.get_untracked();
+                                if !set.remove(&key_toggle) {
+                                    set.insert(key_toggle.clone());
+                                }
+                                signals.archived_selected.set(set);
+                            },
+                        ))
                         .child(
                             button()
                                 .on_press(move || {
@@ -945,7 +975,9 @@ fn render_archived_session_row(
                                 })
                                 .flex_row()
                                 .items_center()
+                                .justify_start()
                                 .gap(px(10.0))
+                                .py(px(9.0))
                                 .min_w(px(0.0))
                                 .flex_1()
                                 .cursor_pointer()
@@ -1082,7 +1114,6 @@ fn render_archived_group_tree(
                 .justify_between()
                 .gap(px(8.0))
                 .px(px(12.0))
-                .py(px(9.0))
                 .rounded(px(10.0))
                 .bg(row_bg)
                 .transition_colors()
@@ -1096,101 +1127,100 @@ fn render_archived_group_tree(
                         .gap(px(8.0))
                         .min_w(px(0.0))
                         .flex_1()
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    let mut set = signals.archived_selected.get_untracked();
-                                    if !set.remove(&key_toggle) {
-                                        set.insert(key_toggle.clone());
-                                    }
-                                    signals.archived_selected.set(set);
-                                })
-                                .size(px(18.0))
-                                .rounded(px(5.0))
-                                .flex_shrink_0()
-                                .bg(if selected {
-                                    theme.primary
-                                } else {
-                                    theme.segmented_track(true)
-                                })
-                                .transition_all()
-                                .duration(120.0)
-                                .ease_out()
-                                .active(|s| s.scale(0.92))
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .children(selected.then(|| {
-                                    svg(icons::check())
-                                        .size(px(12.0))
-                                        .flex_shrink_0()
-                                        .text_color(theme.primary_fg)
-                                })),
-                        )
-                        .child(icon_btn(
-                            if expanded {
-                                icons::chevron_down()
-                            } else {
-                                icons::chevron_right()
-                            },
-                            22.0,
-                            12.0,
-                            theme.fg_muted,
-                            false,
+                        .child(render_archived_checkbox(
+                            selected,
+                            row_bg,
                             theme,
                             move || {
-                                let mut set = signals.archived_expanded.get_untracked();
-                                if !set.remove(&gid_exp) {
-                                    set.insert(gid_exp.clone());
+                                let mut set = signals.archived_selected.get_untracked();
+                                if !set.remove(&key_toggle) {
+                                    set.insert(key_toggle.clone());
                                 }
-                                signals.archived_expanded.set(set);
+                                signals.archived_selected.set(set);
                             },
                         ))
                         .child(
-                            view()
-                                .size(px(26.0))
-                                .rounded(px(7.0))
-                                .flex_shrink_0()
-                                .bg(theme.tinted_surface(theme.info))
+                            button()
+                                .on_press(move || {
+                                    let mut set = signals.archived_expanded.get_untracked();
+                                    if !set.remove(&gid_exp) {
+                                        set.insert(gid_exp.clone());
+                                    }
+                                    signals.archived_expanded.set(set);
+                                })
                                 .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .child(
-                                    svg(icons::layers())
-                                        .size(px(14.0))
-                                        .flex_shrink_0()
-                                        .text_color(theme.info),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_col()
+                                .justify_start()
+                                .gap(px(8.0))
+                                .py(px(9.0))
                                 .min_w(px(0.0))
                                 .flex_1()
-                                .gap(px(2.0))
+                                .cursor_pointer()
                                 .child(
-                                    text(group.name.clone())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg)
-                                        .truncate(),
+                                    view()
+                                        .size(px(22.0))
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg(if expanded {
+                                                icons::chevron_down()
+                                            } else {
+                                                icons::chevron_right()
+                                            })
+                                            .size(px(12.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.fg_muted),
+                                        ),
                                 )
                                 .child(
-                                    text(format!(
-                                        "{} · {} · {} {}",
-                                        group.project_name,
-                                        locale.tr_fmt(
-                                            "{n} session(s)",
-                                            "{n} 个会话",
-                                            "{n} 個工作階段",
-                                            &[("n", gcount.to_string())]
+                                    view()
+                                        .size(px(26.0))
+                                        .rounded(px(7.0))
+                                        .flex_shrink_0()
+                                        .bg(theme.tinted_surface(theme.info))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg(icons::layers())
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.info),
                                         ),
-                                        locale.tr("Archived", "归档于", "封存於"),
-                                        group.archived_at_label
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
+                                )
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .items_start()
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(group.name.clone())
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{} · {} · {} {}",
+                                                group.project_name,
+                                                locale.tr_fmt(
+                                                    "{n} session(s)",
+                                                    "{n} 个会话",
+                                                    "{n} 個工作階段",
+                                                    &[("n", gcount.to_string())]
+                                                ),
+                                                locale.tr("Archived", "归档于", "封存於"),
+                                                group.archived_at_label
+                                            ))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                        ),
                                 ),
                         ),
                 )
@@ -1289,7 +1319,6 @@ fn render_archived_folder_tree(
                 .justify_between()
                 .gap(px(8.0))
                 .px(px(12.0))
-                .py(px(9.0))
                 .rounded(px(10.0))
                 .bg(row_bg)
                 .transition_colors()
@@ -1303,101 +1332,100 @@ fn render_archived_folder_tree(
                         .gap(px(8.0))
                         .min_w(px(0.0))
                         .flex_1()
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    let mut set = signals.archived_selected.get_untracked();
-                                    if !set.remove(&key_toggle) {
-                                        set.insert(key_toggle.clone());
-                                    }
-                                    signals.archived_selected.set(set);
-                                })
-                                .size(px(18.0))
-                                .rounded(px(5.0))
-                                .flex_shrink_0()
-                                .bg(if selected {
-                                    theme.primary
-                                } else {
-                                    theme.segmented_track(true)
-                                })
-                                .transition_all()
-                                .duration(120.0)
-                                .ease_out()
-                                .active(|s| s.scale(0.92))
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .children(selected.then(|| {
-                                    svg(icons::check())
-                                        .size(px(12.0))
-                                        .flex_shrink_0()
-                                        .text_color(theme.primary_fg)
-                                })),
-                        )
-                        .child(icon_btn(
-                            if expanded {
-                                icons::chevron_down()
-                            } else {
-                                icons::chevron_right()
-                            },
-                            22.0,
-                            12.0,
-                            theme.fg_muted,
-                            false,
+                        .child(render_archived_checkbox(
+                            selected,
+                            row_bg,
                             theme,
                             move || {
-                                let mut set = signals.archived_expanded.get_untracked();
-                                if !set.remove(&fid_exp) {
-                                    set.insert(fid_exp.clone());
+                                let mut set = signals.archived_selected.get_untracked();
+                                if !set.remove(&key_toggle) {
+                                    set.insert(key_toggle.clone());
                                 }
-                                signals.archived_expanded.set(set);
+                                signals.archived_selected.set(set);
                             },
                         ))
                         .child(
-                            view()
-                                .size(px(26.0))
-                                .rounded(px(7.0))
-                                .flex_shrink_0()
-                                .bg(theme.tinted_surface(theme.warning))
+                            button()
+                                .on_press(move || {
+                                    let mut set = signals.archived_expanded.get_untracked();
+                                    if !set.remove(&fid_exp) {
+                                        set.insert(fid_exp.clone());
+                                    }
+                                    signals.archived_expanded.set(set);
+                                })
                                 .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .child(
-                                    svg(icons::folder())
-                                        .size(px(14.0))
-                                        .flex_shrink_0()
-                                        .text_color(theme.warning),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_col()
+                                .justify_start()
+                                .gap(px(8.0))
+                                .py(px(9.0))
                                 .min_w(px(0.0))
                                 .flex_1()
-                                .gap(px(2.0))
+                                .cursor_pointer()
                                 .child(
-                                    text(folder.name.clone())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg)
-                                        .truncate(),
+                                    view()
+                                        .size(px(22.0))
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg(if expanded {
+                                                icons::chevron_down()
+                                            } else {
+                                                icons::chevron_right()
+                                            })
+                                            .size(px(12.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.fg_muted),
+                                        ),
                                 )
                                 .child(
-                                    text(format!(
-                                        "{} · {} · {} {}",
-                                        folder.project_name,
-                                        locale.tr_fmt(
-                                            "{n} session(s)",
-                                            "{n} 个会话",
-                                            "{n} 個工作階段",
-                                            &[("n", scount.to_string())]
+                                    view()
+                                        .size(px(26.0))
+                                        .rounded(px(7.0))
+                                        .flex_shrink_0()
+                                        .bg(theme.tinted_surface(theme.warning))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg(icons::folder())
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.warning),
                                         ),
-                                        locale.tr("Archived", "归档于", "封存於"),
-                                        folder.archived_at_label
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
+                                )
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .items_start()
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(folder.name.clone())
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{} · {} · {} {}",
+                                                folder.project_name,
+                                                locale.tr_fmt(
+                                                    "{n} session(s)",
+                                                    "{n} 个会话",
+                                                    "{n} 個工作階段",
+                                                    &[("n", scount.to_string())]
+                                                ),
+                                                locale.tr("Archived", "归档于", "封存於"),
+                                                folder.archived_at_label
+                                            ))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                        ),
                                 ),
                         ),
                 )

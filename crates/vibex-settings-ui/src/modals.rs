@@ -25,6 +25,14 @@ use crate::icons;
 use crate::state::{ActiveSettingsModal, SettingsUiSignals};
 use crate::theme::{SettingsTheme, mix_hsla};
 
+pub fn has_snapshot_modal(snap: &SettingsSnapshot) -> bool {
+    (snap.connections.ssh_progress_dialog_open
+        && snap.connections.active_ssh_provisioning.is_some())
+        || (snap.connections.wsl_progress_dialog_open
+            && snap.connections.active_wsl_provisioning.is_some())
+        || snap.archived.preview.is_some()
+}
+
 pub fn render_active_modal(
     snap: &SettingsSnapshot,
     signals: SettingsUiSignals,

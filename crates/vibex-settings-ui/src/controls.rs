@@ -1344,8 +1344,8 @@ pub fn modal_dialog(
     );
 
     let card = view()
-        .w(px(width_px))
-        .max_w(px(780.0))
+        .w_full()
+        .max_w(px(width_px.min(780.0)))
         .rounded(px(14.0))
         .bg(theme.surface_elevated)
         .shadow_lg()

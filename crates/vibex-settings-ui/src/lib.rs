@@ -391,6 +391,15 @@ pub fn SettingsRoot() -> impl IntoElement {
         });
     }
 
+    let has_snapshot_modal_sig = signal(modals::has_snapshot_modal(&snap_sig.get_untracked()));
+    effect(move || {
+        let snap = snap_sig.get();
+        let next = modals::has_snapshot_modal(&snap);
+        if next != has_snapshot_modal_sig.get_untracked() {
+            has_snapshot_modal_sig.set(next);
+        }
+    });
+
     let b_shell = bridge.clone();
     let page_motion_shell = page_motion;
     let page_scroll_shell = page_scroll_ref;
@@ -403,6 +412,7 @@ pub fn SettingsRoot() -> impl IntoElement {
 
         let search_box = render_search_bar(
             active_section_sig,
+            has_snapshot_modal_sig,
             loc,
             im_visible,
             signals,
@@ -730,7 +740,7 @@ pub fn SettingsRoot() -> impl IntoElement {
 
     let b_modal = bridge.clone();
     let modal_layer = dynamic(move || {
-        if signals.active_modal.get().is_none() {
+        if signals.active_modal.get().is_none() && !has_snapshot_modal_sig.get() {
             return view().size(px(0.0)).into_element();
         }
         let snap = snap_sig.get();
@@ -1034,6 +1044,7 @@ fn render_compact_nav(
 #[allow(clippy::too_many_arguments)]
 fn render_search_bar(
     active_section_sig: Signal<SettingsSection>,
+    has_snapshot_modal_sig: Signal<bool>,
     loc: SettingsLocale,
     im_visible: bool,
     signals: SettingsUiSignals,
@@ -1059,12 +1070,16 @@ fn render_search_bar(
     // editing text fields, so `on_key_with(..., OverFocused::Always)` is the
     // authoritative path for ArrowUp/ArrowDown/Enter/Escape search control.
     let key_scope_state = signal((
-        signals.search_focused.get_untracked() && signals.active_modal.get_untracked().is_none(),
+        signals.search_focused.get_untracked()
+            && signals.active_modal.get_untracked().is_none()
+            && !has_snapshot_modal_sig.get_untracked(),
         !signals.search_query.get_untracked().trim().is_empty(),
     ));
     effect(move || {
         let next = (
-            signals.search_focused.get() && signals.active_modal.get().is_none(),
+            signals.search_focused.get()
+                && signals.active_modal.get().is_none()
+                && !has_snapshot_modal_sig.get(),
             !signals.search_query.get().trim().is_empty(),
         );
         if next != key_scope_state.get_untracked() {
@@ -1660,5 +1675,80 @@ mod tests {
         let controls_src = include_str!("controls.rs");
         assert!(!controls_src.contains(".shared_element("));
         assert!(!controls_src.contains(".shared_transition("));
+    }
+
+    #[test]
+    fn archived_checkbox_contrast_row_expand_and_preview_modal_contracts() {
+        // 1. Snapshot-driven modals (including archived session read-only preview)
+        // must be detected by `modals::has_snapshot_modal` and never blocked by
+        // `modal_layer` when `signals.active_modal` is None.
+        let mut snap = SettingsSnapshot::default();
+        assert!(!modals::has_snapshot_modal(&snap));
+
+        let mut archived = (*snap.archived).clone();
+        archived.preview = Some(ArchivedSessionPreviewSnapshot {
+            session_id: "sess-1".into(),
+            title: "Preview test".into(),
+            badge: "codex".into(),
+            meta_line: "vibex".into(),
+            loading: false,
+            loading_older: false,
+            has_older: false,
+            error: None,
+            turns: Vec::new(),
+        });
+        snap.archived = Arc::new(archived);
+        assert!(modals::has_snapshot_modal(&snap));
+
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+        assert!(
+            prod_src.contains(
+                "if signals.active_modal.get().is_none() && !has_snapshot_modal_sig.get()"
+            ),
+            "modal_layer must render snapshot-driven modals even when active_modal is None"
+        );
+
+        // 2. Archived session/group/folder checkboxes must derive unchecked contrast
+        // from the hosting row background via `render_archived_checkbox`, not
+        // `segmented_track(true)` which blended into `surface_subtle` rows.
+        let ws_src = include_str!("sections_workspace.rs");
+        assert!(ws_src.contains("fn render_archived_checkbox("));
+        assert_eq!(
+            ws_src.matches("render_archived_checkbox(").count(),
+            4,
+            "render_archived_checkbox should be defined once and used by session, group, and folder rows"
+        );
+
+        // 3. Clicking anywhere on a group or folder row body must toggle expand,
+        // rather than only the small chevron `icon_btn`.
+        let group_fn = ws_src
+            .split_once("fn render_archived_group_tree(")
+            .and_then(|(_, tail)| {
+                tail.split_once(
+                    "\n#[allow(clippy::too_many_arguments)]\nfn render_archived_folder_tree(",
+                )
+            })
+            .map(|(body, _)| body)
+            .expect("render_archived_group_tree should remain inspectable");
+        assert!(group_fn.contains("signals.archived_expanded.set(set);"));
+        assert!(
+            !group_fn.contains("icon_btn(\n                            if expanded"),
+            "group expand must wrap the full row body, not only a chevron icon_btn"
+        );
+
+        let folder_fn = ws_src
+            .split_once("fn render_archived_folder_tree(")
+            .and_then(|(_, tail)| tail.split_once("\npub fn render_archived_page("))
+            .map(|(body, _)| body)
+            .expect("render_archived_folder_tree should remain inspectable");
+        assert!(folder_fn.contains("signals.archived_expanded.set(set);"));
+        assert!(
+            !folder_fn.contains("icon_btn(\n                            if expanded"),
+            "folder expand must wrap the full row body, not only a chevron icon_btn"
+        );
     }
 }
