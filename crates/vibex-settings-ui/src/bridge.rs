@@ -1379,6 +1379,7 @@ pub enum SettingsCommand {
     SetShowFpsMonitor(bool),
     SetImChannelsBeta(bool),
     SetVibexBotBeta(bool),
+    SetRepoHubBeta(bool),
 
     // About
     AboutTriggerUpdateAction,

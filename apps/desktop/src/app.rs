@@ -15810,6 +15810,9 @@ impl VibexWorkbench {
             ui_state.session.auto_continue_paused_session_ids.clone();
         let auto_continue_stopped_session_ids =
             ui_state.session.auto_continue_stopped_session_ids.clone();
+        if !ui_state.developer.repo_hub_beta && ui_state.workbench.active_tab == "forge" {
+            ui_state.workbench.active_tab = "agent".to_string();
+        }
         let initial_locale = locale::apply_locale(ui_state.appearance.locale);
         match vibex_desktop_runtime::network_proxy::initialize(&ui_state.network_proxy) {
             Ok(normalized) => ui_state.network_proxy = normalized,
@@ -16223,6 +16226,7 @@ impl VibexWorkbench {
             .clone()
             .unwrap_or_else(|| crate::theme::default_mono_font_family().to_string());
         let code_font_size = ui_state.appearance.code_font.size;
+        let initial_repo_hub_beta = ui_state.developer.repo_hub_beta;
         let code_workbench = cx.new(|cx| {
             let mut workbench = CodeWorkbench::new(
                 parent,
@@ -16242,6 +16246,7 @@ impl VibexWorkbench {
                 cx,
             );
             workbench.right_rail_mode = restored_right_rail_mode;
+            workbench.set_repo_hub_enabled(initial_repo_hub_beta, cx);
             workbench
         });
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
@@ -19781,7 +19786,9 @@ impl VibexWorkbench {
         let showing_that_authority = self.ui_state.sidebar.active_authority() == authority;
         match request {
             SidebarOrganizationRequest::Snapshot { .. } => {
-                let snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                 request.respond(Ok(snapshot));
             }
             SidebarOrganizationRequest::Mutate { .. } if !showing_that_authority => {
@@ -20204,7 +20211,9 @@ impl VibexWorkbench {
                         self.invalidate_sidebar_projection_cache();
                         self.publish_sidebar_invalidation();
                         cx.notify();
-                        let snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                        let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                        snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
                         self.run_deferred_queue_work(deferred_queue_work, cx);
                     }
@@ -20214,7 +20223,9 @@ impl VibexWorkbench {
                     // invalidation round trip and just hand back the current
                     // snapshot for the client to resynchronize with.
                     Ok(SidebarMutationOutcome::AlreadyApplied) => {
-                        let snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                        let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
+                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                        snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
                     }
                     Err(rejection) => request.respond(Err(sidebar_mutation_error(rejection))),
@@ -20425,6 +20436,9 @@ impl VibexWorkbench {
         if early_recommendations_dismissed {
             state.route_group_recommendations_dismissed = true;
         }
+        if !state.developer.repo_hub_beta && state.workbench.active_tab == "forge" {
+            state.workbench.active_tab = "agent".to_string();
+        }
         self.ui_state = state;
         if !self.onboarding.reentry {
             if !self.ui_state.onboarding.should_show_on_launch() {
@@ -20485,6 +20499,7 @@ impl VibexWorkbench {
         let editor_autosave_delay_ms = self.ui_state.preview.editor_autosave_delay_ms;
         let workspace_id = self.ui_state.workbench.selected_workspace_id.clone();
         let browser_preferences = self.ui_state.browser.clone();
+        let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
         let right_rail_mode = right_rail_mode_from_activity_id(
             self.ui_state.right_rail.selected_activity_id.as_deref(),
         );
@@ -20506,6 +20521,7 @@ impl VibexWorkbench {
             );
             workbench.set_browser_preferences(browser_preferences, cx);
             workbench.right_rail_mode = right_rail_mode;
+            workbench.set_repo_hub_enabled(repo_hub_beta, cx);
         });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(right_rail_mode, cx)
@@ -65805,7 +65821,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.active_tab = match route.primary_tab.as_str() {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
-            "forge" => "forge".to_string(),
+            "forge" if self.ui_state.developer.repo_hub_beta => "forge".to_string(),
             _ => "agent".to_string(),
         };
         self.sync_agent_streaming_surface_visibility();
@@ -65889,7 +65905,9 @@ impl VibexWorkbench {
             let session_filter = self.usage_session_filter.clone();
             self.usage_view
                 .update(cx, |usage, cx| usage.activate(session_filter, cx));
-        } else if self.ui_state.workbench.active_tab == "forge" {
+        } else if self.ui_state.developer.repo_hub_beta
+            && self.ui_state.workbench.active_tab == "forge"
+        {
             let workspace_id = self.resolve_active_forge_workspace_id();
             self.forge_hub_view
                 .update(cx, |hub, cx| hub.activate(workspace_id, None, false, cx));
@@ -65982,7 +66000,8 @@ impl VibexWorkbench {
         let agent_workbench_active = self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
-        let forge_open = self.ui_state.workbench.active_tab == "forge";
+        let forge_open = self.ui_state.developer.repo_hub_beta
+            && self.ui_state.workbench.active_tab == "forge";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
             && self.ui_state.workbench.preview_visible
@@ -67417,6 +67436,9 @@ impl VibexWorkbench {
         open_create_pr: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.ui_state.developer.repo_hub_beta {
+            return;
+        }
         let exited_bot_mode = self.bot_shell.bot_mode;
         if exited_bot_mode {
             self.bot_shell.bot_mode = false;
@@ -67459,6 +67481,9 @@ impl VibexWorkbench {
     }
 
     fn open_forge_token(&mut self, token: vibex_ui::ForgeComposerToken, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.repo_hub_beta {
+            return;
+        }
         let resolved_ws = self.resolve_active_forge_workspace_id();
         match token {
             vibex_ui::ForgeComposerToken::Pr(num) => {
@@ -67500,6 +67525,9 @@ impl VibexWorkbench {
         composer_draft: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.ui_state.developer.repo_hub_beta {
+            return None;
+        }
         let tokens = vibex_ui::parse_composer_forge_tokens(composer_draft);
         let trailing_word = composer_draft
             .split_whitespace()
@@ -67728,6 +67756,9 @@ impl VibexWorkbench {
         text: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.ui_state.developer.repo_hub_beta {
+            return None;
+        }
         let mut outside_code = String::new();
         let mut in_fence = false;
         for line in text.lines() {
@@ -71011,7 +71042,9 @@ impl VibexWorkbench {
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
-        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let forge_open = !bot_mode
+            && self.ui_state.developer.repo_hub_beta
+            && self.ui_state.workbench.active_tab == "forge";
         let forge_loading = forge_open && self.forge_refresh_in_flight;
         let active_session_id = selected_session
             .as_ref()
@@ -72374,13 +72407,15 @@ impl VibexWorkbench {
     fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let strings = self.strings();
         let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
+        let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
         let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
         let is_aggregated = !bot_mode
             && !self.runtime_registry.runtimes.is_empty()
             && self.ui_state.sidebar.runtime_scope.is_aggregated();
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
-        let forge_selected = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let forge_selected =
+            !bot_mode && repo_hub_beta && self.ui_state.workbench.active_tab == "forge";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {
@@ -72506,27 +72541,29 @@ impl VibexWorkbench {
                     .child(div().flex_1())
                     .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
             )
-            .child(
-                Button::new("sidebar-repo-hub")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .h(px(32.0))
-                    .justify_start()
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                    .selected(forge_selected)
-                    .icon(
-                        Icon::default()
-                            .path("icons/vibex/git-branch.svg")
-                            .size(px(16.0))
-                            .mr_2(),
-                    )
-                    .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
-                    .child(div().flex_1())
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.open_forge_hub(None, None, false, cx)),
-                    ),
-            );
+            .when(repo_hub_beta, |this| {
+                this.child(
+                    Button::new("sidebar-repo-hub")
+                        .small()
+                        .ghost()
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .selected(forge_selected)
+                        .icon(
+                            Icon::default()
+                                .path("icons/vibex/git-branch.svg")
+                                .size(px(16.0))
+                                .mr_2(),
+                        )
+                        .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
+                        .child(div().flex_1())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_forge_hub(None, None, false, cx)),
+                        ),
+                )
+            });
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
                 .flex_none()
@@ -105661,9 +105698,15 @@ impl VibexWorkbench {
         if !bot_mode && self.bot_shell.nsh_host.is_some() {
             self.stop_bot_nsh_host(cx);
         }
+        if !self.ui_state.developer.repo_hub_beta && self.ui_state.workbench.active_tab == "forge" {
+            self.ui_state.workbench.active_tab = "agent".to_string();
+            self.sync_agent_streaming_surface_visibility();
+        }
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
-        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let forge_open = !bot_mode
+            && self.ui_state.developer.repo_hub_beta
+            && self.ui_state.workbench.active_tab == "forge";
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
         let new_session_open = !bot_mode && self.new_session_open;
@@ -119351,6 +119394,23 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn set_repo_hub_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.developer.repo_hub_beta = enabled;
+            if !enabled && this.ui_state.workbench.active_tab == "forge" {
+                this.ui_state.workbench.active_tab = "agent".to_string();
+                this.sync_agent_streaming_surface_visibility();
+            }
+            this.code_workbench.update(cx, |workbench, cx| {
+                workbench.set_repo_hub_enabled(enabled, cx);
+            });
+            this.queue_ui_state();
+            this.publish_sidebar_invalidation();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn set_queue_send_mode(&mut self, mode: ComposerQueueSendMode, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.composer.queue_send_mode = mode;
@@ -122883,6 +122943,9 @@ impl FoundationSettings {
             }
             SettingsCommand::SetVibexBotBeta(enabled) => {
                 self.set_vibex_bot_beta(enabled, cx);
+            }
+            SettingsCommand::SetRepoHubBeta(enabled) => {
+                self.set_repo_hub_beta(enabled, cx);
             }
 
             // About
@@ -155165,6 +155228,74 @@ mod tests {
             .map(|(body, _)| body)
             .expect("open_create_bot_home should remain inspectable");
         assert!(open_create.contains("if !self.ui_state.developer.vibex_bot_beta"));
+    }
+
+    /// Repo Hub is an experimental beta feature, so desktop sidebar navigation,
+    /// shell routing, composer forge pills, git branch forge cards, and mobile
+    /// sync flags stay gated behind the Developer -> Experimental features switch.
+    #[test]
+    fn developer_page_gates_the_repo_hub_beta_entry() {
+        let source = include_str!("app.rs");
+        let developer_page =
+            include_str!("../../../crates/vibex-settings-ui/src/sections_system.rs")
+                .split_once("pub fn render_developer_section(")
+                .and_then(|(_, tail)| tail.split_once("pub fn render_about_section("))
+                .map(|(body, _)| body)
+                .expect("NSH developer settings page should remain inspectable");
+        assert!(developer_page.contains("dev.repo_hub_beta"));
+        assert!(developer_page.contains("SettingsCommand::SetRepoHubBeta("));
+
+        let switch = source
+            .split_once("    fn set_repo_hub_beta(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_queue_send_mode("))
+            .map(|(body, _)| body)
+            .expect("the Repo Hub beta switch should remain inspectable");
+        assert!(switch.contains("this.ui_state.developer.repo_hub_beta = enabled"));
+        assert!(switch.contains("workbench.set_repo_hub_enabled(enabled, cx)"));
+        assert!(switch.contains("this.queue_ui_state()"));
+        assert!(switch.contains("this.publish_sidebar_invalidation()"));
+
+        let sidebar = source
+            .split_once("    fn render_agent_sidebar(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n        self.sidebar_visible_session_ids.clear();")
+            })
+            .map(|(body, _)| body)
+            .expect("agent sidebar should remain inspectable");
+        assert!(sidebar.contains("let repo_hub_beta = self.ui_state.developer.repo_hub_beta;"));
+        assert!(sidebar.contains(".when(repo_hub_beta, |this|"));
+
+        let shell = source
+            .split_once("    fn render_shell(")
+            .and_then(|(_, tail)| tail.split_once("\n        let agent_open ="))
+            .map(|(body, _)| body)
+            .expect("workbench shell should remain inspectable");
+        assert!(
+            shell.contains(
+                "if !self.ui_state.developer.repo_hub_beta && self.ui_state.workbench.active_tab == \"forge\""
+            )
+        );
+        assert!(shell.contains("&& self.ui_state.developer.repo_hub_beta"));
+
+        for fn_sig in [
+            "    fn open_forge_hub(",
+            "    fn open_forge_token(",
+            "    fn render_composer_forge_strip(",
+        ] {
+            let body = source
+                .split_once(fn_sig)
+                .and_then(|(_, tail)| tail.split_once("\n    }"))
+                .map(|(body, _)| body)
+                .expect("repo hub entry should remain inspectable");
+            assert!(
+                body.contains("if !self.ui_state.developer.repo_hub_beta"),
+                "{fn_sig} should guard against opening or rendering Repo Hub while beta is off"
+            );
+        }
+
+        let code_workbench = include_str!("code_workbench.rs");
+        assert!(code_workbench.contains("pub(crate) fn set_repo_hub_enabled("));
+        assert!(code_workbench.contains("if !self.repo_hub_enabled"));
     }
 
     #[test]

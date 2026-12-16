@@ -11150,6 +11150,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     )
                     .otherwise({
                         let root_menu = root_menu.clone();
+                        let repo_hub_enabled = host.forge.feature_enabled;
                         let on_open_repo_hub = host.forge.on_open.clone();
                         let corner_status_tone = host.forge.corner_status_tone;
                         move || {
@@ -11159,42 +11160,46 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 .flex_row()
                                 .items_center()
                                 .gap(px(theme::SPACING_SM))
-                                .child(
-                                    view()
-                                        .relative()
-                                        .child(
-                                            surface::round_button(
-                                                icon!("git-branch"),
-                                                copy::text("Repo Hub", "仓库中心", "倉庫中心"),
-                                                move || {
-                                                    dismiss_keyboard();
-                                                    on_open_repo_hub();
-                                                    pager.close();
-                                                },
+                                .child(when(
+                                    move || repo_hub_enabled.get(),
+                                    move || {
+                                        let on_open_repo_hub = on_open_repo_hub.clone();
+                                        view()
+                                            .relative()
+                                            .child(
+                                                surface::round_button(
+                                                    icon!("git-branch"),
+                                                    copy::text("Repo Hub", "仓库中心", "倉庫中心"),
+                                                    move || {
+                                                        dismiss_keyboard();
+                                                        on_open_repo_hub();
+                                                        pager.close();
+                                                    },
+                                                )
+                                                .test_id("sessions-header-repo-hub"),
                                             )
-                                            .test_id("sessions-header-repo-hub"),
-                                        )
-                                        .child(when(
-                                            move || corner_status_tone.with(Option::is_some),
-                                            move || {
-                                                view()
-                                                    .absolute()
-                                                    .top(px(2.0))
-                                                    .right(px(2.0))
-                                                    .size(px(8.0))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(theme::background)
-                                                    .bg(move || {
-                                                        corner_status_tone
-                                                            .get()
-                                                            .map(|t| t.color())
-                                                            .unwrap_or_else(theme::accent_red)
-                                                    })
-                                                    .test_id("sessions-header-repo-hub-dot")
-                                            },
-                                        )),
-                                )
+                                            .child(when(
+                                                move || corner_status_tone.with(Option::is_some),
+                                                move || {
+                                                    view()
+                                                        .absolute()
+                                                        .top(px(2.0))
+                                                        .right(px(2.0))
+                                                        .size(px(8.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(theme::background)
+                                                        .bg(move || {
+                                                            corner_status_tone
+                                                                .get()
+                                                                .map(|t| t.color())
+                                                                .unwrap_or_else(theme::accent_red)
+                                                        })
+                                                        .test_id("sessions-header-repo-hub-dot")
+                                                },
+                                            ))
+                                    },
+                                ))
                                 .child(surface::ghost_button(
                                     icon!("ellipsis"),
                                     copy::text("Sidebar options", "侧栏选项", "側欄選項"),

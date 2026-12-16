@@ -477,6 +477,7 @@ impl SidebarOrganizationView {
                 })
                 .collect(),
             vibex_bot_enabled: false,
+            repo_hub_enabled: false,
         }
     }
 

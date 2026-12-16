@@ -6057,6 +6057,11 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Bot surfaces when false.
     #[serde(default)]
     pub vibex_bot_enabled: bool,
+    /// Whether the Desktop host currently has the Repo Hub feature enabled
+    /// (`developer.repo_hub_beta`). Compact clients mirror this gate and hide
+    /// Repo Hub entry points when false.
+    #[serde(default)]
+    pub repo_hub_enabled: bool,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.

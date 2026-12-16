@@ -499,6 +499,32 @@ pub fn render_developer_section(
             theme,
         ));
     }
+    {
+        let title = loc.tr("Repo Hub (Beta)", "仓库中心（Beta）", "倉庫中心（Beta）");
+        let cur = dev.repo_hub_beta;
+        let b = bridge.clone();
+        exp_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Enable the experimental Repo Hub entry on desktop and mobile.",
+                    "启用实验性仓库中心，在桌面端与移动端显示入口。",
+                    "啟用實驗性倉庫中心，在桌面端與行動端顯示入口。",
+                )
+                .to_string(),
+            ),
+            toggle_switch(cur, false, theme, move || {
+                b.send(SettingsCommand::SetRepoHubBeta(!cur));
+            }),
+            false,
+            is_highlighted(title, signals)
+                || is_highlighted(
+                    loc.tr("Experimental features", "实验性功能", "實驗性功能"),
+                    signals,
+                ),
+            theme,
+        ));
+    }
 
     stack = stack.child(settings_card(
         Some(loc.tr("Experimental features", "实验性功能", "實驗性功能")),

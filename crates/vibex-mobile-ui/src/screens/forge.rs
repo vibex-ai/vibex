@@ -314,6 +314,7 @@ pub type QuoteCommentCallback = Rc<dyn Fn(String, String)>;
 /// Reactive state and actions driving the mobile Repo Hub surface and Changes branch card.
 #[derive(Clone)]
 pub struct ForgeHost {
+    pub feature_enabled: Signal<bool>,
     pub open: Signal<bool>,
     pub corner_status_tone: Signal<Option<ForgeTone>>,
     pub repo_label: Signal<Option<SharedString>>,
@@ -380,6 +381,7 @@ pub struct ForgeHost {
 impl ForgeHost {
     pub fn empty() -> Self {
         Self {
+            feature_enabled: signal(false),
             open: signal(false),
             corner_status_tone: signal(None),
             repo_label: signal(None),

@@ -12189,6 +12189,7 @@ mod tests {
             manual_queue_session_ids: Vec::new(),
             scheduled_sends: Vec::new(),
             vibex_bot_enabled: false,
+            repo_hub_enabled: false,
         }
     }
 

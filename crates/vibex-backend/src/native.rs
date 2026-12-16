@@ -1522,6 +1522,7 @@ impl SidebarBackend for NativeBackend {
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
             snapshot.vibex_bot_enabled = state.state.developer.vibex_bot_beta;
+            snapshot.repo_hub_enabled = state.state.developer.repo_hub_beta;
             Ok(snapshot)
         })
     }
@@ -1786,6 +1787,7 @@ impl SidebarBackend for NativeBackend {
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
             snapshot.vibex_bot_enabled = saved.state.developer.vibex_bot_beta;
+            snapshot.repo_hub_enabled = saved.state.developer.repo_hub_beta;
             Ok(snapshot)
         })
     }

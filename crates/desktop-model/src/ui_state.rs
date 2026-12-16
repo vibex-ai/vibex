@@ -2260,6 +2260,12 @@ pub struct DeveloperUiState {
     /// Temporary: it goes away once Vibex Bot graduates from beta.
     #[serde(default)]
     pub vibex_bot_beta: bool,
+    /// Whether the Repo Hub beta surface is exposed on desktop and mobile.
+    ///
+    /// Repo Hub is still in beta, so its desktop and mobile entry points stay
+    /// hidden until this is turned on.
+    #[serde(default)]
+    pub repo_hub_beta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -4266,15 +4272,18 @@ mod tests {
         assert!(!legacy.developer.show_fps_monitor);
 
         // A state file written before the beta switches existed has no
-        // `imChannelsBeta` or `vibexBotBeta`, so the entries they gate stay
-        // hidden rather than appearing for everyone on the upgrade.
+        // `imChannelsBeta`, `vibexBotBeta`, or `repoHubBeta`, so the entries
+        // they gate stay hidden rather than appearing for everyone on the
+        // upgrade.
         let mut before_beta = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         let dev_obj = before_beta["developer"].as_object_mut().unwrap();
         dev_obj.remove("imChannelsBeta");
         dev_obj.remove("vibexBotBeta");
+        dev_obj.remove("repoHubBeta");
         let before_beta: DesktopUiStateV1 = serde_json::from_value(before_beta).unwrap();
         assert!(!before_beta.developer.im_channels_beta);
         assert!(!before_beta.developer.vibex_bot_beta);
+        assert!(!before_beta.developer.repo_hub_beta);
 
         // The HUD's placement used to be persisted as `fpsMonitorPlacement`,
         // and the SSH remote runtime used to be gated by a stored
@@ -4294,11 +4303,13 @@ mod tests {
         state.developer.show_fps_monitor = true;
         state.developer.im_channels_beta = true;
         state.developer.vibex_bot_beta = true;
+        state.developer.repo_hub_beta = true;
         state.normalize().unwrap();
         let serialized = serde_json::to_value(&state.developer).unwrap();
         assert_eq!(serialized["showFpsMonitor"], serde_json::json!(true));
         assert_eq!(serialized["imChannelsBeta"], serde_json::json!(true));
         assert_eq!(serialized["vibexBotBeta"], serde_json::json!(true));
+        assert_eq!(serialized["repoHubBeta"], serde_json::json!(true));
         assert!(
             serialized.get("fpsMonitorPlacement").is_none(),
             "the HUD opens in the middle of the window, so no placement is stored"
@@ -4312,6 +4323,7 @@ mod tests {
         assert!(round_trip.developer.show_fps_monitor);
         assert!(round_trip.developer.im_channels_beta);
         assert!(round_trip.developer.vibex_bot_beta);
+        assert!(round_trip.developer.repo_hub_beta);
     }
 
     #[test]

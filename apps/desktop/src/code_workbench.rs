@@ -2138,6 +2138,7 @@ pub struct CodeWorkbench {
     lifecycle_loading: bool,
     lifecycle_reload_requested: bool,
     lifecycle_action_pending: bool,
+    repo_hub_enabled: bool,
     branch_forge_task: Option<Task<()>>,
     branch_forge_status: Option<vibex_core::BranchForgeStatus>,
     branch_forge_revision: u64,
@@ -2407,6 +2408,7 @@ impl CodeWorkbench {
             lifecycle_loading: false,
             lifecycle_reload_requested: false,
             lifecycle_action_pending: false,
+            repo_hub_enabled: false,
             branch_forge_task: None,
             branch_forge_status: None,
             branch_forge_revision: 0,
@@ -5999,8 +6001,28 @@ impl CodeWorkbench {
         }));
     }
 
+    pub(crate) fn set_repo_hub_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.repo_hub_enabled == enabled {
+            return;
+        }
+        self.repo_hub_enabled = enabled;
+        if !enabled {
+            self.branch_forge_task = None;
+            if self.branch_forge_status.take().is_some() {
+                self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
+            }
+            cx.notify();
+        } else {
+            self.load_branch_forge_status(true, cx);
+            cx.notify();
+        }
+    }
+
     fn load_branch_forge_status(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.workspace_root_available || !self.git_repository_available {
+        if !self.repo_hub_enabled
+            || !self.workspace_root_available
+            || !self.git_repository_available
+        {
             return;
         }
         let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
@@ -6031,7 +6053,7 @@ impl CodeWorkbench {
         self.branch_forge_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                if !workspace_fence.matches(this.workspace.as_ref()) {
+                if !this.repo_hub_enabled || !workspace_fence.matches(this.workspace.as_ref()) {
                     return;
                 }
                 if let Ok(Ok(status)) = outcome
@@ -6050,6 +6072,9 @@ impl CodeWorkbench {
         action: vibex_ui::BranchForgeCardAction,
         cx: &mut Context<Self>,
     ) {
+        if !self.repo_hub_enabled {
+            return;
+        }
         let workspace_id = self.workspace.as_ref().map(|w| w.id.clone());
         match action {
             vibex_ui::BranchForgeCardAction::OpenSetupGuide

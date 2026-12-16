@@ -1287,6 +1287,7 @@ impl SessionService {
     pub fn shutdown(&self) {
         self.alive.set(false);
         self.bots.reset();
+        self.forge.reset();
         self.connection_wake.notify_one();
         self.refresh_wake.notify_one();
         self.live_scope_wake.notify_one();
@@ -9825,6 +9826,7 @@ impl SessionService {
         self.unread.set(snapshot.unread_session_ids.clone());
         self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
         self.bots.sync_sessions_and_unread();
+        self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
         let mut auto = snapshot
             .auto_continue_session_ids
             .iter()

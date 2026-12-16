@@ -74,6 +74,7 @@ pub(crate) struct ForgeController {
     backend: Arc<dyn ForgeBackend>,
     alive: Rc<Cell<bool>>,
     op_seq: Rc<Cell<u64>>,
+    feature_enabled: Signal<bool>,
     open: Signal<bool>,
     corner_status_tone: Signal<Option<ForgeTone>>,
     repo_label: Signal<Option<SharedString>>,
@@ -114,6 +115,7 @@ impl ForgeController {
             backend,
             alive,
             op_seq: Rc::new(Cell::new(1)),
+            feature_enabled: signal(false),
             open: signal(false),
             corner_status_tone: signal(None),
             repo_label: signal(None),
@@ -189,17 +191,76 @@ impl ForgeController {
         self.corner_status_tone.set(tone);
     }
 
+    /// Returns whether Desktop's `developer.repo_hub_beta` feature toggle is enabled.
+    pub(crate) fn is_feature_enabled(&self) -> bool {
+        self.feature_enabled.get_untracked()
+    }
+
+    /// Mirrors Desktop's `developer.repo_hub_beta` feature toggle.
+    /// When disabled, all mobile Repo Hub surfaces and actions stay hidden/inactive.
+    pub(crate) fn set_feature_enabled(&self, enabled: bool) {
+        let was_enabled = self.feature_enabled.get_untracked();
+        if was_enabled == enabled {
+            return;
+        }
+        self.feature_enabled.set(enabled);
+        if !enabled {
+            self.open.set(false);
+            self.detail.set(ForgeDetailKind::None);
+            self.corner_status_tone.set(None);
+            self.branch_card.set(None);
+            self.busy.set(false);
+            self.error.set(None);
+            self.notice.set(None);
+        } else {
+            let (ws, branch) = {
+                let cache = self.cache.borrow();
+                (cache.workspace_id.clone(), cache.branch_name.clone())
+            };
+            if let Some(ws) = ws {
+                self.refresh_branch_status(ws, branch);
+            }
+        }
+    }
+
+    /// Resets cached Repo Hub projections and closes open Repo Hub pages on disconnect/reset.
+    pub(crate) fn reset(&self) {
+        self.feature_enabled.set(false);
+        self.open.set(false);
+        self.detail.set(ForgeDetailKind::None);
+        self.corner_status_tone.set(None);
+        self.repo_label.set(None);
+        self.workspaces.set(Vec::new());
+        self.active_workspace_id.set(None);
+        self.readiness_notice.set(None);
+        self.stale.set(false);
+        self.busy.set(false);
+        self.has_more.set(false);
+        self.error.set(None);
+        self.notice.set(None);
+        self.prs.set(Vec::new());
+        self.issues.set(Vec::new());
+        self.ci_runs.set(Vec::new());
+        self.releases.set(Vec::new());
+        self.failed_log_tail.set(None);
+        self.branch_card.set(None);
+        *self.cache.borrow_mut() = ForgeCache::default();
+    }
+
     /// Updates the tracked workspace and refreshes the compact Changes branch PR/CI card.
     pub(crate) fn refresh_branch_status(&self, workspace_id: WorkspaceId, branch: Option<String>) {
         self.set_active_workspace(workspace_id.clone());
         self.cache.borrow_mut().branch_name = branch.clone();
+        if !self.is_feature_enabled() {
+            return;
+        }
         let ctrl = self.clone();
         let backend = self.backend.clone();
         detach(async move {
             let result = crate::runtime::handle()
                 .spawn(async move { backend.get_branch_status(workspace_id, branch).await })
                 .await;
-            if !ctrl.alive.get() {
+            if !ctrl.alive.get() || !ctrl.is_feature_enabled() {
                 return;
             }
             if let Ok(Ok(status)) = result {
@@ -265,6 +326,9 @@ impl ForgeController {
     }
 
     pub(crate) fn open_repo_hub(&self, workspace_id: Option<WorkspaceId>) {
+        if !self.is_feature_enabled() {
+            return;
+        }
         if let Some(ws) = workspace_id {
             self.set_active_workspace(ws);
         }
@@ -290,6 +354,9 @@ impl ForgeController {
     }
 
     pub(crate) fn open_create_pr(&self, workspace_id: Option<WorkspaceId>) {
+        if !self.is_feature_enabled() {
+            return;
+        }
         if let Some(ws) = workspace_id {
             self.set_active_workspace(ws);
         }
@@ -300,6 +367,9 @@ impl ForgeController {
     }
 
     pub(crate) fn open_create_issue(&self, workspace_id: Option<WorkspaceId>) {
+        if !self.is_feature_enabled() {
+            return;
+        }
         if let Some(ws) = workspace_id {
             self.set_active_workspace(ws);
         }
@@ -761,6 +831,7 @@ impl ForgeController {
             on_open_session,
         } = callbacks;
         ForgeHost {
+            feature_enabled: self.feature_enabled,
             open: self.open,
             corner_status_tone: self.corner_status_tone,
             repo_label: self.repo_label,
