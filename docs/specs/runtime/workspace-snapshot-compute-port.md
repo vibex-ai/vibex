@@ -644,9 +644,9 @@ per-worker enable flag on the client runtime, and `compute-worker.json`.
 
 ### 9. Phase 2 Implementation Notes (#45)
 
-What the second #45 PR ships (the ephemeral job engine, the requester runtime
-and the agent tools), and where implementation forced a change to §B.3–§B.5.
-The desktop status view is not part of it (see "Deferred" below).
+What the second #45 PR ships (the ephemeral job engine, the requester runtime,
+the agent tools and the desktop status view), and where implementation forced
+a change to §B.3–§B.5.
 
 **Capability and routing.** A worker that runs jobs advertises a second
 capability, `compute_exec.jobs.v1`, next to `compute_exec.v1`. The gateway's
@@ -811,10 +811,23 @@ wipe, the worker turns unhealthy rather than accepting more jobs. Network
 access is not restricted (`network: deny` is a Phase 3 isolation mode).
 Non-git workspaces cannot be shipped yet (`snapshot_not_a_git_repository`).
 
-**Deferred.** Desktop status view (worker list with the enable switch,
-running/recent jobs with cancel, receipts, and the "Add compute worker" code)
-— the next PR; until then the flag can only be set through
-`ComputeRuntime::set_worker_enabled`. Phase 3: leases, `have`/incremental
+**Desktop status view.** Settings → Tools & Control → *Compute workers*
+(`crates/vibex-settings-ui/src/sections_compute.rs`, host
+`apps/desktop/src/app_compute_workers.rs`), for the local runtime only (a
+desktop attached to a remote runtime shows the page as unavailable). It lists
+paired workers with health (ready, not taking jobs and why, update needed,
+offline, revoked), platform, version and queue, the *Allow agents to run jobs*
+switch, and — wherever a worker is enabled — the caveat that jobs run as the
+worker's OS user, with the dedicated-user advice. *Add compute worker* mints a
+compute-worker code (the Phase 1 action) and shows the
+`vibex-server worker pair --link …` command when the runtime is reachable over
+Tailscale or Direct, or the `--runtime URL --code` form otherwise. Jobs show
+state, duration, exit code, output size, a Cancel button while open, and the
+receipt (counts, bytes, verified or not, manifest hash) once wiped; the page
+refreshes every 2 s while a job is open. Every string has rows for all ten
+shipped languages.
+
+**Deferred.** Phase 3: leases, `have`/incremental
 transfer, dependency/build caches, artifacts, container isolation and
 `network: deny`, `git: head`, ignored files, fairness tuning, the timeline
 projection. Phase 4: native Windows worker. Worker pairing and connection over

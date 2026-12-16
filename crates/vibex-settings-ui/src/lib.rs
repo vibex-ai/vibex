@@ -10,6 +10,7 @@ mod controls;
 mod icons;
 mod modals;
 pub mod search;
+mod sections_compute;
 mod sections_connections;
 mod sections_general;
 mod sections_system;
@@ -94,6 +95,7 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
         SettingsSection::Browser => icons::globe(),
         SettingsSection::Computer => icons::monitor(),
         SettingsSection::Phone => icons::smartphone(),
+        SettingsSection::ComputeWorkers => icons::layers(),
         SettingsSection::Connections => icons::network(),
         SettingsSection::OperatorAccess => icons::key_round(),
         SettingsSection::Channels => icons::message_circle(),
@@ -764,6 +766,15 @@ pub fn SettingsRoot() -> impl IntoElement {
                                     theme,
                                     b_inner.clone(),
                                 ),
+                                SettingsSection::ComputeWorkers => {
+                                    sections_compute::render_compute_workers_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
                                 SettingsSection::Connections => {
                                     sections_connections::render_connections_section(
                                         &snap, signals, &b_inner, theme,
@@ -1700,13 +1711,13 @@ mod tests {
     }
 
     #[test]
-    fn all_seventeen_sections_covered_by_nav_groups() {
+    fn all_eighteen_sections_covered_by_nav_groups() {
         let mut count = 0;
         for group in NAV_GROUPS {
             count += group.sections.len();
         }
         assert_eq!(count, SettingsSection::ALL.len());
-        assert_eq!(SettingsSection::ALL.len(), 17);
+        assert_eq!(SettingsSection::ALL.len(), 18);
     }
 
     #[test]
@@ -1951,6 +1962,7 @@ mod tests {
             include_str!("sections_tools.rs"),
             include_str!("sections_connections.rs"),
             include_str!("sections_system.rs"),
+            include_str!("sections_compute.rs"),
         ]
         .join("\n");
 
