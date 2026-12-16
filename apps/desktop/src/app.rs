@@ -68012,12 +68012,6 @@ impl VibexWorkbench {
         let settings_focus_handle = settings.read(cx).focus_handle.clone();
         let initial_focus = std::cell::Cell::new(true);
         let workbench = cx.weak_entity();
-        let viewport = window.viewport_size();
-        let viewport_width = f32::from(viewport.width);
-        let viewport_height = f32::from(viewport.height);
-        let dialog_width = (viewport_width - 32.0).clamp(1.0, SETTINGS_DIALOG_MAX_WIDTH);
-        let dialog_height = (viewport_height - 32.0).clamp(1.0, SETTINGS_DIALOG_MAX_HEIGHT);
-        let dialog_margin_top = ((viewport_height - dialog_height) / 2.0).max(8.0);
         window.open_dialog(cx, move |dialog, window, cx| {
             // Claim initial focus on the settings surface once per opening so
             // the dialog shell does not jump into the top-left search input
@@ -68030,11 +68024,21 @@ impl VibexWorkbench {
             let popover = theme::semantic_color("popover", is_dark);
             let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
             let settings_for_content = settings.clone();
+            let window_paddings = gpui_component::window_paddings(window);
+            let viewport = window.viewport_size()
+                - gpui::size(
+                    window_paddings.left + window_paddings.right,
+                    window_paddings.top + window_paddings.bottom,
+                );
+            let viewport_width = f32::from(viewport.width);
+            let viewport_height = f32::from(viewport.height);
+            let dialog_width = (viewport_width - 32.0).clamp(1.0, SETTINGS_DIALOG_MAX_WIDTH);
+            let dialog_height = (viewport_height - 32.0).clamp(1.0, SETTINGS_DIALOG_MAX_HEIGHT);
             dialog
                 .w(px(dialog_width))
                 .max_w(px(dialog_width))
                 .h(px(dialog_height))
-                .margin_top(px(dialog_margin_top))
+                .centered()
                 .p_0()
                 .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .bg(popover)
@@ -149567,6 +149571,18 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn strings("))
             .map(|(body, _)| body)
             .expect("settings dialog should remain inspectable");
+        let (before_open_dialog, inside_open_dialog) = open_settings
+            .split_once("window.open_dialog(cx, move |dialog, window, cx|")
+            .expect("open_settings should open a dialog");
+        assert!(
+            !before_open_dialog.contains("window.viewport_size()"),
+            "open_settings must not snapshot viewport_size before opening the dialog"
+        );
+        assert!(
+            inside_open_dialog.contains("window.viewport_size()"),
+            "open_settings must compute dialog dimensions from the live viewport inside the builder"
+        );
+        assert!(inside_open_dialog.contains(".centered()"));
         assert!(open_settings.contains(".h(px(dialog_height))"));
         assert!(open_settings.contains(".close_button(false)"));
         assert!(open_settings.contains(".border_0()"));
@@ -149719,6 +149735,106 @@ mod tests {
 
         probe.read_with(cx, |probe, cx| {
             if let Some(host) = probe.settings.read(cx).nsh_host.as_ref() {
+                host.nsh_view.read(cx).stop();
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn settings_dialog_resizes_and_recenters_when_window_resizes(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.executor().allow_parking();
+
+        let mut workbench_handle = None;
+        let mut window_handle = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            window_handle = Some(window.window_handle());
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            workbench_handle = Some(workbench.clone());
+            Root::new(workbench, window, cx)
+        });
+        let workbench = workbench_handle.expect("workbench should be initialized");
+        let window_handle = window_handle.expect("window handle should be captured");
+
+        // Start in a compact window and open Settings.
+        cx.simulate_window_resize(window_handle, size(px(800.0), px(600.0)));
+        cx.run_until_parked();
+        workbench.update_in(cx, |wb, window, cx| {
+            wb.open_settings(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        // Let the dialog entrance transition settle at rest (VibexWorkbench
+        // syncs reduce_motion from ui_state during initialization).
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let small = cx
+            .debug_bounds("dialog-0")
+            .expect("settings dialog should render at initial window size");
+        assert!(
+            f32::from(small.size.width) <= 800.0 && f32::from(small.size.height) <= 600.0,
+            "initial dialog should fit inside 800x600 window: {small:?}"
+        );
+
+        // Suddenly enlarge into a tall window: dialog must grow to its max bounds
+        // and remain vertically centered instead of staying frozen near the top.
+        cx.simulate_window_resize(window_handle, size(px(1200.0), px(1800.0)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let enlarged = cx
+            .debug_bounds("dialog-0")
+            .expect("settings dialog should remain rendered after enlarging");
+        assert!(
+            enlarged.size.width > small.size.width,
+            "settings dialog width should grow when window widens: small={small:?} enlarged={enlarged:?}"
+        );
+        assert!(
+            enlarged.size.height > small.size.height,
+            "settings dialog height should grow when window gets taller: small={small:?} enlarged={enlarged:?}"
+        );
+        assert!(
+            (f32::from(enlarged.size.height) - SETTINGS_DIALOG_MAX_HEIGHT).abs() <= 1.0,
+            "enlarged settings dialog should reach SETTINGS_DIALOG_MAX_HEIGHT: {enlarged:?}"
+        );
+        let expected_top = (1800.0 - f32::from(enlarged.size.height)) / 2.0;
+        assert!(
+            (f32::from(enlarged.origin.y) - expected_top).abs() <= 2.0,
+            "enlarged settings dialog should stay vertically centered (expected top ~{expected_top}, got {enlarged:?})"
+        );
+
+        // Shrinking the window back down must shrink and re-center the dialog again.
+        cx.simulate_window_resize(window_handle, size(px(640.0), px(500.0)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let shrunk = cx
+            .debug_bounds("dialog-0")
+            .expect("settings dialog should remain rendered after shrinking");
+        assert!(
+            shrunk.size.width < small.size.width && shrunk.size.height < small.size.height,
+            "settings dialog should shrink when window shrinks: small={small:?} shrunk={shrunk:?}"
+        );
+        assert!(
+            f32::from(shrunk.right()) <= 640.0 && f32::from(shrunk.bottom()) <= 500.0,
+            "shrunk settings dialog should stay within the 640x500 viewport: {shrunk:?}"
+        );
+
+        workbench.read_with(cx, |wb, cx| {
+            if let Some(host) = wb.settings_view.read(cx).nsh_host.as_ref() {
                 host.nsh_view.read(cx).stop();
             }
         });
