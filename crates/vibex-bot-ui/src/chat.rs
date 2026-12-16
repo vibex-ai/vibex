@@ -423,6 +423,10 @@ struct BotComposerGeometry {
     slim_input_width: Option<(f32, f32)>,
     /// Slim input width observed before the first `surface_width` arrived.
     pending_slim_input_width: Option<f32>,
+    /// Ground-truth wrap cap calibrated when `input().on_content_size_change`
+    /// observes multiline wrapping while laid out in Slim mode:
+    /// `(surface_width, font_spec_hash, max_single_line_width)`.
+    slim_wrap_cap: Option<(f32, u64, f32)>,
 }
 
 impl BotComposerGeometry {
@@ -432,6 +436,7 @@ impl BotComposerGeometry {
         }
         let was_unmeasured = self.surface_width <= 1.0;
         self.surface_width = width;
+        self.slim_wrap_cap = None;
         if was_unmeasured && let Some(pending) = self.pending_slim_input_width.take() {
             self.slim_input_width = Some((width, pending));
         } else {
@@ -457,7 +462,195 @@ impl BotComposerGeometry {
             return false;
         }
         self.slim_input_width = Some(next);
+        self.slim_wrap_cap = None;
         true
+    }
+
+    fn record_slim_wrap_cap(&mut self, measured_text_width: f32, font_spec_hash: u64) -> bool {
+        if self.surface_width <= 1.0
+            || !measured_text_width.is_finite()
+            || measured_text_width <= 1.0
+        {
+            return false;
+        }
+        let cap = (measured_text_width - 0.5).max(1.0);
+        if let Some((prev_surface, prev_hash, prev_cap)) = self.slim_wrap_cap
+            && (prev_surface - self.surface_width).abs() <= 0.5
+            && prev_hash == font_spec_hash
+            && prev_cap <= cap + 0.5
+        {
+            return false;
+        }
+        self.slim_wrap_cap = Some((self.surface_width, font_spec_hash, cap));
+        true
+    }
+
+    fn effective_wrap_width(&self, slim_width: f32, font_spec_hash: u64) -> f32 {
+        let base = (slim_width - BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+        if let Some((cap_surface, cap_hash, cap)) = self.slim_wrap_cap
+            && (cap_surface - self.surface_width).abs() <= 0.5
+            && cap_hash == font_spec_hash
+        {
+            base.min(cap).max(1.0)
+        } else {
+            base
+        }
+    }
+}
+
+fn is_css_generic_font_family(name: &str) -> bool {
+    name.eq_ignore_ascii_case("serif")
+        || name.eq_ignore_ascii_case("sans-serif")
+        || name.eq_ignore_ascii_case("monospace")
+        || name.eq_ignore_ascii_case("cursive")
+        || name.eq_ignore_ascii_case("fantasy")
+        || name.eq_ignore_ascii_case("system-ui")
+        || name.eq_ignore_ascii_case("ui-serif")
+        || name.eq_ignore_ascii_case("ui-sans-serif")
+        || name.eq_ignore_ascii_case("ui-monospace")
+        || name.eq_ignore_ascii_case("ui-rounded")
+        || name.eq_ignore_ascii_case("emoji")
+        || name.eq_ignore_ascii_case("math")
+        || name.eq_ignore_ascii_case("fangsong")
+}
+
+/// Formats a comma-separated font family list into a CSS `font` shorthand
+/// family clause that round-trips cleanly through `CanvasFont::parse`.
+fn format_css_font_families(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for part in value.split(',') {
+        let trimmed = part.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            });
+        let (family, was_quoted) = match unquoted {
+            Some(inner) => (inner.trim(), true),
+            None => (trimmed, false),
+        };
+        if family.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        if !was_quoted && is_css_generic_font_family(family) {
+            out.push_str(family);
+        } else {
+            out.push('"');
+            for ch in family.chars().filter(|c| !c.is_control()) {
+                if ch == '"' || ch == '\\' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+        }
+    }
+    out
+}
+
+/// Builds the CSS `font` shorthand passed to `measure_text` / `text_metrics`
+/// for the Bot composer `input()`, matching the effective scaled size
+/// (`BOT_COMPOSER_INPUT_FONT_SIZE * font_scale`), interface font weight, and
+/// interface font family used by `nsh-core` when shaping the real `input()`.
+fn bot_composer_measure_font_spec(
+    font_weight: u16,
+    active_font_scale: f32,
+    interface_font_family: Option<&str>,
+) -> String {
+    let scale = if active_font_scale.is_finite() && active_font_scale > 0.0 {
+        active_font_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let scaled_px = (BOT_COMPOSER_INPUT_FONT_SIZE * scale).max(1.0);
+    let family = interface_font_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_css_font_families)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "system-ui".to_string());
+    format!("{font_weight} {scaled_px:.3}px {family}")
+}
+
+fn bot_composer_font_spec_hash(font_spec: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    font_spec.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Ground-truth safety net fed by `input().on_content_size_change`: when the
+/// real multiline `input()` wraps to 2+ lines while still laid out in Slim
+/// mode (for example due to CJK fallback metrics, kerning, or word-break
+/// rounding differences between single-line `measure_text` and wrapped layout),
+/// latches a tighter `slim_wrap_cap` for the current surface width and font so
+/// the composer expands immediately to Full mode without oscillating.
+#[allow(clippy::too_many_arguments)]
+fn bot_composer_handle_content_size_change(
+    size: Size<Points>,
+    input_laid_out_slim: bool,
+    is_slim: bool,
+    draft: &str,
+    composing: &str,
+    font_weight: u16,
+    active_font_scale: f32,
+    interface_font_family: Option<&str>,
+    slim_single_line_height: &std::cell::Cell<Option<(f32, f32)>>,
+    composer_geometry: Signal<BotComposerGeometry>,
+) {
+    if !input_laid_out_slim || !is_slim || !size.height.0.is_finite() || size.height.0 <= 0.0 {
+        return;
+    }
+    let scale = if active_font_scale.is_finite() && active_font_scale > 0.0 {
+        active_font_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let combined = if composing.is_empty() {
+        std::borrow::Cow::Borrowed(draft)
+    } else {
+        std::borrow::Cow::Owned(format!("{draft}{composing}"))
+    };
+    if combined.contains('\n') {
+        return;
+    }
+    let visible = combined.trim_end_matches(|ch: char| ch.is_whitespace());
+    if visible.is_empty() || visible.chars().nth(1).is_none() {
+        slim_single_line_height.set(Some((scale, size.height.0)));
+        return;
+    }
+    let font_spec = bot_composer_measure_font_spec(font_weight, scale, interface_font_family);
+    let metrics = text_metrics(&font_spec, visible);
+    let observed_h = slim_single_line_height
+        .get()
+        .filter(|(recorded_scale, h)| (*recorded_scale - scale).abs() <= 1e-3 && *h > 1.0)
+        .map(|(_, h)| h)
+        .unwrap_or(0.0);
+    let single_line_h = observed_h
+        .max(metrics.height.0)
+        .max(BOT_COMPOSER_INPUT_FONT_SIZE * scale);
+    if size.height.0 <= single_line_h * 1.45 {
+        return;
+    }
+    let measured_w = metrics.width.0;
+    if !measured_w.is_finite() || measured_w <= 1.0 {
+        return;
+    }
+    let font_spec_hash = bot_composer_font_spec_hash(&font_spec);
+    let changed = composer_geometry.with_untracked(|g| {
+        let mut probe = *g;
+        probe.record_slim_wrap_cap(measured_w, font_spec_hash)
+    });
+    if changed {
+        composer_geometry.update(|g| {
+            g.record_slim_wrap_cap(measured_w, font_spec_hash);
+        });
     }
 }
 
@@ -2710,6 +2903,8 @@ pub fn render_direct_chat_stage(
     let composer_focused = signal(false);
     let composer_height = signal(72.0f32);
     let composer_geometry = signal(BotComposerGeometry::default());
+    let composer_input_laid_out_slim = stored(std::cell::Cell::new(false));
+    let composer_slim_line_height = stored(std::cell::Cell::new(Option::<(f32, f32)>::None));
     let composer_composing_text = signal(String::new());
     let elicitation_drafts = signal(HashMap::<String, ElicitationFormDraft>::new());
     let elicitation_errors = signal(HashMap::<String, String>::new());
@@ -5087,14 +5282,16 @@ pub fn render_direct_chat_stage(
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
         let has_attachments = !staged_attachments_memo.with(|a| a.is_empty());
-        let (font_weight, has_runtime_status) = snapshot.with(|snap| {
+        let (font_weight, interface_font_family, has_runtime_status) = snapshot.with(|snap| {
             (
                 snap.appearance.clamped_interface_font_weight(),
+                snap.appearance.interface_font_family.clone(),
                 snap.active_bot_runtime_state
                     .as_ref()
                     .is_some_and(|st| st.status != SessionRuntimeSelectionStatus::Ready),
             )
         });
+        let active_font_scale = font_scale();
         let predicted = predicted_input_memo.get();
         let is_generating = is_generating_memo.get();
         let geometry = composer_geometry.get();
@@ -5127,8 +5324,13 @@ pub fn render_direct_chat_stage(
                     trailing_width,
                     geometry.slim_input_width,
                 );
-                let wrap_width = (slim_width - BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
-                let font_spec = format!("{font_weight} {BOT_COMPOSER_INPUT_FONT_SIZE}px system-ui");
+                let font_spec = bot_composer_measure_font_spec(
+                    font_weight,
+                    active_font_scale,
+                    interface_font_family.as_deref(),
+                );
+                let font_spec_hash = bot_composer_font_spec_hash(&font_spec);
+                let wrap_width = geometry.effective_wrap_width(slim_width, font_spec_hash);
                 let measure = |s: &str| measure_text(&font_spec, s).0;
                 let draft_rows = if composing.is_empty() {
                     bot_composer_wrapped_rows_with(draft, wrap_width, measure)
@@ -5776,6 +5978,7 @@ pub fn render_direct_chat_stage(
                             // (`min_h 80`) is ignored so the probe never oscillates.
                             let laid_out_as_slim = bounds.size.height.0 > 0.0
                                 && bounds.size.height.0 <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
+                            composer_input_laid_out_slim.with(|flag| flag.set(laid_out_as_slim));
                             if !laid_out_as_slim {
                                 return;
                             }
@@ -5789,6 +5992,37 @@ pub fn render_direct_chat_stage(
                                     g.record_slim_input_width(w);
                                 });
                             }
+                        })
+                        .on_content_size_change(move |size: &Size<Points>| {
+                            let laid_out_as_slim =
+                                composer_input_laid_out_slim.with(|flag| flag.get());
+                            let is_slim = is_slim_memo.get_untracked();
+                            let (font_weight, interface_font_family) =
+                                snapshot.with_untracked(|snap| {
+                                    (
+                                        snap.appearance.clamped_interface_font_weight(),
+                                        snap.appearance.interface_font_family.clone(),
+                                    )
+                                });
+                            let active_font_scale = font_scale();
+                            composer_text.with_untracked(|draft| {
+                                composer_composing_text.with_untracked(|composing| {
+                                    composer_slim_line_height.with(|line_h| {
+                                        bot_composer_handle_content_size_change(
+                                            *size,
+                                            laid_out_as_slim,
+                                            is_slim,
+                                            draft,
+                                            composing,
+                                            font_weight,
+                                            active_font_scale,
+                                            interface_font_family.as_deref(),
+                                            line_h,
+                                            composer_geometry,
+                                        );
+                                    });
+                                });
+                            });
                         })
                         .submit_behavior(move || {
                             if command_enter_memo.get() {
@@ -6454,6 +6688,8 @@ pub fn render_room_chat_stage(
     let composer_focused = signal(false);
     let composer_height = signal(72.0f32);
     let composer_geometry = signal(BotComposerGeometry::default());
+    let composer_input_laid_out_slim = stored(std::cell::Cell::new(false));
+    let composer_slim_line_height = stored(std::cell::Cell::new(Option::<(f32, f32)>::None));
     let composer_composing_text = signal(String::new());
     let composer_history = stored(ComposerHistoryState::default());
     let popover_selected_idx = signal(0usize);
@@ -7355,7 +7591,13 @@ pub fn render_room_chat_stage(
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
         let has_attachments = !staged_attachments_memo.with(|a| a.is_empty());
-        let font_weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
+        let (font_weight, interface_font_family) = snapshot.with(|snap| {
+            (
+                snap.appearance.clamped_interface_font_weight(),
+                snap.appearance.interface_font_family.clone(),
+            )
+        });
+        let active_font_scale = font_scale();
         let is_generating = is_generating_memo.get();
         let geometry = composer_geometry.get();
 
@@ -7375,8 +7617,13 @@ pub fn render_room_chat_stage(
                     trailing_width,
                     geometry.slim_input_width,
                 );
-                let wrap_width = (slim_width - BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
-                let font_spec = format!("{font_weight} {BOT_COMPOSER_INPUT_FONT_SIZE}px system-ui");
+                let font_spec = bot_composer_measure_font_spec(
+                    font_weight,
+                    active_font_scale,
+                    interface_font_family.as_deref(),
+                );
+                let font_spec_hash = bot_composer_font_spec_hash(&font_spec);
+                let wrap_width = geometry.effective_wrap_width(slim_width, font_spec_hash);
                 let measure = |s: &str| measure_text(&font_spec, s).0;
                 let draft_rows = if composing.is_empty() {
                     bot_composer_wrapped_rows_with(draft, wrap_width, measure)
@@ -7756,6 +8003,7 @@ pub fn render_room_chat_stage(
                             // (`min_h 80`) is ignored so the probe never oscillates.
                             let laid_out_as_slim = bounds.size.height.0 > 0.0
                                 && bounds.size.height.0 <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
+                            composer_input_laid_out_slim.with(|flag| flag.set(laid_out_as_slim));
                             if !laid_out_as_slim {
                                 return;
                             }
@@ -7769,6 +8017,37 @@ pub fn render_room_chat_stage(
                                     g.record_slim_input_width(w);
                                 });
                             }
+                        })
+                        .on_content_size_change(move |size: &Size<Points>| {
+                            let laid_out_as_slim =
+                                composer_input_laid_out_slim.with(|flag| flag.get());
+                            let is_slim = is_slim_memo.get_untracked();
+                            let (font_weight, interface_font_family) =
+                                snapshot.with_untracked(|snap| {
+                                    (
+                                        snap.appearance.clamped_interface_font_weight(),
+                                        snap.appearance.interface_font_family.clone(),
+                                    )
+                                });
+                            let active_font_scale = font_scale();
+                            composer_text.with_untracked(|draft| {
+                                composer_composing_text.with_untracked(|composing| {
+                                    composer_slim_line_height.with(|line_h| {
+                                        bot_composer_handle_content_size_change(
+                                            *size,
+                                            laid_out_as_slim,
+                                            is_slim,
+                                            draft,
+                                            composing,
+                                            font_weight,
+                                            active_font_scale,
+                                            interface_font_family.as_deref(),
+                                            line_h,
+                                            composer_geometry,
+                                        );
+                                    });
+                                });
+                            });
                         })
                         .submit_behavior(move || {
                             if command_enter_memo.get() {
@@ -10730,6 +11009,390 @@ mod tests {
         assert!(g.record_surface_width(780.0));
         assert_eq!(g.surface_width, 780.0);
         assert_eq!(g.slim_input_width, Some((600.0, 240.0)));
+    }
+
+    #[test]
+    fn bot_composer_measure_font_spec_applies_font_scale_and_family() {
+        use nsh_core::canvas::CanvasFont;
+
+        let default_spec = super::bot_composer_measure_font_spec(400, 1.0, None);
+        let parsed_default = CanvasFont::parse(&default_spec).expect("valid default font spec");
+        assert!((parsed_default.size.0 - super::BOT_COMPOSER_INPUT_FONT_SIZE).abs() < 1e-3);
+        assert_eq!(parsed_default.weight, 400);
+        assert_eq!(parsed_default.family, None);
+
+        let scaled_spec = super::bot_composer_measure_font_spec(500, 1.25, Some("Inter Variable"));
+        let parsed_scaled = CanvasFont::parse(&scaled_spec).expect("valid scaled font spec");
+        assert!((parsed_scaled.size.0 - super::BOT_COMPOSER_INPUT_FONT_SIZE * 1.25).abs() < 1e-2);
+        assert_eq!(parsed_scaled.weight, 500);
+        assert_eq!(parsed_scaled.family.as_deref(), Some("Inter Variable"));
+
+        // Blank family string falls back to system-ui cleanly.
+        let blank_spec = super::bot_composer_measure_font_spec(400, 1.0, Some("   "));
+        let parsed_blank = CanvasFont::parse(&blank_spec).expect("valid blank-family font spec");
+        assert_eq!(parsed_blank.family, None);
+    }
+
+    #[test]
+    fn bot_composer_geometry_wrap_cap_tightens_and_clears_on_resize() {
+        let mut g = BotComposerGeometry::default();
+        let hash_a = super::bot_composer_font_spec_hash("400 13.500px system-ui");
+        let hash_b = super::bot_composer_font_spec_hash("400 16.875px \"Inter Variable\"");
+
+        // Ignored until surface_width is measured.
+        assert!(!g.record_slim_wrap_cap(200.0, hash_a));
+        assert!(g.record_surface_width(600.0));
+        assert!(g.record_slim_input_width(240.0));
+
+        let base_wrap = 240.0 - super::BOT_COMPOSER_INPUT_TEXT_INSET;
+        assert!((g.effective_wrap_width(240.0, hash_a) - base_wrap).abs() < 1e-3);
+
+        // Recording a tighter wrap cap lowers effective_wrap_width for the matching font.
+        assert!(g.record_slim_wrap_cap(215.0, hash_a));
+        assert!((g.effective_wrap_width(240.0, hash_a) - 214.5).abs() < 1e-3);
+        // Different font spec hash does not inherit a stale cap.
+        assert!((g.effective_wrap_width(240.0, hash_b) - base_wrap).abs() < 1e-3);
+        // Looser or identical cap does not churn state.
+        assert!(!g.record_slim_wrap_cap(220.0, hash_a));
+        assert!(!g.record_slim_wrap_cap(215.0, hash_a));
+        // Even tighter cap updates cleanly.
+        assert!(g.record_slim_wrap_cap(200.0, hash_a));
+        assert!((g.effective_wrap_width(240.0, hash_a) - 199.5).abs() < 1e-3);
+
+        // Slim input width change clears the old cap.
+        assert!(g.record_slim_input_width(260.0));
+        assert_eq!(g.slim_wrap_cap, None);
+
+        // Surface resize also clears the old cap.
+        assert!(g.record_slim_wrap_cap(230.0, hash_a));
+        assert!(g.slim_wrap_cap.is_some());
+        assert!(g.record_surface_width(720.0));
+        assert_eq!(g.slim_wrap_cap, None);
+    }
+
+    #[test]
+    fn direct_chat_composer_switches_immediately_with_font_scale_and_content_wrap() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{Environment, IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        /// Scales glyph advance linearly with the shaped font size, and optionally
+        /// applies a wider multiplier during constrained (`Some(max_width)`) wrapping
+        /// to simulate platform CJK fallback / kerning wrapping slightly earlier than
+        /// single-line `measure_text`.
+        #[derive(Clone, Copy)]
+        struct ScaledTextEngine {
+            wrap_extra_factor: f32,
+        }
+
+        impl TextEngine for ScaledTextEngine {
+            type Prepared = (usize, f32);
+            fn prepare(&self, text: &AttributedText) -> (usize, f32) {
+                let font_size = text
+                    .spans
+                    .first()
+                    .map(|s| s.style.font_size.0)
+                    .or_else(|| text.paragraph_strut.map(|s| s.font_size.0))
+                    .unwrap_or(super::BOT_COMPOSER_INPUT_FONT_SIZE);
+                let visible_chars = text.text.chars().filter(|&c| c != '\u{200b}').count();
+                (visible_chars, font_size)
+            }
+            fn measure(
+                &self,
+                &(chars, font_size): &(usize, f32),
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                let char_w = 8.0 * (font_size / super::BOT_COMPOSER_INPUT_FONT_SIZE);
+                let line_h = (font_size * 1.4).max(16.0);
+                let natural_w = (chars as f32) * char_w;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 => {
+                        let wrapped_w = natural_w * self.wrap_extra_factor;
+                        if wrapped_w > max {
+                            Size {
+                                width: Points(max),
+                                height: Points((wrapped_w / max).ceil().max(2.0) * line_h),
+                            }
+                        } else {
+                            Size {
+                                width: Points(wrapped_w),
+                                height: Points(line_h),
+                            }
+                        }
+                    }
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(line_h),
+                    },
+                }
+            }
+            fn layout(&self, _: &(usize, f32), _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn DirectStageScaled() -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-scaled".into(),
+                name: "ScaledBot".into(),
+                description: "Test Bot".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.appearance.interface_font_family = Some("Inter Variable".into());
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    signal(None),
+                    quick_menu_open,
+                    runtime_menu_open,
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        fn settle(
+            core: &mut Core<ScaledTextEngine>,
+            input_id: &mut Option<NodeId>,
+            input_frame: &mut Option<Bounds<Points>>,
+        ) -> usize {
+            let mut commits = 0;
+            for _ in 0..10 {
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                let had_events = !events.is_empty();
+                for ev in events {
+                    match ev {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        JsEvent::Event(id, kind, payload) => {
+                            core.component_event(id, kind, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(batch) = core.commit() {
+                    commits += 1;
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create {
+                                id,
+                                kind: ViewKind::Input,
+                            } => {
+                                *input_id = Some(id);
+                            }
+                            MountItem::Frame { id, frame } if Some(id) == *input_id => {
+                                *input_frame = Some(frame);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !had_events {
+                    break;
+                }
+            }
+            commits
+        }
+
+        fn simulate_input_change(
+            core: &mut Core<ScaledTextEngine>,
+            id: NodeId,
+            text: &str,
+            count: u32,
+        ) {
+            core.input_changed(id, text, count);
+            core.component_event(
+                id,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: text.to_string(),
+                    count,
+                },
+            );
+        }
+
+        // Case 1: font_scale = 1.25 widens glyphs by 25%. A draft that would fit
+        // at unscaled 13.5px (8pt/char) but wraps at 16.875px (10pt/char) must
+        // switch immediately to Full without waiting for extra characters.
+        let mut core = Core::new(
+            ScaledTextEngine {
+                wrap_extra_factor: 1.0,
+            },
+            Size {
+                width: Points(640.0),
+                height: Points(680.0),
+            },
+        );
+        core.set_font_scale(1.25);
+        core.set_environment(Environment {
+            font_scale: 1.25,
+            ..Environment::default()
+        });
+        let root = Root::new::<DirectStageScaled>(|| ());
+        core.mount_root(&root);
+        let mut input_id = None;
+        let mut input_frame = None;
+        settle(&mut core, &mut input_id, &mut input_frame);
+
+        let id = input_id.expect("scaled input mounted");
+        let slim_frame = input_frame.expect("scaled slim frame");
+        assert!(slim_frame.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5);
+
+        let wrap_w = (slim_frame.size.width.0 - super::BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+        // Pick a char count that wraps at 10pt/char (1.25x) but would NOT wrap at 8pt/char (1.0x).
+        let scaled_wrap_chars = ((wrap_w / 10.0).floor() as usize) + 1;
+        assert!(
+            (scaled_wrap_chars as f32) * 8.0 < wrap_w - 10.0,
+            "test draft ({scaled_wrap_chars} chars) should sit well inside unscaled wrap width {wrap_w}"
+        );
+        simulate_input_change(&mut core, id, &"测".repeat(scaled_wrap_chars), 1);
+        let commits = settle(&mut core, &mut input_id, &mut input_frame);
+        let full_frame = input_frame.expect("scaled full frame");
+        assert!(
+            full_frame.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5,
+            "draft wrapping at font_scale=1.25 must expand immediately to Full, got height {}",
+            full_frame.size.height.0
+        );
+        assert!(commits <= 3, "must settle without oscillating ({commits})");
+
+        // Case 2: Even when real multiline input wrapping wraps 15% earlier than
+        // single-line `measure_text`, `on_content_size_change` calibrates
+        // `slim_wrap_cap` and switches immediately to Full without oscillating.
+        let mut wrap_core = Core::new(
+            ScaledTextEngine {
+                wrap_extra_factor: 1.15,
+            },
+            Size {
+                width: Points(640.0),
+                height: Points(680.0),
+            },
+        );
+        let wrap_root = Root::new::<DirectStageScaled>(|| ());
+        wrap_core.mount_root(&wrap_root);
+        let mut wrap_id = None;
+        let mut wrap_frame = None;
+        settle(&mut wrap_core, &mut wrap_id, &mut wrap_frame);
+
+        let wid = wrap_id.expect("wrap input mounted");
+        let w_slim = wrap_frame.expect("wrap slim frame");
+        let content_w =
+            (w_slim.size.width.0 - 2.0 * super::BOT_COMPOSER_INPUT_HORIZONTAL_PADDING).max(1.0);
+        let base_wrap_w = (w_slim.size.width.0 - super::BOT_COMPOSER_INPUT_TEXT_INSET).max(1.0);
+        // Single-line measure_text sees `chars * 8.0 <= base_wrap_w`, while
+        // wrapped layout sees `chars * 8.0 * 1.15 > content_w`.
+        let mismatch_chars = ((content_w / (8.0 * 1.15)).floor() as usize) + 1;
+        assert!(
+            (mismatch_chars as f32) * 8.0 < base_wrap_w,
+            "single-line measure_text should still think {mismatch_chars} chars fits ({} < {base_wrap_w})",
+            (mismatch_chars as f32) * 8.0
+        );
+
+        simulate_input_change(&mut wrap_core, wid, &"字".repeat(mismatch_chars), 1);
+        let wrap_commits = settle(&mut wrap_core, &mut wrap_id, &mut wrap_frame);
+        let w_full = wrap_frame.expect("calibrated full frame");
+        assert!(
+            w_full.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5,
+            "on_content_size_change wrap calibration must expand to Full immediately, got height {}",
+            w_full.size.height.0
+        );
+        assert!(
+            wrap_commits <= 4,
+            "calibrated Slim -> Full transition must settle cleanly ({wrap_commits})"
+        );
+
+        // Shortening the draft collapses cleanly back to Slim mode.
+        simulate_input_change(&mut wrap_core, wid, "短", 2);
+        settle(&mut wrap_core, &mut wrap_id, &mut wrap_frame);
+        let w_collapsed = wrap_frame.expect("calibrated collapsed frame");
+        assert!(
+            w_collapsed.size.height.0 <= super::BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 0.5,
+            "shortening draft after wrap calibration must collapse back to Slim, got height {}",
+            w_collapsed.size.height.0
+        );
     }
 
     #[test]
