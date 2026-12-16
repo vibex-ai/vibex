@@ -391,12 +391,22 @@ pub fn SettingsRoot() -> impl IntoElement {
         });
     }
 
-    let has_snapshot_modal_sig = signal(modals::has_snapshot_modal(&snap_sig.get_untracked()));
+    let snapshot_modal_key_sig =
+        signal(modals::active_snapshot_modal_key(&snap_sig.get_untracked()));
+    let has_snapshot_modal_sig = signal(snapshot_modal_key_sig.get_untracked().is_some());
+    let archived_preview_sig = signal(snap_sig.get_untracked().archived.preview.clone());
     effect(move || {
         let snap = snap_sig.get();
-        let next = modals::has_snapshot_modal(&snap);
-        if next != has_snapshot_modal_sig.get_untracked() {
-            has_snapshot_modal_sig.set(next);
+        if snap.archived.preview != archived_preview_sig.get_untracked() {
+            archived_preview_sig.set(snap.archived.preview.clone());
+        }
+        let next_key = modals::active_snapshot_modal_key(&snap);
+        let next_has = next_key.is_some();
+        if next_key != snapshot_modal_key_sig.get_untracked() {
+            snapshot_modal_key_sig.set(next_key);
+        }
+        if next_has != has_snapshot_modal_sig.get_untracked() {
+            has_snapshot_modal_sig.set(next_has);
         }
     });
 
@@ -740,11 +750,27 @@ pub fn SettingsRoot() -> impl IntoElement {
 
     let b_modal = bridge.clone();
     let modal_layer = dynamic(move || {
-        if signals.active_modal.get().is_none() && !has_snapshot_modal_sig.get() {
+        let snapshot_key = snapshot_modal_key_sig.get();
+        let local_modal = signals.active_modal.get();
+        if local_modal.is_none() && snapshot_key.is_none() {
             return view().size(px(0.0)).into_element();
         }
-        let snap = snap_sig.get();
         let theme = theme_sig.get();
+        if matches!(
+            snapshot_key,
+            Some(modals::SnapshotModalKey::ArchivedPreview(_))
+        ) {
+            let loc = locale_sig.get();
+            return modals::render_archived_preview_modal_live(
+                archived_preview_sig,
+                loc,
+                signals,
+                &b_modal,
+                theme,
+            )
+            .unwrap_or_else(|| view().size(px(0.0)).into_element());
+        }
+        let snap = snap_sig.get();
         modals::render_active_modal(&snap, signals, &b_modal, theme)
             .unwrap_or_else(|| view().size(px(0.0)).into_element())
     });
@@ -1680,10 +1706,11 @@ mod tests {
     #[test]
     fn archived_checkbox_contrast_row_expand_and_preview_modal_contracts() {
         // 1. Snapshot-driven modals (including archived session read-only preview)
-        // must be detected by `modals::has_snapshot_modal` and never blocked by
-        // `modal_layer` when `signals.active_modal` is None.
+        // must be detected by `modals::active_snapshot_modal_key`, stay keyed by
+        // session id across loading->loaded updates so the modal shell never
+        // remounts/flashes, and use a fixed-height preview viewport.
         let mut snap = SettingsSnapshot::default();
-        assert!(!modals::has_snapshot_modal(&snap));
+        assert_eq!(modals::active_snapshot_modal_key(&snap), None);
 
         let mut archived = (*snap.archived).clone();
         archived.preview = Some(ArchivedSessionPreviewSnapshot {
@@ -1691,25 +1718,61 @@ mod tests {
             title: "Preview test".into(),
             badge: "codex".into(),
             meta_line: "vibex".into(),
-            loading: false,
+            loading: true,
             loading_older: false,
             has_older: false,
             error: None,
             turns: Vec::new(),
         });
         snap.archived = Arc::new(archived);
-        assert!(modals::has_snapshot_modal(&snap));
+        let loading_key = modals::active_snapshot_modal_key(&snap);
+        assert_eq!(
+            loading_key,
+            Some(modals::SnapshotModalKey::ArchivedPreview("sess-1".into()))
+        );
+
+        let mut archived_loaded = (*snap.archived).clone();
+        if let Some(preview) = archived_loaded.preview.as_mut() {
+            preview.loading = false;
+        }
+        snap.archived = Arc::new(archived_loaded);
+        assert_eq!(
+            modals::active_snapshot_modal_key(&snap),
+            loading_key,
+            "transitioning archived preview from loading to loaded must keep the same modal key"
+        );
 
         let root_src = include_str!("lib.rs");
         let prod_src = root_src
             .split_once("#[cfg(test)]")
             .map(|(head, _)| head)
             .unwrap_or(root_src);
+        let modal_layer_src = prod_src
+            .split_once("let modal_layer = dynamic(move || {")
+            .and_then(|(_, tail)| tail.split_once("    });"))
+            .map(|(body, _)| body)
+            .expect("modal_layer should remain inspectable");
         assert!(
-            prod_src.contains(
-                "if signals.active_modal.get().is_none() && !has_snapshot_modal_sig.get()"
-            ),
-            "modal_layer must render snapshot-driven modals even when active_modal is None"
+            modal_layer_src.contains("modals::render_archived_preview_modal_live("),
+            "modal_layer must mount archived preview via render_archived_preview_modal_live"
+        );
+        let live_pos = modal_layer_src
+            .find("modals::render_archived_preview_modal_live(")
+            .unwrap();
+        let snap_pos = modal_layer_src.find("snap_sig.get()").unwrap();
+        assert!(
+            live_pos < snap_pos,
+            "archived preview path must return before subscribing the outer modal_layer to snap_sig"
+        );
+
+        let modals_src = include_str!("modals.rs");
+        let preview_shell_src = modals_src
+            .split_once("fn render_archived_preview_shell(")
+            .map(|(_, tail)| tail)
+            .expect("render_archived_preview_shell should remain inspectable");
+        assert!(
+            preview_shell_src.contains(".h(px(420.0))"),
+            "archived preview shell must reserve fixed viewport height so loading does not jump from a small box"
         );
 
         // 2. Archived session/group/folder checkboxes must derive unchecked contrast

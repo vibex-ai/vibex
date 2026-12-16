@@ -1320,6 +1320,7 @@ pub fn modal_dialog(
 
     let mut footer_row = view()
         .w_full()
+        .flex_shrink_0()
         .px(px(20.0))
         .py(px(14.0))
         .bg(theme.surface_card)
@@ -1346,6 +1347,7 @@ pub fn modal_dialog(
     let card = view()
         .w_full()
         .max_w(px(width_px.min(780.0)))
+        .max_h(Percentage(1.0))
         .rounded(px(14.0))
         .bg(theme.surface_elevated)
         .shadow_lg()
@@ -1356,6 +1358,7 @@ pub fn modal_dialog(
         .child(
             view()
                 .w_full()
+                .flex_shrink_0()
                 .px(px(20.0))
                 .py(px(15.0))
                 .flex_row()
@@ -1382,6 +1385,7 @@ pub fn modal_dialog(
         .child(
             view()
                 .w_full()
+                .min_h(px(0.0))
                 .px(px(20.0))
                 .pb(px(18.0))
                 .flex_col()

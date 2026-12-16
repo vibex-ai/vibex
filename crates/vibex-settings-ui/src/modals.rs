@@ -25,12 +25,28 @@ use crate::icons;
 use crate::state::{ActiveSettingsModal, SettingsUiSignals};
 use crate::theme::{SettingsTheme, mix_hsla};
 
-pub fn has_snapshot_modal(snap: &SettingsSnapshot) -> bool {
-    (snap.connections.ssh_progress_dialog_open
-        && snap.connections.active_ssh_provisioning.is_some())
-        || (snap.connections.wsl_progress_dialog_open
-            && snap.connections.active_wsl_provisioning.is_some())
-        || snap.archived.preview.is_some()
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotModalKey {
+    SshProgress,
+    WslProgress,
+    ArchivedPreview(String),
+}
+
+pub fn active_snapshot_modal_key(snap: &SettingsSnapshot) -> Option<SnapshotModalKey> {
+    if snap.connections.ssh_progress_dialog_open
+        && snap.connections.active_ssh_provisioning.is_some()
+    {
+        Some(SnapshotModalKey::SshProgress)
+    } else if snap.connections.wsl_progress_dialog_open
+        && snap.connections.active_wsl_provisioning.is_some()
+    {
+        Some(SnapshotModalKey::WslProgress)
+    } else {
+        snap.archived
+            .preview
+            .as_ref()
+            .map(|preview| SnapshotModalKey::ArchivedPreview(preview.session_id.clone()))
+    }
 }
 
 pub fn render_active_modal(
@@ -1933,68 +1949,85 @@ fn render_archived_preview_modal(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let mut body = view().w_full().flex_col().gap(px(10.0)).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(muted_pill(preview.badge.clone(), false, theme))
-            .child(
-                text(preview.meta_line.clone())
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_muted),
-            ),
-    );
+    let viewport = render_archived_preview_viewport(preview, loc, bridge, theme);
+    render_archived_preview_shell(preview, viewport, loc, signals, bridge, theme)
+}
 
+/// Mounts the archived session preview modal shell once for the active session
+/// and updates only the inner fixed-height viewport when `preview_sig` updates
+/// (e.g. `loading: true -> false` or loading earlier turns). This prevents both
+/// the initial small-window height jump and replaying the modal entrance flash.
+pub fn render_archived_preview_modal_live(
+    preview_sig: Signal<Option<ArchivedSessionPreviewSnapshot>>,
+    loc: SettingsLocale,
+    signals: SettingsUiSignals,
+    bridge: &Arc<SettingsBridge>,
+    theme: SettingsTheme,
+) -> Option<AnyElement> {
+    let initial = preview_sig.get_untracked()?;
+    let b_body = bridge.clone();
+    let live_viewport = dynamic(move || {
+        let Some(preview) = preview_sig.get() else {
+            return view().size_full().into_element();
+        };
+        render_archived_preview_viewport(&preview, loc, &b_body, theme)
+    })
+    .into_element();
+    Some(render_archived_preview_shell(
+        &initial,
+        live_viewport,
+        loc,
+        signals,
+        bridge,
+        theme,
+    ))
+}
+
+fn render_archived_preview_viewport(
+    preview: &ArchivedSessionPreviewSnapshot,
+    loc: SettingsLocale,
+    bridge: &Arc<SettingsBridge>,
+    theme: SettingsTheme,
+) -> AnyElement {
     if preview.loading {
-        body = body.child(
-            text(loc.tr(
-                "Loading conversation…",
-                "正在加载会话内容…",
-                "正在載入對話內容…",
+        return view()
+            .size_full()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                text(loc.tr(
+                    "Loading conversation…",
+                    "正在加载会话内容…",
+                    "正在載入對話內容…",
+                ))
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted),
+            )
+            .into_element();
+    }
+
+    if let Some(err) = &preview.error {
+        return view()
+            .size_full()
+            .flex_col()
+            .child(callout_banner(
+                icons::alert_triangle(),
+                err.clone(),
+                theme.danger,
+                None,
+                theme,
             ))
-            .text_size(px(12.5))
-            .text_color(theme.fg_muted),
-        );
-    } else if let Some(err) = &preview.error {
-        body = body.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    } else {
-        let mut turns_col = view().w_full().flex_col().gap(px(8.0));
+            .into_element();
+    }
 
-        if preview.has_older {
-            let b_older = bridge.clone();
-            let sid = preview.session_id.clone();
-            turns_col = turns_col.child(view().w_full().flex_row().justify_center().child(
-                secondary_btn(
-                    if preview.loading_older {
-                        loc.tr(
-                            "Loading earlier messages",
-                            "正在加载更早消息",
-                            "正在載入較早訊息",
-                        )
-                    } else {
-                        loc.tr("Load earlier messages", "加载更早的消息", "載入較早的訊息")
-                    },
-                    None,
-                    preview.loading_older,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_older.send(SettingsCommand::LoadOlderArchivedPreview(sid.clone())),
-                ),
-            ));
-        }
-
-        if preview.turns.is_empty() {
-            turns_col = turns_col.child(
+    if !preview.has_older && preview.turns.is_empty() {
+        return view()
+            .size_full()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
                 text(loc.tr(
                     "No messages in this archived session.",
                     "该归档会话暂无消息记录。",
@@ -2002,45 +2035,105 @@ fn render_archived_preview_modal(
                 ))
                 .text_size(px(12.0))
                 .text_color(theme.fg_muted),
-            );
-        } else {
-            for turn in &preview.turns {
-                let (card_bg, author_color) = match turn.role {
-                    ArchivedPreviewRole::User => {
-                        (theme.tinted_surface(theme.primary), theme.primary)
-                    }
-                    ArchivedPreviewRole::Agent => (theme.surface_card, theme.fg),
-                    ArchivedPreviewRole::Process => (theme.nested_tile_bg(), theme.fg_muted),
-                    ArchivedPreviewRole::Error => {
-                        (theme.tinted_surface(theme.danger), theme.danger)
-                    }
-                };
-                turns_col = turns_col.child(
-                    view()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(9.0))
-                        .bg(card_bg)
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            text(turn.author.clone())
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(author_color),
-                        )
-                        .child(
-                            text(turn.content.clone())
-                                .text_size(px(12.0))
-                                .line_height(px(17.5))
-                                .text_color(theme.fg),
-                        ),
-                );
-            }
-        }
-
-        body = body.child(scroll().w_full().max_h(px(420.0)).child(turns_col));
+            )
+            .into_element();
     }
+
+    let mut turns_col = view().w_full().flex_col().gap(px(8.0));
+
+    if preview.has_older {
+        let b_older = bridge.clone();
+        let sid = preview.session_id.clone();
+        turns_col = turns_col.child(view().w_full().flex_row().justify_center().child(
+            secondary_btn(
+                if preview.loading_older {
+                    loc.tr(
+                        "Loading earlier messages",
+                        "正在加载更早消息",
+                        "正在載入較早訊息",
+                    )
+                } else {
+                    loc.tr("Load earlier messages", "加载更早的消息", "載入較早的訊息")
+                },
+                None,
+                preview.loading_older,
+                true,
+                28.0,
+                theme,
+                move || b_older.send(SettingsCommand::LoadOlderArchivedPreview(sid.clone())),
+            ),
+        ));
+    }
+
+    for turn in &preview.turns {
+        let (card_bg, author_color) = match turn.role {
+            ArchivedPreviewRole::User => (theme.tinted_surface(theme.primary), theme.primary),
+            ArchivedPreviewRole::Agent => (theme.surface_card, theme.fg),
+            ArchivedPreviewRole::Process => (theme.nested_tile_bg(), theme.fg_muted),
+            ArchivedPreviewRole::Error => (theme.tinted_surface(theme.danger), theme.danger),
+        };
+        turns_col = turns_col.child(
+            view()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(9.0))
+                .bg(card_bg)
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(turn.author.clone())
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(author_color),
+                )
+                .child(
+                    text(turn.content.clone())
+                        .text_size(px(12.0))
+                        .line_height(px(17.5))
+                        .text_color(theme.fg),
+                ),
+        );
+    }
+
+    scroll().size_full().child(turns_col).into_element()
+}
+
+fn render_archived_preview_shell(
+    preview: &ArchivedSessionPreviewSnapshot,
+    viewport_content: AnyElement,
+    loc: SettingsLocale,
+    signals: SettingsUiSignals,
+    bridge: &Arc<SettingsBridge>,
+    theme: SettingsTheme,
+) -> AnyElement {
+    let body = view()
+        .w_full()
+        .min_h(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(muted_pill(preview.badge.clone(), false, theme))
+                .child(
+                    text(preview.meta_line.clone())
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .h(px(420.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(viewport_content),
+        );
 
     let sid_del = preview.session_id.clone();
     let title_del = preview.title.clone();
