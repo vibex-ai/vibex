@@ -31178,7 +31178,9 @@ impl VibexWorkbench {
         );
         ordered_ids
             .into_iter()
-            .filter(|rt_id| !online_only || rt_id == LOCAL_RUNTIME_ID || self.is_runtime_online(rt_id))
+            .filter(|rt_id| {
+                !online_only || rt_id == LOCAL_RUNTIME_ID || self.is_runtime_online(rt_id)
+            })
             .collect()
     }
 
@@ -31266,7 +31268,8 @@ impl VibexWorkbench {
         if let Some(next_tab_id) = selected_tab_id.as_deref() {
             if self.sidebar_last_rendered_instance_tab_id.as_deref() != Some(next_tab_id) {
                 if let Some(prev_tab_id) = self.sidebar_last_rendered_instance_tab_id.take() {
-                    let offset_y = normalize_sidebar_scroll_offset_y(self.sidebar_scroll.offset().y);
+                    let offset_y =
+                        normalize_sidebar_scroll_offset_y(self.sidebar_scroll.offset().y);
                     self.sidebar_instance_tab_scroll_offsets
                         .insert(prev_tab_id, offset_y);
                 }
@@ -32326,8 +32329,8 @@ impl VibexWorkbench {
                             this.update_sidebar_runtime_drop_target(next, cx);
                         },
                     ))
-                    .on_drop(cx.listener(
-                        move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+                    .on_drop(
+                        cx.listener(move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
                             let fallback = resolve_runtime_drop_target(
                                 &trailing_drop_visible_ids,
                                 &drag.runtime_id,
@@ -32342,8 +32345,8 @@ impl VibexWorkbench {
                                 cx,
                             );
                             cx.stop_propagation();
-                        },
-                    )),
+                        }),
+                    ),
             );
         }
 
@@ -32838,7 +32841,6 @@ impl VibexWorkbench {
         let project_running_count = all_sessions.iter().filter(|s| s.is_running).count();
 
         let hover_group = scoped_element_id("agg-proj-grp", &rt_id, &pid_str);
-        let action_pill_bg = cx.theme().sidebar.blend(theme::hover_wash(is_dark));
 
         let toggle_auth = authority_key.clone();
         let toggle_pid = pid_str.clone();
@@ -32916,7 +32918,7 @@ impl VibexWorkbench {
                     .min_w_0()
                     .items_center()
                     .gap(px(SIDEBAR_ICON_TITLE_GAP))
-                    .pr_2()
+                    .pr(px(92.0))
                     .text_color(if project_active {
                         cx.theme().sidebar_foreground
                     } else if is_online {
@@ -32990,9 +32992,6 @@ impl VibexWorkbench {
                     .right_1()
                     .top_1()
                     .h(px(24.0))
-                    .px_0p5()
-                    .rounded(px(6.0))
-                    .bg(action_pill_bg)
                     .items_center()
                     .gap(px(2.0))
                     .invisible()
@@ -79092,7 +79091,10 @@ impl VibexWorkbench {
                     .items_center()
                     .gap(px(SIDEBAR_ICON_TITLE_GAP))
                     .when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())
-                    .when(!self.sidebar_batch_mode, |this| this.pr_2())
+                    .when(!self.sidebar_batch_mode && !renaming, |this| {
+                        this.pr(px(92.0))
+                    })
+                    .when(!self.sidebar_batch_mode && renaming, |this| this.pr_2())
                     .text_color(if active {
                         cx.theme().sidebar_foreground
                     } else {
@@ -79150,25 +79152,16 @@ impl VibexWorkbench {
                 )
             })
             .when(!self.sidebar_batch_mode && !renaming, |this| {
-                let action_pill_bg = cx
-                    .theme()
-                    .sidebar
-                    .blend(theme::hover_wash(cx.theme().is_dark()));
                 this.child(
                     h_flex()
                         .id(format!("sidebar-project-actions-{project_id_string}"))
                         .absolute()
                         // The row reaches the list's right edge, so the same
                         // inset the session rows' action cluster uses keeps the
-                        // two trailing edges in line. An opaque hover-blended
-                        // pill masks the row tail cleanly without reserving
-                        // 92px of empty space when idle.
+                        // two trailing edges in line.
                         .right_1()
                         .top_1()
                         .h(px(24.0))
-                        .px_0p5()
-                        .rounded(px(6.0))
-                        .bg(action_pill_bg)
                         .items_center()
                         .gap(px(2.0))
                         .invisible()
@@ -79700,7 +79693,7 @@ impl VibexWorkbench {
                     .items_center()
                     .gap(px(SIDEBAR_ICON_TITLE_GAP))
                     .pl_0()
-                    .pr_2()
+                    .pr(px(if managed_worktree { 106.0 } else { 34.0 }))
                     .child(
                         h_flex()
                             .w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
@@ -79745,12 +79738,6 @@ impl VibexWorkbench {
                     .right_1()
                     .top(px(8.0))
                     .h(px(24.0))
-                    .px_0p5()
-                    .rounded(px(6.0))
-                    .bg(cx
-                        .theme()
-                        .sidebar
-                        .blend(theme::hover_wash(cx.theme().is_dark())))
                     .items_center()
                     .invisible()
                     .group_hover(&hover_group, |style| style.visible())
@@ -80206,8 +80193,6 @@ impl VibexWorkbench {
         };
         let auto_continue_paused_label =
             locale::text("Auto continue paused", "自动继续已暂停", "自動繼續已暫停");
-        let yield_hover_group = hover_group.filter(|_| !self.sidebar_batch_mode);
-        let pin_hover_group = yield_hover_group.clone();
         h_flex()
             .debug_selector({
                 let selector = format!("{prefix}-status-{session_id}");
@@ -80220,6 +80205,14 @@ impl VibexWorkbench {
             .gap(px(6.0))
             .text_sm()
             .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+            // The hover action cluster paints over this exact column, so the
+            // whole column yields to it in every row that owns one. A pinned
+            // row yields too: the cluster's own pin button carries the pinned
+            // mark in the warning color while the pointer is on the row.
+            .when_some(
+                hover_group.filter(|_| !self.sidebar_batch_mode),
+                |this, hover_group| this.group_hover(&hover_group, |style| style.invisible()),
+            )
             .when(auto_continue_paused, |this| {
                 this.child(
                     div()
@@ -80237,40 +80230,25 @@ impl VibexWorkbench {
             })
             .when_some(status_mark, |this, mark| this.child(mark))
             .when(!pinned && !awaiting_user && !generating, |this| {
-                // Only low-priority trailing metadata (time / settled state pill)
-                // yields to the hover action cluster; live status marks stay visible.
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when_some(yield_hover_group, |this, hover_group| {
-                            this.group_hover(&hover_group, |style| style.invisible())
-                        })
-                        .when_some(state_label, |this, label| {
-                            this.child(
-                                div()
-                                    .h(px(16.0))
-                                    .flex_none()
-                                    .rounded(px(4.0))
-                                    .px(px(6.0))
-                                    .text_xs()
-                                    .bg(cx.theme().secondary)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(label),
-                            )
-                        })
-                        .when(
-                            state_label.is_none()
-                                && !has_unread_completion
-                                && !has_error
-                                && !auto_continue_paused,
-                            |this| {
-                                this.child(
-                                    div().font_features(tabular_numerals()).child(time_label),
-                                )
-                            },
-                        ),
+                this.when_some(state_label, |this, label| {
+                    this.child(
+                        div()
+                            .h(px(16.0))
+                            .flex_none()
+                            .rounded(px(4.0))
+                            .px(px(6.0))
+                            .text_xs()
+                            .bg(cx.theme().secondary)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    )
+                })
+                .when(
+                    state_label.is_none()
+                        && !has_unread_completion
+                        && !has_error
+                        && !auto_continue_paused,
+                    |this| this.child(time_label),
                 )
             })
             .when(has_unread_completion, |this| {
@@ -80288,20 +80266,12 @@ impl VibexWorkbench {
             })
             // The pin mark owns the column's trailing slot, so a pinned session
             // reports its state to the mark's left instead of losing it to the
-            // pin. On hover the pin icon yields because the action pill carries
-            // the warning-tinted pin button itself.
+            // pin.
             .when(pinned, |this| {
                 this.child(
-                    div()
-                        .flex_none()
-                        .when_some(pin_hover_group, |this, hover_group| {
-                            this.group_hover(&hover_group, |style| style.invisible())
-                        })
-                        .child(
-                            sidebar_icon("icons/vibex/pin.svg")
-                                .size(px(14.0))
-                                .text_color(cx.theme().warning),
-                        ),
+                    sidebar_icon("icons/vibex/pin.svg")
+                        .size(px(14.0))
+                        .text_color(cx.theme().warning),
                 )
             })
             .into_any_element()
@@ -81650,36 +81620,14 @@ impl VibexWorkbench {
                 )
             })
             .when(!self.sidebar_batch_mode, |this| {
-                let has_live_status = scheduled_at_ms.is_some()
-                    || session_generating
-                    || display_state == AgentSessionState::NeedsInput
-                    || has_unread_completion
-                    || display_state == AgentSessionState::Error
-                    || auto_continue_paused;
-                let action_pill_right = if has_live_status {
-                    if pinned { 44.0 } else { 26.0 }
-                } else {
-                    4.0
-                };
-                let action_pill_bg = if selected {
-                    cx.theme().sidebar.blend(sidebar_selected_session_background(
-                        cx.theme().sidebar_accent,
-                        is_dark,
-                    ))
-                } else {
-                    cx.theme().sidebar.blend(theme::hover_wash(is_dark))
-                };
                 this.child(
                     h_flex()
                         .id(format!("sidebar-session-actions-{session_id_string}"))
                         .absolute()
-                        .right(px(action_pill_right))
+                        .right_1()
                         .top(px(8.0))
                         .h(px(24.0))
                         .w(px(76.0))
-                        .px_0p5()
-                        .rounded(px(6.0))
-                        .bg(action_pill_bg)
                         .items_center()
                         .justify_end()
                         .gap(px(2.0))
@@ -117028,7 +116976,8 @@ fn render_assistant_markdown_toc_popover(
                             .max_h(px(320.0))
                             .overflow_y_scrollbar()
                             .gap_0p5()
-                            .p_1();
+                            .p_1()
+                            .scroll_gutter();
                         for (index, heading) in headings.iter().enumerate() {
                             let indent = match heading.level {
                                 1 => px(6.0),
@@ -117505,7 +117454,7 @@ const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("toggle_preview", "cmd-shift-e"),
     ("toggle_right_rail", "cmd-shift-r"),
     ("toggle_composer_mode", "cmd-shift-t"),
-    ("rephrase_composer_draft", "cmd-shift-e"),
+    ("rephrase_composer_draft", "cmd-shift-i"),
     ("open_settings", "cmd-,"),
     ("open_runtime_manager", "cmd-shift-o"),
     ("open_conversation_find", "cmd-f"),
@@ -124126,10 +124075,8 @@ impl Render for VibexWorkbench {
                     {
                         return;
                     }
-                    let clamped_y = clamp_sidebar_scroll_offset_y(
-                        saved_y,
-                        this.sidebar_scroll.max_offset().y,
-                    );
+                    let clamped_y =
+                        clamp_sidebar_scroll_offset_y(saved_y, this.sidebar_scroll.max_offset().y);
                     if (this.sidebar_scroll.offset().y - clamped_y).abs() > px(0.5) {
                         this.sidebar_scroll.set_offset(point(px(0.0), clamped_y));
                         cx.notify();
@@ -159290,18 +159237,12 @@ Intro paragraph.
             clamp_sidebar_scroll_offset_y(px(-600.0), px(240.0)),
             px(-240.0)
         );
-        assert_eq!(
-            clamp_sidebar_scroll_offset_y(px(-600.0), px(0.0)),
-            px(0.0)
-        );
+        assert_eq!(clamp_sidebar_scroll_offset_y(px(-600.0), px(0.0)), px(0.0));
         assert_eq!(
             clamp_sidebar_scroll_offset_y(px(-600.0), px(-40.0)),
             px(0.0)
         );
-        assert_eq!(
-            clamp_sidebar_scroll_offset_y(px(40.0), px(800.0)),
-            px(0.0)
-        );
+        assert_eq!(clamp_sidebar_scroll_offset_y(px(40.0), px(800.0)), px(0.0));
 
         let source = include_str!("app.rs");
 
@@ -159959,7 +159900,7 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("sidebar renderer should remain inspectable");
         assert!(!sidebar.contains("render_delegated_page_action"));
-        assert!(sidebar.contains("let group_elements = self.render_sidebar_root_children("));
+        assert!(sidebar.contains("let mut single_elements = self.render_sidebar_root_children("));
 
         let refresh = source
             .split_once("    fn refresh_delegated_sessions(")
@@ -168776,4 +168717,3 @@ mod route_picker_tests {
         assert!(!helper.contains("submit_new_session"));
     }
 }
-

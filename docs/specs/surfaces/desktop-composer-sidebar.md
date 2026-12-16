@@ -510,7 +510,7 @@ to the message sent to the Agent. The *Rephrase* mode's instruction runs the
 rewrite on Enter.
 
 **Shortcut.** `RephraseComposerDraft` (`rephrase_composer_draft`, default
-`cmd-shift-e`, remappable on the shortcuts page) opens the selected session's
+`cmd-shift-i`, remappable on the shortcuts page) opens the selected session's
 panel, or runs it when it is already open and ready. It does nothing over a
 terminal (the Composer's terminal mode or a terminal session) or in the bot
 space.
