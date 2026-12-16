@@ -582,6 +582,27 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "icons/vibex/laptop.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/laptop.svg"
+        )),
+    ),
+    (
+        "icons/vibex/os-windows.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/os-windows.svg"
+        )),
+    ),
+    (
+        "icons/vibex/terminal.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/terminal.svg"
+        )),
+    ),
+    (
         "icons/vibex/sidebar-left.svg",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

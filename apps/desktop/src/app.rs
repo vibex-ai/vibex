@@ -1012,9 +1012,22 @@ fn runtime_shortcut_target_id_for_ids<'a>(
         _ => None,
     }
 }
-/// The runtime manager glyph (`octicon:device-desktop-24`), resolved from the
-/// app asset bundle under `icons/vibex/`.
-const RUNTIME_MANAGER_ICON: &str = "icons/vibex/device-desktop.svg";
+/// Resolves the bundled SVG icon path for an instance, matching the OS/host
+/// mapping used by `vibex_topbar_ui::runtime_manager::runtime_icon_src`.
+fn runtime_os_icon_path(os_kind: vibex_topbar_ui::RuntimeOsKind, is_local: bool) -> &'static str {
+    match os_kind {
+        vibex_topbar_ui::RuntimeOsKind::Wsl => "icons/vibex/terminal.svg",
+        vibex_topbar_ui::RuntimeOsKind::Windows => "icons/vibex/os-windows.svg",
+        vibex_topbar_ui::RuntimeOsKind::MacOs => "icons/vibex/laptop.svg",
+        vibex_topbar_ui::RuntimeOsKind::Linux | vibex_topbar_ui::RuntimeOsKind::Unknown => {
+            if is_local {
+                "icons/vibex/monitor.svg"
+            } else {
+                "icons/vibex/server.svg"
+            }
+        }
+    }
+}
 const TITLE_BAR_SESSION_MENU_TITLE_MAX_CHARS: usize = 16;
 const SIDEBAR_FLOATING_MAX_WIDTH: f32 = 320.0;
 const SIDEBAR_FLOATING_VIEWPORT_RATIO: f32 = 0.88;
@@ -27509,23 +27522,19 @@ impl VibexWorkbench {
         } else {
             cx.theme().muted_foreground
         };
+        let active_os_kind = if is_remote {
+            self.remote_runtime_os_kind(active_or_pending_id)
+        } else {
+            self.local_runtime_os_kind()
+        };
         let host_icon = if aggregated_scope {
             Icon::default()
                 .path("icons/vibex/layers.svg")
                 .size(px(14.0))
                 .text_color(glyph_fg)
-        } else if is_wsl {
-            Icon::new(IconName::SquareTerminal)
-                .size(px(14.0))
-                .text_color(glyph_fg)
-        } else if is_remote {
-            Icon::default()
-                .path("icons/vibex/server.svg")
-                .size(px(14.0))
-                .text_color(glyph_fg)
         } else {
             Icon::default()
-                .path(RUNTIME_MANAGER_ICON)
+                .path(runtime_os_icon_path(active_os_kind, !is_remote))
                 .size(px(14.0))
                 .text_color(glyph_fg)
         };
@@ -31142,20 +31151,11 @@ impl VibexWorkbench {
         } else {
             cx.theme().muted_foreground.opacity(0.65)
         };
-        let icon = match os_kind {
-            vibex_topbar_ui::RuntimeOsKind::Wsl => Icon::new(IconName::SquareTerminal)
-                .size(px(13.0))
-                .text_color(color),
-            _ if is_local => Icon::default()
-                .path(RUNTIME_MANAGER_ICON)
-                .size(px(13.0))
-                .text_color(color),
-            _ => Icon::default()
-                .path("icons/vibex/server.svg")
-                .size(px(13.0))
-                .text_color(color),
-        };
-        icon.into_any_element()
+        Icon::default()
+            .path(runtime_os_icon_path(os_kind, is_local))
+            .size(px(13.0))
+            .text_color(color)
+            .into_any_element()
     }
 
     fn all_registered_runtime_ids(&self) -> Vec<String> {
@@ -85256,8 +85256,11 @@ impl VibexWorkbench {
             let switching = self.runtime_switch_pending.is_some();
             let active_instance_label = self.runtime_display_label(&active_or_pending_id);
             let active_is_remote = active_or_pending_id != LOCAL_RUNTIME_ID;
-            let active_is_wsl =
-                active_is_remote && self.wsl_runtime_labels.contains_key(&active_or_pending_id);
+            let active_os_kind = if active_is_remote {
+                self.remote_runtime_os_kind(&active_or_pending_id)
+            } else {
+                self.local_runtime_os_kind()
+            };
             let active_has_conflict = active_is_remote
                 && self
                     .runtime_pool
@@ -85271,15 +85274,9 @@ impl VibexWorkbench {
             } else {
                 cx.theme().muted_foreground.opacity(0.45)
             };
-            let active_host_icon = if active_is_wsl {
-                Icon::new(IconName::SquareTerminal).size(px(14.0))
-            } else if active_is_remote {
-                Icon::default()
-                    .path("icons/vibex/server.svg")
-                    .size(px(14.0))
-            } else {
-                Icon::default().path(RUNTIME_MANAGER_ICON).size(px(14.0))
-            };
+            let active_host_icon = Icon::default()
+                .path(runtime_os_icon_path(active_os_kind, !active_is_remote))
+                .size(px(14.0));
             let instance_menu_open = self.new_session_instance_menu_open;
             let instance_trigger = Button::new("new-session-instance-menu")
                 .small()
@@ -85325,12 +85322,14 @@ impl VibexWorkbench {
                 LOCAL_RUNTIME_ID.to_string(),
                 self.local_runtime_label(),
                 false,
+                self.local_runtime_os_kind(),
                 false,
                 false,
                 self.is_runtime_online(LOCAL_RUNTIME_ID),
                 false,
             ));
             for rt in &self.runtime_registry.runtimes {
+                let os_kind = self.remote_runtime_os_kind(&rt.id);
                 let is_wsl = self.wsl_runtime_labels.contains_key(&rt.id);
                 let is_ssh = self.ssh_profile_for_runtime(&rt.id).is_some();
                 let online = self.is_runtime_online(&rt.id);
@@ -85339,6 +85338,7 @@ impl VibexWorkbench {
                     rt.id.clone(),
                     rt.display_label(),
                     true,
+                    os_kind,
                     is_wsl,
                     is_ssh,
                     online,
@@ -85348,7 +85348,7 @@ impl VibexWorkbench {
             let instance_rows = instance_entries
                 .into_iter()
                 .map(
-                    |(rt_id, label, is_remote, is_wsl, is_ssh, online, has_conflict)| {
+                    |(rt_id, label, is_remote, os_kind, is_wsl, is_ssh, online, has_conflict)| {
                         let selected = active_or_pending_id == rt_id;
                         let target_id = rt_id.clone();
                         let dot_color = if has_conflict {
@@ -85358,15 +85358,9 @@ impl VibexWorkbench {
                         } else {
                             cx.theme().muted_foreground.opacity(0.45)
                         };
-                        let row_icon = if is_wsl {
-                            Icon::new(IconName::SquareTerminal).size(px(14.0))
-                        } else if is_remote {
-                            Icon::default()
-                                .path("icons/vibex/server.svg")
-                                .size(px(14.0))
-                        } else {
-                            Icon::default().path(RUNTIME_MANAGER_ICON).size(px(14.0))
-                        };
+                        let row_icon = Icon::default()
+                            .path(runtime_os_icon_path(os_kind, !is_remote))
+                            .size(px(14.0));
                         let tag = if has_conflict {
                             locale::text("Action needed", "待处理", "待處理")
                         } else if !online {
@@ -117268,20 +117262,11 @@ fn render_runtime_scope_icon(
     } else {
         color.opacity(0.6)
     };
-    let icon = match os_kind {
-        vibex_topbar_ui::RuntimeOsKind::Wsl => Icon::new(IconName::SquareTerminal)
-            .size(px(12.5))
-            .text_color(resolved_color),
-        _ if is_local => Icon::default()
-            .path(RUNTIME_MANAGER_ICON)
-            .size(px(12.5))
-            .text_color(resolved_color),
-        _ => Icon::default()
-            .path("icons/vibex/server.svg")
-            .size(px(12.5))
-            .text_color(resolved_color),
-    };
-    icon.into_any_element()
+    Icon::default()
+        .path(runtime_os_icon_path(os_kind, is_local))
+        .size(px(12.5))
+        .text_color(resolved_color)
+        .into_any_element()
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectionsProbeState {
@@ -159288,6 +159273,63 @@ Intro paragraph.
 
         assert!(source.contains("self.pending_sidebar_instance_tab_scroll_restore.take()"));
         assert!(source.contains("clamp_sidebar_scroll_offset_y("));
+    }
+
+    #[test]
+    fn sidebar_runtime_icons_match_instance_list_os_mapping() {
+        use vibex_topbar_ui::RuntimeOsKind;
+
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Wsl, false),
+            "icons/vibex/terminal.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Windows, true),
+            "icons/vibex/os-windows.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Windows, false),
+            "icons/vibex/os-windows.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::MacOs, true),
+            "icons/vibex/laptop.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::MacOs, false),
+            "icons/vibex/laptop.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Linux, true),
+            "icons/vibex/monitor.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Linux, false),
+            "icons/vibex/server.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Unknown, true),
+            "icons/vibex/monitor.svg"
+        );
+        assert_eq!(
+            runtime_os_icon_path(RuntimeOsKind::Unknown, false),
+            "icons/vibex/server.svg"
+        );
+
+        let source = include_str!("app.rs");
+        let aggregated_icon = source
+            .split_once("    fn render_aggregated_runtime_os_icon(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn all_registered_runtime_ids("))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_runtime_os_icon should remain inspectable");
+        assert!(aggregated_icon.contains("runtime_os_icon_path(os_kind, is_local)"));
+
+        let trigger = source
+            .split_once("    fn render_runtime_manager_trigger(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_panel("))
+            .map(|(body, _)| body)
+            .expect("render_runtime_manager_trigger should remain inspectable");
+        assert!(trigger.contains("runtime_os_icon_path("));
     }
 
     /// The SSH remote home-in-use dialog rides borderless NSH, remembers the
