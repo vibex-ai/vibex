@@ -542,8 +542,59 @@ RelayClientStatus {
     instead of timing out.
 - The PC registration `Hello` advertises `sender_feedback_v1`. The Relay's
   refused-frame notice arrives as a peer `Error` from the device
-  (`queue_limit` / `bandwidth_limit`); the desktop logs it, keeps the
-  session, and sends nothing back.
+  (`queue_limit` / `bandwidth_limit`); the desktop keeps the session, sends
+  nothing back, pauses that peer for the notice's `retry_after_ms` (1 s when
+  absent, clamped to 100 ms–30 s) and halves its flow window (floor 128 KiB /
+  4 frames; a device without acknowledgements has its half-rate bucket halved
+  instead, floor 16 KiB/s, restored after 30 s without another notice).
+- **Relay writer pacing** (`crates/desktop-runtime/src/relay_pacer.rs`). The
+  Relay gives a sender no backpressure: a frame it cannot queue or afford is
+  dropped and charged to the desktop's address, and a dropped encrypted frame
+  also breaks the device's strict counter order. Every encrypted frame for a
+  Relay peer therefore waits unsealed in that peer's lanes and is sealed only
+  when three gates let it go, so frame counters always leave in order:
+  - *Token bucket* from `/api/info.limits` (read at each connect, with
+    `phoneLivePreview`): rate = 0.75 × min(`sustainedBytesPerSecPerRoom`,
+    `sustainedBytesPerSecPerIp`), burst = 0.5 × min(`burstBytesPerRoom`,
+    `burstBytesPerIp`, `maxQueueBytesPerConnection`). Official Relay:
+    384 KiB/s and 3 MiB. Not advertised (older or self-hosted Relay, or
+    `/api/info` unreachable): 256 KiB/s and 2 MiB (never deeper than half the
+    advertised queue). Zero means "not configured". One bucket is shared by
+    every Relay connection in the process that reaches the same Relay URL,
+    because the room and address limits count all of them. Heartbeats, pongs
+    and plaintext replies are charged to it but never wait. A frame larger
+    than the bucket goes when the bucket is full and leaves a debt.
+  - *Flow window* per peer that advertised `flow_ack_v1` in its Relay hello:
+    unacknowledged bytes ≤ 0.5 × `maxQueueBytesPerConnection` (3 MiB
+    official, 2 MiB when unknown) and unacknowledged frames ≤ 64 (half the
+    Relay's 128-frame queue). A frame larger than the window goes alone.
+    `RemoteControlMessageV2::FlowAck { receivedCounter }` releases every frame
+    up to that Relay frame counter; it is consumed by the writer and never
+    reaches the gateway. Each acknowledgement grows a shrunken window by an
+    eighth of what it released. A peer that did not advertise `flow_ack_v1`
+    has no window and gets its own bucket at 0.5× the shared rate and depth.
+  - *Priority lanes* per peer: (1) control (pong, close, subscribe/attach
+    answers), (2) responses to requests whose `RemoteRpcRequestV2::is_priority`
+    was true (and the desktop's device RPC requests, and unrecorded
+    responses), (3) live events (`agent_session`, `runtime`,
+    `agent_notification`, other non-invalidation channels) and
+    `ResyncRequired`, (4) other RPC responses and binary streams, (5)
+    projection invalidations (`sidebar`, `file`, `git`, `provider`, `device`,
+    `scheduled`, `automation`). The most urgent lane goes first; peers on the
+    same lane take turns.
+  - Under pressure nothing is dropped without the device being told. Past
+    256 frames or 2 MiB, lane 3's `agent_session` events collapse into one
+    marker event per session: channel `agent_session`, the outer `sequence`
+    of the last event it replaces, payload
+    `{"relayBehind": RemoteRelayBehindV1 { sessionId, afterSequence,
+    skippedEvents }}`. The device's cursor sees the gap and does what it does
+    on any gap (`Lagged`, timeline refetch); the payload only names the
+    session and where to catch up from. Past 32 frames or 256 KiB, lane 5
+    keeps one event per channel (the latest), without payload; `sidebar`
+    keeps the latest catalogue revision with `overflow: true`. Notifications,
+    control and responses never collapse; lanes 1, 2 and 4 are bounded by
+    pausing the session's gateway outbound at 4 MiB queued, after which the
+    gateway's bounded channel and its own lag notices take over.
 - Client transports map the same refusals to `relay_network_blocked` /
   `relay_daily_allowance_exhausted`, and every other limit to "the Relay
   rejected the connection at one of its limits". The copy never says
@@ -623,6 +674,24 @@ RelayClientStatus {
   `relay_ban_body_hint_sets_the_wait`,
   `relay_ban_past_body_hint_falls_back_to_retry_after`, and
   `relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback`.
+- Pacer tests (`relay_pacer`): `pacing_comes_from_the_relay_limits_with_conservative_fallbacks`,
+  `bucket_holds_the_rate_and_lets_an_oversized_frame_go_alone`,
+  `window_blocks_at_its_byte_and_frame_limits_and_resumes_on_ack`,
+  `a_peer_without_acknowledgements_runs_at_half_rate`,
+  `lanes_release_control_then_interactive_then_live_then_background`,
+  `background_invalidations_collapse_to_one_per_channel`,
+  `live_events_collapse_into_per_session_behind_markers`,
+  `sender_feedback_pauses_the_peer_and_shrinks_its_window`,
+  `intake_waits_while_non_collapsible_lanes_are_full`, and
+  `a_slow_device_never_overflows_the_relay_queue` (a minute of simulated
+  traffic at the official limits: no queue or bandwidth violation).
+- Writer tests (`relay`): `paced_writer_never_overflows_a_slow_devices_relay_queue`
+  (the real writer loop against a stand-in Relay enforcing a per-device queue
+  in front of a slow, acknowledging device: no refused frame, every frame in
+  order), `without_acknowledgements_a_slower_device_can_still_overflow`
+  (the same device without `flow_ack_v1`), and
+  `peer_not_found_evicts_only_offline_peer_session_and_returns_no_reply`
+  (sender feedback pauses only the refused peer).
 
 ### 7. Wrong vs Correct
 
