@@ -17,22 +17,23 @@ use gpui::{
     Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
 use vibex_backend::{BackendFacade, DisconnectedBackend};
 use vibex_core::{
-    AddProjectDraftIssueInput, BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery,
-    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
-    CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput,
-    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
-    ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery,
-    MergeChangeRequestInput, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
-    RedactedLogTail, ReplyReviewThreadInput, RerunCiInput, ReviewEvent, SetIssueStateInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
-    UpdateForgeEntityInput, UpdateProjectItemStatusInput, WorkspaceId, unix_timestamp_ms,
+    AddProjectDraftIssueInput, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail,
+    ChangeRequestListQuery, ChangeRequestState, ChangeRequestSummary, CheckRollupState,
+    CiRunListQuery, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
+    DispatchIssueToBotInput, ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
+    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun,
+    IssueListQuery, MergeChangeRequestInput, MergeCleanupStatus, MergeMethod, PostCommentInput,
+    PreviewPrInput, PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput, RerunCiInput,
+    ReviewEvent, SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput,
+    TeardownPrPreviewInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput, WorkspaceId,
+    unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
@@ -41,7 +42,7 @@ use vibex_forge_ui::{
 };
 use vibex_ui::{
     BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, build_fix_ci_prompt,
-    build_work_on_issue_prompt, project_branch_forge_card,
+    build_work_on_issue_prompt, project_branch_forge_card, repo_hub_title,
 };
 
 use crate::locale;
@@ -4195,97 +4196,203 @@ pub(crate) fn tone_hsla(tone: ForgeStatusTone, cx: &gpui::App) -> gpui::Hsla {
     }
 }
 
-/// Renders the compact 5-state PR/CI card for `RightRailMode::Git` using the
+/// Renders the compact PR/CI strip for `RightRailMode::Git` using the
 /// shared `vibex_ui::project_branch_forge_card` view-model.
 pub(crate) fn render_compact_branch_forge_card<V: 'static>(
     status: &BranchForgeStatus,
     on_action: impl Fn(BranchForgeCardAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_dismiss: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let model: BranchForgeCardModel = project_branch_forge_card(status, locale::shared_locale());
+    let shared_locale = locale::shared_locale();
+    let model: BranchForgeCardModel = project_branch_forge_card(status, shared_locale);
     let badge_color = tone_hsla(model.tone, cx);
     let primary_action = model.primary_action.clone();
     let on_primary = on_action.clone();
     let is_dark = cx.theme().is_dark();
 
-    v_flex()
+    let has_pending_cleanup = status
+        .cleanup_offer
+        .as_ref()
+        .is_some_and(|offer| offer.status == MergeCleanupStatus::Pending);
+    let is_inline_minimal = matches!(status.lifecycle, BranchForgeLifecycle::DefaultBranch)
+        || (matches!(status.lifecycle, BranchForgeLifecycle::Merged) && !has_pending_cleanup);
+    let show_subtitle = !is_inline_minimal
+        && !model.subtitle.is_empty()
+        && matches!(
+            status.lifecycle,
+            BranchForgeLifecycle::NotReady
+                | BranchForgeLifecycle::OpenPending
+                | BranchForgeLifecycle::Merged
+        );
+
+    let badge = div()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(px(999.0))
+        .flex_none()
+        .bg(badge_color.opacity(if is_dark { 0.16 } else { 0.12 }))
+        .text_color(badge_color)
+        .text_xs()
+        .font_medium()
+        .child(model.badge);
+
+    let dismiss_button = Button::new("git-rail-forge-dismiss")
+        .xsmall()
+        .ghost()
+        .compact()
+        .w(px(20.0))
+        .h(px(20.0))
+        .p_0()
+        .icon(Icon::new(IconName::Close).xsmall())
+        .text_color(cx.theme().muted_foreground)
+        .tooltip(locale::text("Dismiss", "关闭", "關閉"))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_dismiss(this, window, cx);
+        }));
+
+    let mut card = v_flex()
         .id("git-rail-branch-forge-card")
-        .mx_3()
-        .my_2()
-        .p_2p5()
-        .gap_1p5()
-        .rounded(px(9.0))
-        .bg(crate::theme::module_surface(is_dark))
-        .child(
+        .mx_2p5()
+        .mt_1p5()
+        .mb_1()
+        .px_2()
+        .py_1p5()
+        .gap_1()
+        .rounded(px(7.0))
+        .bg(crate::theme::module_surface(is_dark));
+
+    if is_inline_minimal {
+        let mut action_button = Button::new("git-rail-forge-primary")
+            .xsmall()
+            .ghost()
+            .compact()
+            .px_1p5()
+            .label(repo_hub_title(shared_locale))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_primary(primary_action.clone(), this, window, cx);
+            }));
+        if !model.subtitle.is_empty() {
+            action_button = action_button.tooltip(model.subtitle);
+        }
+
+        card = card.child(
             h_flex()
+                .min_w_0()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .truncate()
-                        .text_color(cx.theme().foreground)
-                        .child(model.title),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .py(px(1.5))
-                        .rounded(px(999.0))
-                        .flex_none()
-                        .bg(badge_color.opacity(if is_dark { 0.16 } else { 0.12 }))
-                        .text_color(badge_color)
-                        .text_xs()
-                        .font_medium()
-                        .child(model.badge),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(model.subtitle),
-        )
-        .when_some(model.stale_notice, |this, notice| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().warning)
-                    .child(SharedString::from(notice)),
-            )
-        })
-        .child(
-            h_flex()
-                .pt_1()
                 .gap_1p5()
                 .child(
-                    Button::new("git-rail-forge-primary")
-                        .xsmall()
-                        .primary()
-                        .label(model.primary_label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_primary(primary_action.clone(), this, window, cx);
-                        })),
-                )
-                .when_some(
-                    model.secondary_label.zip(model.secondary_action),
-                    |this, (sec_label, sec_action)| {
-                        let on_secondary = on_action.clone();
-                        this.child(
-                            Button::new("git-rail-forge-secondary")
-                                .xsmall()
-                                .ghost()
-                                .label(sec_label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_secondary(sec_action.clone(), this, window, cx);
-                                })),
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(model.title),
                         )
-                    },
+                        .child(badge),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_0p5()
+                        .child(action_button)
+                        .child(dismiss_button),
                 ),
+        );
+    } else {
+        let mut primary_button = Button::new("git-rail-forge-primary")
+            .xsmall()
+            .secondary()
+            .compact()
+            .label(model.primary_label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_primary(primary_action.clone(), this, window, cx);
+            }));
+        if !show_subtitle && !model.subtitle.is_empty() {
+            primary_button = primary_button.tooltip(model.subtitle.clone());
+        }
+
+        card = card
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(model.title),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(badge)
+                            .child(dismiss_button),
+                    ),
+            )
+            .when(show_subtitle, |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(model.subtitle),
+                )
+            })
+            .child(
+                h_flex()
+                    .pt_0p5()
+                    .items_center()
+                    .gap_1p5()
+                    .child(primary_button)
+                    .when_some(
+                        model.secondary_label.zip(model.secondary_action),
+                        |this, (sec_label, sec_action)| {
+                            let on_secondary = on_action.clone();
+                            this.child(
+                                Button::new("git-rail-forge-secondary")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .label(sec_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        on_secondary(sec_action.clone(), this, window, cx);
+                                    })),
+                            )
+                        },
+                    ),
+            );
+    }
+
+    card.when_some(model.stale_notice, |this, notice| {
+        this.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().warning)
+                .child(SharedString::from(notice)),
         )
-        .into_any_element()
+    })
+    .into_any_element()
 }
 
 /// Installs a process-wide [`nsh_core::image::loader::Transport`] backed by `reqwest`.

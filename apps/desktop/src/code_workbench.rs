@@ -155,6 +155,11 @@ const GIT_HISTORY_LOAD_MORE_THRESHOLD_PX: f32 = 192.0;
 /// guessing it.
 const GIT_HISTORY_LOADING_ROWS: usize = 8;
 const GIT_COMMIT_MESSAGE_HEIGHT: f32 = 80.0;
+const GIT_COMMIT_MESSAGE_MIN_HEIGHT: f32 = 56.0;
+const GIT_COMMIT_MESSAGE_MAX_HEIGHT: f32 = 480.0;
+const GIT_COMMIT_MESSAGE_KEYBOARD_STEP: f32 = 24.0;
+const GIT_CHANGES_LIST_MIN_HEIGHT: f32 = 120.0;
+const GIT_COMMIT_FORM_CHROME_HEIGHT: f32 = 124.0;
 /// The tallest the Helper AI's suggested message gets before it scrolls.
 const COMMIT_SUGGESTION_MAX_HEIGHT: f32 = 120.0;
 /// A commit tab shows a shortened subject. The strip keeps a fixed budget per
@@ -1369,6 +1374,47 @@ impl Render for GitHistoryDrawerResizeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GitCommitMessageResizeState {
+    start_window_y: f32,
+    start_height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GitCommitMessageResizeDrag;
+
+impl Render for GitCommitMessageResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn max_git_commit_message_height(changes_body_height: f32) -> f32 {
+    if changes_body_height.is_finite() && changes_body_height > 0.0 {
+        (changes_body_height - GIT_CHANGES_LIST_MIN_HEIGHT - GIT_COMMIT_FORM_CHROME_HEIGHT)
+            .clamp(GIT_COMMIT_MESSAGE_MIN_HEIGHT, GIT_COMMIT_MESSAGE_MAX_HEIGHT)
+    } else {
+        GIT_COMMIT_MESSAGE_MAX_HEIGHT
+    }
+}
+
+fn branch_forge_card_dismiss_key(status: &vibex_core::BranchForgeStatus) -> String {
+    let repo_key = status
+        .repo
+        .as_ref()
+        .map(vibex_core::ForgeRepoRef::repo_key)
+        .unwrap_or_default();
+    let pr_number = status.active_pr.as_ref().map(|pr| pr.number).unwrap_or(0);
+    let cleanup_pending = status
+        .cleanup_offer
+        .as_ref()
+        .is_some_and(|offer| offer.status == vibex_core::MergeCleanupStatus::Pending);
+    format!(
+        "{repo_key}:{}:{:?}:{pr_number}:{cleanup_pending}",
+        status.branch, status.lifecycle
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21126,6 +21172,10 @@ pub struct CodeRightRail {
     history_drawer_height: f32,
     history_body_height: f32,
     history_drawer_resize: Option<GitHistoryDrawerResizeState>,
+    commit_message_height: f32,
+    changes_body_height: f32,
+    commit_message_resize: Option<GitCommitMessageResizeState>,
+    branch_forge_card_dismissed_key: Option<String>,
     inline_path_input: Entity<InputState>,
     inline_file_action: Option<InlineFileAction>,
     inline_file_error: Option<String>,
@@ -21417,6 +21467,10 @@ impl CodeRightRail {
             history_drawer_height: GIT_HISTORY_DRAWER_DEFAULT_HEIGHT,
             history_body_height: GIT_HISTORY_DRAWER_DEFAULT_HEIGHT,
             history_drawer_resize: None,
+            commit_message_height: GIT_COMMIT_MESSAGE_HEIGHT,
+            changes_body_height: 0.0,
+            commit_message_resize: None,
+            branch_forge_card_dismissed_key: None,
             inline_path_input,
             inline_file_action: None,
             inline_file_error: None,
@@ -21618,6 +21672,66 @@ impl CodeRightRail {
                 self.history_drawer_height = drawer_height;
                 cx.notify();
             }
+        }
+    }
+
+    fn set_commit_message_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        let max_height = max_git_commit_message_height(self.changes_body_height);
+        let height = height
+            .round()
+            .clamp(GIT_COMMIT_MESSAGE_MIN_HEIGHT, max_height);
+        if (height - self.commit_message_height).abs() < f32::EPSILON {
+            return;
+        }
+        self.commit_message_height = height;
+        cx.notify();
+    }
+
+    fn update_commit_message_resize(&mut self, window_y: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.commit_message_resize else {
+            return;
+        };
+        self.set_commit_message_height(drag.start_height + drag.start_window_y - window_y, cx);
+    }
+
+    fn finish_commit_message_resize(&mut self, cx: &mut Context<Self>) {
+        if self.commit_message_resize.take().is_none() {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn record_changes_body_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        if height.is_finite() && height > 0.0 {
+            self.changes_body_height = height;
+            let max_height = max_git_commit_message_height(height);
+            let clamped = self
+                .commit_message_height
+                .clamp(GIT_COMMIT_MESSAGE_MIN_HEIGHT, max_height);
+            if (clamped - self.commit_message_height).abs() >= f32::EPSILON {
+                self.commit_message_height = clamped;
+                cx.notify();
+            }
+        }
+    }
+
+    fn is_branch_forge_card_dismissed(&self, status: &vibex_core::BranchForgeStatus) -> bool {
+        self.branch_forge_card_dismissed_key.as_deref()
+            == Some(branch_forge_card_dismiss_key(status).as_str())
+    }
+
+    fn dismiss_branch_forge_card(
+        &mut self,
+        status: &vibex_core::BranchForgeStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_forge_card_dismissed_key = Some(branch_forge_card_dismiss_key(status));
+        cx.notify();
+    }
+
+    fn restore_branch_forge_card(&mut self, cx: &mut Context<Self>) {
+        if self.branch_forge_card_dismissed_key.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -26419,14 +26533,22 @@ impl CodeRightRail {
                     ),
             )
             .when(changes_active, |this| {
-                let branch_forge_status = self.projection.branch_forge_status.clone();
+                let branch_forge_status = self
+                    .projection
+                    .branch_forge_status
+                    .clone()
+                    .filter(|status| !self.is_branch_forge_card_dismissed(status));
                 this.when_some(branch_forge_status, |this, status| {
+                    let dismiss_status = status.clone();
                     this.child(crate::forge_hub::render_compact_branch_forge_card(
                         &status,
                         |action, rail: &mut Self, _, cx| {
                             rail.update_workbench(cx, |workbench, cx| {
                                 workbench.handle_branch_forge_card_action(action, cx);
                             });
+                        },
+                        move |rail: &mut Self, _, cx| {
+                            rail.dismiss_branch_forge_card(&dismiss_status, cx);
                         },
                         cx,
                     ))
@@ -26743,6 +26865,37 @@ impl CodeRightRail {
                                 })),
                         )
                         .child(div().flex_1())
+                        .when(
+                            self.projection
+                                .branch_forge_status
+                                .as_ref()
+                                .is_some_and(|status| self.is_branch_forge_card_dismissed(status)),
+                            |this| {
+                                this.child(
+                                    Button::new("git-rail-forge-restore")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .p_0()
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/git-branch.svg")
+                                                .size(px(14.0)),
+                                        )
+                                        .text_color(toolbar_icon_color)
+                                        .tooltip(locale::text(
+                                            "Show Repo Hub card",
+                                            "显示仓库中心卡片",
+                                            "顯示倉庫中心卡片",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.restore_branch_forge_card(cx);
+                                        })),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .w(px(1.0))
@@ -26936,10 +27089,17 @@ impl CodeRightRail {
             .is_some_and(|(conflicts, _, _)| !conflicts.is_empty());
         let lifecycle_fenced = conflict_context.is_some();
         let action_pending = pending || lifecycle_pending || lifecycle_fenced;
+        let commit_message_height = self.commit_message_height;
+        let body_size_target = cx.weak_entity();
 
         v_flex()
             .flex_1()
             .min_h_0()
+            .on_prepaint(move |bounds, _, cx| {
+                let _ = body_size_target.update(cx, |this, cx| {
+                    this.record_changes_body_height(f32::from(bounds.size.height), cx)
+                });
+            })
             .when_some(conflict_context, |this, (conflicts, source, target)| {
                 this.child(self.render_worktree_conflicts(
                     conflicts,
@@ -27013,11 +27173,13 @@ impl CodeRightRail {
             })
             .child(
                 v_flex()
+                    .relative()
                     .flex_none()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .bg(rail_surface(cx).opacity(0.95))
                     .p_3()
+                    .child(self.render_git_commit_message_resize_handle(cx))
                     .child(
                         h_flex()
                             .gap_2()
@@ -27106,7 +27268,7 @@ impl CodeRightRail {
                     )
                     .child(
                         Textarea::new(&commit_message)
-                            .h(px(GIT_COMMIT_MESSAGE_HEIGHT))
+                            .h(px(commit_message_height))
                             .w_full(),
                     )
                     .when_some(
@@ -28022,6 +28184,108 @@ impl CodeRightRail {
                     .left_0()
                     .right_0()
                     .bottom_0()
+                    .h(px(1.0)),
+            )
+            .into_any_element()
+    }
+
+    fn render_git_commit_message_resize_handle(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.commit_message_resize.is_some();
+        let max_height = max_git_commit_message_height(self.changes_body_height);
+        let increment_target = cx.weak_entity();
+        let decrement_target = cx.weak_entity();
+        let seam_key = resize_seam::seam_hover_key("git-commit-message");
+        h_flex()
+            .id("git-commit-message-resize")
+            .role(Role::Splitter)
+            .aria_label(locale::text(
+                "Resize commit message area",
+                "调整提交信息区域高度",
+                "調整提交訊息區域高度",
+            ))
+            .aria_orientation(Orientation::Horizontal)
+            .aria_numeric_value(self.commit_message_height as f64)
+            .aria_numeric_value_step(GIT_COMMIT_MESSAGE_KEYBOARD_STEP as f64)
+            .aria_min_numeric_value(GIT_COMMIT_MESSAGE_MIN_HEIGHT as f64)
+            .aria_max_numeric_value(max_height as f64)
+            .focusable()
+            .tab_index(0)
+            .absolute()
+            .top(px(-5.0))
+            .left_0()
+            .right_0()
+            .h(px(11.0))
+            .cursor_ns_resize()
+            .occlude()
+            .on_hover(hover_listener(cx.entity_id(), seam_key.clone()))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let next = match event.keystroke.key.as_str() {
+                    "up" => this.commit_message_height + GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                    "down" => this.commit_message_height - GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                    "home" => GIT_COMMIT_MESSAGE_MIN_HEIGHT,
+                    "end" => max_git_commit_message_height(this.changes_body_height),
+                    _ => return,
+                };
+                this.set_commit_message_height(next, cx);
+                cx.stop_propagation();
+            }))
+            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let _ = increment_target.update(cx, |this, cx| {
+                    this.set_commit_message_height(
+                        this.commit_message_height + GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                        cx,
+                    )
+                });
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = decrement_target.update(cx, |this, cx| {
+                    this.set_commit_message_height(
+                        this.commit_message_height - GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                        cx,
+                    )
+                });
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    if event.click_count >= 2 {
+                        this.commit_message_resize = None;
+                        this.set_commit_message_height(GIT_COMMIT_MESSAGE_HEIGHT, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.commit_message_resize = Some(GitCommitMessageResizeState {
+                        start_window_y: f32::from(event.position.y),
+                        start_height: this.commit_message_height,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_drag(GitCommitMessageResizeDrag, |_, _, _, cx| {
+                cx.new(|_| GitCommitMessageResizeDrag)
+            })
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<GitCommitMessageResizeDrag>, _, cx| {
+                    cx.stop_propagation();
+                    this.update_commit_message_resize(f32::from(event.event.position.y), cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_commit_message_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_commit_message_resize(cx)),
+            )
+            .child(
+                resize_seam::seam_line(&seam_key, cx.theme().border, false, active, true)
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(5.0))
                     .h(px(1.0)),
             )
             .into_any_element()
@@ -33597,6 +33861,56 @@ mod tests {
         assert!(!changes.contains("更多提交操作"));
         assert!(source.contains("toggle-all-git-directories"));
         assert!(source.contains("select-git-tree-row-wrapper:"));
+    }
+
+    #[test]
+    fn commit_message_resize_clamps_to_available_changes_body_height() {
+        assert_eq!(
+            max_git_commit_message_height(0.0),
+            GIT_COMMIT_MESSAGE_MAX_HEIGHT
+        );
+        assert_eq!(
+            max_git_commit_message_height(180.0),
+            GIT_COMMIT_MESSAGE_MIN_HEIGHT
+        );
+        assert_eq!(
+            max_git_commit_message_height(500.0),
+            500.0 - GIT_CHANGES_LIST_MIN_HEIGHT - GIT_COMMIT_FORM_CHROME_HEIGHT
+        );
+        assert_eq!(
+            max_git_commit_message_height(1400.0),
+            GIT_COMMIT_MESSAGE_MAX_HEIGHT
+        );
+    }
+
+    #[test]
+    fn branch_forge_card_dismiss_key_tracks_branch_and_lifecycle() {
+        let mut status = vibex_core::BranchForgeStatus {
+            workspace_id: vibex_core::WorkspaceId::new(),
+            branch: "main".to_string(),
+            lifecycle: vibex_core::BranchForgeLifecycle::DefaultBranch,
+            repo: Some(vibex_core::ForgeRepoRef {
+                kind: vibex_core::ForgeKind::GitHub,
+                host: "github.com".to_string(),
+                owner: "vibex-ai".to_string(),
+                name: "vibex".to_string(),
+                remote_name: "origin".to_string(),
+            }),
+            capabilities: None,
+            readiness: None,
+            active_pr: None,
+            open_pr_count: 0,
+            cleanup_offer: None,
+            stale: false,
+            rate_limit_reset_at_ms: None,
+        };
+        let main_key = branch_forge_card_dismiss_key(&status);
+        status.stale = true;
+        assert_eq!(branch_forge_card_dismiss_key(&status), main_key);
+
+        status.branch = "feat/demo".to_string();
+        status.lifecycle = vibex_core::BranchForgeLifecycle::NoPr;
+        assert_ne!(branch_forge_card_dismiss_key(&status), main_key);
     }
 
     #[test]
