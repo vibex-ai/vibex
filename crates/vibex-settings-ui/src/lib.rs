@@ -1993,4 +1993,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn provisioning_banner_hides_ready_and_cancelled_runs() {
+        assert!(ProvisioningPhase::Pending.shows_page_banner());
+        assert!(ProvisioningPhase::Running.shows_page_banner());
+        assert!(ProvisioningPhase::Cancelling.shows_page_banner());
+        assert!(ProvisioningPhase::Failed.shows_page_banner());
+        assert!(!ProvisioningPhase::Ready.shows_page_banner());
+        assert!(!ProvisioningPhase::Cancelled.shows_page_banner());
+
+        let connections_src = include_str!("sections_connections.rs");
+        assert!(
+            connections_src.matches(".shows_page_banner()").count() >= 2,
+            "both SSH and WSL provisioning banners must filter via shows_page_banner()"
+        );
+
+        let modals_src = include_str!("modals.rs");
+        assert!(
+            modals_src
+                .matches("if prov.status == ProvisioningPhase::Ready {\n            total_steps")
+                .count()
+                >= 2,
+            "both SSH and WSL progress modals must clamp Ready display_step to total_steps"
+        );
+    }
 }

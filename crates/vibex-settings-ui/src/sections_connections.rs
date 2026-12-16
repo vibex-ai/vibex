@@ -215,7 +215,11 @@ pub fn render_connections_section(
             .child(toolbar_actions),
     );
 
-    if let Some(ssh_prov) = &conn.active_ssh_provisioning {
+    if let Some(ssh_prov) = conn
+        .active_ssh_provisioning
+        .as_ref()
+        .filter(|prov| prov.status.shows_page_banner())
+    {
         let accent = match ssh_prov.status {
             ProvisioningPhase::Failed => theme.danger,
             ProvisioningPhase::Ready => theme.success,
@@ -271,7 +275,11 @@ pub fn render_connections_section(
         ));
     }
 
-    if let Some(wsl_prov) = &conn.active_wsl_provisioning {
+    if let Some(wsl_prov) = conn
+        .active_wsl_provisioning
+        .as_ref()
+        .filter(|prov| prov.status.shows_page_banner())
+    {
         let accent = match wsl_prov.status {
             ProvisioningPhase::Failed => theme.danger,
             ProvisioningPhase::Ready => theme.success,

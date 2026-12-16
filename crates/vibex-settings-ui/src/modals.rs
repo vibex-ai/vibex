@@ -1917,10 +1917,18 @@ fn render_ssh_progress_modal(
         let Some(prov) = &snap.connections.active_ssh_provisioning else {
             return view().w_full().into_element();
         };
+        let total_steps = prov.total_steps.max(1);
+        let display_step = if prov.status == ProvisioningPhase::Ready {
+            total_steps
+        } else {
+            prov.step_index.min(total_steps)
+        };
         let ratio = if prov.total_steps == 0 {
             0.0
+        } else if prov.status == ProvisioningPhase::Ready {
+            1.0
         } else {
-            (prov.step_index as f32 / prov.total_steps as f32).clamp(0.0, 1.0)
+            (display_step as f32 / total_steps as f32).clamp(0.0, 1.0)
         };
         let (phase_label, phase_color) = match prov.status {
             ProvisioningPhase::Pending => (loc.tr("Pending", "准备中", "準備中"), theme.fg_muted),
@@ -1950,9 +1958,7 @@ fn render_ssh_progress_modal(
                     .gap(px(8.0))
                     .child(
                         text(format!(
-                            "{}/{} · {}",
-                            prov.step_index.min(prov.total_steps),
-                            prov.total_steps.max(1),
+                            "{display_step}/{total_steps} · {}",
                             prov.step_label
                         ))
                         .text_size(px(13.0))
@@ -2207,10 +2213,18 @@ fn render_wsl_progress_modal(
         let Some(prov) = &snap.connections.active_wsl_provisioning else {
             return view().w_full().into_element();
         };
+        let total_steps = prov.total_steps.max(1);
+        let display_step = if prov.status == ProvisioningPhase::Ready {
+            total_steps
+        } else {
+            prov.step_index.min(total_steps)
+        };
         let ratio = if prov.total_steps == 0 {
             0.0
+        } else if prov.status == ProvisioningPhase::Ready {
+            1.0
         } else {
-            (prov.step_index as f32 / prov.total_steps as f32).clamp(0.0, 1.0)
+            (display_step as f32 / total_steps as f32).clamp(0.0, 1.0)
         };
         let (phase_label, phase_color) = match prov.status {
             ProvisioningPhase::Pending => (loc.tr("Pending", "准备中", "準備中"), theme.fg_muted),
@@ -2238,9 +2252,7 @@ fn render_wsl_progress_modal(
                     .gap(px(8.0))
                     .child(
                         text(format!(
-                            "{}/{} · {}",
-                            prov.step_index.min(prov.total_steps),
-                            prov.total_steps.max(1),
+                            "{display_step}/{total_steps} · {}",
                             prov.step_label
                         ))
                         .text_size(px(13.0))

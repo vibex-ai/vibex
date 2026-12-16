@@ -716,15 +716,6 @@ impl WslProvisioningSnapshot {
             error: None,
         }
     }
-
-    fn step_label(&self) -> String {
-        format!(
-            "{}/{} · {}",
-            self.step.index() + 1,
-            WslProvisioningStep::ALL.len(),
-            self.step.label()
-        )
-    }
 }
 
 /// The detail line a WSL provisioner stage publishes.
@@ -120958,7 +120949,7 @@ impl FoundationSettings {
                 profile_id: snap.profile_id.clone(),
                 attempt_id: snap.attempt_id,
                 profile_name,
-                step_index: snap.step.index(),
+                step_index: snap.step.index() + 1,
                 total_steps: ProvisioningStep::ALL.len(),
                 step_label: Self::connection_step_label(snap.step).to_string(),
                 status: provisioning_status_to_phase(snap.status),
@@ -120977,9 +120968,9 @@ impl FoundationSettings {
                     attempt_id: snap.attempt_id,
                     distro: snap.distro.clone(),
                     port: snap.port,
-                    step_index: snap.step.index(),
+                    step_index: snap.step.index() + 1,
                     total_steps: WslProvisioningStep::ALL.len(),
-                    step_label: snap.step_label().to_string(),
+                    step_label: snap.step.label().to_string(),
                     status: provisioning_status_to_phase(snap.status),
                     detail: snap.detail.clone(),
                     error: snap.error.clone(),

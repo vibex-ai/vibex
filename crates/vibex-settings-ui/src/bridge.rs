@@ -413,11 +413,25 @@ pub enum ProvisioningPhase {
     Cancelled,
 }
 
+impl ProvisioningPhase {
+    /// Whether the Connections page should show a top callout banner for this
+    /// provisioning attempt. Completed (`Ready`) runs belong to their connected
+    /// row, and `Cancelled` runs are already finished; only in-flight or
+    /// `Failed` attempts keep a page-level entry point to reopen progress.
+    pub const fn shows_page_banner(self) -> bool {
+        matches!(
+            self,
+            Self::Pending | Self::Running | Self::Cancelling | Self::Failed
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshProvisioningDialogSnapshot {
     pub profile_id: String,
     pub attempt_id: u64,
     pub profile_name: String,
+    /// 1-based step number in `1..=total_steps`.
     pub step_index: usize,
     pub total_steps: usize,
     pub step_label: String,
@@ -434,6 +448,7 @@ pub struct WslProvisioningDialogSnapshot {
     pub attempt_id: u64,
     pub distro: String,
     pub port: u16,
+    /// 1-based step number in `1..=total_steps`.
     pub step_index: usize,
     pub total_steps: usize,
     pub step_label: String,
