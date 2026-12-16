@@ -48,7 +48,8 @@ RelayPlaintextEnvelope { room_id, session_id, sender_peer_id, recipient_peer_id,
 RelayHeartbeat { room_id, peer_id, connection_id, sequence, sent_at_ms }
 RelayHeartbeatAck { room_id, peer_id, connection_id, sequence,
   acknowledged_at_ms }
-RelayError { code, message, correlation_id, retryable, created_at_ms }
+RelayError { code, message, correlation_id, retryable, created_at_ms,
+  retry_after_ms?, banned_until_ms? }
 RelayControlMessage =
   hello | ready | encrypted | heartbeat | heartbeat_ack | error
 ```
@@ -263,6 +264,50 @@ RelayBridgeMessage {
 - Wildcard non-credentialed CORS (`*`, `GET, POST, OPTIONS`) applies to Relay
   routes because the Relay carries only E2EE payloads and uses no cookies or
   ambient credentials.
+- Address violations and the penalty box (`ip_penalty_threshold` violations
+  within `ip_penalty_window_ms` → escalating ban):
+  - A WebSocket connection's violations (refused frames, invalid frames,
+    per-address bandwidth or daily limits) count against its address at most
+    once per second (`CONNECTION_VIOLATION_INTERVAL_MS`), shared by the
+    connection's reader and writer. HTTP bridge requests are not
+    deduplicated.
+  - Running out of a room's daily allowance
+    (`max_traffic_bytes_per_room_per_day`) is never an address violation: the
+    allowance is spent by every peer in the room, and counting each refused
+    retry turned one used-up allowance into a ban for the whole network. An
+    address's own daily allowance (`max_traffic_bytes_per_ip_per_day`) still
+    counts.
+  - A frame refused on its route (the receiver's queue is full, or a room or
+    route bandwidth limit) counts against the **sender's** connection, never
+    the receiver's address: otherwise a sender could flood a room and get an
+    innocent receiver's network banned. The slow receiver keeps
+    connection-level handling only: frames to it are refused once its queue
+    (`max_queue_bytes_per_connection`, 128 frames) is full, and a socket that
+    cannot take a write for 15 s is closed. (Bytes the Relay does deliver
+    still count towards the receiving address's own per-address token bucket,
+    when one is configured.)
+- Refused frames are reported to the sender:
+  - PC → device: the frame is dropped and, if the PC's registration `Hello`
+    advertised `sender_feedback_v1` (`RELAY_CAPABILITY_SENDER_FEEDBACK_V1`),
+    the Relay sends it a peer message from that device carrying
+    `Error { code: queue_limit | bandwidth_limit, retryable: true,
+    retry_after_ms }`, at most once per second per connection
+    (`SENDER_FEEDBACK_INTERVAL_MS`). The PC connection stays open. PCs that
+    do not advertise the capability get no notice (as before): desktops
+    before 0.1.14 answered any peer `Error` with an `InvalidFrame` error to
+    that device, and a device ends its session on any `Error` frame.
+  - Device → PC: unchanged, the device gets the `Error` (now with
+    `retry_after_ms`) and its connection is closed.
+  - `retry_after_ms` is the time left in the bandwidth window, the time for
+    the room or address token bucket to refill the frame, or 1 s for a full
+    queue, capped at 60 s.
+- Ban and daily-allowance refusals carry retry hints. HTTP 429 responses send
+  `Retry-After` (whole seconds, rounded up) and the JSON body's
+  `retryAfterMs`; bans also send `bannedUntilMs` (Relay clock). A WebSocket
+  `Error` frame (for example a room over its daily allowance refused at
+  hello, after the 101) carries the same body fields. Daily allowances reset
+  at 00:00 UTC, so `retryAfterMs` there is the time to the next UTC day. Both
+  fields are optional: older Relays omit them and older clients ignore them.
 
 ### 4. Validation & Error Matrix
 
@@ -316,6 +361,13 @@ RelayBridgeMessage {
   cleanup tests.
 - Zero-knowledge regression proving forwarded command JSON and structured
   errors do not contain business payload plaintext.
+- Violation and feedback policy:
+  `room_daily_allowance_refusals_are_not_address_violations`,
+  `ban_and_daily_allowance_429s_carry_retry_hints`,
+  `refused_pc_frames_are_reported_and_counted_at_most_once_per_second`
+  (one notice and one violation per connection per second; no notice without
+  `sender_feedback_v1`), `queue_overflow_never_charges_the_receiver_address`,
+  and `interval_gate_lets_one_event_through_per_interval`.
 
 ### 7. Wrong vs Correct
 
@@ -453,17 +505,21 @@ RelayClientStatus {
 - A Relay refusal at one of its limits is not a dropped link. The PC client
   classifies it with `RelayError::refusal`, both when the WebSocket upgrade is
   refused and when an `Error` frame arrives after the upgrade (a room over its
-  daily allowance is refused at hello, after a successful 101). Every refused
-  room hello also counts as a violation charged to the desktop's address, so
-  fast retries are what turn one limit hit into an address ban:
+  daily allowance is refused at hello, after a successful 101). Older Relays
+  also count every refused room hello as a violation charged to the
+  desktop's address, so fast retries are what turn one limit hit into an
+  address ban. The wait is the body's `retryAfterMs` (else the time to
+  `bannedUntilMs`) when sent, then `Retry-After`, then the defaults below,
+  capped at 24 h:
   - `NetworkBlocked` (429 `rate_limit`, "client address is temporarily
-    banned…"): wait `Retry-After` when sent, otherwise 10 min, then ×6 per
+    banned…"): the Relay's hint when sent, otherwise 10 min, then ×6 per
     repeat, capped at 1 h. Attempts against a banned address cost no
     violation, so the cap keeps the desktop from staying offline long after a
     short ban lifts. Status: `retrying` with `last_error_code =
     relay_network_blocked`.
   - `DailyAllowanceExhausted` (`bandwidth_limit`, room or address daily
-    traffic): wait until 00:00 UTC. Status code
+    traffic): the Relay's hint when sent, otherwise wait until 00:00 UTC.
+    Status code
     `relay_daily_allowance_exhausted`.
   - `Limited` (other rate, bandwidth, queue or connection limits): ordinary
     backoff, but never sooner than 60 s, and never the 1 s reconnect a link
@@ -476,6 +532,10 @@ RelayClientStatus {
     method's `error_code`. The desktop shows "Blocked by the Relay" / "Daily
     limit reached", and `wait_for_relay_connected` returns the code at once
     instead of timing out.
+- The PC registration `Hello` advertises `sender_feedback_v1`. The Relay's
+  refused-frame notice arrives as a peer `Error` from the device
+  (`queue_limit` / `bandwidth_limit`); the desktop logs it, keeps the
+  session, and sends nothing back.
 - Client transports map the same refusals to `relay_network_blocked` /
   `relay_daily_allowance_exhausted`, and every other limit to "the Relay
   rejected the connection at one of its limits". The copy never says
@@ -550,6 +610,10 @@ RelayClientStatus {
   `refusal_message_names_the_jittered_delay`,
   `relay_refusals_are_classified_for_retry` (core), and
   `relay_limit_errors_name_the_relay_and_recognise_bans` (client).
+- Refusal hint tests: `relay_error_retry_hints_round_trip_and_stay_optional`
+  (core), `refusal_body_hints_are_read_and_bounded`,
+  `relay_ban_body_hint_sets_the_wait`, and
+  `relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback`.
 
 ### 7. Wrong vs Correct
 
