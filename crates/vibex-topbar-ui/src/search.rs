@@ -13,7 +13,11 @@ use std::sync::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{
+    element::ImageSrc,
+    keymap::{OverFocused, When},
+    prelude::*,
+};
 
 use crate::{
     controls::{
@@ -331,6 +335,30 @@ fn scope_count(sections: &[GlobalSearchSection], scope: GlobalSearchScope) -> us
         .sum()
 }
 
+fn step_selection(
+    selectable: &[(usize, usize)],
+    current: Option<(usize, usize)>,
+    delta: isize,
+) -> Option<(usize, usize)> {
+    if selectable.is_empty() {
+        return None;
+    }
+    let next = match current.and_then(|cur| selectable.iter().position(|item| item == &cur)) {
+        Some(pos) => {
+            let len = selectable.len() as isize;
+            ((pos as isize + delta).rem_euclid(len)) as usize
+        }
+        None => {
+            if delta < 0 {
+                selectable.len() - 1
+            } else {
+                0
+            }
+        }
+    };
+    Some(selectable[next])
+}
+
 /// Root NSH component mounted inside the desktop Global Search overlay.
 #[component]
 pub fn GlobalSearchRoot() -> impl IntoElement {
@@ -365,53 +393,15 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
         snapshot.with(|s| TopbarTheme::from_optional(s.theme_palette, s.dark_mode))
     });
 
-    // Global keyboard handler when focus is anywhere in the NSH surface.
-    let b_keys_esc = bridge.clone();
-    on_key("Escape", move |_| {
-        let cur_q = query_signal.get_untracked();
-        if !cur_q.is_empty() {
-            query_signal.set(String::new());
-            b_keys_esc.send(GlobalSearchCommand::QueryChanged(String::new()));
-        } else {
-            b_keys_esc.send(GlobalSearchCommand::Close);
-        }
-    });
-
-    on_key("Tab", move |_| {
-        let next = active_scope.get_untracked().next();
-        active_scope.set(next);
-        let snap = snapshot.get_untracked();
-        let first = visible_selectable_coords(&snap.sections, next)
-            .first()
-            .copied();
-        selected_coord.set(first);
-    });
-
     let move_selection = move |delta: isize| {
         let snap = snapshot.get_untracked();
         let scope = active_scope.get_untracked();
         let selectable = visible_selectable_coords(&snap.sections, scope);
-        if selectable.is_empty() {
-            selected_coord.set(None);
-            return;
-        }
-        let next = match selected_coord
-            .get_untracked()
-            .and_then(|cur| selectable.iter().position(|item| item == &cur))
-        {
-            Some(pos) => {
-                let len = selectable.len() as isize;
-                ((pos as isize + delta).rem_euclid(len)) as usize
-            }
-            None => {
-                if delta < 0 {
-                    selectable.len() - 1
-                } else {
-                    0
-                }
-            }
-        };
-        selected_coord.set(Some(selectable[next]));
+        selected_coord.set(step_selection(
+            &selectable,
+            selected_coord.get_untracked(),
+            delta,
+        ));
     };
 
     let b_enter = bridge.clone();
@@ -428,11 +418,114 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
         }
     };
 
+    // Authoritative keyboard bindings active even while the search text input
+    // has focus (`OverFocused::Always`). `input().on_key_press` only reports
+    // text-editing keys (typed chars / Backspace / Enter) and never fires for
+    // arrow keys, Tab, or Escape.
+    on_key_with(
+        "up",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: true,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| move_selection(-1),
+    );
+
+    on_key_with(
+        "down",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: true,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| move_selection(1),
+    );
+
+    let b_keys_esc = bridge.clone();
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: false,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| {
+            let cur_q = query_signal.get_untracked();
+            if !cur_q.is_empty() {
+                query_signal.set(String::new());
+                b_keys_esc.send(GlobalSearchCommand::QueryChanged(String::new()));
+            } else {
+                b_keys_esc.send(GlobalSearchCommand::Close);
+            }
+        },
+    );
+
+    on_key_with(
+        "tab",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: false,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| {
+            let next = active_scope.get_untracked().next();
+            active_scope.set(next);
+            let snap = snapshot.get_untracked();
+            let first = visible_selectable_coords(&snap.sections, next)
+                .first()
+                .copied();
+            selected_coord.set(first);
+        },
+    );
+
+    on_key_with(
+        "shift+tab",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: false,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| {
+            let prev = active_scope.get_untracked().prev();
+            active_scope.set(prev);
+            let snap = snapshot.get_untracked();
+            let first = visible_selectable_coords(&snap.sections, prev)
+                .first()
+                .copied();
+            selected_coord.set(first);
+        },
+    );
+
+    // Fallback Enter activation when focus has moved away from the text input
+    // (when the input is focused, `input().on_submit` handles Enter cleanly
+    // without interfering with IME candidate confirmation).
+    let activate_on_key = activate_selected.clone();
+    on_key_with(
+        "enter",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Never,
+            repeat: false,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| activate_on_key(),
+    );
+
     // Header: full-width search bar row + subtle hairline + scope/host filter controls.
     let b_input_change = bridge.clone();
-    let b_input_esc = bridge.clone();
-    let activate_on_submit = activate_selected.clone();
-    let move_up_down = move_selection;
+    let activate_on_submit = activate_selected;
     let search_header = {
         let b_clear = bridge.clone();
         let b_host_filter = bridge.clone();
@@ -471,31 +564,6 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                                     let next = val.to_string();
                                     query_signal.set(next.clone());
                                     b_input_change.send(GlobalSearchCommand::QueryChanged(next));
-                                })
-                                .on_key_press(move |key: &str| match key {
-                                    "ArrowUp" | "Up" => move_up_down(-1),
-                                    "ArrowDown" | "Down" => move_up_down(1),
-                                    "Tab" => {
-                                        let next = active_scope.get_untracked().next();
-                                        active_scope.set(next);
-                                        let snap = snapshot.get_untracked();
-                                        let first = visible_selectable_coords(&snap.sections, next)
-                                            .first()
-                                            .copied();
-                                        selected_coord.set(first);
-                                    }
-                                    "Escape" => {
-                                        let cur_q = query_signal.get_untracked();
-                                        if !cur_q.is_empty() {
-                                            query_signal.set(String::new());
-                                            b_input_esc.send(GlobalSearchCommand::QueryChanged(
-                                                String::new(),
-                                            ));
-                                        } else {
-                                            b_input_esc.send(GlobalSearchCommand::Close);
-                                        }
-                                    }
-                                    _ => {}
                                 })
                                 .on_submit(move |_: &str| {
                                     activate_on_submit();
@@ -1178,4 +1246,33 @@ fn render_search_skeleton(theme: TopbarTheme) -> View {
     }
 
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_selection_wraps_forward_and_backward() {
+        let coords = vec![(0, 0), (0, 1), (1, 0)];
+        assert_eq!(step_selection(&[], None, 1), None);
+        assert_eq!(step_selection(&coords, None, 1), Some((0, 0)));
+        assert_eq!(step_selection(&coords, None, -1), Some((1, 0)));
+        assert_eq!(step_selection(&coords, Some((0, 0)), 1), Some((0, 1)));
+        assert_eq!(step_selection(&coords, Some((1, 0)), 1), Some((0, 0)));
+        assert_eq!(step_selection(&coords, Some((0, 0)), -1), Some((1, 0)));
+        assert_eq!(step_selection(&coords, Some((9, 9)), 1), Some((0, 0)));
+    }
+
+    #[test]
+    fn keyboard_navigation_uses_over_focused_key_bindings() {
+        let src = include_str!("search.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(prod_src.contains("on_key_with(\n        \"up\","));
+        assert!(prod_src.contains("on_key_with(\n        \"down\","));
+        assert!(prod_src.contains("on_key_with(\n        \"escape\","));
+        assert!(prod_src.contains("on_key_with(\n        \"tab\","));
+        assert!(prod_src.contains("over_focused: OverFocused::Always"));
+        assert!(!prod_src.contains(".on_key_press("));
+    }
 }
