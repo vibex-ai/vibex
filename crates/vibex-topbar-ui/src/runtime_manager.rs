@@ -25,7 +25,8 @@ use crate::{
     },
     icons,
     theme::{
-        TopbarAppearance, TopbarLocale, TopbarTheme, TopbarThemePalette, apply_ui_font, with_alpha,
+        TopbarAppearance, TopbarLocale, TopbarTheme, TopbarThemePalette, apply_ui_font, mix_hsla,
+        with_alpha,
     },
 };
 
@@ -222,6 +223,7 @@ pub struct RuntimeDetailSnapshot {
     pub state_tone: RuntimeTone,
     pub type_label: String,
     pub endpoint_label: Option<(String, String)>,
+    pub session_summary: Option<String>,
     pub compatibility: Option<(String, RuntimeTone)>,
     pub missing_capabilities: Option<String>,
     pub last_connected: String,
@@ -270,6 +272,7 @@ pub struct RuntimeManagerSnapshot {
 pub enum RuntimeManagerCommand {
     OpenDocs,
     SwitchRuntime(String),
+    SetScopeSingle,
     SetScopeAll,
     SetScopeOnline,
     ReconnectRuntime(String),
@@ -513,6 +516,13 @@ fn format_session_count(locale: TopbarLocale, count: usize) -> String {
     }
 }
 
+fn format_online_ratio(locale: TopbarLocale, online: usize, total: usize) -> String {
+    locale
+        .tr("{}/{} online", "{}/{} 在线", "{}/{} 線上")
+        .replacen("{}", &online.to_string(), 1)
+        .replacen("{}", &total.to_string(), 1)
+}
+
 fn render_list_stage(
     snap: &RuntimeManagerSnapshot,
     theme: TopbarTheme,
@@ -520,23 +530,47 @@ fn render_list_stage(
     bridge: Arc<RuntimeManagerBridge>,
 ) -> View {
     let locale = snap.locale;
-    let total_instances = snap.remotes.len() + 1;
+    let total_instances = snap.total_count.max(snap.remotes.len() + 1);
+    let online_instances = snap.online_count.max(1).min(total_instances);
+    let hairline = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.07 });
 
-    // Header
+    // Header: crisp title + inline live online telemetry + quiet docs icon
     let b_docs = bridge.clone();
     let docs_tip = locale.tr(
         "Self-hosted server documentation",
         "自托管服务端文档",
         "自託管伺服器文件",
     );
-    let mut header_left = view().flex_row().items_center().gap(px(6.0)).child(
+    let mut header_left = view().flex_row().items_center().gap(px(8.0)).child(
         text(locale.tr("Instances", "实例", "執行個體"))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.fg_muted),
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.fg),
     );
     if total_instances > 1 {
-        header_left = header_left.child(neutral_badge(total_instances.to_string(), false, theme));
+        header_left = header_left.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme.success),
+                )
+                .child(
+                    text(format_online_ratio(
+                        locale,
+                        online_instances,
+                        total_instances,
+                    ))
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(theme.fg_muted),
+                ),
+        );
     }
     let header = view()
         .flex_row()
@@ -545,8 +579,8 @@ fn render_list_stage(
         .w_full()
         .flex_shrink_0()
         .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(6.0))
+        .pt(px(11.0))
+        .pb(px(8.0))
         .child(header_left)
         .child(
             icon_btn(
@@ -562,13 +596,69 @@ fn render_list_stage(
             .tooltip(tonal_tooltip(docs_tip, theme)),
         );
 
+    // Optional integrated 3-way sidebar view-scope segmented bar when remote
+    // instances exist (keeps mode selection distinct from the host roster).
+    let scope_strip = if !snap.remotes.is_empty() {
+        let active_idx = match snap.scope {
+            RuntimeScopeKind::Single => 0,
+            RuntimeScopeKind::All => 1,
+            RuntimeScopeKind::Online => 2,
+        };
+        let b_scope = bridge.clone();
+        Some(
+            view()
+                .flex_col()
+                .w_full()
+                .flex_shrink_0()
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .pb(px(8.0))
+                        .child(segmented_control(
+                            vec![
+                                SegmentOption {
+                                    label: locale.tr("Focused", "单实例", "單執行個體").to_string(),
+                                    badge: None,
+                                    icon: None,
+                                },
+                                SegmentOption {
+                                    label: locale.tr("All", "全部", "全部").to_string(),
+                                    badge: Some(total_instances.to_string()),
+                                    icon: None,
+                                },
+                                SegmentOption {
+                                    label: locale.tr("Online", "在线", "線上").to_string(),
+                                    badge: Some(online_instances.to_string()),
+                                    icon: None,
+                                },
+                            ],
+                            active_idx,
+                            false,
+                            true,
+                            snap.switch_pending,
+                            28.0,
+                            theme,
+                            move |idx| match idx {
+                                0 => b_scope.send(RuntimeManagerCommand::SetScopeSingle),
+                                1 => b_scope.send(RuntimeManagerCommand::SetScopeAll),
+                                _ => b_scope.send(RuntimeManagerCommand::SetScopeOnline),
+                            },
+                        )),
+                )
+                .child(view().w_full().h(px(1.0)).bg(hairline)),
+        )
+    } else {
+        None
+    };
+
     // Body
     let mut body = view()
         .flex_col()
         .w_full()
         .px(px(8.0))
-        .pb(px(8.0))
-        .gap(px(6.0));
+        .py(px(6.0))
+        .gap(px(4.0));
 
     // In-flight progress strip (non-error progress only; errors live in hint_layer)
     if let Some(note) = snap
@@ -595,7 +685,6 @@ fn render_list_stage(
             &snap.local_runtime,
             locale,
             snap.switch_pending,
-            false,
             theme,
             bridge.clone(),
         ));
@@ -713,7 +802,7 @@ fn render_list_stage(
                 })
                 .collect();
 
-            let mut section = view().flex_col().w_full().gap(px(4.0));
+            let mut section = view().flex_col().w_full().gap(px(3.0));
             if filtered_remotes.is_empty() {
                 section = section.child(empty_state(
                     icons::search(),
@@ -731,7 +820,6 @@ fn render_list_stage(
                         item,
                         locale,
                         switch_pending,
-                        false,
                         theme,
                         b_remotes.clone(),
                     ));
@@ -739,72 +827,6 @@ fn render_list_stage(
             }
             section.into_element()
         }));
-
-        // Aggregated scope rows (All instances / Online instances) separated by a
-        // quiet borderless tonal hairline.
-        let total = snap.total_count.max(total_instances);
-        let online = snap.online_count.max(1);
-        let all_title = locale
-            .tr("All instances", "全部实例", "全部執行個體")
-            .to_string();
-        let all_subtitle = locale
-            .tr(
-                "Show all {} instances",
-                "同时显示 {} 台实例",
-                "同時顯示 {} 台執行個體",
-            )
-            .replace("{}", &total.to_string());
-        let online_title = locale
-            .tr(
-                "Online instances ({})",
-                "在线实例 ({})",
-                "線上執行個體 ({})",
-            )
-            .replace("{}", &online.to_string());
-        let online_subtitle = locale
-            .tr(
-                "Hide offline instances automatically",
-                "自动过滤离线实例",
-                "自動過濾離線執行個體",
-            )
-            .to_string();
-
-        let b_all = bridge.clone();
-        let b_online = bridge.clone();
-        body = body
-            .child(
-                view()
-                    .w_full()
-                    .h(px(1.0))
-                    .my(px(2.0))
-                    .bg(with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.07 })),
-            )
-            .child(
-                view()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(4.0))
-                    .child(render_scope_row(
-                        all_title,
-                        all_subtitle,
-                        false,
-                        snap.scope == RuntimeScopeKind::All,
-                        snap.all_shortcut_hint.as_deref(),
-                        snap.switch_pending,
-                        theme,
-                        move || b_all.send(RuntimeManagerCommand::SetScopeAll),
-                    ))
-                    .child(render_scope_row(
-                        online_title,
-                        online_subtitle,
-                        true,
-                        snap.scope == RuntimeScopeKind::Online,
-                        snap.online_shortcut_hint.as_deref(),
-                        snap.switch_pending,
-                        theme,
-                        move || b_online.send(RuntimeManagerCommand::SetScopeOnline),
-                    )),
-            );
     } else {
         body = body.child(
             tonal_card(theme)
@@ -841,158 +863,42 @@ fn render_list_stage(
         );
     }
 
-    // Footer CTA (no trailing ellipsis per Vibex desktop copy convention)
+    // Footer CTA separated by a subtle tonal hairline
     let b_add = bridge.clone();
     let footer = view()
+        .flex_col()
         .w_full()
         .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(8.0))
-        .bg(theme.footer_bg())
-        .child(view().w_full().child(secondary_btn(
-            locale.tr("Add instance", "添加实例", "新增執行個體"),
-            Some(icons::plus()),
-            snap.switch_pending,
-            false,
-            32.0,
-            theme,
-            move || b_add.send(RuntimeManagerCommand::OpenAddSettings),
-        )));
-
-    view()
-        .flex_col()
-        .size_full()
-        .min_h(px(0.0))
-        .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
-        .child(footer)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_scope_row(
-    title: String,
-    subtitle: String,
-    show_online_dot: bool,
-    active: bool,
-    shortcut_hint: Option<&str>,
-    disabled: bool,
-    theme: TopbarTheme,
-    on_press: impl Fn() + 'static,
-) -> View {
-    let base_bg = if active {
-        theme.tinted_plate(theme.primary)
-    } else {
-        rgba(0x00000000).into()
-    };
-    let hover_bg = if active {
-        theme.tinted_plate(theme.primary)
-    } else {
-        theme.hover_row_bg()
-    };
-    let tile_bg = if active {
-        with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
-    } else {
-        theme.tile_bg()
-    };
-    let icon_color = if active {
-        theme.primary
-    } else {
-        theme.fg_secondary
-    };
-
-    let mut leading = view()
-        .relative()
-        .size(px(30.0))
-        .rounded(px(8.0))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .bg(tile_bg)
-        .child(svg(icons::layers()).size(px(15.0)).text_color(icon_color));
-    if show_online_dot {
-        let dot_halo = if active {
-            theme.tinted_plate(theme.primary)
-        } else {
-            theme.surface_elevated
-        };
-        leading = leading.child(
+        .child(view().w_full().h(px(1.0)).bg(hairline))
+        .child(
             view()
-                .absolute()
-                .right(px(-2.0))
-                .bottom(px(-2.0))
-                .size(px(10.0))
-                .rounded_full()
-                .bg(dot_halo)
-                .items_center()
-                .justify_center()
-                .child(view().size(px(6.5)).rounded_full().bg(theme.success)),
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .bg(theme.footer_bg())
+                .child(view().w_full().child(secondary_btn(
+                    locale.tr("Add instance", "添加实例", "新增執行個體"),
+                    Some(icons::plus()),
+                    snap.switch_pending,
+                    false,
+                    30.0,
+                    theme,
+                    move || b_add.send(RuntimeManagerCommand::OpenAddSettings),
+                ))),
         );
+
+    let mut root = view().flex_col().size_full().min_h(px(0.0)).child(header);
+    if let Some(strip) = scope_strip {
+        root = root.child(strip);
     }
-
-    let content = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            text(title)
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg)
-                .truncate(),
-        )
-        .child(
-            text(subtitle)
-                .min_w(px(0.0))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        );
-
-    let mut row_btn = button()
-        .disabled(disabled)
-        .on_press(on_press)
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .px(px(8.0))
-        .py(px(7.0))
-        .rounded(px(9.0))
-        .bg(base_bg)
-        .transition_all()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg))
-        .child(leading)
-        .child(content);
-
-    if let Some(shortcut) = shortcut_hint.filter(|s| !s.is_empty()) {
-        row_btn = row_btn.child(
-            text(shortcut.to_string())
-                .flex_shrink_0()
-                .text_size(px(10.5))
-                .text_color(theme.fg_muted),
-        );
-    }
-    if active {
-        row_btn = row_btn.child(
-            svg(icons::check())
-                .size(px(13.0))
-                .flex_shrink_0()
-                .text_color(theme.primary),
-        );
-    }
-
-    view().w_full().child(row_btn)
+    root.child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(footer)
 }
 
 fn render_runtime_row(
     item: &RuntimeListItem,
     locale: TopbarLocale,
     switch_pending: bool,
-    on_card: bool,
     theme: TopbarTheme,
     bridge: Arc<RuntimeManagerBridge>,
 ) -> View {
@@ -1000,88 +906,67 @@ fn render_runtime_row(
     let is_away = !item.is_local
         && matches!(item.state_tone, RuntimeTone::Muted | RuntimeTone::Danger)
         && !item.switching;
-    let base_bg = if item.active {
-        theme.tinted_plate(theme.primary)
+
+    // Neutral tonal elevation for active & hover rows so monochrome dark themes
+    // never wash out into harsh high-contrast slabs, and wrap the entire row
+    // (including trailing action icons) in one continuous rounded highlight.
+    let row_bg = if item.active {
+        mix_hsla(
+            theme.shell_bg(),
+            theme.fg,
+            if theme.dark { 0.09 } else { 0.06 },
+        )
     } else {
         rgba(0x00000000).into()
     };
-    let hover_bg = if item.active {
-        theme.tinted_plate(theme.primary)
+    let row_hover_bg = if item.active {
+        mix_hsla(
+            theme.shell_bg(),
+            theme.fg,
+            if theme.dark { 0.115 } else { 0.075 },
+        )
     } else {
-        theme.hover_row_bg()
+        mix_hsla(
+            theme.shell_bg(),
+            theme.fg,
+            if theme.dark { 0.055 } else { 0.04 },
+        )
     };
 
-    let id_switch = item.id.clone();
-    let b_switch = bridge.clone();
-    let mut main_btn = button()
-        .disabled(switch_pending)
-        .on_press(move || b_switch.send(RuntimeManagerCommand::SwitchRuntime(id_switch.clone())))
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .px(px(8.0))
-        .py(px(7.0))
-        .rounded(px(9.0))
-        .bg(base_bg)
-        .opacity(if switch_pending && !item.switching {
-            0.55
-        } else {
-            1.0
-        })
-        .transition_all()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg));
-
-    // Leading rounded OS/device icon tile with tucked status dot (borderless)
-    let tile_bg = if item.active {
-        with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
-    } else {
-        theme.tile_bg()
-    };
     let icon_color = if item.active {
-        theme.primary
+        theme.fg
     } else if item.state_tone == RuntimeTone::Muted || is_away {
         theme.fg_muted
     } else {
         theme.fg_secondary
     };
-    let show_dot = !item.is_local || item.state_tone != RuntimeTone::Success;
-    let mut leading = view()
-        .relative()
-        .size(px(30.0))
-        .rounded(px(8.0))
-        .flex_shrink_0()
+
+    // Clean inline status dot + crisp monochrome device glyph (no heavy square box)
+    let leading = view()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .bg(tile_bg)
+        .gap(px(7.0))
+        .flex_shrink_0()
         .opacity(if is_away && !item.active { 0.65 } else { 1.0 })
+        .child(
+            view()
+                .size(px(6.5))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(tone_color),
+        )
         .child(
             svg(runtime_icon_src(item.os_kind, item.is_local))
                 .size(px(15.0))
+                .flex_shrink_0()
                 .text_color(icon_color),
         );
-    if show_dot {
-        let dot_halo = if item.active {
-            theme.tinted_plate(theme.primary)
-        } else {
-            theme.surface_elevated
-        };
-        leading = leading.child(
-            view()
-                .absolute()
-                .right(px(-2.0))
-                .bottom(px(-2.0))
-                .size(px(10.0))
-                .rounded_full()
-                .bg(dot_halo)
-                .items_center()
-                .justify_center()
-                .child(view().size(px(6.5)).rounded_full().bg(tone_color)),
-        );
-    }
+
+    let transport_chip_label = if item.is_local {
+        Some(locale.tr("Local", "本机", "本機").to_string())
+    } else {
+        item.transport_tag.clone()
+    };
 
     let mut title_line = view()
         .flex_row()
@@ -1101,19 +986,11 @@ fn render_runtime_row(
                 })
                 .truncate(),
         );
-
-    if let Some(tag) = item.transport_tag.as_deref()
-        && item.session_count.is_none()
-        && item.offline_since_label.is_none()
-    {
-        title_line = title_line.child(neutral_badge(tag.to_string(), on_card, theme));
+    if let Some(tag) = transport_chip_label {
+        title_line = title_line.child(neutral_badge(tag, item.active, theme));
     }
 
-    // Concise Kettu-style subtitle:
-    // - Local:  "This device · N sessions" (or "This device · <meta>")
-    // - Remote online:  "<SSH|WSL|state> · N sessions"
-    // - Remote offline: "Offline · 28m ago" (when offline_since_label is present)
-    // - Otherwise:      "<state> · <meta>"
+    // Concise second-line telemetry without repeating the transport label.
     let mut sub_line = view()
         .flex_row()
         .items_center()
@@ -1122,18 +999,18 @@ fn render_runtime_row(
         .min_w(px(0.0));
 
     if item.is_local {
-        let local_tag = locale.tr("This device", "本机", "本機");
-        let suffix = if let Some(count) = item.session_count {
-            format!("{local_tag} · {}", format_session_count(locale, count))
+        let detail_text = if let Some(count) = item.session_count {
+            format_session_count(locale, count)
         } else if !item.meta.is_empty() {
-            format!("{local_tag} · {}", item.meta)
+            item.meta.clone()
         } else {
-            local_tag.to_string()
+            item.state_label.clone()
         };
         sub_line = sub_line.child(
-            text(suffix)
+            text(detail_text)
                 .min_w(px(0.0))
                 .text_size(px(11.0))
+                .tabular_nums()
                 .text_color(theme.fg_muted)
                 .truncate(),
         );
@@ -1153,15 +1030,11 @@ fn render_runtime_row(
     } else if let Some(count) = item.session_count
         && item.state_tone == RuntimeTone::Success
     {
-        let lead = item
-            .transport_tag
-            .as_deref()
-            .unwrap_or(item.state_label.as_str());
-        let summary = format!("{lead} · {}", format_session_count(locale, count));
         sub_line = sub_line.child(
-            text(summary)
+            text(format_session_count(locale, count))
                 .min_w(px(0.0))
                 .text_size(px(11.0))
+                .tabular_nums()
                 .text_color(theme.fg_muted)
                 .truncate(),
         );
@@ -1201,7 +1074,26 @@ fn render_runtime_row(
         );
     }
 
-    main_btn = main_btn.child(leading).child(content);
+    let id_switch = item.id.clone();
+    let b_switch = bridge.clone();
+    let mut main_btn = button()
+        .disabled(switch_pending)
+        .on_press(move || b_switch.send(RuntimeManagerCommand::SwitchRuntime(id_switch.clone())))
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .pl(px(9.0))
+        .pr(px(4.0))
+        .py(px(7.0))
+        .opacity(if switch_pending && !item.switching {
+            0.55
+        } else {
+            1.0
+        })
+        .child(leading)
+        .child(content);
 
     if let Some(shortcut) = item
         .shortcut_hint
@@ -1212,6 +1104,7 @@ fn render_runtime_row(
             text(shortcut.to_string())
                 .flex_shrink_0()
                 .text_size(px(10.5))
+                .tabular_nums()
                 .text_color(theme.fg_muted),
         );
     }
@@ -1221,26 +1114,26 @@ fn render_runtime_row(
             svg(icons::check())
                 .size(px(13.0))
                 .flex_shrink_0()
-                .text_color(theme.primary),
+                .text_color(theme.fg),
         );
     }
 
-    let mut container = view()
+    let mut trailing = view()
         .flex_row()
         .items_center()
-        .gap(px(3.0))
-        .w_full()
-        .child(main_btn);
+        .gap(px(2.0))
+        .pr(px(5.0))
+        .flex_shrink_0();
 
     if item.can_reconnect && !item.switching {
         let id_re = item.id.clone();
         let b_re = bridge.clone();
         let reconnect_tip = locale.tr("Reconnect", "重新连接", "重新連線");
-        container = container.child(
+        trailing = trailing.child(
             icon_btn(
                 icons::refresh(),
-                26.0,
-                13.0,
+                24.0,
+                12.5,
                 theme.fg_muted,
                 None,
                 false,
@@ -1255,10 +1148,10 @@ fn render_runtime_row(
         let id_detail = item.id.clone();
         let b_detail = bridge;
         let detail_tip = locale.tr("Instance details", "实例详情", "執行個體詳情");
-        container = container.child(
+        trailing = trailing.child(
             icon_btn(
-                icons::settings(),
-                26.0,
+                icons::chevron_right(),
+                24.0,
                 13.5,
                 theme.fg_muted,
                 None,
@@ -1270,7 +1163,18 @@ fn render_runtime_row(
         );
     }
 
-    container
+    view()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .rounded(px(9.0))
+        .bg(row_bg)
+        .transition_all()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(row_hover_bg))
+        .child(main_btn)
+        .child(trailing)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1343,6 +1247,18 @@ fn render_detail_stage(
     ));
     if let Some((k, v)) = detail.endpoint_label.as_ref() {
         summary = summary.child(detail_kv_row(k, v.clone(), theme.fg, theme));
+    }
+    if let Some(sessions) = detail
+        .session_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        summary = summary.child(detail_kv_row(
+            locale.tr("Sessions", "会话", "會話"),
+            sessions.to_string(),
+            theme.fg,
+            theme,
+        ));
     }
     if let Some((compat_text, compat_tone)) = detail.compatibility.as_ref() {
         summary = summary.child(detail_kv_row(
@@ -1837,12 +1753,14 @@ fn render_detail_stage(
         bridge,
     );
 
+    let hairline = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.07 });
     view()
         .flex_col()
         .size_full()
         .min_h(px(0.0))
         .child(header)
         .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(view().w_full().h(px(1.0)).flex_shrink_0().bg(hairline))
         .child(footer)
 }
 
@@ -2173,40 +2091,38 @@ fn render_detail_footer(
             wrap.child(card)
         }
         DetailInlineMode::None => {
-            // Primary CTA row
+            // Primary CTA row (omitted when viewing the already-active local
+            // workbench with no pending update, avoiding a dead disabled button).
+            let show_primary_switch = !(detail.is_active && detail.is_local);
+            let show_primary_row =
+                show_primary_switch || detail.show_update_runtime || detail.show_update_vibex;
             let mut primary_row = view().flex_row().items_center().gap(px(6.0)).w_full();
-            if detail.is_active && detail.is_local {
-                primary_row = primary_row.child(view().flex_1().child(secondary_btn(
-                    locale.tr("In use", "使用中", "使用中"),
-                    Some(icons::check()),
-                    true,
-                    false,
-                    32.0,
-                    theme,
-                    || {},
-                )));
-            } else if detail.is_active {
-                let b_local = bridge.clone();
-                primary_row = primary_row.child(view().flex_1().child(secondary_btn(
-                    locale.tr("Switch to Local", "切换到本地", "切換至本機"),
-                    Some(icons::power()),
-                    snap.switch_pending,
-                    false,
-                    32.0,
-                    theme,
-                    move || b_local.send(RuntimeManagerCommand::SwitchRuntime("local".to_string())),
-                )));
-            } else {
-                let rid = detail.runtime_id.clone();
-                let b_conn = bridge.clone();
-                primary_row = primary_row.child(view().flex_1().child(primary_btn(
-                    locale.tr("Switch to this runtime", "切换到此实例", "切換至此執行個體"),
-                    None,
-                    snap.switch_pending,
-                    32.0,
-                    theme,
-                    move || b_conn.send(RuntimeManagerCommand::SwitchRuntime(rid.clone())),
-                )));
+            if show_primary_switch {
+                if detail.is_active {
+                    let b_local = bridge.clone();
+                    primary_row = primary_row.child(view().flex_1().child(secondary_btn(
+                        locale.tr("Switch to Local", "切换到本地", "切換至本機"),
+                        Some(icons::power()),
+                        snap.switch_pending,
+                        false,
+                        32.0,
+                        theme,
+                        move || {
+                            b_local.send(RuntimeManagerCommand::SwitchRuntime("local".to_string()))
+                        },
+                    )));
+                } else {
+                    let rid = detail.runtime_id.clone();
+                    let b_conn = bridge.clone();
+                    primary_row = primary_row.child(view().flex_1().child(primary_btn(
+                        locale.tr("Switch to this runtime", "切换到此实例", "切換至此執行個體"),
+                        None,
+                        snap.switch_pending,
+                        32.0,
+                        theme,
+                        move || b_conn.send(RuntimeManagerCommand::SwitchRuntime(rid.clone())),
+                    )));
+                }
             }
 
             if detail.show_update_runtime {
@@ -2268,6 +2184,30 @@ fn render_detail_footer(
             }
 
             let mut right_utils = view().flex_row().items_center().gap(px(4.0));
+            if detail.is_active
+                && detail.is_local
+                && !detail.can_uninstall_ssh
+                && !detail.can_remove
+            {
+                right_utils = right_utils.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(6.0))
+                        .child(
+                            svg(icons::check())
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(theme.success),
+                        )
+                        .child(
+                            text(locale.tr("Current workbench", "当前工作台", "目前工作台"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        ),
+                );
+            }
             if detail.can_uninstall_ssh {
                 right_utils = right_utils.child(danger_btn(
                     locale.tr("Uninstall", "卸载", "解除安裝"),
@@ -2295,7 +2235,11 @@ fn render_detail_footer(
             }
 
             util_row = util_row.child(left_utils).child(right_utils);
-            wrap.child(primary_row).child(util_row)
+            if show_primary_row {
+                wrap.child(primary_row).child(util_row)
+            } else {
+                wrap.child(util_row)
+            }
         }
     }
 }
@@ -2359,12 +2303,19 @@ mod tests {
                 !many.contains("{}"),
                 "{loc:?} placeholder unreplaced: {many}"
             );
+            let ratio = format_online_ratio(loc, 2, 3);
+            assert!(
+                ratio.contains("2/3") && !ratio.contains("{}"),
+                "{loc:?} ratio: {ratio}"
+            );
 
             for (en, zh_cn, zh_tw) in [
                 ("Instances", "实例", "執行個體"),
                 ("Instance details", "实例详情", "執行個體詳情"),
                 ("Add instance", "添加实例", "新增執行個體"),
                 ("Switch instance", "切换实例", "切換執行個體"),
+                ("Focused", "单实例", "單執行個體"),
+                ("Current workbench", "当前工作台", "目前工作台"),
                 (
                     "Auto-connect on startup",
                     "启动时自动连接",

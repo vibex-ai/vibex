@@ -280,6 +280,25 @@ pub(crate) fn build_topbar_theme_palette<T>(cx: &Context<T>) -> TopbarThemePalet
     }
 }
 
+/// Lifted floating popover surface that stays visibly distinct from the sidebar
+/// in dark themes while remaining pure popover surface in light themes.
+pub(crate) fn elevated_popover_surface<T>(cx: &Context<T>) -> Hsla {
+    let t = cx.theme();
+    if t.is_dark() {
+        crate::motion::mix(t.popover, t.foreground, 0.045)
+    } else {
+        t.popover
+    }
+}
+
+/// Theme palette for the sidebar-anchored Runtime Manager popover, aligning
+/// NSH's `shell_bg` with the lifted GPUI popover shell.
+pub(crate) fn build_runtime_manager_theme_palette<T>(cx: &Context<T>) -> TopbarThemePalette {
+    let mut palette = build_topbar_theme_palette(cx);
+    palette.surface_elevated = hsla_to_theme_rgba(elevated_popover_surface(cx));
+    palette
+}
+
 fn topbar_locale_to_nsh_locale(locale: TopbarLocale) -> Option<nsh_core::platform::Locale> {
     nsh_core::platform::Locale::parse(locale.bcp47())
 }

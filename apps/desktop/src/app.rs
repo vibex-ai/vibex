@@ -988,9 +988,9 @@ const UPDATE_PANEL_PRIORITY: usize = 3;
 // A dialog bands from `10 + layer`, so the panel's slot has to stay under it.
 const _: () = assert!(UPDATE_PANEL_PRIORITY < 10);
 /// The runtime manager rides one floating panel whose body swaps between the
-/// compact switcher list (`320px`) and the full detail stage (`400px`), so
+/// compact switcher list (`332px`) and the full detail stage (`400px`), so
 /// management never stacks overlays.
-const RUNTIME_MANAGER_SWITCHER_WIDTH: f32 = 320.0;
+const RUNTIME_MANAGER_SWITCHER_WIDTH: f32 = 332.0;
 const RUNTIME_MANAGER_PANEL_WIDTH: f32 = 400.0;
 const RUNTIME_MANAGER_PANEL_MAX_HEIGHT: f32 = 520.0;
 
@@ -27044,7 +27044,7 @@ impl VibexWorkbench {
             return h_flex()
                 .w_full()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .child(
                     div()
                         .flex_1()
@@ -27056,9 +27056,9 @@ impl VibexWorkbench {
                         .small()
                         .ghost()
                         .compact()
-                        .size(px(32.0))
+                        .size(px(36.0))
                         .px_0()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
                         .tooltip(locale::text("Add instance", "添加实例", "新增執行個體"))
                         .child(
                             Icon::new(IconName::Plus)
@@ -27079,9 +27079,9 @@ impl VibexWorkbench {
 
     /// The sidebar top instance switcher trigger and anchored NSH popover.
     ///
-    /// Renders a borderless tonal host row with a compact device/transport icon
-    /// tile, tucked connection status dot, active/pending instance name, and
-    /// switcher chevrons when multiple instances exist.
+    /// Renders a framed, distinctly elevated workbench host bar with a live
+    /// status dot, monochrome host glyph, active instance/scope title, compact
+    /// transport/telemetry pill, and directional chevron.
     fn render_runtime_manager_trigger(
         &mut self,
         window: &mut Window,
@@ -27089,10 +27089,12 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let (state, label) = self.active_runtime_presentation(cx);
         let open = self.runtime_manager_open;
+        let is_dark = cx.theme().is_dark();
         let has_remotes = !self.runtime_registry.runtimes.is_empty();
         let multi_host = has_remotes || self.local_attached.is_some();
         let scope = self.ui_state.sidebar.runtime_scope.clone();
         let aggregated_scope = has_remotes && scope.is_aggregated();
+        let total_count = 1 + self.runtime_registry.runtimes.len();
         let online_count = 1 + self
             .runtime_registry
             .runtimes
@@ -27115,12 +27117,9 @@ impl VibexWorkbench {
         let is_remote = active_remote_name.is_some();
         let display_name = if aggregated_scope {
             match scope {
-                SidebarRuntimeScope::Online => locale::text(
-                    "Online instances ({})",
-                    "在线实例 ({})",
-                    "在線執行個體 ({})",
-                )
-                .replace("{}", &online_count.to_string()),
+                SidebarRuntimeScope::Online => {
+                    locale::text("Online instances", "在线实例", "線上執行個體").to_string()
+                }
                 SidebarRuntimeScope::All | SidebarRuntimeScope::Single { .. } => {
                     locale::text("All instances", "全部实例", "全部執行個體").to_string()
                 }
@@ -27142,13 +27141,9 @@ impl VibexWorkbench {
             .as_deref()
             .unwrap_or_else(|| self.runtime_registry.active_runtime_id());
         let is_wsl = is_remote && self.wsl_runtime_labels.contains_key(active_or_pending_id);
+        let is_ssh = is_remote && self.ssh_profile_for_runtime(active_or_pending_id).is_some();
         let state_cue = (!aggregated_scope && state != RuntimeStatePresentation::Ready)
             .then(|| runtime_state_label(state));
-        let show_status_dot = if aggregated_scope {
-            matches!(scope, SidebarRuntimeScope::Online)
-        } else {
-            is_remote || state != RuntimeStatePresentation::Ready || self.local_attached.is_some()
-        };
         let dot = if aggregated_scope {
             cx.theme().success
         } else {
@@ -27169,6 +27164,41 @@ impl VibexWorkbench {
                 cx.theme().muted_foreground
             }
         };
+
+        // Lift the trigger cleanly above `cx.theme().sidebar` with an explicit
+        // 1px hairline border so it never blends into the sidebar column.
+        let rest_bg = if is_dark {
+            crate::motion::mix(
+                cx.theme().sidebar,
+                cx.theme().foreground,
+                if is_remote || aggregated_scope {
+                    0.075
+                } else {
+                    0.055
+                },
+            )
+        } else {
+            cx.theme().background
+        };
+        let hover_bg = if is_dark {
+            crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.10)
+        } else {
+            crate::motion::mix(cx.theme().background, cx.theme().foreground, 0.035)
+        };
+        let open_bg = if is_dark {
+            crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.115)
+        } else {
+            cx.theme().background
+        };
+
+        let trigger_border = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
+            accent.opacity(0.45)
+        } else if open {
+            cx.theme().foreground.opacity(if is_dark { 0.24 } else { 0.22 })
+        } else {
+            cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 })
+        };
+
         let trigger_surface = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
             ButtonCustomVariant::new(cx)
                 .color(accent.opacity(0.10))
@@ -27177,65 +27207,73 @@ impl VibexWorkbench {
                 .active(accent.opacity(0.22))
         } else if open {
             ButtonCustomVariant::new(cx)
-                .color(cx.theme().secondary.opacity(0.85))
+                .color(open_bg)
                 .foreground(cx.theme().foreground)
-                .hover(cx.theme().secondary)
-                .active(cx.theme().secondary)
-        } else if multi_host {
-            ButtonCustomVariant::new(cx)
-                .color(
-                    cx.theme()
-                        .secondary
-                        .opacity(if is_remote || aggregated_scope {
-                            0.65
-                        } else {
-                            0.45
-                        }),
-                )
-                .foreground(cx.theme().foreground)
-                .hover(cx.theme().secondary.opacity(0.85))
-                .active(cx.theme().secondary)
+                .hover(open_bg)
+                .active(open_bg)
         } else {
             ButtonCustomVariant::new(cx)
-                .color(cx.theme().secondary.opacity(0.0))
+                .color(rest_bg)
                 .foreground(cx.theme().foreground)
-                .hover(cx.theme().secondary.opacity(0.70))
-                .active(cx.theme().secondary.opacity(0.90))
+                .hover(hover_bg)
+                .active(open_bg)
         };
 
-        let tile_bg = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
-            accent.opacity(0.16)
-        } else if aggregated_scope || is_remote {
-            cx.theme().primary.opacity(0.14)
-        } else {
-            cx.theme().secondary.opacity(0.85)
-        };
-        let tile_fg = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
+        let glyph_fg = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
             runtime_state_text_color(state, cx)
-        } else if aggregated_scope || is_remote {
-            cx.theme().primary
         } else {
-            cx.theme().foreground
+            cx.theme().muted_foreground
         };
         let host_icon = if aggregated_scope {
             Icon::default()
                 .path("icons/vibex/layers.svg")
                 .size(px(14.0))
-                .text_color(tile_fg)
+                .text_color(glyph_fg)
         } else if is_wsl {
             Icon::new(IconName::SquareTerminal)
                 .size(px(14.0))
-                .text_color(tile_fg)
+                .text_color(glyph_fg)
         } else if is_remote {
             Icon::default()
                 .path("icons/vibex/server.svg")
                 .size(px(14.0))
-                .text_color(tile_fg)
+                .text_color(glyph_fg)
         } else {
             Icon::default()
                 .path(RUNTIME_MANAGER_ICON)
                 .size(px(14.0))
-                .text_color(tile_fg)
+                .text_color(glyph_fg)
+        };
+
+        let quiet_pill_bg = cx
+            .theme()
+            .foreground
+            .opacity(if is_dark { 0.075 } else { 0.06 });
+        let trailing_tag: Option<(String, Hsla, Hsla)> = if let Some(cue) = state_cue {
+            Some((
+                cue.to_string(),
+                accent.opacity(if is_dark { 0.18 } else { 0.12 }),
+                runtime_state_text_color(state, cx),
+            ))
+        } else if aggregated_scope {
+            Some((
+                format!("{online_count}/{total_count}"),
+                quiet_pill_bg,
+                cx.theme().muted_foreground,
+            ))
+        } else if multi_host {
+            let tag = if is_ssh {
+                "SSH".to_string()
+            } else if is_wsl {
+                "WSL".to_string()
+            } else if is_remote {
+                locale::text("Remote", "远程", "遠端").to_string()
+            } else {
+                locale::text("Local", "本机", "本機").to_string()
+            };
+            Some((tag, quiet_pill_bg, cx.theme().muted_foreground))
+        } else {
+            None
         };
 
         // No `on_click`: `Popover` toggles the panel on mouse-down and applies
@@ -27246,9 +27284,11 @@ impl VibexWorkbench {
             .custom(trigger_surface)
             .w_full()
             .h(px(36.0))
-            .px_2()
+            .px(px(10.0))
             .justify_start()
-            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+            .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
+            .border_1()
+            .border_color(trigger_border)
             .tooltip(tooltip)
             .child(
                 h_flex()
@@ -27257,52 +27297,36 @@ impl VibexWorkbench {
                     .gap_2()
                     .min_w_0()
                     .child(
-                        div()
-                            .relative()
+                        h_flex()
                             .flex_none()
-                            .flex()
                             .items_center()
-                            .justify_center()
-                            .size(px(24.0))
-                            .rounded(px(6.0))
-                            .bg(tile_bg)
-                            .child(host_icon)
-                            .when(show_status_dot, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(-1.0))
-                                        .bottom(px(-1.0))
-                                        .size(px(6.5))
-                                        .rounded_full()
-                                        .bg(dot),
-                                )
-                            }),
+                            .gap(px(6.0))
+                            .child(div().size(px(7.0)).rounded_full().bg(dot))
+                            .child(host_icon),
                     )
                     .child(
-                        h_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(display_name),
-                            )
-                            .when_some(state_cue, |this, cue| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(runtime_state_text_color(state, cx))
-                                        .child(format!("· {cue}")),
-                                )
-                            }),
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .child(display_name),
                     )
+                    .when_some(trailing_tag, |this, (tag, bg, fg)| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(bg)
+                                .text_size(px(10.5))
+                                .font_medium()
+                                .text_color(fg)
+                                .child(tag),
+                        )
+                    })
                     .when(any_remote_needs_attention && !open, |this| {
                         this.child(
                             div()
@@ -27312,13 +27336,15 @@ impl VibexWorkbench {
                                 .bg(cx.theme().warning),
                         )
                     })
-                    .when(multi_host, |this| {
-                        this.child(
-                            Icon::new(IconName::ChevronsUpDown)
-                                .size(px(14.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    }),
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(13.5))
+                        .text_color(cx.theme().muted_foreground),
+                    ),
             );
         let panel = self.render_runtime_manager_panel(window, cx);
         div()
@@ -27369,10 +27395,46 @@ impl VibexWorkbench {
             RuntimeManagerStage::Detail => RUNTIME_MANAGER_PANEL_WIDTH,
         };
         let panel_height = match self.runtime_manager_stage {
-            RuntimeManagerStage::Detail => 480.0_f32.min(RUNTIME_MANAGER_PANEL_MAX_HEIGHT),
+            RuntimeManagerStage::Detail => {
+                let target_id = self
+                    .runtime_manager_target
+                    .as_deref()
+                    .unwrap_or(LOCAL_RUNTIME_ID);
+                let is_local = target_id == LOCAL_RUNTIME_ID;
+                let has_error = self.runtime_connect_errors.contains_key(target_id);
+                if is_local {
+                    let mut h = 258.0_f32;
+                    if has_error {
+                        h += 48.0;
+                    }
+                    h.clamp(240.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
+                } else {
+                    let ssh_profile = self.ssh_profile_for_runtime(target_id);
+                    let is_ssh = ssh_profile.is_some();
+                    let is_macos = ssh_profile.as_ref().is_some_and(|p| {
+                        p.remote_os.as_deref().is_some_and(|os| {
+                            matches!(
+                                os.trim().to_ascii_lowercase().as_str(),
+                                "macos" | "mac" | "osx" | "darwin"
+                            )
+                        })
+                    });
+                    let mut h = 336.0_f32;
+                    if is_ssh {
+                        h += 96.0;
+                    }
+                    if is_macos {
+                        h += 68.0;
+                    }
+                    if has_error {
+                        h += 48.0;
+                    }
+                    h.clamp(320.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
+                }
+            }
             RuntimeManagerStage::List => {
                 let remotes_count = self.runtime_registry.runtimes.len();
-                let mut h = 158.0_f32;
+                let mut h = 152.0_f32;
                 if self.local_attached.is_some() {
                     h += 42.0;
                 }
@@ -27380,19 +27442,20 @@ impl VibexWorkbench {
                     h += 44.0;
                 }
                 if remotes_count == 0 {
-                    h += 42.0;
+                    h += 96.0;
                 } else {
+                    // Integrated 3-way scope segmented bar + hairline divider.
+                    h += 38.0;
                     if remotes_count > 3 {
-                        h += 40.0;
+                        h += 38.0;
                     }
-                    // Divider + `All instances` + `Online instances (N)` rows.
-                    h += 116.0;
-                    h += remotes_count as f32 * 52.0;
+                    h += remotes_count as f32 * 50.0;
                 }
-                h.clamp(200.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
+                h.clamp(196.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
             }
         };
 
+        let popover_bg = crate::topbar_nsh::elevated_popover_surface(cx);
         v_flex()
             .id("runtime-manager-content")
             .role(Role::ListBox)
@@ -27401,9 +27464,11 @@ impl VibexWorkbench {
             .max_h(px(RUNTIME_MANAGER_PANEL_MAX_HEIGHT))
             .min_h_0()
             .overflow_hidden()
-            .rounded(px(14.0))
-            .bg(cx.theme().popover)
-            .shadow_lg()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(popover_bg)
+            .shadow_xl()
             .child(div().size_full().child(nsh_view))
             .into_any_element()
     }
@@ -27598,7 +27663,7 @@ impl VibexWorkbench {
             revision,
             locale,
             dark_mode: cx.theme().is_dark(),
-            theme_palette: Some(crate::topbar_nsh::build_topbar_theme_palette(cx)),
+            theme_palette: Some(crate::topbar_nsh::build_runtime_manager_theme_palette(cx)),
             appearance: crate::topbar_nsh::current_topbar_appearance(
                 self.ui_state.appearance.reduced_motion,
                 cx,
@@ -27697,6 +27762,10 @@ impl VibexWorkbench {
                 locale::text("Host", "主机", "主機").to_string(),
                 ssh_profile_endpoint_label(profile, Some(&name)),
             ))
+        } else if is_local {
+            let meta = self.local_runtime_meta();
+            (!meta.trim().is_empty())
+                .then(|| (locale::text("Device", "设备", "裝置").to_string(), meta))
         } else {
             runtime.as_ref().map(|rt| {
                 (
@@ -27862,6 +27931,20 @@ impl VibexWorkbench {
             && (pool_state.is_some_and(|s| s.is_online() || s.is_connecting_or_reconnecting())
                 || (is_active && self.remote_client.is_some()));
 
+        let session_count = if is_active {
+            Some(self.active_runtime_session_count())
+        } else {
+            self.sidebar_mirrors.visible_session_count(&id)
+        };
+        let session_summary = session_count.map(|count| {
+            if count == 1 {
+                locale::text("1 session", "1 个会话", "1 個會話").to_string()
+            } else {
+                locale::text("{} sessions", "{} 个会话", "{} 個會話")
+                    .replace("{}", &count.to_string())
+            }
+        });
+
         Some(RuntimeDetailSnapshot {
             runtime_id: id,
             name: name.clone(),
@@ -27876,6 +27959,7 @@ impl VibexWorkbench {
             state_tone,
             type_label,
             endpoint_label,
+            session_summary,
             compatibility,
             missing_capabilities,
             last_connected,
@@ -27969,6 +28053,15 @@ impl VibexWorkbench {
             }
             RuntimeManagerCommand::SwitchRuntime(id) => {
                 self.select_single_runtime_scope(id, cx);
+            }
+            RuntimeManagerCommand::SetScopeSingle => {
+                let active_id = self.runtime_registry.active_runtime_id().to_string();
+                self.set_sidebar_runtime_scope(
+                    SidebarRuntimeScope::Single {
+                        runtime_id: active_id,
+                    },
+                    cx,
+                );
             }
             RuntimeManagerCommand::SetScopeAll => {
                 self.set_sidebar_runtime_scope(SidebarRuntimeScope::All, cx);
@@ -121495,7 +121588,7 @@ pub fn bind_foundation_keys(cx: &mut App) {
         bind_action(&mut bindings, effective, action, false, cx);
     }
     // Keep Cmd/Ctrl+Shift+P as a secondary command-palette alias (standard
-    // editor/Kettu muscle memory) unless the user reassigned that chord.
+    // desktop editor muscle memory) unless the user reassigned that chord.
     if !overrides
         .values()
         .any(|value| value.eq_ignore_ascii_case("cmd-shift-p"))
