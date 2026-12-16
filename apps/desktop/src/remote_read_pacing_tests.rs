@@ -14,7 +14,7 @@ use std::sync::{
 };
 use vibex_backend::{
     BackendCapabilitySnapshot, BackendEventSubscription, BackendFuture, DisconnectedBackend,
-    WorkspaceSummary,
+    SessionCatalogSync, WorkspaceSummary,
 };
 use vibex_core::*;
 
@@ -34,6 +34,9 @@ fn record_peak(peak: &AtomicUsize, current: usize) {
 #[derive(Default)]
 struct Counters {
     list_sessions: AtomicUsize,
+    catalog_syncs: AtomicUsize,
+    catalog_forced: AtomicUsize,
+    catalog_resets: AtomicUsize,
     session_trees: AtomicUsize,
     token_usage: AtomicUsize,
     timeline_in_flight: AtomicUsize,
@@ -50,6 +53,9 @@ struct PacedAgent {
     timeline_requests: Arc<Mutex<Vec<FetchTimelineRequest>>>,
     /// The history `fetch_timeline` serves, oldest first.
     history: Arc<Mutex<Vec<TimelineItem>>>,
+    /// Catalogue syncs a runtime with `catalog_delta_v1` answers, in order.
+    /// Empty behaves like a runtime without it: the default whole listing.
+    catalog_script: Arc<Mutex<std::collections::VecDeque<SessionCatalogSync>>>,
 }
 
 impl PacedAgent {
@@ -60,6 +66,7 @@ impl PacedAgent {
             timeline_gate: Arc::new(tokio::sync::Semaphore::new(0)),
             timeline_requests: Arc::new(Mutex::new(Vec::new())),
             history: Arc::new(Mutex::new(Vec::new())),
+            catalog_script: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         }
     }
 }
@@ -75,6 +82,25 @@ impl vibex_backend::AgentBackend for PacedAgent {
             gate.acquire().await.unwrap().forget();
             Ok(vec![session(0)])
         })
+    }
+    fn sync_session_catalog(&self, force_full: bool) -> BackendFuture<'_, SessionCatalogSync> {
+        if force_full {
+            self.counters.catalog_forced.fetch_add(1, Ordering::SeqCst);
+        }
+        match self.catalog_script.lock().unwrap().pop_front() {
+            Some(sync) => {
+                self.counters.catalog_syncs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(sync) })
+            }
+            None => {
+                Box::pin(
+                    async move { Ok(SessionCatalogSync::full(self.list_sessions(false).await?)) },
+                )
+            }
+        }
+    }
+    fn reset_session_catalog(&self) {
+        self.counters.catalog_resets.fetch_add(1, Ordering::SeqCst);
     }
     fn session_tree(&self, _request: SessionTreeRequest) -> BackendFuture<'_, SessionTreePage> {
         self.counters.session_trees.fetch_add(1, Ordering::SeqCst);
@@ -499,6 +525,107 @@ async fn invalidations_during_an_overview_cost_one_follow_up_pass(cx: &mut TestA
         2,
         "twenty-one invalidations cost two overview passes"
     );
+}
+
+/// Against a runtime with catalogue revisions, a sidebar invalidation for a
+/// changed session row costs one catalogue read and nothing else: the
+/// workspace list and the sidebar organisation are re-read only when the change
+/// touched them, and a pass this shell asks for itself reads the catalogue
+/// whole.
+#[gpui::test]
+async fn a_catalogue_delta_pass_reads_only_what_the_change_touched(cx: &mut TestAppContext) {
+    let Fixture {
+        workbench,
+        cx,
+        agent,
+        workspaces,
+        ..
+    } = fixture(cx, Some(RemoteReadPacing::Direct));
+    let counter = |value: &AtomicUsize| value.load(Ordering::SeqCst);
+    let mut renamed = session(1);
+    renamed.title = "Renamed elsewhere".to_string();
+    let rows = vec![session(0), renamed, session(2)];
+    let delta = |workspaces_changed: bool, sidebar_changed: bool| SessionCatalogSync {
+        sessions: rows.clone(),
+        full: false,
+        sessions_changed: true,
+        sidebar_changed,
+        workspaces_changed,
+    };
+    agent.catalog_script.lock().unwrap().extend([
+        delta(false, false),
+        delta(true, false),
+        delta(false, true),
+    ]);
+    workbench.update(cx, |workbench, _| {
+        workbench.workspaces = (0..3).map(workspace_record).collect();
+        // An earlier pass installed the Agent and Profile catalogue, so these
+        // passes are light (this fixture's management backend is offline).
+        workbench.remote_reads.overview_catalog_loaded = true;
+    });
+    let settled = |cx: &mut VisualTestContext, syncs: usize| {
+        counter(&agent.counters.catalog_syncs) == syncs
+            && workbench.read_with(cx, |workbench, _| {
+                !workbench.remote_reads.overview.in_flight()
+            })
+    };
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
+    });
+    pump_until(cx, |cx| settled(cx, 1));
+    settle(cx);
+    assert_eq!(
+        counter(&agent.counters.list_sessions),
+        0,
+        "no whole listing"
+    );
+    assert_eq!(counter(&workspaces.lists), 0, "no workspace changed");
+    assert_eq!(counter(&agent.counters.catalog_resets), 0);
+    assert_eq!(counter(&agent.counters.catalog_forced), 0);
+    workbench.read_with(cx, |workbench, _| {
+        assert!(
+            workbench
+                .sessions
+                .iter()
+                .any(|session| session.title == "Renamed elsewhere"),
+            "the delta's rows are installed"
+        );
+    });
+
+    cx.executor()
+        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
+    workbench.update(cx, |workbench, cx| {
+        workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
+    });
+    pump_until(cx, |cx| settled(cx, 2));
+    settle(cx);
+    assert_eq!(
+        counter(&workspaces.lists),
+        1,
+        "a workspace change re-reads the list"
+    );
+
+    // The sidebar organisation is re-read when the change touched it. This
+    // fixture's sidebar is offline, so the read fails, and the revision is
+    // forgotten rather than leaving the organisation stale. (This fixture's
+    // workspace list reads empty, so the held list is put back first.)
+    cx.executor()
+        .advance_clock(remote_read_pacing::REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT);
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspaces = (0..3).map(workspace_record).collect();
+        workbench.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
+    });
+    pump_until(cx, |cx| settled(cx, 3));
+    settle(cx);
+    assert_eq!(counter(&agent.counters.catalog_resets), 1);
+    assert_eq!(counter(&workspaces.lists), 1);
+
+    // A pass this shell asks for itself (after its own mutation) reads whole.
+    agent.list_gate.add_permits(1);
+    workbench.update(cx, |workbench, cx| workbench.load_agent_overview(cx));
+    pump_until(cx, |_| counter(&agent.counters.list_sessions) == 1);
+    assert_eq!(counter(&agent.counters.catalog_forced), 1);
 }
 
 /// A pairing with Direct and Relay candidates is not relay-only, yet it fails

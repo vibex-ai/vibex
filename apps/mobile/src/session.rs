@@ -3030,23 +3030,33 @@ impl SessionService {
             }
             WorkspaceReloadPolicy::OnUnknownOnly => existing_spaces.is_empty(),
         };
-        let backend = self.backend.clone();
-        let workspaces = self.workspace_backend.clone();
-        let sessions_fut =
-            crate::runtime::handle().spawn(async move { backend.list_sessions(false).await });
-        let workspaces_fut = async move {
-            if !fetch_workspaces {
-                return None;
-            }
-            crate::runtime::handle()
-                .spawn(async move { workspaces.list_workspaces().await })
-                .await
-                .ok()
-                .and_then(Result::ok)
+        let (result, fetched_spaces, refresh_bots) = if self.backend.session_catalog_delta() {
+            self.read_catalog_delta(
+                workspace_policy,
+                self.workspaces_stale.get(),
+                existing_spaces.is_empty(),
+            )
+            .await
+        } else {
+            let backend = self.backend.clone();
+            let workspaces = self.workspace_backend.clone();
+            let sessions_fut =
+                crate::runtime::handle().spawn(async move { backend.list_sessions(false).await });
+            let workspaces_fut = async move {
+                if !fetch_workspaces {
+                    return None;
+                }
+                crate::runtime::handle()
+                    .spawn(async move { workspaces.list_workspaces().await })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            };
+            let sidebar_fut = self.reload_sidebar();
+            let (result, fetched_spaces, _sidebar_result) =
+                tokio::join!(sessions_fut, workspaces_fut, sidebar_fut);
+            (result, fetched_spaces, true)
         };
-        let sidebar_fut = self.reload_sidebar();
-        let (result, fetched_spaces, _sidebar_result) =
-            tokio::join!(sessions_fut, workspaces_fut, sidebar_fut);
         match result {
             Ok(Ok(sessions)) => {
                 let spaces = if let Some(spaces) = fetched_spaces {
@@ -3172,7 +3182,9 @@ impl SessionService {
                     }
                 }
                 self.note_catalog_read_succeeded();
-                self.bots.refresh_overview(self.active.get_untracked());
+                if refresh_bots {
+                    self.bots.refresh_overview(self.active.get_untracked());
+                }
                 let was_online = self.connection.get_untracked() == ConnectionState::Online;
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
@@ -3196,6 +3208,64 @@ impl SessionService {
                 Err(None)
             }
         }
+    }
+
+    /// Reads the catalogue from a runtime with `catalog_delta_v1`.
+    ///
+    /// The delta comes first and says what else the change touched, so a pass
+    /// whose catalogue did not move costs one small `ListSessionsSince`: the
+    /// workspace list, the sidebar organisation and the Bot overview are read
+    /// only when the change touched them (or nothing is held yet). A pass the
+    /// reader asked for after a mutation of their own reads everything.
+    async fn read_catalog_delta(
+        &self,
+        workspace_policy: WorkspaceReloadPolicy,
+        workspaces_stale: bool,
+        no_workspaces_held: bool,
+    ) -> (
+        Result<Result<Vec<AgentSession>, BackendError>, tokio::task::JoinError>,
+        Option<Vec<vibex_backend::WorkspaceSummary>>,
+        bool,
+    ) {
+        let backend = self.backend.clone();
+        let force_full = workspace_policy == WorkspaceReloadPolicy::Always;
+        let synced = crate::runtime::handle()
+            .spawn(async move { backend.sync_session_catalog(force_full).await })
+            .await;
+        let sync = match synced {
+            Ok(Ok(sync)) => sync,
+            Ok(Err(error)) => return (Ok(Err(error)), None, true),
+            Err(error) => return (Err(error), None, true),
+        };
+        let fetch_workspaces = sync.workspaces_changed
+            || no_workspaces_held
+            || (workspace_policy == WorkspaceReloadPolicy::IfStale && workspaces_stale);
+        let workspaces = self.workspace_backend.clone();
+        let workspaces_fut = async move {
+            if !fetch_workspaces {
+                return None;
+            }
+            crate::runtime::handle()
+                .spawn(async move { workspaces.list_workspaces().await })
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        let sidebar_fut = async {
+            if sync.sidebar_changed {
+                self.reload_sidebar().await.is_ok()
+            } else {
+                true
+            }
+        };
+        let (fetched_spaces, sidebar_read) = tokio::join!(workspaces_fut, sidebar_fut);
+        if !sidebar_read || (fetch_workspaces && fetched_spaces.is_none()) {
+            // A projection the change touched could not be read; forget the
+            // revision so the next pass reads it again instead of trusting it.
+            self.backend.reset_session_catalog();
+        }
+        let refresh_bots = sync.full || sync.sessions_changed || sync.sidebar_changed;
+        (Ok(Ok(sync.sessions)), fetched_spaces, refresh_bots)
     }
 
     /// Keeps the per-session draft map on the device.
@@ -24226,6 +24296,12 @@ mod background_send_reconciliation_tests {
         create_keys: Vec<Option<String>>,
         open_results: Vec<BackendResult<AgentSession>>,
         list_sessions_calls: usize,
+        /// Answers like a runtime with `catalog_delta_v1`.
+        catalog_delta: bool,
+        catalog_syncs: Vec<vibex_backend::SessionCatalogSync>,
+        catalog_sync_calls: usize,
+        catalog_forced: usize,
+        catalog_resets: usize,
     }
 
     #[derive(Clone)]
@@ -24244,6 +24320,33 @@ mod background_send_reconciliation_tests {
     impl AgentBackend for FakeReconcileAgentBackend {
         fn subscribe(&self) -> BackendResult<Box<dyn vibex_backend::BackendEventSubscription>> {
             Ok(Box::new(PendingEventsSubscription))
+        }
+
+        fn session_catalog_delta(&self) -> bool {
+            self.state.lock().unwrap().catalog_delta
+        }
+
+        fn sync_session_catalog(
+            &self,
+            force_full: bool,
+        ) -> BackendFuture<'_, vibex_backend::SessionCatalogSync> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                guard.catalog_sync_calls += 1;
+                if force_full {
+                    guard.catalog_forced += 1;
+                }
+                if guard.catalog_syncs.is_empty() {
+                    Err(BackendError::offline("test_offline", "no scripted sync"))
+                } else {
+                    Ok(guard.catalog_syncs.remove(0))
+                }
+            })
+        }
+
+        fn reset_session_catalog(&self) {
+            self.state.lock().unwrap().catalog_resets += 1;
         }
 
         fn list_sessions(&self, _include_archived: bool) -> BackendFuture<'_, Vec<AgentSession>> {
@@ -25597,6 +25700,119 @@ mod background_send_reconciliation_tests {
         >()))
         .unwrap();
         app.wait_for("permanent-errors-non-blocking-ok").unwrap();
+    }
+
+    /// Counts sidebar-organisation reads.
+    struct CountingSidebarBackend {
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl SidebarBackend for CountingSidebarBackend {
+        fn sidebar_organization(&self) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(RemoteSidebarOrganizationSnapshot::default()) })
+        }
+
+        fn mutate_sidebar_organization(
+            &self,
+            _mutation: RemoteSidebarOrganizationMutation,
+            _expected_revision: Option<u64>,
+        ) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            Box::pin(async { Ok(RemoteSidebarOrganizationSnapshot::default()) })
+        }
+    }
+
+    /// Against a runtime with catalogue revisions, a resume or reconnect whose
+    /// catalogue did not move costs one catalogue read: the workspace list and
+    /// the sidebar organisation are read only when the change touched them,
+    /// and a reload after the reader's own mutation reads everything.
+    #[component]
+    fn CatalogDeltaReloadView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            catalog_delta: true,
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (mut service, session_id, workspace) = build_service_with_session(Arc::new(backend));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        service.workspace_backend = Arc::new(FakeReconcileWorkspaceBackend {
+            workspaces: Arc::new(Mutex::new(vec![workspace.clone()])),
+            list_calls: list_calls.clone(),
+            temp_root: "/tmp/vibex-temp".to_owned(),
+        });
+        // The workspace list was read on an earlier pass and nothing staled it.
+        service.workspaces_stale.set(false);
+        let sidebar_reads = Arc::new(AtomicUsize::new(0));
+        service.sidebar_backend = Arc::new(CountingSidebarBackend {
+            reads: sidebar_reads.clone(),
+        });
+        let session = make_session(
+            session_id,
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        let sync = |changed: bool| vibex_backend::SessionCatalogSync {
+            sessions: vec![session.clone()],
+            full: false,
+            sessions_changed: changed,
+            sidebar_changed: changed,
+            workspaces_changed: changed,
+        };
+        backend_state.lock().unwrap().catalog_syncs.extend([
+            sync(false),
+            sync(true),
+            vibex_backend::SessionCatalogSync::full(vec![session.clone()]),
+        ]);
+
+        let check_service = service.clone();
+        spawn(async move {
+            let counts = || {
+                let guard = backend_state.lock().unwrap();
+                (
+                    guard.catalog_sync_calls,
+                    guard.list_sessions_calls,
+                    list_calls.load(Ordering::SeqCst),
+                    sidebar_reads.load(Ordering::SeqCst),
+                    guard.catalog_forced,
+                )
+            };
+            // 1. A resume with nothing new: one catalogue read and nothing else.
+            let quiet_listed = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::IfStale)
+                .await;
+            let quiet_counts = counts();
+            let quiet = quiet_listed && quiet_counts == (1, 0, 0, 0, 0);
+            // 2. A change that touched the projections re-reads them.
+            let touched = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await
+                && counts() == (2, 0, 1, 1, 0);
+            // 3. After the reader's own mutation the catalogue is read whole.
+            let forced = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::Always)
+                .await
+                && counts() == (3, 0, 2, 2, 1);
+            let resets = backend_state.lock().unwrap().catalog_resets;
+            check_service.shutdown();
+            status.set(if quiet && touched && forced && resets == 0 {
+                "catalog-delta-ok".to_owned()
+            } else {
+                format!(
+                    "catalog-delta-failed {quiet_listed} {quiet_counts:?} {touched} {forced} {resets}"
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn a_catalogue_delta_reload_reads_only_what_the_change_touched() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<CatalogDeltaReloadView>())).unwrap();
+        app.wait_for("catalog-delta-ok").unwrap();
     }
 
     #[component]

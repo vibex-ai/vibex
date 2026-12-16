@@ -361,6 +361,10 @@ pub(super) struct RemoteReadState {
     /// Set by the coalesced path right before it starts a pass that may skip
     /// the Agent and Profile catalogue; consumed by the pass itself.
     pub(super) overview_light_next: bool,
+    /// Set by the coalesced path right before it starts a pass: an
+    /// invalidation may be answered by a catalogue delta, while a direct pass
+    /// follows this shell's own mutation and reads the catalogue whole.
+    pub(super) overview_delta_next: bool,
     /// A queued follow-up must re-read the catalogue (a reconnect asked).
     pub(super) overview_needs_catalog: bool,
     /// A full pass has installed the catalogue for this authority.
@@ -382,6 +386,7 @@ impl Default for RemoteReadState {
             overview: OverviewCoalescer::default(),
             overview_followup_task: None,
             overview_light_next: false,
+            overview_delta_next: false,
             overview_needs_catalog: false,
             overview_catalog_loaded: false,
             delegated_last_pass_at: None,

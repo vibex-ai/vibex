@@ -366,6 +366,9 @@ impl RemoteClientConfig {
             "server_events".to_string(),
             "binary_terminal".to_string(),
             "binary_file_contract".to_string(),
+            // `sidebar` events name the catalogue revision behind them, so a
+            // client already holding it skips the read (see `catalog.rs`).
+            vibex_core::REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string(),
         ];
         for cap in extra_client_capabilities()
             .into_iter()
@@ -1520,6 +1523,12 @@ pub trait RemoteTransport: BackendBound {
     fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
         None
     }
+    /// The session-catalogue mirror of this connection, shared by every backend
+    /// built over this transport or a clone of it. `None` lets each backend
+    /// keep its own.
+    fn session_catalog(&self) -> Option<Arc<crate::SessionCatalogMirror>> {
+        None
+    }
     fn send_device_rpc_response(
         &self,
         _response: RemoteDeviceRpcResponseV2,
@@ -1738,6 +1747,7 @@ struct TransportInner {
     relay_server_live_preview_allowed: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
+    session_catalog: Arc<crate::SessionCatalogMirror>,
 }
 
 #[derive(Debug)]
@@ -1826,6 +1836,7 @@ impl TransportInner {
             relay_server_live_preview_allowed: AtomicBool::new(true),
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: Arc::new(RemoteRpcGate::default()),
+            session_catalog: Arc::default(),
         }
     }
 }
@@ -3424,6 +3435,10 @@ impl RemoteTransport for DirectWebSocketTransport {
         Some(self.inner.rpc_gate.clone())
     }
 
+    fn session_catalog(&self) -> Option<Arc<crate::SessionCatalogMirror>> {
+        Some(self.inner.session_catalog.clone())
+    }
+
     fn probe_online(&self) -> BackendFuture<'_, bool> {
         Box::pin(async move { self.probe().await.map(|_| true) })
     }
@@ -3755,6 +3770,10 @@ impl RemoteTransport for RelayE2eeTransport {
     #[cfg(not(target_family = "wasm"))]
     fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
         Some(self.inner.rpc_gate.clone())
+    }
+
+    fn session_catalog(&self) -> Option<Arc<crate::SessionCatalogMirror>> {
+        Some(self.inner.session_catalog.clone())
     }
 
     fn probe_online(&self) -> BackendFuture<'_, bool> {
@@ -6245,6 +6264,7 @@ pub struct AutoRemoteTransport {
     phone_frame_ack_handler: Shared<Mutex<Option<PhoneFrameAckHandler>>>,
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
+    session_catalog: Arc<crate::SessionCatalogMirror>,
 }
 
 impl fmt::Debug for AutoRemoteTransport {
@@ -6293,6 +6313,7 @@ impl AutoRemoteTransport {
             phone_frame_ack_handler: Shared::new(Mutex::new(None)),
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: Arc::new(RemoteRpcGate::default()),
+            session_catalog: Arc::default(),
         })
     }
 
@@ -6841,6 +6862,12 @@ impl RemoteTransport for AutoRemoteTransport {
     #[cfg(not(target_family = "wasm"))]
     fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
         Some(self.rpc_gate.clone())
+    }
+
+    /// One catalogue mirror whichever route it is on: both routes reach the
+    /// same runtime, and its catalogue epoch says when that stops being true.
+    fn session_catalog(&self) -> Option<Arc<crate::SessionCatalogMirror>> {
+        Some(self.session_catalog.clone())
     }
 
     fn update_subscription(

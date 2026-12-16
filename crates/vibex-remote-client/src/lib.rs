@@ -10,6 +10,7 @@
 
 mod backend;
 mod binary;
+mod catalog;
 mod credentials;
 mod lan_pairing;
 mod pairing;
@@ -20,6 +21,7 @@ mod zero_config_pairing;
 
 pub use backend::*;
 pub use binary::*;
+pub use catalog::*;
 pub use credentials::*;
 pub use lan_pairing::*;
 pub use pairing::*;

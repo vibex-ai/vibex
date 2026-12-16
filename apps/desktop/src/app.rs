@@ -33617,8 +33617,10 @@ impl VibexWorkbench {
     fn start_coalesced_agent_overview(&mut self, cx: &mut Context<Self>) {
         let needs_catalog = std::mem::take(&mut self.remote_reads.overview_needs_catalog);
         self.remote_reads.overview_light_next = !needs_catalog;
+        self.remote_reads.overview_delta_next = true;
         self.load_agent_overview(cx);
         self.remote_reads.overview_light_next = false;
+        self.remote_reads.overview_delta_next = false;
     }
 
     /// Marks the overview pass settled and schedules the follow-up a request
@@ -33667,6 +33669,10 @@ impl VibexWorkbench {
         // a mutation or a registry change that may have touched the catalogue.
         let include_agent_catalog = !std::mem::take(&mut self.remote_reads.overview_light_next)
             || !self.remote_reads.overview_catalog_loaded;
+        // An invalidation-driven pass may read only what changed in the
+        // session catalogue (a runtime with `catalog_delta_v1`), and then only
+        // the projections the change touched. A direct pass reads it all.
+        let catalog_delta = std::mem::take(&mut self.remote_reads.overview_delta_next);
         let authority = self.ui_state.sidebar.active_authority().to_string();
         let reconciles_optimistic_session_deletions =
             self.optimistic_session_deletion_reconciliation_pending;
@@ -33697,13 +33703,29 @@ impl VibexWorkbench {
             } else {
                 Vec::new()
             };
+        // The workspace list the shell already holds stands in for a re-read
+        // when the catalogue says no workspace changed. An optimistic project
+        // deletion filters that list, so it is never reused while one is open.
+        let held_workspaces = (catalog_delta
+            && !reconciles_optimistic_project_deletions
+            && self.optimistically_removed_project_ids.is_empty()
+            && !self.workspaces.is_empty())
+        .then(|| self.workspaces.clone());
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let sessions = if let Some(shared_agent) = shared_agent {
-                shared_agent.list_sessions(false).await?
+            let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
+                shared_agent.sync_session_catalog(!catalog_delta).await?
             } else {
-                backend.agent().list_sessions(false).await?
+                backend.agent().sync_session_catalog(!catalog_delta).await?
             };
+            // A projection the change touched that this pass then fails to
+            // read would stay stale until the next change: forget the revision
+            // so the next pass reads everything.
+            let forget_catalog = || match shared_agent.as_ref() {
+                Some(shared_agent) => shared_agent.reset_session_catalog(),
+                None => backend.agent().reset_session_catalog(),
+            };
+            let sessions = catalog.sessions;
             let pending_submissions = local_authority
                 .as_ref()
                 .and_then(|runtime| {
@@ -33714,32 +33736,59 @@ impl VibexWorkbench {
                         .ok()
                 })
                 .unwrap_or_default();
-            let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = backend
-                .workspace()
-                .list_workspaces()
-                .await?
-                .into_iter()
-                .map(|summary| (summary.project, summary.workspace))
-                .collect();
-            let agent_catalog = if include_agent_catalog {
-                let agents = backend
-                    .management()
-                    .list_agents(AgentListRequest {
-                        include_disabled: true,
+            let held_workspaces = held_workspaces.filter(|held| {
+                !catalog.workspaces_changed
+                    && sessions.iter().all(|session| {
+                        held.iter()
+                            .any(|(_, workspace)| workspace.id == session.workspace_id)
                     })
-                    .await
-                    .map(|response| new_session_agent_snapshots(response.agents))
-                    .unwrap_or_default();
-                let profiles = backend.management().list_profiles().await?;
-                Some((agents, profiles))
+            });
+            let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = match held_workspaces {
+                Some(held) => held,
+                None => match backend.workspace().list_workspaces().await {
+                    Ok(summaries) => summaries
+                        .into_iter()
+                        .map(|summary| (summary.project, summary.workspace))
+                        .collect(),
+                    Err(error) => {
+                        forget_catalog();
+                        return Err(error);
+                    }
+                },
+            };
+            let agent_catalog = if include_agent_catalog {
+                let read = async {
+                    let agents = backend
+                        .management()
+                        .list_agents(AgentListRequest {
+                            include_disabled: true,
+                        })
+                        .await
+                        .map(|response| new_session_agent_snapshots(response.agents))
+                        .unwrap_or_default();
+                    let profiles = backend.management().list_profiles().await?;
+                    Ok::<_, vibex_backend::BackendError>((agents, profiles))
+                };
+                match read.await {
+                    Ok(agent_catalog) => Some(agent_catalog),
+                    Err(error) => {
+                        forget_catalog();
+                        return Err(error);
+                    }
+                }
             } else {
                 None
             };
-            let remote_sidebar_organization = if local_authority.is_none() {
-                backend.sidebar().sidebar_organization().await.ok()
-            } else {
-                None
-            };
+            let remote_sidebar_organization =
+                if local_authority.is_none() && catalog.sidebar_changed {
+                    let organization = backend.sidebar().sidebar_organization().await.ok();
+                    if organization.is_none() {
+                        forget_catalog();
+                    }
+                    organization
+                } else {
+                    None
+                };
             Ok::<_, vibex_backend::BackendError>((
                 sessions,
                 pending_submissions,
