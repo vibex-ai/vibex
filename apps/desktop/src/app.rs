@@ -103169,14 +103169,18 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    /// Wraps a right-side editor or integrated panel in a borderless, rounded
-    /// inset color-block card framed by the workbench background.
+    /// Wraps a right-side editor or integrated panel in a rounded inset
+    /// color-block card framed by the workbench background. Its 1px border uses
+    /// the same surface tone so panels read as borderless on matching content
+    /// while preserving a crisp edge when an embedded surface (such as a
+    /// terminal or browser) matches the outer page background.
     fn inset_right_panel_frame(
         content: impl IntoElement,
         right_gap: f32,
         floating: bool,
         cx: &App,
     ) -> Div {
+        let surface = theme::semantic_color("right-rail-surface", cx.theme().is_dark());
         div()
             .flex_1()
             .min_w_0()
@@ -103193,10 +103197,9 @@ impl VibexWorkbench {
                     .min_h_0()
                     .rounded(px(RIGHT_PANEL_INSET_RADIUS))
                     .overflow_hidden()
-                    .bg(theme::semantic_color(
-                        "right-rail-surface",
-                        cx.theme().is_dark(),
-                    ))
+                    .border_1()
+                    .border_color(surface)
+                    .bg(surface)
                     .when(floating, |this| this.shadow_lg().occlude())
                     .child(content),
             )
@@ -156291,7 +156294,7 @@ Intro paragraph.
     }
 
     #[test]
-    fn right_panels_render_as_borderless_rounded_inset_cards() {
+    fn right_panels_render_as_rounded_inset_cards_with_surface_border() {
         let source = include_str!("app.rs");
         let frame = source
             .split_once("    fn inset_right_panel_frame(")
@@ -156301,7 +156304,9 @@ Intro paragraph.
         assert!(frame.contains(".rounded(px(RIGHT_PANEL_INSET_RADIUS))"));
         assert!(frame.contains(".overflow_hidden()"));
         assert!(frame.contains("\"right-rail-surface\""));
-        assert!(!frame.contains(".border_"));
+        assert!(frame.contains(".border_1()"));
+        assert!(frame.contains(".border_color(surface)"));
+        assert!(frame.contains(".bg(surface)"));
 
         let shell = source
             .split_once("        let preview_panel = preview_animation.render_child.then(|| {")

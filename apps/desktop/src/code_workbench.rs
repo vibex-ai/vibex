@@ -28743,6 +28743,7 @@ impl Render for CodeWorkbenchFixture {
                     .into_any_element(),
             }
         } else {
+            let surface = rail_surface(cx);
             h_flex()
                 .size_full()
                 .min_w_0()
@@ -28757,7 +28758,9 @@ impl Render for CodeWorkbenchFixture {
                         .min_h_0()
                         .rounded(px(10.0))
                         .overflow_hidden()
-                        .bg(rail_surface(cx))
+                        .border_1()
+                        .border_color(surface)
+                        .bg(surface)
                         .child(self.workbench.clone()),
                 )
                 .child(
@@ -28767,7 +28770,9 @@ impl Render for CodeWorkbenchFixture {
                         .flex_none()
                         .rounded(px(10.0))
                         .overflow_hidden()
-                        .bg(rail_surface(cx))
+                        .border_1()
+                        .border_color(surface)
+                        .bg(surface)
                         .child(
                             self.right_rail
                                 .clone()
