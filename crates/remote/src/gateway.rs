@@ -61,6 +61,7 @@ use vibex_db::RemotePairingOfferRepository;
 use vibex_terminal::TerminalManager;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use super::connection_auth::{self, ConnectionAuth};
 use super::lan_pairing::{LanPairingCoordinator, normalize_https_origin};
 use super::pairing_v2::secure_secret;
 use super::zero_config_pairing::{
@@ -1697,6 +1698,7 @@ impl RemoteGateway {
             expires_at_ms: i64::MAX,
             proof_challenge: context.proof_challenge.clone(),
             relay_authenticated: true,
+            connection_auth: None,
         };
         let session_crypto = verify_hello_device_identity(&state, hello, &ticket)?;
         let selected_protocol = RemoteProtocolVersionRange::v2()
@@ -1782,6 +1784,8 @@ impl RemoteGateway {
             RemoteJsonMessageV2::RpcRequest(request) => {
                 let proof = self.relay_authenticated_proof(context, authenticated_proof)?;
                 if let Some(outbound) = session_outbound {
+                    let connection_auth =
+                        attachment_tasks.connection_auth(&self.inner.db_path, proof)?;
                     let rpcs =
                         attachment_tasks.rpcs(state.config.max_in_flight_rpcs_per_connection);
                     let permit = match rpcs.acquire(&request) {
@@ -1795,7 +1799,14 @@ impl RemoteGateway {
                     let device_role = ticket.auth.device_role;
                     let outbound = outbound.clone();
                     rpcs.spawn(async move {
-                        let response = run_rpc_isolated(state, proof, device_role, request).await;
+                        let response = run_rpc_isolated(
+                            state,
+                            proof,
+                            device_role,
+                            request,
+                            Some(connection_auth),
+                        )
+                        .await;
                         // The slot covers execution only: a session whose
                         // outbound queue is full must not keep refusing new
                         // RPCs while finished responses wait for room. The
@@ -1816,6 +1827,7 @@ impl RemoteGateway {
                             proof.clone(),
                             ticket.auth.device_role,
                             request,
+                            None,
                         )
                         .await,
                     )])
@@ -2253,6 +2265,7 @@ impl RemoteGateway {
                 expires_at_ms: i64::MAX,
                 proof_challenge: context.proof_challenge.clone(),
                 relay_authenticated: true,
+                connection_auth: None,
             },
         ))
     }
@@ -2601,6 +2614,9 @@ pub enum RelayRemoteOutbound {
 pub struct RelayAttachmentTasks {
     tasks: HashMap<String, JoinHandle<()>>,
     rpcs: Option<ConnectionRpcs>,
+    /// The session's authentication, established at its first RPC and
+    /// answering for every RPC after it; see `connection_auth`.
+    connection_auth: Option<ConnectionAuth>,
 }
 
 impl std::fmt::Debug for RelayAttachmentTasks {
@@ -2617,6 +2633,28 @@ impl std::fmt::Debug for RelayAttachmentTasks {
 }
 
 impl RelayAttachmentTasks {
+    /// The session's connection context for `proof`, established from the
+    /// store the first time. A context that was rejected stays rejected: it
+    /// answers every later RPC with its error until the session is replaced,
+    /// rather than being re-established over a grant that changed under it.
+    fn connection_auth(
+        &mut self,
+        db_path: &std::path::Path,
+        proof: &RemoteAuthProof,
+    ) -> VibexResult<ConnectionAuth> {
+        if let Some(existing) = &self.connection_auth
+            && existing.matches(proof)
+        {
+            return Ok(existing.clone());
+        }
+        let connection = open_migrated_database(db_path)?;
+        let established = ConnectionAuth::establish(&connection, db_path, proof)?;
+        if let Some(previous) = self.connection_auth.replace(established.clone()) {
+            flush_connection_auth_in_background(previous);
+        }
+        Ok(established)
+    }
+
     fn rpcs(&mut self, max_in_flight: usize) -> &mut ConnectionRpcs {
         self.rpcs
             .get_or_insert_with(|| ConnectionRpcs::new(max_in_flight))
@@ -2648,6 +2686,24 @@ impl Drop for RelayAttachmentTasks {
     fn drop(&mut self) {
         for (_, task) in self.tasks.drain() {
             task.abort();
+        }
+        if let Some(connection_auth) = self.connection_auth.take() {
+            flush_connection_auth_in_background(connection_auth);
+        }
+    }
+}
+
+/// Writes a closing connection's pending read audits and last activity off
+/// the async workers when a runtime is available, inline otherwise.
+fn flush_connection_auth_in_background(connection_auth: ConnectionAuth) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(move || {
+                let _ = connection_auth.flush();
+            });
+        }
+        Err(_) => {
+            let _ = connection_auth.flush();
         }
     }
 }
@@ -2931,6 +2987,10 @@ struct WsTicketRecord {
     expires_at_ms: i64,
     proof_challenge: String,
     relay_authenticated: bool,
+    /// Set once a Direct socket has completed its hello. Live frames and
+    /// RPCs on the socket are then checked against it instead of
+    /// authenticating again; see `connection_auth`.
+    connection_auth: Option<ConnectionAuth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -4144,6 +4204,7 @@ async fn issue_ws_ticket(
             expires_at_ms,
             proof_challenge: proof_challenge.clone(),
             relay_authenticated: false,
+            connection_auth: None,
         },
     );
     Json(RemoteWsTicketResponse {
@@ -4304,6 +4365,31 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
             return;
         }
     };
+    // The ticket and the hello have proved the device; from here the socket
+    // answers for it through one context instead of authenticating per frame.
+    let connection_auth = match run_blocking_gateway({
+        let db_path = state.db_path.clone();
+        let proof = ticket.proof.clone();
+        move || {
+            let connection = open_migrated_database(&db_path)?;
+            ConnectionAuth::establish(&connection, &db_path, &proof)
+        }
+    })
+    .await
+    {
+        Ok(connection_auth) => connection_auth,
+        Err(error) => {
+            close_with_error(&outbound_tx, error).await;
+            finish_writer(outbound_tx, writer_task).await;
+            return;
+        }
+    };
+    let ticket = WsTicketRecord {
+        connection_auth: Some(connection_auth.clone()),
+        ..ticket
+    };
+    let mut grant_epoch = connection_auth.epoch_changes();
+    let mut grant_rejections = connection_auth.rejections();
     let Some(selected_protocol) = RemoteProtocolVersionRange::v2().negotiate(hello.protocol_range)
     else {
         close_with_reason(
@@ -4402,6 +4488,9 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_activity = tokio::time::Instant::now();
     let mut last_ping_sent: Option<tokio::time::Instant> = None;
+    let revalidate_after_ms = i64::try_from(state.config.ws_keepalive_interval_ms)
+        .unwrap_or(i64::MAX)
+        .max(1_000);
 
     loop {
         tokio::select! {
@@ -4416,7 +4505,31 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                 }
                 break;
             }
+            changed = grant_rejections.changed() => {
+                let reason = changed
+                    .ok()
+                    .and_then(|()| grant_rejections.borrow_and_update().clone());
+                if let Some(reason) = reason {
+                    close_with_reason(&outbound_tx, reason).await;
+                }
+                break;
+            }
+            changed = grant_epoch.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                // The device's grant was touched in this process. A grant
+                // that no longer holds is reported on `grant_rejections`,
+                // which closes the socket on the next turn of this loop.
+                revalidate_connection_auth(&state, &connection_auth).await;
+            }
             _ = keepalive.tick() => {
+                // Another process sharing the database (a CLI revoke) cannot
+                // bump this process's epoch; an idle socket re-reads its grant
+                // at the keepalive cadence instead.
+                if connection_auth.validated_age_ms() >= revalidate_after_ms {
+                    revalidate_connection_auth(&state, &connection_auth).await;
+                }
                 let idle = last_activity.elapsed();
                 if idle >= idle_timeout {
                     break;
@@ -4488,7 +4601,22 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     // that has gone away.
     rpcs.shutdown().await;
     state.registry.unregister(&connection_id);
+    // The reads this socket made are written now rather than at the end of
+    // the minute, together with its last activity.
+    let _ = run_blocking_gateway(move || connection_auth.flush()).await;
     finish_writer(outbound_tx, writer_task).await;
+}
+
+/// Confirms a socket's grant against the store. A grant that no longer holds
+/// rejects the context, which the socket's loop sees on its rejection watch.
+async fn revalidate_connection_auth(state: &GatewayState, connection_auth: &ConnectionAuth) {
+    let db_path = state.db_path.clone();
+    let connection_auth = connection_auth.clone();
+    let _ = run_blocking_gateway(move || {
+        let connection = open_migrated_database(&db_path)?;
+        connection_auth.validate(&connection)
+    })
+    .await;
 }
 
 struct SessionCryptoConfirmation {
@@ -4781,9 +4909,11 @@ async fn handle_active_text(
             let state = state.clone();
             let proof = ticket.proof.clone();
             let device_role = ticket.auth.device_role;
+            let connection_auth = ticket.connection_auth.clone();
             let outbound = outbound.clone();
             rpcs.spawn(async move {
-                let response = run_rpc_isolated(state, proof, device_role, request).await;
+                let response =
+                    run_rpc_isolated(state, proof, device_role, request, connection_auth).await;
                 // The slot covers execution only. Waiting for room in a full
                 // outbound queue while holding it would let one slow reader
                 // turn every new RPC into `remote_rpc_concurrency_limit`. The
@@ -5153,6 +5283,9 @@ fn authenticate_active_ticket(
     ticket: &WsTicketRecord,
 ) -> VibexResult<RemoteAuthContext> {
     let connection = open_migrated_database(&state.db_path)?;
+    if let Some(connection_auth) = &ticket.connection_auth {
+        return connection_auth.authenticate(&connection);
+    }
     if !ticket.relay_authenticated {
         return RemoteTrustService::authenticate(&connection, ticket.proof.clone());
     }
@@ -6053,11 +6186,15 @@ async fn run_rpc_isolated(
     proof: RemoteAuthProof,
     device_role: RemoteDeviceRole,
     request: RemoteRpcRequestV2,
+    connection_auth: Option<ConnectionAuth>,
 ) -> RemoteRpcResponseV2 {
     let request_id = request.request_id.clone();
     let correlation_id = request.correlation_id.clone();
     let deadline = rpc_timeout(request.timeout_class);
     let cancellable = rpc_is_cancellable(&request);
+    // The same classification decides which reads may be audited in
+    // aggregate: a request that is not provably read-only is audited per call.
+    let read_only = cancellable;
     let handle = tokio::runtime::Handle::current();
     let outcome = if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
         // Dropped when this future completes or is dropped; a read watching
@@ -6065,16 +6202,20 @@ async fn run_rpc_isolated(
         let (_cancel, cancelled) = oneshot::channel::<()>();
         let blocking_handle = handle.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            blocking_handle.block_on(async move {
-                if !cancellable {
-                    return Some(process_rpc(&state, &proof, device_role, request).await);
-                }
-                tokio::select! {
-                    biased;
-                    _ = cancelled => None,
-                    response = process_rpc(&state, &proof, device_role, request) => Some(response),
-                }
-            })
+            blocking_handle.block_on(connection_auth::run_scoped(
+                connection_auth,
+                read_only,
+                async move {
+                    if !cancellable {
+                        return Some(process_rpc(&state, &proof, device_role, request).await);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => None,
+                        response = process_rpc(&state, &proof, device_role, request) => Some(response),
+                    }
+                },
+            ))
         });
         match tokio::time::timeout(deadline, worker).await {
             Ok(Ok(Some(response))) => return response,
@@ -6091,9 +6232,16 @@ async fn run_rpc_isolated(
             Err(_) => Err(rpc_timeout_error(deadline)),
         }
     } else {
-        tokio::time::timeout(deadline, process_rpc(&state, &proof, device_role, request))
-            .await
-            .map_err(|_| rpc_timeout_error(deadline))
+        tokio::time::timeout(
+            deadline,
+            connection_auth::run_scoped(
+                connection_auth,
+                read_only,
+                process_rpc(&state, &proof, device_role, request),
+            ),
+        )
+        .await
+        .map_err(|_| rpc_timeout_error(deadline))
     };
     match outcome {
         Ok(response) => response,
@@ -6724,15 +6872,13 @@ fn authorize_device_management(
     request_id: &RequestId,
     correlation_id: Option<&vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
-    let auth = RemoteTrustService::authenticate(connection, proof.clone())?;
-    RemoteTrustService::authorize_action(
+    RemoteTrustService::authorize_request(
         connection,
-        &auth,
+        proof.clone(),
         action,
         Some(request_id.clone()),
         correlation_id.cloned(),
-    )?;
-    Ok(auth)
+    )
 }
 
 fn validate_mutation_contract(
@@ -6854,7 +7000,7 @@ fn cached_rpc_response(
     proof: &RemoteAuthProof,
 ) -> VibexResult<Option<RemoteRpcResponseV2>> {
     let connection = open_migrated_database(&state.db_path)?;
-    let auth = RemoteTrustService::authenticate(&connection, proof.clone())?;
+    let auth = RemoteTrustService::authenticate_request(&connection, proof.clone())?;
     if auth.device_id != key.device_id {
         return Err(VibexError::new(
             ErrorCategory::Permission,
@@ -8373,6 +8519,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 30_000,
             proof_challenge: "unused-test-challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         let state = gateway_state_for_test(&gateway);
         assert!(authorize_live_action(&state, &ticket, RemoteActionClass::ReadProject).is_ok());
@@ -8412,6 +8559,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 30_000,
             proof_challenge: "unused-test-challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         let frame = RemoteBinaryFrame {
             header: RemoteBinaryFrameHeader {
@@ -8502,6 +8650,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 30_000,
             proof_challenge: "proof-challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         let hello = RemoteHello {
             client_id: "non-contributory-client".to_string(),
@@ -8580,6 +8729,7 @@ mod tests {
                 expires_at_ms: unix_timestamp_ms() + 30_000,
                 proof_challenge: "proof-challenge".to_string(),
                 relay_authenticated: false,
+                connection_auth: None,
             };
             let hello = RemoteHello {
                 client_id: "role-check".to_string(),
@@ -8932,6 +9082,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 60_000,
             proof_challenge: "challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         // The ticket says client; the stored role still decides.
         let ticket = WsTicketRecord {
@@ -8943,6 +9094,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 60_000,
             proof_challenge: "challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         let (outbound_tx, _outbound_rx) = mpsc::channel(4);
         let mut frames = gateway.subscribe_phone_frames();
@@ -11033,7 +11185,8 @@ mod tests {
                 .unwrap(),
             ),
         );
-        let response = run_rpc_isolated(state, admin, RemoteDeviceRole::Client, request).await;
+        let response =
+            run_rpc_isolated(state, admin, RemoteDeviceRole::Client, request, None).await;
         assert!(
             response.error.is_none(),
             "unexpected RPC error: {:?}",
@@ -11152,6 +11305,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 60_000,
             proof_challenge: "challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         let (outbound_tx, _outbound_rx) = mpsc::channel(4);
         let mut sequences = HashMap::new();
@@ -11251,6 +11405,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 60_000,
             proof_challenge: "challenge".to_string(),
             relay_authenticated: true,
+            connection_auth: None,
         };
         let direct_ticket = WsTicketRecord {
             proof,
@@ -11258,6 +11413,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 60_000,
             proof_challenge: "challenge".to_string(),
             relay_authenticated: false,
+            connection_auth: None,
         };
         let (outbound_tx, _outbound_rx) = mpsc::channel(4);
         let mut sequences = HashMap::new();
@@ -11358,6 +11514,7 @@ mod tests {
             expires_at_ms: unix_timestamp_ms() + 60_000,
             proof_challenge: "chal-1".to_string(),
             relay_authenticated: true,
+            connection_auth: None,
         };
         let (outbound_tx, mut outbound_rx) = mpsc::channel(4);
         let mut sequences = HashMap::new();
@@ -13235,5 +13392,459 @@ mod tests {
         );
         // A tiny limit keeps every slot general.
         assert_eq!(ConnectionRpcs::new(1).reserved.available_permits(), 0);
+    }
+
+    fn remote_audits_for_test(db_path: &FsPath) -> Vec<vibex_core::RemoteAuditRecord> {
+        let connection = open_migrated_database(db_path).unwrap();
+        vibex_db::RemoteAuditRepository::list(
+            &connection,
+            &vibex_core::RemoteAuditListRequest {
+                device_id: None,
+                limit: Some(500),
+            },
+        )
+        .unwrap()
+    }
+
+    /// Aggregated `ReadDeviceManagement` rows: allowed, and tied to no request.
+    fn aggregated_device_reads(db_path: &FsPath) -> Vec<vibex_core::RemoteAuditRecord> {
+        remote_audits_for_test(db_path)
+            .into_iter()
+            .filter(|row| {
+                row.action == vibex_core::RemoteAuditAction::PermissionAllowed
+                    && row.request_id.is_none()
+                    && row.target_id.as_deref() == Some("ReadDeviceManagement")
+            })
+            .collect()
+    }
+
+    /// Waits for a connection that is closing to write its read counts.
+    async fn wait_for_device_reads(db_path: &FsPath, expected: u32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let total = aggregated_device_reads(db_path)
+                .iter()
+                .map(|row| row.event_count)
+                .sum::<u32>();
+            if total == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {expected} aggregated reads, found {total}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn list_devices_rpc(auth: &RemoteAuthProof) -> RemoteRpcRequestV2 {
+        RemoteRpcRequestV2::new(
+            RemoteOperationKind::DeviceManagement,
+            Some(
+                serde_json::to_value(RemoteDeviceRequest::ListDevices(RemoteDeviceListRequest {
+                    auth: auth.clone(),
+                }))
+                .unwrap(),
+            ),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_rpcs_audit_reads_in_aggregate_and_mutations_per_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("connection-audit.db");
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            &db_path,
+            dir.path().join("identity.json"),
+        );
+        let admin = pair_test_device(&db_path, RemoteDevicePermissionLevel::FullControl, None);
+        let target = pair_test_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, None);
+        let state = gateway_state_for_test(&gateway);
+        let connection_auth = {
+            let connection = open_migrated_database(&db_path).unwrap();
+            ConnectionAuth::establish(&connection, &db_path, &admin).unwrap()
+        };
+
+        const READS: u32 = 20;
+        let mut read_ids = Vec::new();
+        for _ in 0..READS {
+            let request = list_devices_rpc(&admin);
+            read_ids.push(request.request_id.clone());
+            let response = run_rpc_isolated(
+                state.clone(),
+                admin.clone(),
+                RemoteDeviceRole::Client,
+                request,
+                Some(connection_auth.clone()),
+            )
+            .await;
+            assert!(response.error.is_none(), "{:?}", response.error);
+        }
+        // No read wrote a row of its own: no permission decision and no
+        // per-request authentication.
+        let rows = remote_audits_for_test(&db_path);
+        assert!(rows.iter().all(|row| {
+            row.request_id
+                .as_ref()
+                .is_none_or(|request_id| !read_ids.contains(request_id))
+        }));
+        assert!(
+            rows.iter()
+                .all(|row| row.action != vibex_core::RemoteAuditAction::DeviceAuthenticated)
+        );
+
+        // A mutation on the same connection is audited per call.
+        let rename = RemoteRpcRequestV2::new(
+            RemoteOperationKind::DeviceManagement,
+            Some(
+                serde_json::to_value(RemoteDeviceRequest::RenameDevice(
+                    vibex_core::RemoteDeviceRenameRequest {
+                        auth: admin.clone(),
+                        request: vibex_core::RemoteRenameDeviceRequest {
+                            device_id: target.device_id.clone(),
+                            display_name: "Kitchen tablet".to_string(),
+                        },
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        let rename_id = rename.request_id.clone();
+        let response = run_rpc_isolated(
+            state.clone(),
+            admin.clone(),
+            RemoteDeviceRole::Client,
+            rename,
+            Some(connection_auth.clone()),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let rows = remote_audits_for_test(&db_path);
+        let decision = rows
+            .iter()
+            .find(|row| row.request_id.as_ref() == Some(&rename_id))
+            .expect("the mutation's permission decision is written per call");
+        assert_eq!(
+            decision.action,
+            vibex_core::RemoteAuditAction::PermissionAllowed
+        );
+        assert_eq!(
+            decision.target_id.as_deref(),
+            Some("MutateDeviceManagement")
+        );
+        assert_eq!(decision.event_count, 1);
+        assert!(
+            rows.iter()
+                .any(|row| row.action == vibex_core::RemoteAuditAction::DeviceRenamed)
+        );
+
+        // Closing writes the reads: one row per minute, every read counted.
+        connection_auth.flush().unwrap();
+        let aggregated = aggregated_device_reads(&db_path);
+        assert!(
+            (1..=2).contains(&aggregated.len()),
+            "the reads span at most a minute boundary: {aggregated:?}"
+        );
+        assert_eq!(
+            aggregated.iter().map(|row| row.event_count).sum::<u32>(),
+            READS
+        );
+
+        // Revoking the device refuses the connection's next RPC before it runs.
+        {
+            let connection = open_migrated_database(&db_path).unwrap();
+            RemoteTrustService::revoke_device(
+                &connection,
+                RemoteRevokeDeviceRequest {
+                    device_id: admin.device_id.clone(),
+                    reason: None,
+                },
+            )
+            .unwrap();
+        }
+        let response = run_rpc_isolated(
+            state,
+            admin.clone(),
+            RemoteDeviceRole::Client,
+            list_devices_rpc(&admin),
+            Some(connection_auth),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().error.code, "remote_device_revoked");
+    }
+
+    /// Opens a Direct socket for `auth` and completes its hello.
+    async fn connect_test_socket(
+        gateway: &RemoteGateway,
+        address: SocketAddr,
+        auth: &RemoteAuthProof,
+        device_identity: &StaticSecret,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let origin = format!("http://{address}");
+        let ticket = issue_test_ticket(gateway, auth.clone()).await;
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(ws_request(address, &origin, &ticket.subprotocol))
+                .await
+                .unwrap();
+        let device_public = PublicKey::from(device_identity);
+        let client_ephemeral = StaticSecret::random_from_rng(OsRng);
+        let identity = gateway.identity().unwrap();
+        let mut hello = RemoteHello {
+            client_id: "connection-auth-client".to_string(),
+            client_type: vibex_core::RemoteClientType::Browser,
+            app_version: "test".to_string(),
+            protocol_range: RemoteProtocolVersionRange::v2(),
+            device_id: auth.device_id.clone(),
+            device_identity_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(device_public.as_bytes()),
+            client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(PublicKey::from(&client_ephemeral).as_bytes()),
+            identity_proof: String::new(),
+            relay_auth: None,
+            transport_endpoint: None,
+            permission_context_hash: None,
+            capabilities: vec!["rpc".to_string()],
+            enabled_features: Vec::new(),
+            last_session_epoch: None,
+            cursors: Vec::new(),
+        };
+        let transcript = hello_transcript(
+            &hello,
+            &ticket.proof_challenge,
+            identity.server_id(),
+            gateway.status().session_epoch,
+        )
+        .unwrap();
+        let server_public =
+            decode_x25519_public_key(&identity.public_key_base64(), "test_server_key_invalid")
+                .unwrap();
+        let shared = device_identity.diffie_hellman(&server_public);
+        let key = derive_key(
+            shared.as_bytes(),
+            b"vibex.remote.v2.identity-proof",
+            &transcript,
+        )
+        .unwrap();
+        hello.identity_proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(authentication_tag(&key, &transcript).unwrap());
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RemoteJsonMessageV2::Control(
+                    RemoteControlMessageV2::Hello(hello),
+                ))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_json_message(&mut socket).await,
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(_))
+        ));
+        socket
+    }
+
+    async fn send_test_rpc<S>(
+        socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        request: RemoteRpcRequestV2,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RemoteJsonMessageV2::RpcRequest(request))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    fn paired_identity(db_path: &FsPath) -> (RemoteAuthProof, StaticSecret) {
+        let identity = StaticSecret::random_from_rng(OsRng);
+        let auth = pair_test_device(
+            db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(PublicKey::from(&identity).as_bytes()),
+            ),
+        );
+        (auth, identity)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_socket_closes_on_revocation_and_writes_its_reads_on_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let (auth, identity) = paired_identity(&database_path);
+        let address = gateway.start().await.unwrap().unwrap();
+        let mut socket = connect_test_socket(&gateway, address, &auth, &identity).await;
+
+        for _ in 0..3 {
+            let request = list_devices_rpc(&auth);
+            let request_id = request.request_id.clone();
+            send_test_rpc(&mut socket, request).await;
+            match next_json_message(&mut socket).await {
+                RemoteJsonMessageV2::RpcResponse(response) => {
+                    assert_eq!(response.request_id, request_id);
+                    assert!(response.error.is_none(), "{:?}", response.error);
+                }
+                other => panic!("expected an RPC response, got {other:?}"),
+            }
+        }
+
+        // Revoked through the trust service with no explicit disconnect: the
+        // socket's epoch watch closes it without waiting for a request.
+        {
+            let connection = open_migrated_database(&database_path).unwrap();
+            RemoteTrustService::revoke_device(
+                &connection,
+                RemoteRevokeDeviceRequest {
+                    device_id: auth.device_id.clone(),
+                    reason: None,
+                },
+            )
+            .unwrap();
+        }
+        match next_json_message(&mut socket).await {
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) => {
+                assert_eq!(reason.code, RemoteCloseCode::DeviceRevoked);
+                assert_eq!(reason.retry, RemoteRetryClass::Never);
+            }
+            other => panic!("expected the socket to close, got {other:?}"),
+        }
+        // The socket wrote its reads when it closed, not a row per read.
+        wait_for_device_reads(&database_path, 3).await;
+        gateway.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_rpc_after_an_out_of_process_revocation_is_refused_and_closes_the_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let (auth, identity) = paired_identity(&database_path);
+        let address = gateway.start().await.unwrap().unwrap();
+        let mut socket = connect_test_socket(&gateway, address, &auth, &identity).await;
+
+        // Another process revokes the row directly; nothing in this process is
+        // told.
+        {
+            let connection = open_migrated_database(&database_path).unwrap();
+            RemoteDeviceRepository::revoke(&connection, &auth.device_id, unix_timestamp_ms())
+                .unwrap();
+        }
+        let request = list_devices_rpc(&auth);
+        let request_id = request.request_id.clone();
+        send_test_rpc(&mut socket, request).await;
+        let mut refused = false;
+        let mut closed = false;
+        while !(refused && closed) {
+            match next_json_message(&mut socket).await {
+                RemoteJsonMessageV2::RpcResponse(response) => {
+                    assert_eq!(response.request_id, request_id);
+                    assert_eq!(response.error.unwrap().error.code, "remote_device_revoked");
+                    refused = true;
+                }
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) => {
+                    assert_eq!(reason.code, RemoteCloseCode::DeviceRevoked);
+                    closed = true;
+                    // The close may overtake the refused response.
+                    if !refused {
+                        break;
+                    }
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        assert!(closed);
+        let failures = remote_audits_for_test(&database_path)
+            .into_iter()
+            .filter(|row| {
+                row.action == vibex_core::RemoteAuditAction::DeviceAuthFailed
+                    && row.device_id.as_ref() == Some(&auth.device_id)
+            })
+            .count();
+        assert!(failures >= 1);
+        gateway.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_session_audits_reads_in_aggregate_and_writes_them_when_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(&directory, RemoteGatewayConfig::default());
+        let database_path = directory.path().join("gateway.db");
+        let (auth, identity) = paired_identity(&database_path);
+        let public = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(PublicKey::from(&identity).as_bytes());
+        let context = gateway
+            .relay_handshake_context(&auth.device_id, &public, "https://relay.example")
+            .unwrap();
+        let subscriptions = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let (outbound, mut inbound, _tasks) = gateway
+            .relay_outbound(&context, subscriptions.clone())
+            .unwrap();
+        let mut attachments = RelayAttachmentTasks::default();
+        let hello = signed_relay_hello(&gateway, &context, &auth, &identity, Vec::new());
+        gateway
+            .relay_process_json(
+                &context,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello)),
+                &subscriptions,
+                None,
+                Some(&outbound),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+
+        let mut read_ids = Vec::new();
+        for _ in 0..5 {
+            let request = list_devices_rpc(&auth);
+            read_ids.push(request.request_id.clone());
+            gateway
+                .relay_process_json(
+                    &context,
+                    RemoteJsonMessageV2::RpcRequest(request),
+                    &subscriptions,
+                    Some(&auth),
+                    Some(&outbound),
+                    &mut attachments,
+                )
+                .await
+                .unwrap();
+        }
+        let mut answered = 0;
+        while answered < read_ids.len() {
+            let frame = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(response)) = frame {
+                assert!(read_ids.contains(&response.request_id));
+                assert!(response.error.is_none(), "{:?}", response.error);
+                answered += 1;
+            }
+        }
+        assert!(remote_audits_for_test(&database_path).iter().all(|row| {
+            row.request_id
+                .as_ref()
+                .is_none_or(|request_id| !read_ids.contains(request_id))
+        }));
+
+        // Dropping the session writes its reads.
+        drop(attachments);
+        wait_for_device_reads(&database_path, 5).await;
     }
 }

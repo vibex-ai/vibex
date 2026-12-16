@@ -899,6 +899,7 @@ mod tests {
             request_id: Some(vibex_core::RequestId::parse("request_one").unwrap()),
             correlation_id: Some(vibex_core::CorrelationId::parse("correlation_one").unwrap()),
             created_at_ms: 1_772_000_000_000,
+            event_count: 1,
         };
         let report = audit_report(std::slice::from_ref(&record), strings);
         // The reader's words, not the payload's variant names.

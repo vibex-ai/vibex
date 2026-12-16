@@ -322,6 +322,9 @@ impl RemoteTrustService {
                 "failed to commit remote pairing claim",
             )
         })?;
+        // A re-pairing reuses the client's row and replaces its grant, so
+        // connections still holding the old grant must stop answering for it.
+        super::connection_auth::invalidate_device(&device.device_id);
 
         Ok(RemoteClaimPairingOfferResponse {
             device,
@@ -781,6 +784,45 @@ mod tests {
         assert_eq!(re_paired.device.status, RemoteDeviceStatus::Active);
         assert_eq!(re_paired.device.revoked_at_ms, None);
         assert_eq!(RemoteDeviceRepository::list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_offer_re_pairing_rejects_connections_on_the_replaced_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = test_identity(&directory);
+        let mut conn = DbConnection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let paired = RemoteTrustService::claim_pairing_offer(
+            &conn,
+            claim_request(&create_offer(&conn, &identity), 14, "claim-nonce-first"),
+        )
+        .unwrap();
+        let proof = vibex_core::RemoteAuthProof {
+            device_id: paired.device.device_id.clone(),
+            auth_token: paired.device_grant_token,
+        };
+        let connection = crate::connection_auth::ConnectionAuth::establish(
+            &conn,
+            &directory.path().join("unused.db"),
+            &proof,
+        )
+        .unwrap();
+        let epoch = connection.epoch_changes();
+
+        let re_paired = RemoteTrustService::claim_pairing_offer(
+            &conn,
+            claim_request(&create_offer(&conn, &identity), 14, "claim-nonce-second"),
+        )
+        .unwrap();
+        assert_eq!(re_paired.device.device_id, proof.device_id);
+        // The open connection is told, and its next request is refused: it
+        // authenticated with the grant the claim replaced.
+        assert!(epoch.has_changed().unwrap());
+        assert_eq!(
+            connection.validate(&conn).unwrap_err().code,
+            "remote_auth_invalid"
+        );
     }
 
     #[test]

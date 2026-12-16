@@ -520,6 +520,26 @@ pub struct RemoteAuditRecord {
     pub request_id: Option<RequestId>,
     pub correlation_id: Option<CorrelationId>,
     pub created_at_ms: i64,
+    /// How many events this record stands for.
+    ///
+    /// Every record is one event except an aggregated read audit, which counts
+    /// the read-only requests one device made in one action class during one
+    /// minute; its `created_at_ms` is the latest of them. The field is left out
+    /// of the wire form when it is 1, and a record without it reads as 1, so
+    /// older peers keep exchanging the records they always did.
+    #[serde(
+        default = "remote_audit_single_event",
+        skip_serializing_if = "remote_audit_is_single_event"
+    )]
+    pub event_count: u32,
+}
+
+fn remote_audit_single_event() -> u32 {
+    1
+}
+
+fn remote_audit_is_single_event(count: &u32) -> bool {
+    *count == 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6564,6 +6584,7 @@ mod tests {
             request_id: None,
             correlation_id: None,
             created_at_ms: 3,
+            event_count: 1,
         };
 
         let device_json = serde_json::to_value(&device).unwrap();
@@ -6573,6 +6594,21 @@ mod tests {
         assert_eq!(device_json["status"], "active");
         assert_eq!(audit_json["action"], "permission_denied");
         assert_eq!(audit_json["targetKind"], "git");
+        // A single event keeps the record's original wire shape, and a record
+        // from a peer that predates the count reads as one event.
+        assert!(audit_json.get("eventCount").is_none());
+        let decoded: RemoteAuditRecord = serde_json::from_value(audit_json).unwrap();
+        assert_eq!(decoded.event_count, 1);
+        let aggregated = RemoteAuditRecord {
+            event_count: 42,
+            ..audit
+        };
+        let aggregated_json = serde_json::to_value(&aggregated).unwrap();
+        assert_eq!(aggregated_json["eventCount"], 42);
+        assert_eq!(
+            serde_json::from_value::<RemoteAuditRecord>(aggregated_json).unwrap(),
+            aggregated
+        );
     }
 
     #[test]

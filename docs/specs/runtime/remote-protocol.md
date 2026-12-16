@@ -193,6 +193,8 @@ POST /api/v2/ws-ticket
 GET  /ws/v2
 SQLite migration v29 = pairing-offer fields + remote_devices.grant_revision
 SQLite migration v56 = runtime_identity(display_name)
+SQLite migration v100 = remote_audit_logs.event_count (default 1)
+RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
 ```
 
 ### 3. Contracts
@@ -269,6 +271,28 @@ SQLite migration v56 = runtime_identity(display_name)
   separately authorized, and audited without retaining bytes.
 - Revoke signals every active device connection immediately. Stop/restart drains
   listeners and connections and advances `session_epoch`.
+- A connection authenticates once. The WS ticket and hello (or the Relay hello)
+  prove the device; the connection then holds a `ConnectionAuth` established
+  from the trust store, and every RPC, attach, and live frame on it is checked
+  against that context instead of authenticating from scratch. The check reads
+  the device row (a primary-key lookup, no write) and compares status,
+  credential hash, `grant_revision`, permission level, role, and identity key
+  with what the connection was established on. Any difference refuses the
+  request before it runs, writes a `device_auth_failed` row, and latches the
+  context closed; a restore does not revive it. Because the check reads the
+  store, a change made by another process on the same database (`vibex-server
+  revoke`, a restored backup) is refused on the next request too.
+- Every trust-store change that alters what a device may do — revoke, delete,
+  restore, rename, and a code or offer claim that replaces a grant — bumps
+  that device's in-process epoch after it commits. A Direct socket watches the
+  epoch and re-validates at once, so it closes on revocation (`device_revoked`,
+  retry `never`) or on a changed grant (`authentication_required`, retry
+  `refresh_authentication`) without waiting for a request. An idle socket also
+  re-reads its grant at the keepalive cadence, which is how a change from
+  another process closes it; a Relay session already re-reads its grant every
+  500 ms. A rename keeps the grant and the connection.
+- A connection writes its device's `last_seen` at most once per 30 s, and its
+  latest activity when it closes.
 - The runtime owns the names clients render. Its published name defaults to the
   machine's device name, an operator rename is stored in `runtime_identity` and
   overrides it, and `/api/v2/info`, `server_info`, and a LAN pairing
@@ -558,6 +582,31 @@ Audit remote actions that can affect local state:
 
 Audit logs must avoid storing secrets and should reference timeline or command
 ids instead of duplicating sensitive payloads.
+
+Every row above is written per call: each state-mutating request (messages,
+approvals, file/Git/Terminal actions, pairing and device management, provider
+mutations, and anything else not provably read-only) writes its
+`permission_allowed`/`permission_denied` decision and its own
+`mutation_allowed`/`mutation_denied` row; every permission denial, every
+authentication failure (`device_auth_failed`), and every pairing event is its
+own row. A connection's authentication is audited when it is established (the
+ticket and the hello write `device_authenticated`), not on each request.
+
+Reads are audited in aggregate. On a Remote v2 connection, an allowed request
+for a read action class (`read_project`, `read_agent_session`,
+`read_provider_settings`, `read_device_management`) inside an RPC the gateway
+classified as read-only — `rpc_is_cancellable`, the request types' exhaustive
+`is_read_only`, with no mutation contract — is counted in memory, not written.
+The counts are written as one `permission_allowed` row per (device, action
+class, minute) when the minute ends, when the connection closes, and on
+shutdown. The row has no request id, its `event_count` holds the number of
+reads, its `created_at_ms` is the latest of them, and its summary states the
+total (`Device 'X' requested ReadAgentSession: allowed (37 reads in this
+minute, aggregated)`). Its audit id is derived from the device, action class
+and minute, so every flush for that minute — from any connection of the
+device — adds to the same row. Requests that do not arrive on a Remote v2
+connection (the legacy HTTP envelopes) are still audited per call. Rows
+written before the count existed read as one event.
 
 ## Optional Chat and IM Channels
 

@@ -97,6 +97,7 @@ pub use team::RemoteTeamService;
 
 mod identity;
 pub use identity::{RemoteIdentity, RemoteIdentityStore};
+mod connection_auth;
 mod gateway;
 mod lan_pairing;
 mod pairing_v2;
@@ -1878,6 +1879,9 @@ impl RemoteTrustService {
                 "failed to commit remote pairing claim",
             )
         })?;
+        // A claim that reuses a row replaces its grant: connections that
+        // authenticated with the old one must stop answering for it.
+        connection_auth::invalidate_device(&device.device_id);
 
         Ok(RemoteClaimPairingCodeResponse { device, auth_token })
     }
@@ -2000,6 +2004,7 @@ impl RemoteTrustService {
             None,
             None,
         )?;
+        connection_auth::invalidate_device(&revoked.detail.device_id);
         Ok(revoked.detail)
     }
 
@@ -2071,6 +2076,7 @@ impl RemoteTrustService {
                 "failed to commit remote device delete",
             )
         })?;
+        connection_auth::invalidate_device(&request.device_id);
         Ok(record.detail)
     }
 
@@ -2130,6 +2136,7 @@ impl RemoteTrustService {
                 "failed to commit remote device restore",
             )
         })?;
+        connection_auth::invalidate_device(&restored.detail.device_id);
         Ok(restored.detail)
     }
 
@@ -2170,6 +2177,9 @@ impl RemoteTrustService {
             None,
             None,
         )?;
+        // The grant is untouched, so open connections stay; the bump only
+        // makes them pick up the name their audit rows carry.
+        connection_auth::invalidate_device(&renamed.detail.device_id);
         Ok(renamed.detail)
     }
 
@@ -2211,9 +2221,76 @@ impl RemoteTrustService {
         request_id: Option<RequestId>,
         correlation_id: Option<vibex_core::CorrelationId>,
     ) -> VibexResult<()> {
-        // A compute worker holds no action class at any permission level.
-        let allowed = auth.device_role.grants_business_actions()
-            && permission_allows(auth.permission_level, action);
+        let allowed = Self::action_allowed(auth, action);
+        Self::audit_authorization(conn, auth, action, allowed, request_id, correlation_id)?;
+        if allowed {
+            Ok(())
+        } else {
+            Err(Self::permission_denied())
+        }
+    }
+
+    /// Authenticates and authorizes one remote request.
+    ///
+    /// When the request runs inside an RPC of a Remote v2 connection and
+    /// `proof` is that connection's own credential, the connection's context
+    /// answers: the grant is confirmed against the store without writing,
+    /// `last_seen` is throttled, and an allowed read on a read-only RPC is
+    /// counted toward an aggregated audit row. Every other request — and every
+    /// mutation, denial, and authentication failure — is audited per call.
+    pub(crate) fn authorize_request(
+        conn: &DbConnection,
+        proof: RemoteAuthProof,
+        action: RemoteActionClass,
+        request_id: Option<RequestId>,
+        correlation_id: Option<vibex_core::CorrelationId>,
+    ) -> VibexResult<RemoteAuthContext> {
+        if let Some(scope) = connection_auth::scope_for(&proof) {
+            return scope
+                .auth
+                .authorize(conn, action, scope.read_only, request_id, correlation_id);
+        }
+        let auth = Self::authenticate(conn, proof)?;
+        Self::authorize_action(conn, &auth, action, request_id, correlation_id)?;
+        Ok(auth)
+    }
+
+    /// Authenticates one remote request that is not itself an authorization
+    /// decision, through the connection's context when it has one.
+    pub(crate) fn authenticate_request(
+        conn: &DbConnection,
+        proof: RemoteAuthProof,
+    ) -> VibexResult<RemoteAuthContext> {
+        match connection_auth::scope_for(&proof) {
+            Some(scope) => scope.auth.authenticate(conn),
+            None => Self::authenticate(conn, proof),
+        }
+    }
+
+    /// Whether `auth` may perform `action`. A compute worker holds no action
+    /// class at any permission level.
+    fn action_allowed(auth: &RemoteAuthContext, action: RemoteActionClass) -> bool {
+        auth.device_role.grants_business_actions()
+            && permission_allows(auth.permission_level, action)
+    }
+
+    fn permission_denied() -> VibexError {
+        VibexError::new(
+            ErrorCategory::Permission,
+            "remote_permission_denied",
+            "remote device permission level does not allow this action",
+        )
+    }
+
+    /// The per-call audit row of one authorization decision.
+    fn audit_authorization(
+        conn: &DbConnection,
+        auth: &RemoteAuthContext,
+        action: RemoteActionClass,
+        allowed: bool,
+        request_id: Option<RequestId>,
+        correlation_id: Option<vibex_core::CorrelationId>,
+    ) -> VibexResult<()> {
         Self::insert_audit(
             conn,
             Some(auth.device_id.clone()),
@@ -2237,17 +2314,7 @@ impl RemoteTrustService {
             ),
             request_id,
             correlation_id,
-        )?;
-
-        if allowed {
-            Ok(())
-        } else {
-            Err(VibexError::new(
-                ErrorCategory::Permission,
-                "remote_permission_denied",
-                "remote device permission level does not allow this action",
-            ))
-        }
+        )
     }
 
     fn audit_auth_failure(
@@ -2293,6 +2360,7 @@ impl RemoteTrustService {
                 request_id,
                 correlation_id,
                 created_at_ms: unix_timestamp_ms(),
+                event_count: 1,
             },
         )
     }
@@ -8749,9 +8817,7 @@ fn authorize_workbench_action(
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
     let conn = open_migrated_database(&runtime.db_path)?;
-    let auth = RemoteTrustService::authenticate(&conn, proof)?;
-    RemoteTrustService::authorize_action(&conn, &auth, action, request_id, correlation_id)?;
-    Ok(auth)
+    RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
 fn authorize_provider_action(
@@ -8762,9 +8828,7 @@ fn authorize_provider_action(
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
     let conn = open_migrated_database(&runtime.db_path)?;
-    let auth = RemoteTrustService::authenticate(&conn, proof)?;
-    RemoteTrustService::authorize_action(&conn, &auth, action, request_id, correlation_id)?;
-    Ok(auth)
+    RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
 fn agent_install_source(
@@ -9214,9 +9278,7 @@ fn authorize_agent_action(
     correlation_id: Option<vibex_core::CorrelationId>,
 ) -> VibexResult<RemoteAuthContext> {
     let conn = open_migrated_database(manager.database_path())?;
-    let auth = RemoteTrustService::authenticate(&conn, proof)?;
-    RemoteTrustService::authorize_action(&conn, &auth, action, request_id, correlation_id)?;
-    Ok(auth)
+    RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12873,6 +12935,119 @@ mod tests {
                 .any(|summary| summary.workspace.id == workspace.id)
         );
 
+        cleanup_db(db_path);
+        cleanup_workspace(workspace_root);
+    }
+
+    /// The dispatcher's own authorization helpers answer from the connection
+    /// scope the gateway sets around an RPC: reads are counted, mutations are
+    /// audited per call exactly as before.
+    #[tokio::test]
+    async fn connection_scope_aggregates_dispatcher_reads_and_keeps_mutations_per_call() {
+        let (db_path, manager) = test_agent_manager("connection-scope");
+        let workspace_root = temp_workspace_root("connection-scope");
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        let workspace = ensure_workspace(&db_path, &workspace_root);
+        let auth = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            "Controller",
+        );
+        let dispatcher = RemoteDispatcher::with_agent_and_workbench(
+            RemoteServiceConfig::loopback_disabled(),
+            manager,
+            RemoteWorkbenchRuntime::new(db_path.clone(), TerminalManager::new()),
+        );
+        let connection = {
+            let conn = open_migrated_database(&db_path).unwrap();
+            connection_auth::ConnectionAuth::establish(&conn, &db_path, &auth).unwrap()
+        };
+        let scoped = |request: RemoteRequestEnvelope, read_only: bool| {
+            connection_auth::run_scoped(
+                Some(connection.clone()),
+                read_only,
+                dispatcher.dispatch(request),
+            )
+        };
+
+        let mut read_ids = Vec::new();
+        for _ in 0..3 {
+            let request = RemoteRequestEnvelope::new(RemoteOperationKind::WorkspaceFile)
+                .with_payload(
+                    serde_json::to_value(RemoteWorkbenchRequest::ListWorkspaces(
+                        vibex_core::RemoteWorkbenchListWorkspacesRequest { auth: auth.clone() },
+                    ))
+                    .unwrap(),
+                );
+            read_ids.push(request.request_id.clone());
+            assert_eq!(scoped(request, true).await.status, RemoteEnvelopeStatus::Ok);
+        }
+        for _ in 0..2 {
+            let request = RemoteRequestEnvelope::new(RemoteOperationKind::AgentSession)
+                .with_payload(
+                    serde_json::to_value(RemoteAgentRequest::ListSessions(
+                        RemoteAgentSessionListRequest {
+                            auth: auth.clone(),
+                            include_archived: Some(false),
+                            timeline_limit: Some(0),
+                        },
+                    ))
+                    .unwrap(),
+                );
+            read_ids.push(request.request_id.clone());
+            assert_eq!(scoped(request, true).await.status, RemoteEnvelopeStatus::Ok);
+        }
+        let delete = RemoteRequestEnvelope::new(RemoteOperationKind::WorkspaceFile).with_payload(
+            serde_json::to_value(RemoteWorkbenchRequest::DeleteWorkspace(
+                vibex_core::RemoteWorkbenchDeleteWorkspaceRequest {
+                    auth: auth.clone(),
+                    workspace_id: workspace.id.clone(),
+                },
+            ))
+            .unwrap(),
+        );
+        let delete_id = delete.request_id.clone();
+        assert_eq!(scoped(delete, false).await.status, RemoteEnvelopeStatus::Ok);
+
+        let audits = |conn: &DbConnection| {
+            RemoteAuditRepository::list(
+                conn,
+                &RemoteAuditListRequest {
+                    device_id: Some(auth.device_id.clone()),
+                    limit: Some(100),
+                },
+            )
+            .unwrap()
+        };
+        let conn = open_migrated_database(&db_path).unwrap();
+        let rows = audits(&conn);
+        assert!(rows.iter().all(|row| {
+            row.request_id
+                .as_ref()
+                .is_none_or(|request_id| !read_ids.contains(request_id))
+        }));
+        assert!(
+            rows.iter()
+                .all(|row| row.action != RemoteAuditAction::DeviceAuthenticated)
+        );
+        assert!(rows.iter().any(|row| {
+            row.request_id.as_ref() == Some(&delete_id)
+                && row.action == RemoteAuditAction::PermissionAllowed
+        }));
+
+        connection.flush().unwrap();
+        let rows = audits(&conn);
+        let counted = |target: &str| {
+            rows.iter()
+                .filter(|row| row.request_id.is_none() && row.target_id.as_deref() == Some(target))
+                .map(|row| row.event_count)
+                .sum::<u32>()
+        };
+        assert_eq!(counted("ReadProject"), 3);
+        assert_eq!(counted("ReadAgentSession"), 2);
+
+        drop(conn);
+        drop(connection);
         cleanup_db(db_path);
         cleanup_workspace(workspace_root);
     }
