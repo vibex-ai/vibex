@@ -2,18 +2,23 @@
 //! segmented controls, banners, and loading skeletons for the Usage Statistics
 //! dashboard.
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use nsh_base::{button, input};
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{
+    animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
+    element::ImageSrc,
+    geometry::{Point, Points},
+    prelude::*,
+};
 use vibex_core::{AgentUsageFilterOption, AgentUsageStatisticsRequest};
 
 use crate::{
-    bridge::{UsageBridge, UsageCommand, UsageFilterKind, UsageLocale},
+    bridge::{UsageBridge, UsageCommand, UsageFilterKind, UsageLocale, UsageSnapshot},
     format::{
         USAGE_CHART_HEIGHT, USAGE_LOADING_TABLE_ROWS, USAGE_SESSION_FILTER_MENU_WIDTH,
         USAGE_SUMMARY_METRIC_COUNT, USAGE_SUMMARY_TILE_HEIGHT, bounded_usage_session_filter_label,
-        summary_columns,
+        summary_columns, usage_filter_trigger_label,
     },
     icons,
     theme::{UsageTheme, mix_hsla, with_alpha},
@@ -296,50 +301,100 @@ pub fn filter_all_label(kind: UsageFilterKind, locale: UsageLocale) -> &'static 
     }
 }
 
+pub(crate) fn filter_options_for_kind(
+    snap: &UsageSnapshot,
+    kind: UsageFilterKind,
+) -> &[AgentUsageFilterOption] {
+    let Some(opts) = snap.statistics.as_ref().map(|s| &s.filter_options) else {
+        return &[];
+    };
+    match kind {
+        UsageFilterKind::Agent => &opts.agents,
+        UsageFilterKind::ModelSource => &opts.auth_sources,
+        UsageFilterKind::Model => &opts.models,
+        UsageFilterKind::Project => &opts.projects,
+        UsageFilterKind::Session => &opts.sessions,
+    }
+}
+
+pub(crate) fn selected_filter_ids(
+    request: &AgentUsageStatisticsRequest,
+    kind: UsageFilterKind,
+) -> Vec<String> {
+    match kind {
+        UsageFilterKind::Agent => request
+            .agent_ids
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect(),
+        UsageFilterKind::ModelSource => request.auth_source_ids.clone(),
+        UsageFilterKind::Model => request.model_ids.clone(),
+        UsageFilterKind::Project => request
+            .project_ids
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect(),
+        UsageFilterKind::Session => request
+            .session_ids
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect(),
+    }
+}
+
+fn filter_is_selected(request: &AgentUsageStatisticsRequest, kind: UsageFilterKind) -> bool {
+    match kind {
+        UsageFilterKind::Agent => !request.agent_ids.is_empty(),
+        UsageFilterKind::ModelSource => !request.auth_source_ids.is_empty(),
+        UsageFilterKind::Model => !request.model_ids.is_empty(),
+        UsageFilterKind::Project => !request.project_ids.is_empty(),
+        UsageFilterKind::Session => !request.session_ids.is_empty(),
+    }
+}
+
 /// Cross-filter borderless tonal dropdown trigger button (shows icon, active
 /// selection or dimension name, and chevron).
+///
+/// Stays mounted across snapshot and popover state changes so `anchor_ref`
+/// remains stable for the root-layer `overlay()` popover.
 pub fn filter_trigger_btn(
+    anchor_ref: &ElementRef,
     kind: UsageFilterKind,
-    label: String,
-    is_filtered: bool,
-    is_open: bool,
-    theme: UsageTheme,
+    snapshot: Signal<UsageSnapshot>,
+    open_filter: Signal<Option<UsageFilterKind>>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let bg = if is_open {
-        mix_hsla(
-            theme.surface_card,
-            theme.fg,
-            if theme.dark { 0.11 } else { 0.08 },
-        )
-    } else if is_filtered {
-        with_alpha(theme.primary, if theme.dark { 0.17 } else { 0.12 })
-    } else {
-        theme.surface_card
-    };
-    let fg = if is_filtered || is_open {
-        theme.fg
-    } else {
-        theme.fg_secondary
-    };
-    let icon_fg = if is_filtered {
-        theme.primary
-    } else if is_open {
-        theme.fg
-    } else {
-        theme.fg_secondary
-    };
-    let hover_bg = if is_filtered {
-        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.18 })
-    } else {
-        mix_hsla(
-            theme.surface_card,
-            theme.fg,
-            if theme.dark { 0.08 } else { 0.055 },
-        )
-    };
+    let label_slot = dynamic(move || {
+        let is_open = open_filter.get() == Some(kind);
+        let (label, is_filtered, fg) = snapshot.with(|snap| {
+            let theme = UsageTheme::from_snapshot(snap);
+            let options = filter_options_for_kind(snap, kind);
+            let selected = selected_filter_ids(&snap.request, kind);
+            let is_filtered = !selected.is_empty();
+            let dim_label = filter_dimension_label(kind, snap.locale);
+            let label = usage_filter_trigger_label(dim_label, options, &selected);
+            let fg = if is_filtered || is_open {
+                theme.fg
+            } else {
+                theme.fg_secondary
+            };
+            (label, is_filtered, fg)
+        });
+
+        text(label)
+            .text_size(px(12.0))
+            .font_weight(if is_filtered {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(fg)
+            .truncate()
+            .into_element()
+    });
 
     button()
+        .element_ref(anchor_ref)
         .on_press(on_press)
         .flex_row()
         .items_center()
@@ -349,88 +404,165 @@ pub fn filter_trigger_btn(
         .px(px(10.0))
         .rounded(px(8.0))
         .flex_shrink_0()
-        .bg(bg)
+        .bg(move || {
+            let is_open = open_filter.get() == Some(kind);
+            snapshot.with(|snap| {
+                let theme = UsageTheme::from_snapshot(snap);
+                let is_filtered = filter_is_selected(&snap.request, kind);
+                if is_open {
+                    mix_hsla(
+                        theme.surface_card,
+                        theme.fg,
+                        if theme.dark { 0.11 } else { 0.08 },
+                    )
+                } else if is_filtered {
+                    with_alpha(theme.primary, if theme.dark { 0.17 } else { 0.12 })
+                } else {
+                    theme.surface_card
+                }
+            })
+        })
         .transition_all()
         .duration(120.0)
         .ease_out()
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| {
+            s.bg(move || {
+                snapshot.with(|snap| {
+                    let theme = UsageTheme::from_snapshot(snap);
+                    let is_filtered = filter_is_selected(&snap.request, kind);
+                    if is_filtered {
+                        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.18 })
+                    } else {
+                        mix_hsla(
+                            theme.surface_card,
+                            theme.fg,
+                            if theme.dark { 0.08 } else { 0.055 },
+                        )
+                    }
+                })
+            })
+        })
         .active(|s| s.opacity(0.84))
         .child(
             svg(filter_icon(kind))
                 .size(px(14.0))
                 .flex_shrink_0()
-                .text_color(icon_fg),
+                .text_color(move || {
+                    let is_open = open_filter.get() == Some(kind);
+                    snapshot.with(|snap| {
+                        let theme = UsageTheme::from_snapshot(snap);
+                        if filter_is_selected(&snap.request, kind) {
+                            theme.primary
+                        } else if is_open {
+                            theme.fg
+                        } else {
+                            theme.fg_secondary
+                        }
+                    })
+                }),
         )
+        .child(label_slot)
         .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(if is_filtered {
-                    FontWeight::MEDIUM
+            svg(move || {
+                if open_filter.get() == Some(kind) {
+                    icons::chevron_up()
                 } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(fg)
-                .truncate(),
-        )
-        .child(
-            svg(if is_open {
-                icons::chevron_up()
-            } else {
-                icons::chevron_down()
+                    icons::chevron_down()
+                }
             })
             .size(px(12.0))
             .flex_shrink_0()
-            .text_color(theme.fg_secondary),
+            .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_secondary),
         )
 }
 
-/// Anchored borderless multi-select dropdown popover for a cross-filter dimension.
+/// Anchored borderless multi-select dropdown popover rendered in the root NSH
+/// overlay layer for a cross-filter dimension.
 ///
-/// Automatically provides an instant client-side search box when `options.len() >= 8`
-/// and bounds long session titles while preserving the full title in `.tooltip(...)`.
+/// Automatically provides an instant client-side search box when `options.len() >= 8`,
+/// keeps the search input and scroll container mounted across typing and multi-select
+/// toggles, and bounds long session titles while preserving the full title in `.tooltip(...)`.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_dropdown_popover(
     kind: UsageFilterKind,
-    options: &[AgentUsageFilterOption],
-    selected: &[String],
+    anchor: &ElementRef,
+    snapshot: Signal<UsageSnapshot>,
     search_signal: Signal<String>,
-    locale: UsageLocale,
-    theme: UsageTheme,
     bridge: Arc<UsageBridge>,
     on_close: impl Fn() + 'static,
-) -> View {
+) -> AnyElement {
     let menu_width = if kind == UsageFilterKind::Session {
         USAGE_SESSION_FILTER_MENU_WIDTH
     } else {
         260.0
     };
-    let show_search = options.len() >= 8;
-    let query_raw = search_signal.get();
-    let query_lower = query_raw.trim().to_ascii_lowercase();
-
-    let filtered_options: Vec<&AgentUsageFilterOption> = options
-        .iter()
-        .filter(|opt| {
-            query_lower.is_empty()
-                || opt.label.to_ascii_lowercase().contains(&query_lower)
-                || opt.id.to_ascii_lowercase().contains(&query_lower)
-        })
-        .collect();
+    let (show_search, initial_locale, initial_theme, reduced_motion) =
+        snapshot.with_untracked(|snap| {
+            (
+                filter_options_for_kind(snap, kind).len() >= 8,
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+                snap.appearance.reduced_motion,
+            )
+        });
 
     let on_close = Arc::new(on_close);
+    let close_out = on_close.clone();
+    let close_esc = on_close.clone();
+
     let mut popover = view()
         .flex_col()
         .w(px(menu_width))
         .max_w(px(menu_width))
         .rounded(px(12.0))
-        .bg(theme.surface_elevated)
+        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_elevated)
         .shadow_lg()
         .p(px(6.0))
         .gap(px(4.0));
 
+    if !reduced_motion {
+        let enter_motion = motion().entering(
+            MotionSpec::new(
+                KeyframeTiming::new(140.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+            )
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::ScaleX, [0.97, 1.0])
+            .values(MotionChannel::ScaleY, [0.97, 1.0])
+            .values(MotionChannel::TranslateY, [-4.0, 0.0]),
+        );
+        popover = popover.bind_motion(&enter_motion);
+    }
+
     if show_search {
-        let search_sig = search_signal;
-        let has_q = !query_raw.is_empty();
+        let search_ref = element_ref();
+        let focus_on_open = search_ref;
+        let focus_after_clear = search_ref;
+        let focused_once = Cell::new(false);
+
+        let clear_btn = dynamic(move || {
+            if search_signal.get().is_empty() {
+                return view().w(px(0.0)).into_element();
+            }
+            let theme = snapshot.with(UsageTheme::from_snapshot);
+            button()
+                .on_press(move || {
+                    search_signal.set(String::new());
+                    focus_after_clear.focus();
+                })
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .items_center()
+                .justify_center()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    svg(icons::x_mark())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_secondary),
+                )
+                .into_element()
+        });
+
         let search_bar = view()
             .flex_row()
             .items_center()
@@ -438,215 +570,272 @@ pub fn filter_dropdown_popover(
             .h(px(28.0))
             .px(px(8.0))
             .rounded(px(8.0))
-            .bg(theme.surface_card)
+            .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
             .child(
                 svg(icons::search())
                     .size(px(14.0))
                     .flex_shrink_0()
-                    .text_color(theme.fg_secondary),
+                    .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_secondary),
             )
             .child(
                 view().flex_1().min_w(px(0.0)).child(
                     input()
+                        .element_ref(&search_ref)
                         .w_full()
-                        .value(query_raw)
-                        .placeholder(locale.tr("Filter options…", "搜索选项…", "搜尋選項…"))
-                        .placeholder_color(theme.fg_muted)
-                        .caret_color(theme.fg)
+                        .value(move || search_signal.get())
+                        .placeholder(initial_locale.tr("Filter options…", "搜索选项…", "搜尋選項…"))
+                        .placeholder_color(initial_theme.fg_muted)
+                        .caret_color(initial_theme.fg)
                         .text_size(px(11.5))
-                        .text_color(theme.fg)
+                        .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg)
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if !focused_once.replace(true) {
+                                focus_on_open.focus();
+                            }
+                        })
                         .on_change(move |val: &str| {
-                            search_sig.set(val.to_string());
+                            search_signal.set(val.to_string());
                         }),
                 ),
             )
-            .child(if has_q {
-                let clear_sig = search_signal;
-                button()
-                    .on_press(move || clear_sig.set(String::new()))
-                    .size(px(18.0))
-                    .rounded(px(4.0))
-                    .items_center()
-                    .justify_center()
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        svg(icons::x_mark())
-                            .size(px(12.0))
-                            .flex_shrink_0()
-                            .text_color(theme.fg_secondary),
-                    )
-                    .into_element()
-            } else {
-                view().w(px(0.0)).into_element()
-            });
+            .child(clear_btn);
         popover = popover.child(search_bar);
     }
 
     // "All <dimension>" clear item
-    let is_all = selected.is_empty();
     let b_clear = bridge.clone();
     let close_after_clear = on_close.clone();
-    let all_row = button()
-        .on_press(move || {
-            b_clear.send(UsageCommand::ClearFilter(kind));
-            close_after_clear();
-        })
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .h(px(28.0))
-        .px(px(8.0))
-        .mb(px(2.0))
-        .rounded(px(7.0))
-        .bg(if is_all {
-            with_alpha(theme.primary, if theme.dark { 0.16 } else { 0.10 })
-        } else {
-            theme.surface_subtle
-        })
-        .hover(move |s| s.bg(theme.surface_hover))
-        .child(
-            text(filter_all_label(kind, locale))
-                .text_size(px(12.0))
-                .font_weight(if is_all {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(theme.fg)
-                .truncate(),
-        )
-        .child(if is_all {
-            svg(icons::check())
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(theme.primary)
-                .into_element()
-        } else {
-            view().size(px(14.0)).flex_shrink_0().into_element()
+    let all_row = dynamic(move || {
+        let (is_all, locale, theme) = snapshot.with(|snap| {
+            (
+                !filter_is_selected(&snap.request, kind),
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+            )
         });
+        let b_clear = b_clear.clone();
+        let close_after_clear = close_after_clear.clone();
+
+        button()
+            .on_press(move || {
+                b_clear.send(UsageCommand::ClearFilter(kind));
+                close_after_clear();
+            })
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .mb(px(2.0))
+            .rounded(px(7.0))
+            .bg(if is_all {
+                with_alpha(theme.primary, if theme.dark { 0.16 } else { 0.10 })
+            } else {
+                theme.surface_subtle
+            })
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(
+                text(filter_all_label(kind, locale))
+                    .text_size(px(12.0))
+                    .font_weight(if is_all {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(theme.fg)
+                    .truncate(),
+            )
+            .child(if is_all {
+                svg(icons::check())
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(theme.primary)
+                    .into_element()
+            } else {
+                view().size(px(14.0)).flex_shrink_0().into_element()
+            })
+            .into_element()
+    });
     popover = popover.child(all_row);
 
-    // Scrollable options list
-    let mut list = view().flex_col().w_full().gap(px(2.0));
-    if filtered_options.is_empty() {
-        list = list.child(
-            view()
-                .w_full()
-                .py(px(14.0))
-                .items_center()
-                .justify_center()
-                .child(
-                    text(locale.tr("No matching options", "无匹配选项", "無符合選項"))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
-                ),
-        );
-    } else {
-        for option in filtered_options {
-            let checked = selected.contains(&option.id);
-            let id = option.id.clone();
-            let b_toggle = bridge.clone();
-            let full_label = option.label.clone();
-            let display_label = if kind == UsageFilterKind::Session {
-                bounded_usage_session_filter_label(&full_label)
-            } else {
-                full_label.clone()
-            };
+    // Scrollable options list: scroll container stays mounted across typing and multi-select
+    let b_list = bridge;
+    let options_list = dynamic(move || {
+        let query_lower = search_signal.get().trim().to_ascii_lowercase();
+        let (options, selected, locale, theme) = snapshot.with(|snap| {
+            (
+                filter_options_for_kind(snap, kind).to_vec(),
+                selected_filter_ids(&snap.request, kind),
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+            )
+        });
 
-            let row = button()
-                .on_press(move || {
-                    b_toggle.send(UsageCommand::ToggleFilter {
-                        kind,
-                        id: id.clone(),
+        let filtered_options: Vec<AgentUsageFilterOption> = options
+            .into_iter()
+            .filter(|opt| {
+                query_lower.is_empty()
+                    || opt.label.to_ascii_lowercase().contains(&query_lower)
+                    || opt.id.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+
+        let mut list = view().flex_col().w_full().gap(px(2.0));
+        if filtered_options.is_empty() {
+            list = list.child(
+                view()
+                    .w_full()
+                    .py(px(14.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(locale.tr("No matching options", "无匹配选项", "無符合選項"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        } else {
+            for option in filtered_options {
+                let checked = selected.contains(&option.id);
+                let id = option.id;
+                let b_toggle = b_list.clone();
+                let full_label = option.label;
+                let display_label = if kind == UsageFilterKind::Session {
+                    bounded_usage_session_filter_label(&full_label)
+                } else {
+                    full_label.clone()
+                };
+
+                let row = button()
+                    .on_press(move || {
+                        b_toggle.send(UsageCommand::ToggleFilter {
+                            kind,
+                            id: id.clone(),
+                        });
+                    })
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(if checked {
+                        with_alpha(theme.primary, if theme.dark { 0.16 } else { 0.10 })
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .tooltip(usage_tooltip(full_label, theme))
+                    .child(
+                        text(display_label)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .font_weight(if checked {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(theme.fg)
+                            .truncate(),
+                    )
+                    .child(if checked {
+                        svg(icons::check())
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(theme.primary)
+                            .into_element()
+                    } else {
+                        view().size(px(14.0)).flex_shrink_0().into_element()
                     });
-                })
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .bg(if checked {
-                    with_alpha(theme.primary, if theme.dark { 0.16 } else { 0.10 })
-                } else {
-                    rgba(0x00000000).into()
-                })
-                .hover(move |s| s.bg(theme.surface_hover))
-                .tooltip(usage_tooltip(full_label, theme))
-                .child(
-                    text(display_label)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.0))
-                        .font_weight(if checked {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
-                .child(if checked {
-                    svg(icons::check())
-                        .size(px(14.0))
-                        .flex_shrink_0()
-                        .text_color(theme.primary)
-                        .into_element()
-                } else {
-                    view().size(px(14.0)).flex_shrink_0().into_element()
-                });
-            list = list.child(row);
+                list = list.child(row);
+            }
         }
-    }
 
-    popover = popover.child(scroll().w_full().max_h(px(264.0)).child(list));
+        list.into_element()
+    });
 
     // Footer pill strip if multi-selection is active
-    if !selected.is_empty() {
+    let close_done = on_close;
+    let footer_slot = dynamic(move || {
+        let (selected_count, locale, theme) = snapshot.with(|snap| {
+            (
+                selected_filter_ids(&snap.request, kind).len(),
+                snap.locale,
+                UsageTheme::from_snapshot(snap),
+            )
+        });
+        if selected_count == 0 {
+            return view().h(px(0.0)).into_element();
+        }
         let count_text = match locale {
-            UsageLocale::ZhCn => format!("已选 {} 项", selected.len()),
-            UsageLocale::ZhTw => format!("已選 {} 項", selected.len()),
-            _ => format!("{} selected", selected.len()),
+            UsageLocale::ZhCn => format!("已选 {} 项", selected_count),
+            UsageLocale::ZhTw => format!("已選 {} 項", selected_count),
+            _ => format!("{} selected", selected_count),
         };
-        let close_done = on_close;
-        popover = popover.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .mt(px(2.0))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(8.0))
-                .bg(theme.surface_card)
-                .child(
-                    text(count_text)
-                        .text_size(px(10.5))
-                        .tabular_nums()
-                        .text_color(theme.fg_muted),
-                )
-                .child(
-                    button()
-                        .on_press(move || close_done())
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .child(
-                            text(locale.tr("Done", "完成", "完成"))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.primary),
-                        ),
-                ),
-        );
-    }
+        let close_done = close_done.clone();
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .mt(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_card)
+            .child(
+                text(count_text)
+                    .text_size(px(10.5))
+                    .tabular_nums()
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                button()
+                    .on_press(move || close_done())
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(locale.tr("Done", "完成", "完成"))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    ),
+            )
+            .into_element()
+    });
 
-    popover
+    popover = popover.child(
+        view()
+            .flex_col()
+            .w_full()
+            .child(scroll().w_full().max_h(px(264.0)).child(options_list))
+            .child(footer_slot),
+    );
+
+    // Right-anchor the trailing filter popovers so wide menus align cleanly
+    // inside the dashboard, while NSH overlay still flips on viewport collision.
+    let align = if matches!(kind, UsageFilterKind::Project | UsageFilterKind::Session) {
+        Align::End
+    } else {
+        Align::Start
+    };
+
+    overlay()
+        .anchor(anchor)
+        .placement(Placement::Bottom)
+        .align(align)
+        .offset(px(5.0))
+        .margin(px(10.0))
+        .on_press_outside(move |_: &Point<Points>| close_out())
+        .on_cancel(move || close_esc())
+        .child(popover)
+        .into_element()
 }
 
 /// Active filter chips strip shown when at least one cross-filter is applied,

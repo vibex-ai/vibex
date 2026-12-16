@@ -91,21 +91,61 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
     };
 
     let theme_memo = computed(move || snapshot.with(UsageTheme::from_snapshot));
+    let show_toolbar = computed(move || {
+        snapshot.with(|snap| {
+            usage_content_state(
+                snap.statistics.as_ref().map(|s| s.totals.requests),
+                snap.loading,
+                snap.error.is_some(),
+            ) != UsageContentState::Loading
+        })
+    });
+    let ui_font_memo = computed(move || {
+        snapshot.with(|snap| {
+            snap.appearance
+                .ui_font_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string)
+        })
+    });
 
-    let b_content = bridge.clone();
-    let content_body = dynamic(move || {
+    let b_banner = bridge.clone();
+    let status_banner_slot = dynamic(move || {
+        let banner = snapshot.with(|snap| {
+            let theme = UsageTheme::from_snapshot(snap);
+            status_banner(
+                snap.error.as_ref(),
+                snap.statistics.is_some(),
+                snap.locale,
+                theme,
+                b_banner.clone(),
+            )
+        });
+        match banner {
+            Some(b) => b.mb(px(16.0)).into_element(),
+            None => view().h(px(0.0)).into_element(),
+        }
+    });
+
+    let b_toolbar = bridge.clone();
+    let toolbar_slot = dynamic(move || {
+        if !show_toolbar.get() {
+            return view().h(px(0.0)).into_element();
+        }
+        render_toolbar(snapshot, signals, b_toolbar.clone())
+            .mb(px(16.0))
+            .into_element()
+    });
+
+    let b_content = bridge;
+    let body_slot = dynamic(move || {
         let snap = snapshot.get();
         let theme = UsageTheme::from_snapshot(&snap);
         let locale = snap.locale;
         let vw = viewport_width.get();
 
-        let status = status_banner(
-            snap.error.as_ref(),
-            snap.statistics.is_some(),
-            locale,
-            theme,
-            b_content.clone(),
-        );
         let state = usage_content_state(
             snap.statistics.as_ref().map(|s| s.totals.requests),
             snap.loading,
@@ -115,16 +155,15 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
             render_subscription_quotas_card(&snap, vw, signals, theme, b_content.clone());
 
         let mut stack = view().flex_col().w_full().gap(px(16.0));
-        if let Some(banner) = status {
-            stack = stack.child(banner);
-        }
 
         match state {
             UsageContentState::Ready => {
-                let stats = snap
+                let stats_arc = snap
                     .statistics
                     .as_ref()
-                    .expect("ready usage state requires statistics");
+                    .expect("ready usage state requires statistics")
+                    .clone();
+                let stats = stats_arc.as_ref();
                 let weekday_heatmap = stats.breakdowns.as_ref().and_then(|bd| {
                     render_weekday_hour_heatmap(
                         bd,
@@ -136,7 +175,6 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                 });
 
                 stack = stack
-                    .child(render_toolbar(&snap, signals, theme, b_content.clone()))
                     .child(render_summary_grid(
                         &stats.totals,
                         &stats.trend_buckets,
@@ -161,7 +199,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                 }
                 stack = stack.child(render_dimensions_table_card(
                     &snap,
-                    stats,
+                    stats_arc,
                     signals.table_search,
                     theme,
                     b_content.clone(),
@@ -174,14 +212,12 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                 }
             }
             UsageContentState::Empty => {
-                stack = stack.child(render_toolbar(&snap, signals, theme, b_content.clone()));
                 if let Some(q) = quotas_card {
                     stack = stack.child(q);
                 }
                 stack = stack.child(empty_usage_state(locale, theme));
             }
             UsageContentState::Unavailable => {
-                stack = stack.child(render_toolbar(&snap, signals, theme, b_content.clone()));
                 if let Some(q) = quotas_card {
                     stack = stack.child(q);
                 }
@@ -197,46 +233,39 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
             }
         }
 
-        // Click-outside backdrop when a filter dropdown is open
-        let open_filter_sig = signals.open_filter;
-        let filter_search_sig = signals.filter_search;
-        let mut inner = view().relative().w_full().max_w(px(1240.0)).child(stack);
-
-        if signals.open_filter.get().is_some() {
-            inner = inner.child(view().absolute().inset(px(0.0)).z_index(20).on_press(
-                move |_: &PressEvent| {
-                    open_filter_sig.set(None);
-                    filter_search_sig.set(String::new());
-                },
-            ));
-        }
-
-        let mut wrapper = view()
-            .flex_col()
-            .items_center()
-            .w_full()
-            .p(px(16.0))
-            .pb(px(28.0))
-            .child(inner);
-
-        if let Some(family) = snap
-            .appearance
-            .ui_font_family
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-        {
-            wrapper = wrapper.font_family(SharedString::from(family.to_string()));
-        }
-
-        wrapper.into_element()
+        stack.into_element()
     });
 
+    let inner = view()
+        .relative()
+        .flex_col()
+        .w_full()
+        .max_w(px(1240.0))
+        .child(status_banner_slot)
+        .child(toolbar_slot)
+        .child(body_slot);
+
+    let mut wrapper = view()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .p(px(16.0))
+        .pb(px(28.0))
+        .child(inner);
+
+    if ui_font_memo.get_untracked().is_some() {
+        wrapper =
+            wrapper.font_family(move || SharedString::from(ui_font_memo.get().unwrap_or_default()));
+    }
+
+    // Non-pressable focusable root wrapper: pointer-downs outside a text input
+    // move focus here and natively blur focused fields without intercepting keys.
     view()
         .relative()
         .size_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
+        .focusable(true)
         .bg(move || theme_memo.get().canvas_bg)
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
@@ -244,7 +273,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                 viewport_width.set(w);
             }
         })
-        .child(scroll().size_full().child(content_body))
+        .child(scroll().size_full().child(wrapper))
 }
 
 #[cfg(test)]
@@ -285,6 +314,36 @@ mod tests {
             .expect("status_banner should remain inspectable");
         assert!(!fn_body.contains("stale"));
         assert!(!fn_body.contains("Refreshing after new usage was committed"));
+    }
+
+    #[test]
+    fn filter_dropdown_uses_root_overlay_and_reactive_search_inputs() {
+        let lib_src = include_str!("lib.rs");
+        let prod_lib = lib_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(lib_src);
+        let controls_src = include_str!("controls.rs");
+        let sections_src = include_str!("sections.rs");
+
+        // Regression guard: an inline z_index backdrop sibling over `stack`
+        // steals every click intended for the dropdown popover and search input.
+        assert!(
+            !prod_lib.contains(".z_index("),
+            "UsageDashboardRoot must not mount an inline z_index backdrop over the dashboard stack"
+        );
+        assert!(
+            controls_src.contains("overlay()") && controls_src.contains(".on_press_outside("),
+            "Filter dropdown popovers must mount in NSH's root overlay layer"
+        );
+        assert!(
+            controls_src.contains(".value(move || search_signal.get())"),
+            "Dropdown filter search input must bind a reactive value closure to avoid losing focus"
+        );
+        assert!(
+            sections_src.contains(".value(move || table_search.get())"),
+            "Dimensions table search input must bind a reactive value closure to avoid losing focus"
+        );
     }
 
     #[test]
