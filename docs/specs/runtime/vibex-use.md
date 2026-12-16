@@ -21,13 +21,13 @@ fn response_delivered(&self, actor: &VibexUseActor, tool: VibexUseTool, response
     -> VibexResult<()>;
 ```
 
-`VibexUseTool::ALL` defines 40 tools (`crates/core/src/vibex_use.rs`). Keep schemas and service dispatch in sync; the
+`VibexUseTool::ALL` defines 42 tools (`crates/core/src/vibex_use.rs`). Keep schemas and service dispatch in sync; the
 live capability snapshot (and `is_bot_only()` for persistent Bot sessions) determines availability.
 
 | Surface | Tools |
 | --- | --- |
 | Discovery / reads (7) | `vibex_discover`, `vibex_list_sessions`, `vibex_get_session`, `vibex_read_session`, `vibex_search_session`, `vibex_get_operation`, `vibex_get_tasks` |
-| Work / execution (6) | `vibex_create_session`, `vibex_delegate`, `vibex_send_message`, `vibex_finish_task`, `vibex_interrupt`, `vibex_cancel_task` |
+| Work / execution (8) | `vibex_create_session`, `vibex_archive_session`, `vibex_unarchive_session`, `vibex_delegate`, `vibex_send_message`, `vibex_finish_task`, `vibex_interrupt`, `vibex_cancel_task` |
 | Approvals (2) | `vibex_decide_approval`, `vibex_read_approvals` |
 | Inbox / events (3) | `vibex_wait`, `vibex_get_events`, `vibex_ack_events` |
 | Presentation & reactions (6) | `vibex_list_groups`, `vibex_create_group`, `vibex_update_group`, `vibex_present_group`, `vibex_dissolve_group`, `vibex_react` |
@@ -98,6 +98,10 @@ evidence; old taskless causal task identity may remain unknown. Existing tasks r
   Targets may be new or authorized workers.
 - `vibex_create_session` creates a session; optional `firstMessage` creates a taskless execution. `vibex_send_message`
   enqueues a new round from `idempotencyKey`, `sessionRef`, `text`, and optional `taskRef`.
+- `vibex_archive_session` and `vibex_unarchive_session` operate only on `Owned` child sessions (never the caller itself
+  or `Closed` sessions); archiving also rejects `Initializing`, `Running`, `NeedsInput`, and active-execution sessions.
+- `vibex_set_session_title` updates the caller's own session by default and accepts an optional `sessionRef` targeting
+  the caller or an `Owned` child session while preserving manually locked titles.
 - Accepted creation, enqueued input, settled execution, and accepted task are separate facts. Return the original
   submission, operation, and execution refs. Dispatch reserves the start sequence; observers settle only that round.
 - Normal `owner_review` results await review. `vibex_finish_task` accepts/rejects only `awaiting_review`; acceptance

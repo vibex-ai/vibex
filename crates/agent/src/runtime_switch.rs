@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::time::sleep;
 use vibex_core::{
-    AcpAdapterId, ActiveWorkKind, AgentSessionRestoreResult, BindingState, BusyDisposition,
-    MessageSubmissionId, RetrySemantics, RuntimeBinding, RuntimeBindingId,
+    AcpAdapterId, ActiveWorkKind, AgentSessionRestoreResult, AgentSessionState, BindingState,
+    BusyDisposition, MessageSubmissionId, RetrySemantics, RuntimeBinding, RuntimeBindingId,
     RuntimeSwitchActiveWorkPolicy, RuntimeSwitchId, RuntimeSwitchOperationId, RuntimeSwitchPolicy,
     RuntimeSwitchStatus, SessionRuntimeSelection, SwitchOperationStatus, VibexError, VibexResult,
     VibexSessionId, unix_timestamp_ms,
@@ -18,7 +18,7 @@ use vibex_core::{
 use vibex_db::{
     AgentSessionRuntimeRepository, DbConnection, MessageSubmissionRepository,
     RequestedSwitchClaimOutcome, RuntimeBindingRepository, RuntimeSwitchCommitRequest,
-    RuntimeSwitchRecord, RuntimeSwitchRepository, RuntimeSwitchReserveRequest,
+    RuntimeSwitchRecord, RuntimeSwitchRepository, RuntimeSwitchReserveRequest, SessionRepository,
     SwitchOperationAppendRequest, SwitchOperationJournalRepository, SwitchOperationRecord,
     apply_migrations, open_database,
 };
@@ -1162,6 +1162,24 @@ impl RuntimeSwitchCoordinator {
         }
     }
 
+    fn mark_activation_completed_and_converge_session(
+        &self,
+        switch_id: &RuntimeSwitchId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<()> {
+        let conn = self.open_connection()?;
+        RuntimeSwitchRepository::mark_activation_completed(&conn, switch_id)?;
+        if let Some(session) = SessionRepository::get(&conn, session_id)?
+            && matches!(
+                session.state,
+                AgentSessionState::Initializing | AgentSessionState::Error
+            )
+        {
+            SessionRepository::update_state(&conn, session_id, AgentSessionState::Idle)?;
+        }
+        Ok(())
+    }
+
     fn open_connection(&self) -> VibexResult<DbConnection> {
         open_database(&self.inner.db_path)
     }
@@ -2156,10 +2174,7 @@ impl RuntimeSwitchCoordinator {
                 )
                 .with_diagnostic("causeCode", error.code)
             })?;
-        {
-            let conn = self.open_connection()?;
-            RuntimeSwitchRepository::mark_activation_completed(&conn, &intent.switch_id)?;
-        }
+        self.mark_activation_completed_and_converge_session(&intent.switch_id, &intent.session_id)?;
         self.inner
             .active_work
             .set_prompt_gate(&intent.session_id, false)
@@ -2230,10 +2245,7 @@ impl RuntimeSwitchCoordinator {
             .executor
             .activate(intent, &attachment, state.activation_generation)
             .await?;
-        {
-            let conn = self.open_connection()?;
-            RuntimeSwitchRepository::mark_activation_completed(&conn, &intent.switch_id)?;
-        }
+        self.mark_activation_completed_and_converge_session(&intent.switch_id, &intent.session_id)?;
         self.inner
             .active_work
             .set_prompt_gate(&intent.session_id, false)

@@ -18830,12 +18830,16 @@ fn runtime_config_model_matches(process: &AcpProcess, target: &str, reported: &s
         )
         && expected_family == actual_family
     {
+        let valid_levels = vibex_config_switch::antigravity_thinking_levels(expected_family);
         return match (
             antigravity_model_reasoning_effort(target),
             antigravity_model_reasoning_effort(reported),
         ) {
-            (Some(expected_effort), Some(actual_effort)) => expected_effort == actual_effort,
-            _ => true,
+            (Some(expected_effort), Some(actual_effort)) => {
+                expected_effort == actual_effort && valid_levels.contains(&expected_effort)
+            }
+            (Some(effort), None) | (None, Some(effort)) => valid_levels.contains(&effort),
+            (None, None) => true,
         };
     }
     false
@@ -26827,6 +26831,25 @@ mod tests {
                 &account_antigravity,
                 &model_response("gemini-4-carbon"),
                 &model_field("gemini-4-neon-medium"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
+        // Unsupported thinking levels for a family must not match the bare family.
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-3.1-pro"),
+                &model_field("gemini-3.1-pro-extra_high"),
+                &live_model_plan,
+            ),
+            Some("acp_session_config_response_mismatch")
+        );
+        assert_eq!(
+            runtime_config_response_conflict(
+                &account_antigravity,
+                &model_response("gemini-4-neon"),
+                &model_field("gemini-4-neon-minimal"),
                 &live_model_plan,
             ),
             Some("acp_session_config_response_mismatch")

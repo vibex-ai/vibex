@@ -394,7 +394,8 @@ impl RuntimeSelectionService {
             )
         })
         .await?;
-        if let DesiredRuntimeSwitchEnqueueResult::NoChange(state) = &result
+        let recovered_failed_current = if let DesiredRuntimeSwitchEnqueueResult::NoChange(state) =
+            &result
             && state.runtime_selection_status
                 == Some(SessionRuntimeSelectionStatus::FailedUsingPrevious)
         {
@@ -404,7 +405,7 @@ impl RuntimeSelectionService {
                 .materialize_current_runtime(&request.session_id)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(error) if error.code == STALE_AUTH_SOURCE_REVISION_CODE => {
                     if !self
                         .refresh_stale_auth_source_revision(&request.session_id)
@@ -415,11 +416,17 @@ impl RuntimeSelectionService {
                             .materialize_current_runtime(&request.session_id)
                             .await?;
                     }
+                    true
                 }
                 Err(error) => return Err(error),
             }
-        }
+        } else {
+            false
+        };
         let event = self.emit_authoritative(&request.session_id)?;
+        if recovered_failed_current {
+            self.recover_error_session_after_runtime_ready(&request.session_id, &event.state)?;
+        }
         if let DesiredRuntimeSwitchEnqueueResult::Enqueued(record) = result {
             self.start_watcher(&record)?;
         }
@@ -844,10 +851,28 @@ impl RuntimeSelectionService {
                 "Agent session was not found",
             ));
         };
-        if matches!(
-            session.state,
-            AgentSessionState::Initializing | AgentSessionState::Error
-        ) {
+        if session.state == AgentSessionState::Initializing {
+            SessionRepository::update_state(&conn, session_id, AgentSessionState::Idle)?;
+        }
+        Ok(())
+    }
+
+    fn recover_error_session_after_runtime_ready(
+        &self,
+        session_id: &VibexSessionId,
+        state: &AgentSessionRuntimeSelectionState,
+    ) -> VibexResult<()> {
+        if state.status != SessionRuntimeSelectionStatus::Ready
+            || state.pending_switch_id.is_some()
+            || state.current_binding_id.is_none()
+            || state.desired != state.effective
+        {
+            return Ok(());
+        }
+        let conn = open_database(self.inner.coordinator.database_path())?;
+        if let Some(session) = SessionRepository::get(&conn, session_id)?
+            && session.state == AgentSessionState::Error
+        {
             SessionRepository::update_state(&conn, session_id, AgentSessionState::Idle)?;
         }
         Ok(())
@@ -2818,6 +2843,103 @@ mod tests {
         assert_eq!(
             error.code,
             "session_runtime_selection_partially_initialized"
+        );
+    }
+
+    #[test]
+    fn get_selection_state_preserves_error_state_on_ready_runtime() {
+        let env = TestEnvironment::new("preserve-turn-error", 10);
+        let conn = open_database(&env.db_path).unwrap();
+        SessionRepository::update_state(&conn, &env.session_id, AgentSessionState::Error).unwrap();
+        drop(conn);
+
+        let ready = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(ready.status, SessionRuntimeSelectionStatus::Ready);
+        let emitted = env.service.emit_authoritative(&env.session_id).unwrap();
+        assert_eq!(emitted.state.status, SessionRuntimeSelectionStatus::Ready);
+
+        let conn = open_database(&env.db_path).unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &env.session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Error,
+            "reading a Ready runtime selection must never clear a turn-level Error state"
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_runtime_switch_recovers_error_session_to_idle() {
+        let env = TestEnvironment::new("switch-commit-recovers-error", 500);
+        let conn = open_database(&env.db_path).unwrap();
+        let mut session = SessionRepository::get(&conn, &env.session_id)
+            .unwrap()
+            .unwrap();
+        let session_id = VibexSessionId::new();
+        session.id = session_id.clone();
+        session.title = "failed initial switch".to_string();
+        session.state = AgentSessionState::Error;
+        SessionRepository::insert(&conn, &session).unwrap();
+        drop(conn);
+
+        let record = env
+            .service
+            .enqueue_initial_runtime_switch(&session_id, env.effective.clone(), None, None)
+            .await
+            .unwrap();
+        let mut conn = open_database(&env.db_path).unwrap();
+        assert_eq!(
+            RuntimeSwitchRepository::claim_requested(&mut conn, &record.switch_id).unwrap(),
+            vibex_db::RequestedSwitchClaimOutcome::Claimed
+        );
+        RuntimeSwitchRepository::fail(
+            &mut conn,
+            &session_id,
+            &record.switch_id,
+            "runtime_switch_configuration_unavailable",
+            Some("acp_session_config_response_mismatch"),
+        )
+        .unwrap();
+        drop(conn);
+
+        let failed = env.service.get_selection_state(&session_id).unwrap();
+        assert_eq!(
+            failed.status,
+            SessionRuntimeSelectionStatus::FailedUsingPrevious
+        );
+
+        let replacement = SessionRuntimeSelection {
+            model: vibex_core::RuntimeModelSelection::explicit("model-recovered"),
+            ..env.effective.clone()
+        };
+        env.service
+            .set_desired_runtime(SetDesiredAgentSessionRuntimeRequest {
+                session_id: session_id.clone(),
+                idempotency_key: "recover-error-to-idle".to_string(),
+                expected_revision: failed.session_revision,
+                expected_selection_revision: failed.selection_revision,
+                desired: replacement.clone(),
+                interaction: RuntimeSelectionInteraction::Seamless,
+            })
+            .await
+            .unwrap();
+
+        let ready = wait_for_status(
+            &env.service,
+            &session_id,
+            SessionRuntimeSelectionStatus::Ready,
+        )
+        .await;
+        assert_eq!(ready.effective, replacement);
+        let conn = open_database(&env.db_path).unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Idle,
+            "a committed runtime switch should recover an Error session back to Idle"
         );
     }
 

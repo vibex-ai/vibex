@@ -2068,3 +2068,56 @@ async fn set_session_title_supports_optional_session_ref_with_owned_scope() {
         .expect_err("controlled sessionRef outside Owned scope must be rejected");
     assert_eq!(controlled_err.code, use_codes::SCOPE_DENIED);
 }
+
+#[tokio::test]
+async fn archive_and_unarchive_reject_initializing_and_closed_children() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Manager Bot");
+    let initializing_child = fixture.session("Initializing Worker");
+    let closed_child = fixture.session("Closed Worker");
+    fixture.own(&parent, &initializing_child);
+    fixture.own(&parent, &closed_child);
+    {
+        let conn = fixture.service.open().unwrap();
+        SessionRepository::update_state(
+            &conn,
+            &initializing_child.id,
+            AgentSessionState::Initializing,
+        )
+        .unwrap();
+        SessionRepository::update_state(&conn, &closed_child.id, AgentSessionState::Closed)
+            .unwrap();
+    }
+    let actor = fixture.actor(&parent);
+
+    let init_err = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::ArchiveSession,
+            json!({ "sessionRef": VibexUseRef::session(&initializing_child.id) }),
+        )
+        .await
+        .expect_err("initializing child session must not be archived");
+    assert_eq!(init_err.code, "session_running");
+
+    for tool in [VibexUseTool::ArchiveSession, VibexUseTool::UnarchiveSession] {
+        let closed_err = fixture
+            .call_result(
+                &actor,
+                tool,
+                json!({ "sessionRef": VibexUseRef::session(&closed_child.id) }),
+            )
+            .await
+            .expect_err("closed child session must not be archived or unarchived");
+        assert_eq!(closed_err.code, "session_closed");
+    }
+
+    let conn = fixture.service.open().unwrap();
+    assert_eq!(
+        SessionRepository::get(&conn, &closed_child.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AgentSessionState::Closed
+    );
+}

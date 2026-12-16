@@ -1671,17 +1671,26 @@ impl VibexUseService {
                     "that session is not visible to this caller",
                 )
             })?;
+            if session.state == AgentSessionState::Closed {
+                return Err(VibexError::conflict(
+                    "session_closed",
+                    "cannot archive a closed session",
+                )
+                .with_diagnostic("state", agent_session_state_name(session.state)));
+            }
             let has_active_execution =
                 vibex_db::VibexUseInterruptRepository::current_execution(&conn, &session_id)?
                     .is_some();
             if matches!(
                 session.state,
-                AgentSessionState::Running | AgentSessionState::NeedsInput
+                AgentSessionState::Initializing
+                    | AgentSessionState::Running
+                    | AgentSessionState::NeedsInput
             ) || has_active_execution
             {
                 return Err(VibexError::conflict(
                     "session_running",
-                    "cannot archive a running session; interrupt or cancel its active task first",
+                    "cannot archive a running or initializing session; interrupt or cancel its active task first",
                 )
                 .with_diagnostic("state", agent_session_state_name(session.state)));
             }
@@ -1737,6 +1746,13 @@ impl VibexUseService {
                     "that session is not visible to this caller",
                 )
             })?;
+            if session.state == AgentSessionState::Closed {
+                return Err(VibexError::conflict(
+                    "session_closed",
+                    "cannot unarchive a closed session",
+                )
+                .with_diagnostic("state", agent_session_state_name(session.state)));
+            }
             session.archived_at_ms.is_some() || session.state == AgentSessionState::Archived
         };
 
