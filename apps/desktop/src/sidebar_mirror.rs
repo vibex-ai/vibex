@@ -217,6 +217,47 @@ impl RuntimeSidebarMirror {
         }
     }
 
+    /// Drops any isolated Bot home projects/workspaces and sessions whose
+    /// workspace or project belongs to a hidden/missing Bot home so stale
+    /// offline caches never leak Bot sessions into the Projects sidebar.
+    pub fn sanitize_bot_homes(&mut self) {
+        let mut hidden_workspace_ids: BTreeSet<WorkspaceId> = BTreeSet::new();
+        let mut hidden_project_ids: BTreeSet<ProjectId> = BTreeSet::new();
+        self.projects.retain(|project| {
+            let is_bot = vibex_core::is_bot_home_root_path(&project.root_path, None);
+            if is_bot {
+                hidden_project_ids.insert(project.id.clone());
+            }
+            !is_bot
+        });
+        self.workspaces.retain(|ws| {
+            let is_bot = hidden_project_ids.contains(&ws.project_id)
+                || vibex_core::is_bot_home_root_path(&ws.root_path, None);
+            if is_bot {
+                hidden_workspace_ids.insert(ws.id.clone());
+                hidden_project_ids.insert(ws.project_id.clone());
+            }
+            !is_bot
+        });
+        let known_project_ids: BTreeSet<&str> =
+            self.projects.iter().map(|p| p.id.as_str()).collect();
+        self.sessions.retain(|s| {
+            !hidden_workspace_ids.contains(&s.workspace_id)
+                && !hidden_project_ids.contains(&s.project_id)
+                && (known_project_ids.is_empty()
+                    || known_project_ids.contains(s.project_id.as_str()))
+        });
+        let remaining_session_ids: BTreeSet<&VibexSessionId> =
+            self.sessions.iter().map(|s| &s.id).collect();
+        self.attention_session_ids
+            .retain(|id| remaining_session_ids.contains(id));
+        self.running_session_count = self
+            .sessions
+            .iter()
+            .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+            .count();
+    }
+
     /// Compares only durable cached fields so transient running-state churn
     /// does not trigger redundant disk writes.
     pub fn cache_equivalent_to(&self, other: &Self) -> bool {
@@ -247,10 +288,31 @@ pub async fn fetch_runtime_sidebar_mirror(
     let raw_sessions = facade.agent().list_sessions(false).await?;
     let org_snapshot: Option<RemoteSidebarOrganizationSnapshot> =
         facade.sidebar().sidebar_organization().await.ok();
+    let bots = facade.bot().list_bots(true).await.unwrap_or_default();
+    let mut bot_home_workspace_ids: BTreeSet<WorkspaceId> = BTreeSet::new();
+    let mut bot_session_ids: BTreeSet<VibexSessionId> = BTreeSet::new();
+    for bot in &bots {
+        bot_home_workspace_ids.insert(bot.home_workspace_id.clone());
+        if let Some(home_session_id) = &bot.home_session_id {
+            bot_session_ids.insert(home_session_id.clone());
+        }
+        if let Ok(links) = facade.bot().list_bot_sessions(bot.id.clone()).await {
+            for link in links {
+                bot_session_ids.insert(link.session_id);
+            }
+        }
+    }
 
     let mut project_map: BTreeMap<String, SidebarProjectMirror> = BTreeMap::new();
     let mut workspaces = Vec::with_capacity(workspace_summaries.len());
     for summary in workspace_summaries {
+        if bot_home_workspace_ids.contains(&summary.workspace.id)
+            || vibex_core::is_bot_home_root_path(&summary.workspace.root_path, None)
+            || vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
+        {
+            bot_home_workspace_ids.insert(summary.workspace.id.clone());
+            continue;
+        }
         project_map
             .entry(summary.project.id.as_str().to_string())
             .or_insert_with(|| SidebarProjectMirror {
@@ -271,6 +333,13 @@ pub async fn fetch_runtime_sidebar_mirror(
     let mut attention_session_ids = BTreeSet::new();
     let mut running_session_count = 0usize;
     for session in &raw_sessions {
+        if bot_session_ids.contains(&session.id)
+            || bot_home_workspace_ids.contains(&session.workspace_id)
+            || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+            || !project_map.contains_key(session.project_id.as_str())
+        {
+            continue;
+        }
         let mirror = SidebarSessionMirror::from_session(session);
         if mirror.is_visible_on_sidebar() {
             if mirror.needs_attention {
@@ -456,7 +525,11 @@ impl SidebarMirrorRegistry {
         self.mirrors = parsed
             .mirrors
             .into_iter()
-            .map(|(id, mirror)| (id, mirror.strip_transient_for_cache()))
+            .map(|(id, mirror)| {
+                let mut cleaned = mirror.strip_transient_for_cache();
+                cleaned.sanitize_bot_homes();
+                (id, cleaned)
+            })
             .collect();
     }
 }
@@ -613,5 +686,42 @@ mod tests {
             .expect("write future version");
         let reg2 = SidebarMirrorRegistry::new(Some(temp.path()));
         assert!(reg2.get("any").is_none());
+    }
+
+    #[test]
+    fn sanitize_bot_homes_drops_bot_projects_and_orphan_sessions() {
+        let mut mirror = sample_mirror("ssh-bots", vec![sample_session("s1", 500, false, false)]);
+        let bot_project_id = ProjectId::parse("project_bot_home").expect("project id");
+        let bot_ws_id = WorkspaceId::parse("workspace_bot_home").expect("workspace id");
+        mirror.projects.push(SidebarProjectMirror {
+            id: bot_project_id.clone(),
+            name: "bot-home".to_string(),
+            root_path: "/home/dev/.vibex/bots/bot_1/home".to_string(),
+        });
+        mirror.workspaces.push(SidebarWorkspaceMirror {
+            id: bot_ws_id.clone(),
+            project_id: bot_project_id.clone(),
+            root_path: "/home/dev/.vibex/bots/bot_1/home".to_string(),
+            branch: None,
+            is_worktree: false,
+        });
+        let mut bot_session = sample_session("bot_home", 600, true, true);
+        bot_session.project_id = bot_project_id;
+        bot_session.workspace_id = bot_ws_id;
+        mirror.sessions.push(bot_session);
+
+        let mut orphan_bot_session = sample_session("orphan_bot", 700, false, false);
+        orphan_bot_session.project_id =
+            ProjectId::parse("project_removed_bot").expect("orphan project id");
+        mirror.sessions.push(orphan_bot_session);
+
+        mirror.sanitize_bot_homes();
+        assert_eq!(mirror.projects.len(), 1);
+        assert_eq!(mirror.projects[0].id.as_str(), "project_1");
+        assert_eq!(mirror.workspaces.len(), 1);
+        assert_eq!(mirror.sessions.len(), 1);
+        assert_eq!(mirror.sessions[0].id.as_str(), "session_s1");
+        assert!(mirror.attention_session_ids.is_empty());
+        assert_eq!(mirror.running_session_count, 0);
     }
 }
