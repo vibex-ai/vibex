@@ -97,8 +97,8 @@ pub use team::RemoteTeamService;
 
 mod identity;
 pub use identity::{RemoteIdentity, RemoteIdentityStore};
-mod connection_auth;
 mod catalog;
+mod connection_auth;
 use catalog::{CatalogChangeKind, CatalogDeltaPlan, RemoteCatalogLog};
 mod gateway;
 mod lan_pairing;
@@ -7875,6 +7875,23 @@ fn remote_runtime_lifecycle(
     })
 }
 
+/// A workspace or project deletion soft-deletes its sessions in the same
+/// transaction, behind the Agent manager. The catalogue records them as
+/// removed (with the workspace change), and the manager announces them so the
+/// host's own session list and every other removal listener drop them too.
+fn record_owned_sessions_removed(state: &RemoteRouterState, removed: Vec<VibexSessionId>) {
+    state.catalog.record(
+        removed
+            .iter()
+            .cloned()
+            .map(CatalogChangeKind::SessionRemoved)
+            .chain([CatalogChangeKind::Workspaces]),
+    );
+    if let Some(manager) = state.agent_manager.as_ref() {
+        manager.announce_sessions_removed(removed);
+    }
+}
+
 async fn dispatch_workbench_request(
     state: &RemoteRouterState,
     request_id: RequestId,
@@ -7995,8 +8012,8 @@ async fn dispatch_workbench_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            result?;
-            state.catalog.record([CatalogChangeKind::Workspaces]);
+            let removed = result?;
+            record_owned_sessions_removed(state, removed);
             serde_json::to_value(RemoteWorkbenchDeleteWorkspaceResponse { deleted: true })
                 .map_err(remote_payload_encode_error)
         }
@@ -8020,8 +8037,8 @@ async fn dispatch_workbench_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            result?;
-            state.catalog.record([CatalogChangeKind::Workspaces]);
+            let removed = result?;
+            record_owned_sessions_removed(state, removed);
             serde_json::to_value(RemoteWorkbenchDeleteProjectResponse { deleted: true })
                 .map_err(remote_payload_encode_error)
         }
@@ -8368,38 +8385,52 @@ async fn dispatch_workbench_request(
             serde_json::to_value(RemoteGitBranchListResponse { branches })
                 .map_err(remote_payload_encode_error)
         }
-        RemoteWorkbenchRequest::GitBranchCreate(request) => git_mutation_status(
-            runtime,
-            request.auth,
-            request.request.workspace_id.clone(),
-            "git_branch_create",
-            format!("Git branch create: {}", request.request.name),
-            request_id,
-            correlation_id,
-            |root| {
-                vibex_git::branch_create(
-                    request.request.workspace_id.clone(),
-                    root,
-                    &request.request,
-                )
-            },
-        ),
-        RemoteWorkbenchRequest::GitBranchCheckout(request) => git_mutation_status(
-            runtime,
-            request.auth,
-            request.request.workspace_id.clone(),
-            "git_branch_checkout",
-            format!("Git branch checkout: {}", request.request.name),
-            request_id,
-            correlation_id,
-            |root| {
-                vibex_git::branch_checkout(
-                    request.request.workspace_id.clone(),
-                    root,
-                    &request.request,
-                )
-            },
-        ),
+        RemoteWorkbenchRequest::GitBranchCreate(request) => {
+            let result = git_mutation_status(
+                runtime,
+                request.auth,
+                request.request.workspace_id.clone(),
+                "git_branch_create",
+                format!("Git branch create: {}", request.request.name),
+                request_id,
+                correlation_id,
+                |root| {
+                    vibex_git::branch_create(
+                        request.request.workspace_id.clone(),
+                        root,
+                        &request.request,
+                    )
+                },
+            );
+            // `ListWorkspaces` shows each workspace's branch.
+            if result.is_ok() {
+                state.catalog.record([CatalogChangeKind::Workspaces]);
+            }
+            result
+        }
+        RemoteWorkbenchRequest::GitBranchCheckout(request) => {
+            let result = git_mutation_status(
+                runtime,
+                request.auth,
+                request.request.workspace_id.clone(),
+                "git_branch_checkout",
+                format!("Git branch checkout: {}", request.request.name),
+                request_id,
+                correlation_id,
+                |root| {
+                    vibex_git::branch_checkout(
+                        request.request.workspace_id.clone(),
+                        root,
+                        &request.request,
+                    )
+                },
+            );
+            // `ListWorkspaces` shows each workspace's branch.
+            if result.is_ok() {
+                state.catalog.record([CatalogChangeKind::Workspaces]);
+            }
+            result
+        }
         RemoteWorkbenchRequest::GitMerge(request) => {
             let auth = authorize_workbench_action(
                 runtime,
@@ -8656,6 +8687,7 @@ async fn dispatch_workbench_request(
             )?;
             let source = remote_worktree_lifecycle(runtime)?;
             let record = source.archive(request.request).await?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
@@ -8682,6 +8714,7 @@ async fn dispatch_workbench_request(
             )?;
             let source = remote_worktree_lifecycle(runtime)?;
             let record = source.restore(request.request).await?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
@@ -8708,6 +8741,7 @@ async fn dispatch_workbench_request(
             )?;
             let source = remote_worktree_lifecycle(runtime)?;
             let record = source.discard(request.request).await?;
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
@@ -8747,6 +8781,8 @@ async fn dispatch_workbench_request(
                 correlation_id,
             )?;
             result?;
+            // The workspace's branch is part of its `ListWorkspaces` summary.
+            state.catalog.record([CatalogChangeKind::Workspaces]);
             serde_json::to_value(RemoteGitWorktreeRenameBranchResponse { renamed: true })
                 .map_err(remote_payload_encode_error)
         }

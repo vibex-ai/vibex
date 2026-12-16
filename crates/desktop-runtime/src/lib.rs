@@ -1098,6 +1098,11 @@ impl RemoteAgentRuntimeProbeSource for ProviderHandle {
 pub struct WorkspaceHandle {
     db_path: PathBuf,
     home_dir: PathBuf,
+    /// Announces the sessions a workspace or project deletion removes, since
+    /// the deletion soft-deletes them behind the manager's back.
+    agent_manager: Arc<AgentManager>,
+    /// Records the workspace-list change in the paired clients' catalogue.
+    remote_gateway: RemoteGateway,
 }
 
 impl WorkspaceHandle {
@@ -1147,7 +1152,12 @@ impl WorkspaceHandle {
 
     pub fn delete_workspace(&self, workspace_id: &WorkspaceId) -> VibexResult<()> {
         let mut connection = open_database(&self.db_path)?;
-        WorkspaceRepository::delete_workspace(&mut connection, workspace_id)
+        let removed = WorkspaceRepository::delete_workspace(&mut connection, workspace_id)?;
+        // The sessions went with the workspace; every session list (this
+        // shell's, and each paired client's catalogue) has to drop them.
+        self.agent_manager.announce_sessions_removed(removed);
+        let _ = self.remote_gateway.publish_workspaces_changed();
+        Ok(())
     }
 
     pub fn rename_project(&self, project_id: &ProjectId, name: &str) -> VibexResult<ProjectRecord> {
@@ -1157,7 +1167,10 @@ impl WorkspaceHandle {
 
     pub fn delete_project(&self, project_id: &ProjectId) -> VibexResult<()> {
         let mut connection = open_database(&self.db_path)?;
-        WorkspaceRepository::delete_project(&mut connection, project_id)
+        let removed = WorkspaceRepository::delete_project(&mut connection, project_id)?;
+        self.agent_manager.announce_sessions_removed(removed);
+        let _ = self.remote_gateway.publish_workspaces_changed();
+        Ok(())
     }
 }
 
@@ -3797,6 +3810,8 @@ impl DesktopRuntime {
         let workspace_handle = WorkspaceHandle {
             db_path: db_path.clone(),
             home_dir: config.home_dir.clone(),
+            agent_manager: manager.clone(),
+            remote_gateway: remote.gateway.clone(),
         };
         let scheduled_handle = ScheduledHandle {
             db_path: db_path.clone(),

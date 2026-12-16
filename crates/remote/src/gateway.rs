@@ -901,6 +901,13 @@ impl RemoteGateway {
         Ok(())
     }
 
+    /// Records that the project or workspace list changed outside the remote
+    /// workbench (a deletion or rename made on the host).
+    pub fn publish_workspaces_changed(&self) -> VibexResult<()> {
+        self.inner.catalog.record([CatalogChangeKind::Workspaces]);
+        Ok(())
+    }
+
     /// Records that catalogue changes were lost (a lagged session broadcast).
     /// Every client behind this point reads the whole catalogue next.
     pub fn publish_catalog_reset(&self) -> VibexResult<()> {
