@@ -14923,8 +14923,8 @@ impl CodeWorkbench {
             .min_w_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .on_drag_move(cx.listener(
-                move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
                         return;
                     }
@@ -14962,8 +14962,8 @@ impl CodeWorkbench {
                         }
                         cx.notify();
                     }
-                },
-            ))
+                }),
+            )
             .on_drop(cx.listener(move |this, drag: &PreviewTabDrag, _, cx| {
                 cx.stop_propagation();
                 this.preview_tab_drop_target = None;
@@ -15053,11 +15053,9 @@ impl CodeWorkbench {
                             .bg(cx.theme().transparent)
                             .track_scroll(&tab_scroll)
                             .when_some(active_index, |bar, index| bar.selected_index(index))
-                            .children(
-                                tabs.into_iter().map(|tab| {
-                                    self.render_preview_tab(&pane_id, tab, active.as_deref(), cx)
-                                }),
-                            ),
+                            .children(tabs.into_iter().map(|tab| {
+                                self.render_preview_tab(&pane_id, tab, active.as_deref(), cx)
+                            })),
                     )
                     .child(
                         Button::new(format!("preview-pane-new:{pane_id}"))
@@ -15068,7 +15066,11 @@ impl CodeWorkbench {
                             .flex_none()
                             .icon(IconName::Plus)
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text("New preview tab", "新建预览标签", "新增預覽標籤"))
+                            .tooltip(locale::text(
+                                "New preview tab",
+                                "新建预览标签",
+                                "新增預覽標籤",
+                            ))
                             .dropdown_menu(move |menu, _, _| {
                                 let terminal_entity = new_terminal_entity.clone();
                                 let terminal_pane_id = new_terminal_pane_id.clone();
@@ -15076,7 +15078,8 @@ impl CodeWorkbench {
                                 let browser_pane_id = new_browser_pane_id.clone();
                                 let file_entity = open_file_entity.clone();
                                 let file_pane_id = open_file_pane_id.clone();
-                                menu.min_w(px(176.0)).max_w(px(176.0))
+                                menu.min_w(px(176.0))
+                                    .max_w(px(176.0))
                                     .item(
                                         PopupMenuItem::new(locale::text(
                                             "New terminal",
@@ -15106,15 +15109,17 @@ impl CodeWorkbench {
                                         ))
                                         .icon(IconName::Globe)
                                         .disabled(!browser_available)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = browser_entity.update(cx, |this, cx| {
-                                                this.open_browser_new_tab(
-                                                    Some(browser_pane_id.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = browser_entity.update(cx, |this, cx| {
+                                                    this.open_browser_new_tab(
+                                                        Some(browser_pane_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15124,15 +15129,17 @@ impl CodeWorkbench {
                                         ))
                                         .icon(IconName::File)
                                         .disabled(!file_browser_available)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = file_entity.update(cx, |this, cx| {
-                                                this.open_preview_file_picker(
-                                                    Some(file_pane_id.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = file_entity.update(cx, |this, cx| {
+                                                    this.open_preview_file_picker(
+                                                        Some(file_pane_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                             }),
                     )
@@ -15149,11 +15156,7 @@ impl CodeWorkbench {
                             .flex_none()
                             .icon(IconName::Ellipsis)
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text(
-                                "Tab actions",
-                                "标签操作",
-                                "標籤操作",
-                            ))
+                            .tooltip(locale::text("Tab actions", "标签操作", "標籤操作"))
                             .dropdown_menu(move |menu, _, _| {
                                 let entity = tabs_menu_entity.clone();
                                 let menu_pane_id = tabs_menu_pane_id.clone();
@@ -15163,32 +15166,36 @@ impl CodeWorkbench {
                                 let menu_left_pane_id = tabs_menu_pane_id.clone();
                                 let close_right_entity = tabs_menu_entity.clone();
                                 let menu_right_pane_id = tabs_menu_pane_id.clone();
-                                menu.min_w(px(208.0)).max_w(px(208.0))
+                                menu.min_w(px(208.0))
+                                    .max_w(px(208.0))
                                     .item(
                                         PopupMenuItem::new(locale::text(
                                             "Close other tabs",
                                             "关闭其他标签",
                                             "關閉其他標籤",
                                         ))
-                                        .icon(Icon::default().path(
-                                            "icons/vibex/chevrons-right-left.svg",
-                                        ))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/chevrons-right-left.svg"),
+                                        )
                                         .disabled(!can_close_other_tabs)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = entity.update(cx, |this, cx| {
-                                                let active = this
-                                                    .preview
-                                                    .active_tab_id(&menu_pane_id)
-                                                    .map(str::to_string);
-                                                if let Some(active) = active {
-                                                    this.close_other_tabs(
-                                                        active,
-                                                        menu_pane_id.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    let active = this
+                                                        .preview
+                                                        .active_tab_id(&menu_pane_id)
+                                                        .map(str::to_string);
+                                                    if let Some(active) = active {
+                                                        this.close_other_tabs(
+                                                            active,
+                                                            menu_pane_id.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15196,15 +15203,21 @@ impl CodeWorkbench {
                                             "关闭所有标签",
                                             "關閉所有標籤",
                                         ))
-                                        .icon(Icon::default().path(
-                                            "icons/vibex/chevrons-down-up.svg",
-                                        ))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/chevrons-down-up.svg"),
+                                        )
                                         .disabled(!can_close_all_tabs)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = close_all_entity.update(cx, |this, cx| {
-                                                this.close_all_tabs(close_all_pane_id.clone(), cx)
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = close_all_entity.update(cx, |this, cx| {
+                                                    this.close_all_tabs(
+                                                        close_all_pane_id.clone(),
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                                     .separator()
                                     .item(
@@ -15214,22 +15227,24 @@ impl CodeWorkbench {
                                             "關閉左側標籤",
                                         ))
                                         .icon(IconName::ChevronLeft)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = close_left_entity.update(cx, |this, cx| {
-                                                let active = this
-                                                    .preview
-                                                    .active_tab_id(&menu_left_pane_id)
-                                                    .map(str::to_string);
-                                                if let Some(active) = active {
-                                                    this.close_tabs_to_side(
-                                                        active,
-                                                        menu_left_pane_id.clone(),
-                                                        true,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = close_left_entity.update(cx, |this, cx| {
+                                                    let active = this
+                                                        .preview
+                                                        .active_tab_id(&menu_left_pane_id)
+                                                        .map(str::to_string);
+                                                    if let Some(active) = active {
+                                                        this.close_tabs_to_side(
+                                                            active,
+                                                            menu_left_pane_id.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15238,22 +15253,25 @@ impl CodeWorkbench {
                                             "關閉右側標籤",
                                         ))
                                         .icon(IconName::ChevronRight)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = close_right_entity.update(cx, |this, cx| {
-                                                let active = this
-                                                    .preview
-                                                    .active_tab_id(&menu_right_pane_id)
-                                                    .map(str::to_string);
-                                                if let Some(active) = active {
-                                                    this.close_tabs_to_side(
-                                                        active,
-                                                        menu_right_pane_id.clone(),
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ =
+                                                    close_right_entity.update(cx, |this, cx| {
+                                                        let active = this
+                                                            .preview
+                                                            .active_tab_id(&menu_right_pane_id)
+                                                            .map(str::to_string);
+                                                        if let Some(active) = active {
+                                                            this.close_tabs_to_side(
+                                                                active,
+                                                                menu_right_pane_id.clone(),
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                            },
+                                        ),
                                     )
                             }),
                     )

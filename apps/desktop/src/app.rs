@@ -210,12 +210,11 @@ use vibex_desktop_model::{
     ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
     SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
     SessionGroupSplitPosition, SessionGroupUiState, SessionUiState, SidebarHierarchyMode,
-    SidebarMutationOutcome, SidebarMutationRejection,
-    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
-    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo,
-    SidebarProjectLogoColor, SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope,
-    SidebarScheduledSend, SidebarSessionSort, SidebarState, SidebarUiState,
-    SidebarWorkspaceProjection,
+    SidebarMutationOutcome, SidebarMutationRejection, SidebarOrganizationItem,
+    SidebarOrganizationScope, SidebarOrganizationState, SidebarOrganizationView,
+    SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
+    SidebarSessionSort, SidebarState, SidebarUiState, SidebarWorkspaceProjection,
     StartupDestination, TerminalOpenMode, TerminalWorkingDirectory, ThemeMode as ModelThemeMode,
     ThrottledUiStateWriter, TimelineAnchorSpan, TimelineConversationTurn,
     TimelineDelegationProjection, TimelineFollowState, TimelineModel, TimelineProcessActivityGroup,
@@ -27279,7 +27278,9 @@ impl VibexWorkbench {
         let trigger_border = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
             accent.opacity(0.45)
         } else if open {
-            cx.theme().foreground.opacity(if is_dark { 0.24 } else { 0.22 })
+            cx.theme()
+                .foreground
+                .opacity(if is_dark { 0.24 } else { 0.22 })
         } else {
             cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 })
         };
@@ -29758,15 +29759,17 @@ impl VibexWorkbench {
             .organization
             .groups
             .iter()
-            .map(|(id, group)| crate::sidebar_mirror::SidebarSessionGroupMirror {
-                id: id.clone(),
-                name: group.name.clone(),
-                session_ids: group
-                    .member_session_ids
-                    .iter()
-                    .filter_map(|sid| VibexSessionId::parse(sid).ok())
-                    .collect(),
-            })
+            .map(
+                |(id, group)| crate::sidebar_mirror::SidebarSessionGroupMirror {
+                    id: id.clone(),
+                    name: group.name.clone(),
+                    session_ids: group
+                        .member_session_ids
+                        .iter()
+                        .filter_map(|sid| VibexSessionId::parse(sid).ok())
+                        .collect(),
+                },
+            )
             .collect();
         let organization = Some(self.sidebar_organization_view().to_remote());
 
@@ -31082,9 +31085,13 @@ impl VibexWorkbench {
             let header_border = if drop_active {
                 cx.theme().drag_border
             } else if is_focal {
-                cx.theme().sidebar_border.opacity(if is_dark { 0.70 } else { 0.65 })
+                cx.theme()
+                    .sidebar_border
+                    .opacity(if is_dark { 0.70 } else { 0.65 })
             } else {
-                cx.theme().sidebar_border.opacity(if is_dark { 0.38 } else { 0.42 })
+                cx.theme()
+                    .sidebar_border
+                    .opacity(if is_dark { 0.38 } else { 0.42 })
             };
 
             let toggle_rt_id = rt_id.clone();
@@ -31377,30 +31384,27 @@ impl VibexWorkbench {
         let e3 = menu_entity.clone();
         let r3 = menu_rt_id.clone();
         menu = menu.item(
-            PopupMenuItem::new(locale::text(
-                "Instance details",
-                "实例详情",
-                "執行個體詳情",
-            ))
-            .icon(IconName::Settings)
-            .on_click(move |_, _, cx| {
-                let _ = e3.update(cx, |this, cx| {
-                    this.open_runtime_manager(cx);
-                    this.open_runtime_detail(r3.clone(), cx);
-                });
-            }),
+            PopupMenuItem::new(locale::text("Instance details", "实例详情", "執行個體詳情"))
+                .icon(IconName::Settings)
+                .on_click(move |_, _, cx| {
+                    let _ = e3.update(cx, |this, cx| {
+                        this.open_runtime_manager(cx);
+                        this.open_runtime_detail(r3.clone(), cx);
+                    });
+                }),
         );
         if !is_local {
             let e4 = menu_entity.clone();
             let r4 = menu_rt_id.clone();
             if !is_online || is_conflict {
                 menu = menu.item(
-                    PopupMenuItem::new(locale::text("Reconnect", "重新连接", "重新連線"))
-                        .on_click(move |_, _, cx| {
+                    PopupMenuItem::new(locale::text("Reconnect", "重新连接", "重新連線")).on_click(
+                        move |_, _, cx| {
                             let _ = e4.update(cx, |this, cx| {
                                 this.reconnect_pooled_runtime(r4.clone(), cx);
                             });
-                        }),
+                        },
+                    ),
                 );
             } else {
                 menu = menu.item(
@@ -31418,18 +31422,14 @@ impl VibexWorkbench {
             let r5 = menu_rt_id.clone();
             let avail = menu_available_ids.clone();
             menu = menu.item(
-                PopupMenuItem::new(locale::text(
-                    "Move to top",
-                    "置顶此实例",
-                    "置頂此執行個體",
-                ))
-                .on_click(move |_, _, cx| {
-                    let _ = e5.update(cx, |this, cx| {
-                        this.ui_state.sidebar.move_runtime_to_front(&r5, &avail);
-                        this.queue_ui_state();
-                        cx.notify();
-                    });
-                }),
+                PopupMenuItem::new(locale::text("Move to top", "置顶此实例", "置頂此執行個體"))
+                    .on_click(move |_, _, cx| {
+                        let _ = e5.update(cx, |this, cx| {
+                            this.ui_state.sidebar.move_runtime_to_front(&r5, &avail);
+                            this.queue_ui_state();
+                            cx.notify();
+                        });
+                    }),
             );
         }
         menu
@@ -31453,10 +31453,7 @@ impl VibexWorkbench {
         } else {
             cx.theme().background
         };
-        let active_border = cx
-            .theme()
-            .border
-            .opacity(if is_dark { 0.85 } else { 0.90 });
+        let active_border = cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 });
 
         let mut strip = h_flex()
             .id("sidebar-instance-tabs-strip")
@@ -31734,8 +31731,7 @@ impl VibexWorkbench {
                 }
             });
         if is_active {
-            self.sidebar_state.collapsed_ids =
-                self.ui_state.sidebar.collapsed_project_ids.clone();
+            self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
         }
         self.queue_ui_state();
         cx.notify();
@@ -32014,7 +32010,8 @@ impl VibexWorkbench {
                     if self.sidebar_session_filter.narrowed() && children.is_empty() {
                         continue;
                     }
-                    if let Some(el) = self.render_mirrored_folder(ctx, &folder_id, true, children, cx)
+                    if let Some(el) =
+                        self.render_mirrored_folder(ctx, &folder_id, true, children, cx)
                     {
                         elements.push(el);
                     }
@@ -32087,10 +32084,7 @@ impl VibexWorkbench {
         let project_running_count = all_sessions.iter().filter(|s| s.is_running).count();
 
         let hover_group = scoped_element_id("agg-proj-grp", &rt_id, &pid_str);
-        let action_pill_bg = cx
-            .theme()
-            .sidebar
-            .blend(theme::hover_wash(is_dark));
+        let action_pill_bg = cx.theme().sidebar.blend(theme::hover_wash(is_dark));
 
         let toggle_auth = authority_key.clone();
         let toggle_pid = pid_str.clone();
@@ -32126,13 +32120,15 @@ impl VibexWorkbench {
         let project_hover_key = motion::hover_key("agg-proj-row", format!("{rt_id}:{pid_str}"));
         let project_rest_bg = cx.theme().transparent;
         let project_hover_tone = theme::hover_wash(is_dark);
-        let project_active = self.pending_scoped_session_focus.as_ref().is_some_and(|(rt, sid)| {
-            rt == &rt_id && all_sessions.iter().any(|s| &s.id == sid)
-        }) || (rt_id == self.runtime_registry.active_runtime_id()
-            && self
-                .selected_session_id
-                .as_ref()
-                .is_some_and(|sid| all_sessions.iter().any(|s| &s.id == sid)));
+        let project_active = self
+            .pending_scoped_session_focus
+            .as_ref()
+            .is_some_and(|(rt, sid)| rt == &rt_id && all_sessions.iter().any(|s| &s.id == sid))
+            || (rt_id == self.runtime_registry.active_runtime_id()
+                && self
+                    .selected_session_id
+                    .as_ref()
+                    .is_some_and(|sid| all_sessions.iter().any(|s| &s.id == sid)));
 
         let project_row = div()
             .id(scoped_element_id("agg-proj-row", &rt_id, &pid_str))
@@ -32301,16 +32297,18 @@ impl VibexWorkbench {
                                         "新建會話",
                                     ))
                                     .icon(IconName::Plus)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = e1.update(cx, |this, cx| {
-                                            this.open_new_session_on_runtime_project(
-                                                r1.clone(),
-                                                p1.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = e1.update(cx, |this, cx| {
+                                                this.open_new_session_on_runtime_project(
+                                                    r1.clone(),
+                                                    p1.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
                                 )
                                 .item(
                                     PopupMenuItem::new(locale::text(
@@ -32319,11 +32317,13 @@ impl VibexWorkbench {
                                         "僅看此執行個體",
                                     ))
                                     .icon(IconName::Eye)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = e2.update(cx, |this, cx| {
-                                            this.select_single_runtime_scope(r2.clone(), cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = e2.update(cx, |this, cx| {
+                                                this.select_single_runtime_scope(r2.clone(), cx);
+                                            });
+                                        },
+                                    ),
                                 )
                                 .item(
                                     PopupMenuItem::new(if menu_collapsed {
@@ -32331,13 +32331,15 @@ impl VibexWorkbench {
                                     } else {
                                         locale::text("Collapse project", "折叠项目", "摺疊專案")
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        let _ = e3.update(cx, |this, cx| {
-                                            this.toggle_mirrored_project_collapsed(
-                                                &a3, &pid3, &ip3, &if3, &ig3, cx,
-                                            );
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = e3.update(cx, |this, cx| {
+                                                this.toggle_mirrored_project_collapsed(
+                                                    &a3, &pid3, &ip3, &if3, &ig3, cx,
+                                                );
+                                            });
+                                        },
+                                    ),
                                 )
                             })
                             .anchor(gpui::Anchor::TopRight),
@@ -32365,8 +32367,7 @@ impl VibexWorkbench {
 
         let mut children_elements = Vec::new();
         if !collapsed {
-            children_elements =
-                self.render_mirrored_project_children(ctx, project_id, None, 0, cx);
+            children_elements = self.render_mirrored_project_children(ctx, project_id, None, 0, cx);
             if children_elements.is_empty() {
                 children_elements.push(sidebar_empty_sessions(strings, cx));
             }
@@ -32414,10 +32415,7 @@ impl VibexWorkbench {
             self.ui_state.sidebar.session_sort,
             &ctx.org_view.session_order,
         );
-        let session_ids: Vec<String> = sessions
-            .iter()
-            .map(|s| s.id.as_str().to_string())
-            .collect();
+        let session_ids: Vec<String> = sessions.iter().map(|s| s.id.as_str().to_string()).collect();
         let items = sidebar_project_items_with_sort(
             &ctx.org_view.organization,
             project_id,
@@ -32487,7 +32485,11 @@ impl VibexWorkbench {
         let folder_hover_tone = theme::hover_wash(is_dark);
 
         let row = div()
-            .id(scoped_element_id("agg-folder-row", &ctx.runtime_id, folder_id))
+            .id(scoped_element_id(
+                "agg-folder-row",
+                &ctx.runtime_id,
+                folder_id,
+            ))
             .relative()
             .when(root_level_folder, |this| {
                 this.left(px(SIDEBAR_ROW_ICON_SLOT_OVERHANG))
@@ -32645,7 +32647,11 @@ impl VibexWorkbench {
         let group_hover_tone = theme::hover_wash(is_dark);
 
         let row = div()
-            .id(scoped_element_id("agg-group-row", &ctx.runtime_id, group_id))
+            .id(scoped_element_id(
+                "agg-group-row",
+                &ctx.runtime_id,
+                group_id,
+            ))
             .relative()
             .h(px(SIDEBAR_REORDER_ROW_HEIGHT))
             .min_h(px(SIDEBAR_REORDER_ROW_HEIGHT))
@@ -32753,8 +32759,11 @@ impl VibexWorkbench {
         let rt_id = ctx.runtime_id.clone();
         let sid = session.id.clone();
         let sid_str = sid.as_str().to_string();
-        let display_state =
-            parse_mirrored_session_state(&session.state, session.is_running, session.needs_attention);
+        let display_state = parse_mirrored_session_state(
+            &session.state,
+            session.is_running,
+            session.needs_attention,
+        );
         let pinned = ctx.org_view.pinned_session_ids.contains(&sid_str);
         let unread = ctx.org_view.unread_session_ids.contains(&sid_str);
         let last_message_at_ms = session.last_message_at_ms.unwrap_or(session.updated_at_ms);
@@ -32923,28 +32932,19 @@ impl VibexWorkbench {
                                     .child(sidebar_agent_logo(&session.agent_id, true, cx)),
                             )
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        h_flex()
+                                v_flex().flex_1().min_w_0().child(
+                                    h_flex().min_w_0().items_center().gap_1p5().child(
+                                        div()
                                             .min_w_0()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_sm()
-                                                    .when(selected, |this| this.font_semibold())
-                                                    .group_hover(&hover_group, |style| {
-                                                        style.text_color(
-                                                            cx.theme().sidebar_foreground,
-                                                        )
-                                                    })
-                                                    .child(row_title),
-                                            ),
+                                            .truncate()
+                                            .text_sm()
+                                            .when(selected, |this| this.font_semibold())
+                                            .group_hover(&hover_group, |style| {
+                                                style.text_color(cx.theme().sidebar_foreground)
+                                            })
+                                            .child(row_title),
                                     ),
+                                ),
                             ),
                     )
                     .child(status_column),
@@ -84147,10 +84147,8 @@ impl VibexWorkbench {
             let switching = self.runtime_switch_pending.is_some();
             let active_instance_label = self.runtime_display_label(&active_or_pending_id);
             let active_is_remote = active_or_pending_id != LOCAL_RUNTIME_ID;
-            let active_is_wsl = active_is_remote
-                && self
-                    .wsl_runtime_labels
-                    .contains_key(&active_or_pending_id);
+            let active_is_wsl =
+                active_is_remote && self.wsl_runtime_labels.contains_key(&active_or_pending_id);
             let active_has_conflict = active_is_remote
                 && self
                     .runtime_pool
@@ -84171,9 +84169,7 @@ impl VibexWorkbench {
                     .path("icons/vibex/server.svg")
                     .size(px(14.0))
             } else {
-                Icon::default()
-                    .path(RUNTIME_MANAGER_ICON)
-                    .size(px(14.0))
+                Icon::default().path(RUNTIME_MANAGER_ICON).size(px(14.0))
             };
             let instance_menu_open = self.new_session_instance_menu_open;
             let instance_trigger = Button::new("new-session-instance-menu")
@@ -84183,11 +84179,7 @@ impl VibexWorkbench {
                 .px(px(6.0))
                 .selected(instance_menu_open)
                 .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                .tooltip(locale::text(
-                    "Target instance",
-                    "目标实例",
-                    "目標執行個體",
-                ))
+                .tooltip(locale::text("Target instance", "目标实例", "目標執行個體"))
                 .text_color(muted_foreground)
                 .when(!instance_menu_open, |this| this.bg(cx.theme().transparent))
                 .when(instance_menu_open, |this| {
@@ -84264,9 +84256,7 @@ impl VibexWorkbench {
                                 .path("icons/vibex/server.svg")
                                 .size(px(14.0))
                         } else {
-                            Icon::default()
-                                .path(RUNTIME_MANAGER_ICON)
-                                .size(px(14.0))
+                            Icon::default().path(RUNTIME_MANAGER_ICON).size(px(14.0))
                         };
                         let tag = if has_conflict {
                             locale::text("Action needed", "待处理", "待處理")
