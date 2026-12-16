@@ -16256,6 +16256,12 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
                     this.open_right_rail_mode(RightRailMode::Files, cx);
                 }
+                CodeWorkbenchEvent::OpenRightRailRequested(mode) => {
+                    this.open_right_rail_mode(*mode, cx);
+                }
+                CodeWorkbenchEvent::OpenCommandPaletteRequested => {
+                    this.open_command_palette(window, cx);
+                }
                 CodeWorkbenchEvent::OpenNewSessionWithPrompt {
                     workspace_id,
                     prompt,

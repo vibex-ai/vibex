@@ -513,6 +513,10 @@ pub(crate) enum CodeWorkbenchEvent {
     },
     /// Ask the right rail to reveal the Files tab and focus the workspace search bar.
     FocusWorkspaceSearchRequested,
+    /// Ask the right rail to open the given integrated panel (Files or Git).
+    OpenRightRailRequested(RightRailMode),
+    /// Ask the workbench to open the global command palette.
+    OpenCommandPaletteRequested,
     /// Open the new-session composer targeted at `workspace_id` with a prefilled prompt for the user to send.
     OpenNewSessionWithPrompt {
         workspace_id: Option<WorkspaceId>,
@@ -525,6 +529,15 @@ pub(crate) enum CodeWorkbenchEvent {
         open_create_pr: bool,
     },
 }
+
+#[derive(Clone, Copy)]
+enum PreviewEmptyTrailing {
+    None,
+    Shortcut(&'static str),
+    Hint(&'static str),
+}
+
+type PreviewEmptyActivateHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
 /// Grace period before off-screen inline HTML/MCP App browser tabs from a
@@ -14871,10 +14884,6 @@ impl CodeWorkbench {
         let new_browser_pane_id = pane_id.clone();
         let open_file_entity = cx.weak_entity();
         let open_file_pane_id = pane_id.clone();
-        let empty_terminal_entity = cx.weak_entity();
-        let empty_terminal_pane_id = pane_id.clone();
-        let empty_browser_entity = cx.weak_entity();
-        let empty_browser_pane_id = pane_id.clone();
         let tabs_menu_entity = cx.weak_entity();
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
@@ -15386,103 +15395,7 @@ impl CodeWorkbench {
                     .overflow_hidden()
                     .child(match active {
                         Some(tab_id) => self.render_tab_content(&tab_id, window, cx),
-                        None => EmptyState::new()
-                            .size_full()
-                            .p_4()
-                            .header(
-                                EmptyHeader::new()
-                                    .max_w(px(320.0))
-                                    .media(
-                                        EmptyMedia::new()
-                                            .mb_0()
-                                            .size(px(48.0))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().background)
-                                            .child(
-                                                Icon::new(IconName::PanelLeftOpen).size(px(20.0)),
-                                            ),
-                                    )
-                                    .title(
-                                        EmptyTitle::new()
-                                            .text_size(px(16.0))
-                                            .text_color(cx.theme().foreground)
-                                            .child(locale::text(
-                                                "No preview tabs",
-                                                "暂无预览标签",
-                                                "暫無預覽標籤",
-                                            )),
-                                    )
-                                    .description(
-                                        EmptyDescription::new()
-                                            .line_height(gpui::relative(1.5))
-                                            .child(locale::text(
-                                                "Open a file, terminal or browser here while keeping the Agent visible.",
-                                                "在这里打开文件、终端或浏览器，同时保留 Agent 对话。",
-                                                "在這裡開啟檔案、終端機或瀏覽器，同時保留 Agent 對話。",
-                                            )),
-                                    ),
-                            )
-                            .content(
-                                EmptyContent::new().child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .justify_center()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(format!(
-                                                "preview-empty-new-terminal:{pane_id}"
-                                            ))
-                                            .secondary()
-                                            .icon(IconName::SquareTerminal)
-                                            .label(locale::text(
-                                                "New terminal",
-                                                "新建终端",
-                                                "新增終端",
-                                            ))
-                                            .on_click(move |_, window, cx| {
-                                                let _ = empty_terminal_entity.update(
-                                                    cx,
-                                                    |this, cx| {
-                                                        this.request_new_preview_terminal(
-                                                            window.window_handle(),
-                                                            Some(empty_terminal_pane_id.clone()),
-                                                            None,
-                                                            cx,
-                                                        )
-                                                    },
-                                                );
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(format!(
-                                                "preview-empty-new-browser:{pane_id}"
-                                            ))
-                                            .secondary()
-                                            .icon(IconName::Globe)
-                                            .label(locale::text(
-                                                "New browser",
-                                                "新建浏览器",
-                                                "新增瀏覽器",
-                                            ))
-                                            .disabled(!browser_available)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = empty_browser_entity.update(
-                                                    cx,
-                                                    |this, cx| {
-                                                        this.open_browser_new_tab(
-                                                            Some(empty_browser_pane_id.clone()),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                );
-                                            }),
-                                        ),
-                                ),
-                            )
-                            .into_any_element(),
+                        None => self.render_preview_empty_state(&pane_id, cx),
                     })
                     .when_some(content_drop_region, |this, region| {
                         this.child(
@@ -15548,6 +15461,343 @@ impl CodeWorkbench {
                         )
                     }),
             )
+            .into_any_element()
+    }
+
+    fn render_preview_empty_state(&self, pane_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let workspace_available = self.workspace.is_some();
+        let terminal_available = workspace_available && self.terminal_transport.is_some();
+        let browser_available = workspace_available && self.browser_transport.is_some();
+        let file_browser_available = self.local_workspace_root.is_some();
+        let git_available = workspace_available && self.git_repository_available;
+        let is_detached = self.preview_detached;
+
+        let quick_open_shortcut = if cfg!(target_os = "macos") {
+            "⌘P"
+        } else {
+            "Ctrl+P"
+        };
+        let search_shortcut = if cfg!(target_os = "macos") {
+            "⌘⇧F"
+        } else {
+            "Ctrl+Shift+F"
+        };
+        let command_palette_shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        let no_workspace_hint = locale::text("No workspace", "未连接工作区", "未連接工作區");
+
+        let terminal_entity = cx.weak_entity();
+        let terminal_pane_id = pane_id.to_string();
+        let browser_entity = cx.weak_entity();
+        let browser_pane_id = pane_id.to_string();
+        let quick_open_entity = cx.weak_entity();
+        let open_file_entity = cx.weak_entity();
+        let open_file_pane_id = pane_id.to_string();
+        let files_entity = cx.weak_entity();
+        let search_entity = cx.weak_entity();
+        let git_entity = cx.weak_entity();
+        let palette_entity = cx.weak_entity();
+
+        let mut card = theme::grouped_card(cx)
+            .w_full()
+            .rounded(px(12.0))
+            .p_1p5()
+            .gap(px(2.0))
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-new-terminal:{pane_id}"),
+                Icon::new(IconName::SquareTerminal),
+                locale::text("Terminal", "终端", "終端"),
+                if terminal_available {
+                    PreviewEmptyTrailing::None
+                } else {
+                    PreviewEmptyTrailing::Hint(no_workspace_hint)
+                },
+                terminal_available,
+                Rc::new(move |window, cx| {
+                    let _ = terminal_entity.update(cx, |this, cx| {
+                        this.request_new_preview_terminal(
+                            window.window_handle(),
+                            Some(terminal_pane_id.clone()),
+                            None,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            ))
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-new-browser:{pane_id}"),
+                Icon::new(IconName::Globe),
+                locale::text("Browser", "浏览器", "瀏覽器"),
+                if browser_available {
+                    PreviewEmptyTrailing::None
+                } else {
+                    PreviewEmptyTrailing::Hint(locale::text("Unavailable", "暂不可用", "暫不可用"))
+                },
+                browser_available,
+                Rc::new(move |window, cx| {
+                    let _ = browser_entity.update(cx, |this, cx| {
+                        this.open_browser_new_tab(Some(browser_pane_id.clone()), window, cx);
+                    });
+                }),
+                cx,
+            ))
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-quick-open:{pane_id}"),
+                Icon::new(IconName::File),
+                locale::text("Open file", "快速打开文件", "快速開啟檔案"),
+                if workspace_available {
+                    PreviewEmptyTrailing::Shortcut(quick_open_shortcut)
+                } else {
+                    PreviewEmptyTrailing::Hint(no_workspace_hint)
+                },
+                workspace_available,
+                Rc::new(move |window, cx| {
+                    let _ = quick_open_entity.update(cx, |this, cx| {
+                        this.open_quick_open(window, cx);
+                    });
+                }),
+                cx,
+            ));
+
+        if file_browser_available {
+            card = card.child(Self::render_preview_empty_action_row(
+                format!("preview-empty-open-file:{pane_id}"),
+                Icon::new(IconName::FolderOpen),
+                locale::text("Browse local file", "打开本地文件", "開啟本地檔案"),
+                PreviewEmptyTrailing::None,
+                true,
+                Rc::new(move |window, cx| {
+                    let _ = open_file_entity.update(cx, |this, cx| {
+                        this.open_preview_file_picker(Some(open_file_pane_id.clone()), window, cx);
+                    });
+                }),
+                cx,
+            ));
+        }
+
+        if !is_detached {
+            card = card
+                .child(div().h(px(1.0)).mx_2().my_1().bg(cx.theme().border))
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-open-files:{pane_id}"),
+                    Icon::new(IconName::Folder),
+                    locale::text("Files", "文件", "檔案"),
+                    if workspace_available {
+                        PreviewEmptyTrailing::None
+                    } else {
+                        PreviewEmptyTrailing::Hint(no_workspace_hint)
+                    },
+                    workspace_available,
+                    Rc::new(move |_, cx| {
+                        let _ = files_entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
+                                RightRailMode::Files,
+                            ));
+                        });
+                    }),
+                    cx,
+                ))
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-search-workspace:{pane_id}"),
+                    Icon::new(IconName::Search),
+                    locale::text("Search workspace", "搜索工作区", "搜尋工作區"),
+                    if workspace_available {
+                        PreviewEmptyTrailing::Shortcut(search_shortcut)
+                    } else {
+                        PreviewEmptyTrailing::Hint(no_workspace_hint)
+                    },
+                    workspace_available,
+                    Rc::new(move |_, cx| {
+                        let _ = search_entity.update(cx, |this, cx| {
+                            this.request_focus_workspace_search(cx);
+                        });
+                    }),
+                    cx,
+                ))
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-open-git:{pane_id}"),
+                    Icon::default().path("icons/vibex/git-branch.svg"),
+                    "Git",
+                    if git_available {
+                        PreviewEmptyTrailing::None
+                    } else {
+                        PreviewEmptyTrailing::Hint(locale::text(
+                            "Not a Git repo",
+                            "非 Git 仓库",
+                            "非 Git 倉庫",
+                        ))
+                    },
+                    git_available,
+                    Rc::new(move |_, cx| {
+                        let _ = git_entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
+                                RightRailMode::Git,
+                            ));
+                        });
+                    }),
+                    cx,
+                ))
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-command-palette:{pane_id}"),
+                    Icon::default().path("icons/vibex/keyboard.svg"),
+                    locale::text("Command palette", "命令面板", "命令面板"),
+                    PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
+                    true,
+                    Rc::new(move |_, cx| {
+                        let _ = palette_entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenCommandPaletteRequested);
+                        });
+                    }),
+                    cx,
+                ));
+        }
+
+        EmptyState::new()
+            .size_full()
+            .px_5()
+            .py_6()
+            .header(
+                EmptyHeader::new()
+                    .max_w(px(280.0))
+                    .gap_2()
+                    .media(
+                        EmptyMedia::new().mb_0().child(
+                            Icon::default()
+                                .path("icons/vibex/sidebar-right.svg")
+                                .size(px(22.0))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                    )
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(px(15.0))
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(locale::text(
+                                "Open in editor",
+                                "在编辑器里打开",
+                                "在編輯器中開啟",
+                            )),
+                    )
+                    .description(
+                        EmptyDescription::new()
+                            .text_xs()
+                            .line_height(gpui::relative(1.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text(
+                                "Files, terminals, and browsers open as tabs here alongside your Agent conversation.",
+                                "会话旁边打开的文件、终端或浏览器标签都在这里，智能体打开的也会显示于此。",
+                                "對話旁開啟的檔案、終端或瀏覽器分頁都在這裡，智能體開啟的也會顯示於此。",
+                            )),
+                    ),
+            )
+            .content(EmptyContent::new().w_full().max_w(px(300.0)).child(card))
+            .into_any_element()
+    }
+
+    fn render_preview_empty_action_row(
+        id: impl Into<gpui::ElementId>,
+        icon: Icon,
+        label: &'static str,
+        trailing: PreviewEmptyTrailing,
+        enabled: bool,
+        on_activate: PreviewEmptyActivateHandler,
+        cx: &App,
+    ) -> AnyElement {
+        let icon_color = if enabled {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.45)
+        };
+        let label_color = if enabled {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.55)
+        };
+        let click_handler = on_activate.clone();
+        let key_handler = on_activate;
+
+        h_flex()
+            .id(id.into())
+            .role(Role::Button)
+            .aria_label(label)
+            .w_full()
+            .h(px(34.0))
+            .px_2p5()
+            .gap_2p5()
+            .items_center()
+            .justify_between()
+            .rounded(px(7.0))
+            .when(enabled, |this| {
+                this.focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().list_hover))
+                    .active(|style| style.bg(cx.theme().list_active))
+                    .focus_visible(|style| {
+                        style.bg(cx.theme().list_hover).shadow(vec![
+                            gpui::BoxShadow::new(px(0.0), px(0.0), cx.theme().ring)
+                                .spread_radius(px(2.0)),
+                        ])
+                    })
+                    .on_click(move |_, window, cx| {
+                        click_handler(window, cx);
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                            key_handler(window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .when(!enabled, |this| this.cursor_default())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2p5()
+                    .child(icon.size(px(15.0)).flex_none().text_color(icon_color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(label_color)
+                            .child(label),
+                    ),
+            )
+            .map(|row| match trailing {
+                PreviewEmptyTrailing::None => row,
+                PreviewEmptyTrailing::Shortcut(keycap) => row.child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(20.0))
+                        .px_1p5()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.75))
+                        .bg(cx.theme().background)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .font_features(crate::typography::tabular_numerals())
+                        .text_size(px(11.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(keycap),
+                ),
+                PreviewEmptyTrailing::Hint(hint) => row.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground.opacity(0.6))
+                        .child(hint),
+                ),
+            })
             .into_any_element()
     }
 
