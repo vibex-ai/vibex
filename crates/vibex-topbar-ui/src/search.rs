@@ -5,15 +5,19 @@
 //! navigation (`↑`/`↓`/`Enter`/`Esc`/`Tab`), multi-span match highlights,
 //! `vibex-brands` agent marks, and live full-text indexing status.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
 use nsh_core::{
+    RevealOptions, ScrollAlignment,
     element::ImageSrc,
     keymap::{OverFocused, When},
     prelude::*,
@@ -368,6 +372,8 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
     let active_scope = signal(GlobalSearchScope::All);
     let selected_coord = signal(None::<(usize, usize)>);
     let last_query_seen = signal(String::new());
+    let scroll_ref = element_ref();
+    let row_refs: Stored<HashMap<(usize, usize), ElementRef>> = stored(HashMap::new());
 
     // Keep local query & default selection aligned when snapshot refreshes.
     effect(move || {
@@ -381,6 +387,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                 query_signal.set(snap.query.clone());
             }
             selected_coord.set(selectable.first().copied());
+            scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
         } else {
             let cur = selected_coord.get_untracked();
             if cur.is_none_or(|c| !selectable.contains(&c)) {
@@ -397,11 +404,31 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
         let snap = snapshot.get_untracked();
         let scope = active_scope.get_untracked();
         let selectable = visible_selectable_coords(&snap.sections, scope);
-        selected_coord.set(step_selection(
-            &selectable,
-            selected_coord.get_untracked(),
-            delta,
-        ));
+        let next = step_selection(&selectable, selected_coord.get_untracked(), delta);
+        selected_coord.set(next);
+        if let Some(coord) = next {
+            if selectable.first().copied() == Some(coord) {
+                // Bring the first section heading back into view together with row 0.
+                scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
+            } else if let Some(row_ref) = row_refs.with(|map| map.get(&coord).copied()) {
+                row_ref.reveal(
+                    RevealOptions::default()
+                        .vertical(ScrollAlignment::Nearest)
+                        .horizontal(ScrollAlignment::Nearest)
+                        .animated(false),
+                );
+            }
+        }
+    };
+
+    let switch_scope = move |next: GlobalSearchScope| {
+        active_scope.set(next);
+        let snap = snapshot.get_untracked();
+        let first = visible_selectable_coords(&snap.sections, next)
+            .first()
+            .copied();
+        selected_coord.set(first);
+        scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
     };
 
     let b_enter = bridge.clone();
@@ -446,6 +473,30 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
         move |_| move_selection(1),
     );
 
+    on_key_with(
+        "left",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: false,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| switch_scope(active_scope.get_untracked().prev()),
+    );
+
+    on_key_with(
+        "right",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            repeat: false,
+            pass_through: false,
+            ..Default::default()
+        },
+        move |_| switch_scope(active_scope.get_untracked().next()),
+    );
+
     let b_keys_esc = bridge.clone();
     on_key_with(
         "escape",
@@ -476,15 +527,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
             pass_through: false,
             ..Default::default()
         },
-        move |_| {
-            let next = active_scope.get_untracked().next();
-            active_scope.set(next);
-            let snap = snapshot.get_untracked();
-            let first = visible_selectable_coords(&snap.sections, next)
-                .first()
-                .copied();
-            selected_coord.set(first);
-        },
+        move |_| switch_scope(active_scope.get_untracked().next()),
     );
 
     on_key_with(
@@ -496,15 +539,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
             pass_through: false,
             ..Default::default()
         },
-        move |_| {
-            let prev = active_scope.get_untracked().prev();
-            active_scope.set(prev);
-            let snap = snapshot.get_untracked();
-            let first = visible_selectable_coords(&snap.sections, prev)
-                .first()
-                .copied();
-            selected_coord.set(first);
-        },
+        move |_| switch_scope(active_scope.get_untracked().prev()),
     );
 
     // Fallback Enter activation when focus has moved away from the text input
@@ -658,13 +693,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                             30.0,
                             theme,
                             move |idx| {
-                                let next = GlobalSearchScope::from_index(idx);
-                                active_scope.set(next);
-                                let snap = snapshot.get_untracked();
-                                let first = visible_selectable_coords(&snap.sections, next)
-                                    .first()
-                                    .copied();
-                                selected_coord.set(first);
+                                switch_scope(GlobalSearchScope::from_index(idx));
                             },
                         )
                         .into_element()
@@ -747,13 +776,13 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
             )
     };
 
-    // Scrollable results body
+    // Scrollable results body (rebuilds only on snapshot/scope changes so
+    // row `ElementRef`s stay mounted across ↑/↓ keyboard navigation).
     let b_rows = bridge.clone();
     let results_body = dynamic(move || {
         let snap = snapshot.get();
         let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
         let cur_scope = active_scope.get();
-        let active_sel = selected_coord.get();
 
         let filtered_sections: Vec<&GlobalSearchSection> = snap
             .sections
@@ -761,6 +790,8 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
             .filter(|s| cur_scope == GlobalSearchScope::All || s.scope == cur_scope)
             .filter(|s| !s.entries.is_empty())
             .collect();
+
+        row_refs.with(|map| map.clear());
 
         if filtered_sections.is_empty() {
             if snap.index_loading {
@@ -801,11 +832,14 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
 
             for entry in &section.entries {
                 let coords = entry.coordinates();
-                let is_selected = active_sel == Some(coords);
+                let row_ref = element_ref();
+                row_refs.with(|map| {
+                    map.insert(coords, row_ref);
+                });
                 let b_click = b_rows.clone();
                 group = group.child(render_search_row(
                     entry,
-                    is_selected,
+                    &row_ref,
                     theme,
                     selected_coord,
                     b_click,
@@ -869,6 +903,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
+                        .child(keycap("←→", theme))
                         .child(keycap("Tab", theme))
                         .child(
                             text(snap.locale.tr("Filter", "切换分组", "切換分組"))
@@ -917,6 +952,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
         .child(search_header)
         .child(
             scroll()
+                .element_ref(&scroll_ref)
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
@@ -927,39 +963,18 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
 
 fn render_search_row(
     entry: &GlobalSearchEntry,
-    selected: bool,
+    row_ref: &ElementRef,
     theme: TopbarTheme,
     selected_coord: Signal<Option<(usize, usize)>>,
     bridge: Arc<GlobalSearchBridge>,
 ) -> impl IntoElement {
     let coords = entry.coordinates();
     let enabled = entry.is_enabled();
-    let base_bg = if selected {
-        theme.selected_row_bg()
-    } else {
-        rgba(0x00000000).into()
-    };
-    let hover_bg = if selected {
-        theme.selected_row_bg()
-    } else {
-        theme.hover_row_bg()
-    };
+    let selected_bg = theme.selected_row_bg();
+    let hover_bg = theme.hover_row_bg();
+    let transparent: Hsla = rgba(0x00000000).into();
 
-    let mut row = button()
-        .disabled(!enabled)
-        .on_press(move || {
-            if enabled {
-                bridge.send(GlobalSearchCommand::Activate {
-                    section: coords.0,
-                    row: coords.1,
-                });
-            }
-        })
-        .on_mouse_enter(move |_: &MouseEvent| {
-            if enabled {
-                selected_coord.set(Some(coords));
-            }
-        })
+    let mut content = view()
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -967,24 +982,30 @@ fn render_search_row(
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(10.0))
-        .bg(base_bg)
-        .opacity(if enabled { 1.0 } else { 0.44 })
+        .bg(move || {
+            if selected_coord.get() == Some(coords) {
+                selected_bg
+            } else {
+                transparent
+            }
+        })
         .transition_all()
         .duration(90.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg));
+        .ease_out();
 
     // Left tonal accent indicator bar for the keyboard-selected row.
-    row = row.child(
+    content = content.child(
         view()
             .w(px(3.0))
             .h(px(20.0))
             .rounded_full()
             .flex_shrink_0()
-            .bg(if selected {
-                theme.primary
-            } else {
-                rgba(0x00000000).into()
+            .bg(move || {
+                if selected_coord.get() == Some(coords) {
+                    theme.primary
+                } else {
+                    transparent
+                }
             }),
     );
 
@@ -1027,7 +1048,7 @@ fn render_search_row(
                 ));
             }
 
-            row = row
+            content = content
                 .child(search_row_icon(brand, 24.0, theme.fg))
                 .child(
                     view()
@@ -1061,7 +1082,7 @@ fn render_search_row(
             ..
         } => {
             let brand = icons::agent_brand_src(agent_id, label);
-            row = row
+            content = content
                 .child(search_row_icon(brand, 24.0, theme.fg))
                 .child(
                     view()
@@ -1097,16 +1118,14 @@ fn render_search_row(
             section_label,
             ..
         } => {
-            row = row
-                .child(search_row_icon(
-                    icons::sliders(),
-                    20.0,
-                    if selected {
+            content = content
+                .child(search_row_icon(icons::sliders(), 20.0, move || {
+                    if selected_coord.get() == Some(coords) {
                         theme.primary
                     } else {
                         theme.fg_secondary
-                    },
-                ))
+                    }
+                }))
                 .child(highlighted_inline_text(
                     title,
                     title_highlights,
@@ -1123,14 +1142,16 @@ fn render_search_row(
             shortcut,
             ..
         } => {
-            row = row
+            content = content
                 .child(search_row_icon(
                     icons::action_icon(icon_kind),
                     20.0,
-                    if selected {
-                        theme.primary
-                    } else {
-                        theme.fg_secondary
+                    move || {
+                        if selected_coord.get() == Some(coords) {
+                            theme.primary
+                        } else {
+                            theme.fg_secondary
+                        }
                     },
                 ))
                 .child(
@@ -1143,15 +1164,36 @@ fn render_search_row(
                         .truncate(),
                 );
             if let Some(sc) = shortcut.as_deref().filter(|s| !s.is_empty()) {
-                row = row.child(keycap(sc.to_string(), theme));
+                content = content.child(keycap(sc.to_string(), theme));
             }
         }
     }
 
-    row
+    let row = button()
+        .disabled(!enabled)
+        .on_press(move || {
+            if enabled {
+                bridge.send(GlobalSearchCommand::Activate {
+                    section: coords.0,
+                    row: coords.1,
+                });
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if enabled {
+                selected_coord.set(Some(coords));
+            }
+        })
+        .w_full()
+        .rounded(px(10.0))
+        .opacity(if enabled { 1.0 } else { 0.44 })
+        .hover(move |s| s.bg(hover_bg))
+        .child(content);
+
+    view().w_full().element_ref(row_ref).child(row)
 }
 
-fn search_row_icon(icon: ImageSrc, icon_px: f32, color: Hsla) -> View {
+fn search_row_icon(icon: ImageSrc, icon_px: f32, color: impl IntoReactive<AdaptiveColor>) -> View {
     view()
         .size(px(24.0))
         .flex_shrink_0()
@@ -1270,9 +1312,13 @@ mod tests {
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(prod_src.contains("on_key_with(\n        \"up\","));
         assert!(prod_src.contains("on_key_with(\n        \"down\","));
+        assert!(prod_src.contains("on_key_with(\n        \"left\","));
+        assert!(prod_src.contains("on_key_with(\n        \"right\","));
         assert!(prod_src.contains("on_key_with(\n        \"escape\","));
         assert!(prod_src.contains("on_key_with(\n        \"tab\","));
         assert!(prod_src.contains("over_focused: OverFocused::Always"));
+        assert!(prod_src.contains("row_ref.reveal("));
+        assert!(prod_src.contains(".vertical(ScrollAlignment::Nearest)"));
         assert!(!prod_src.contains(".on_key_press("));
     }
 }
