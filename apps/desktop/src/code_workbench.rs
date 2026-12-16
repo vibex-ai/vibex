@@ -47,7 +47,6 @@ use gpui_component::{
     h_flex,
     input::{
         Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
-        InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton, InputGroupInput,
         InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
         OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
         Replace, Search, TabSize, TextDecoration, TextDecorationCollection, Textarea,
@@ -14820,14 +14819,6 @@ impl CodeWorkbench {
         }
     }
 
-    fn panel_surface(&self, cx: &App) -> Hsla {
-        if self.preview_detached {
-            cx.theme().background
-        } else {
-            rail_surface(cx)
-        }
-    }
-
     fn render_preview_pane(
         &mut self,
         pane: PreviewPane,
@@ -14862,6 +14853,11 @@ impl CodeWorkbench {
         } else {
             self.preview_revealed_tab_ids.remove(&pane_id);
         }
+        // The folder bar scrolls itself (wheel included) and paints the tabs,
+        // so the strip only owns the chrome around it: the drop-target wash
+        // and the two trailing buttons. It draws no hairline under the bar:
+        // the selected tab already takes the page color, and a line there
+        // would cut the tab off from the pane it opens into.
         let active_index = active
             .as_deref()
             .and_then(|active| tabs.iter().position(|tab| tab.id == active));
@@ -14885,7 +14881,6 @@ impl CodeWorkbench {
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
         let is_detached = self.preview_detached;
         let is_fullscreen = self.preview_panel_fullscreen;
-        let pane_surface = self.panel_surface(cx);
         let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         // The file browser reads this machine's disk, so it is only offered
         // while the project itself is on this machine.
@@ -14897,15 +14892,13 @@ impl CodeWorkbench {
                 .is_some_and(|target| {
                     target.pane_id == pane_id && target.region == PreviewPaneDropRegion::TabGroup
                 });
-        // Detached preview windows keep the folder tab plate; inset editor
-        // cards share the recessed panel surface with the right rail so both
-        // headers read as one family.
+        // The strip paints the plate the folder tabs are read against; a drag
+        // over the tab group replaces it with the drop wash so the whole strip
+        // lights up as one target.
         let tab_strip_tone = if tab_group_drop_active {
             cx.theme().primary.opacity(0.10)
-        } else if is_detached {
-            theme::tab_strip_plate(cx.theme())
         } else {
-            pane_surface
+            theme::tab_strip_plate(cx.theme())
         };
         let content_drop_region = cx
             .has_active_drag()
@@ -14920,7 +14913,7 @@ impl CodeWorkbench {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(pane_surface)
+            .bg(cx.theme().background)
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
@@ -15011,16 +15004,13 @@ impl CodeWorkbench {
                     .min_w_0()
                     .items_center()
                     .overflow_hidden()
+                    // The strip draws no bottom border. A border owns a layout
+                    // row, and the strip paints its plate across that row, so
+                    // the selected tab stopped one pixel short of the pane and
+                    // a hairline of plate cut it off from the surface it opens
+                    // into. The drag-over cue is painted as an overlay instead,
+                    // so lighting it up still moves nothing.
                     .bg(tab_strip_tone)
-                    // Detached windows keep the folder tab plate without a
-                    // bottom seam so the selected folder tab merges into the
-                    // page; inset editor cards match the right rail header with
-                    // a subtle hairline separating header chrome from content.
-                    .when(!is_detached, |this| {
-                        this.pl_1()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                    })
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                             if event.bounds.contains(&event.event.position) {
@@ -15039,13 +15029,16 @@ impl CodeWorkbench {
                         },
                     ))
                     .child(
+                        // The bar paints no plate of its own here: the strip's
+                        // plate shows between tabs, and the selected tab takes
+                        // the page color so it joins the content below.
+                        //
                         // It takes its content's width and only shrinks when
                         // the tabs outgrow the strip, so the "new tab" button
                         // sits right after the last tab while they fit and
                         // falls back to the strip's end once they scroll.
                         TabBar::new(format!("preview-tab-bar:{pane_id}"))
-                            .when(is_detached, |bar| bar.folder())
-                            .when(!is_detached, |bar| bar.underline())
+                            .folder()
                             .h_full()
                             .min_w_0()
                             .bg(cx.theme().transparent)
@@ -15406,7 +15399,7 @@ impl CodeWorkbench {
                                             .rounded_full()
                                             .border_1()
                                             .border_color(cx.theme().border)
-                                            .bg(pane_surface)
+                                            .bg(cx.theme().background)
                                             .child(
                                                 Icon::new(IconName::PanelLeftOpen).size(px(20.0)),
                                             ),
@@ -20543,7 +20536,7 @@ impl Render for CodeWorkbench {
             .relative()
             .size_full()
             .min_w_0()
-            .bg(self.panel_surface(cx))
+            .bg(cx.theme().background)
             // A source editor is deliberately not `searchable`, so its find
             // action travels up to here and the workbench's own bar answers it.
             // The action still names the editor it came from: the focused
@@ -23207,14 +23200,11 @@ impl CodeRightRail {
         let replace_disabled = self.file_search_replace_in_progress
             || self.file_search_results.is_empty()
             || self.file_search_mode != FileSearchMode::Content;
-        // The field and its inline search options are one `InputGroup`: the
-        // group draws the border, background and focus ring around the whole
-        // frame, and its addon buttons take the kit's compact in-field
-        // presentation instead of the toolbar treatment they would get as
-        // standalone `Button`s.
+        // The search bar sits flush across the Files rail without an inner
+        // box border, matching the header rhythm directly above it.
         let trailing = h_flex()
-            .min_w_0()
-            .gap_1()
+            .flex_none()
+            .gap_0p5()
             .items_center()
             .when(self.file_search_loading, |this| {
                 this.child(
@@ -23225,7 +23215,10 @@ impl CodeRightRail {
             })
             .when(query_present, |this| {
                 this.child(
-                    InputGroupButton::new("clear-file-search")
+                    Button::new("clear-file-search")
+                        .xsmall()
+                        .ghost()
+                        .compact()
                         .icon(IconName::Close)
                         .accessibility_label(locale::text("Clear search", "清除搜索", "清除搜尋"))
                         .tooltip(locale::text("Clear search", "清除搜索", "清除搜尋"))
@@ -23235,7 +23228,10 @@ impl CodeRightRail {
                 )
             })
             .child(
-                InputGroupButton::new("file-search-case-sensitive")
+                Button::new("file-search-case-sensitive")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .label("Aa")
                     .selected(options.case_sensitive)
                     .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
@@ -23245,7 +23241,10 @@ impl CodeRightRail {
             )
             .when(mode == FileSearchMode::Content, |this| {
                 this.child(
-                    InputGroupButton::new("file-search-whole-word")
+                    Button::new("file-search-whole-word")
+                        .xsmall()
+                        .ghost()
+                        .compact()
                         .label("ab")
                         .selected(options.whole_word)
                         .tooltip(locale::text("Match whole word", "匹配整个词", "符合整個詞"))
@@ -23256,7 +23255,10 @@ impl CodeRightRail {
             })
             .when(mode == FileSearchMode::Name, |this| {
                 this.child(
-                    InputGroupButton::new("file-search-fuzzy")
+                    Button::new("file-search-fuzzy")
+                        .xsmall()
+                        .ghost()
+                        .compact()
                         .label("~")
                         .selected(options.fuzzy)
                         .tooltip(locale::text("Fuzzy match", "模糊匹配", "模糊比對"))
@@ -23266,7 +23268,10 @@ impl CodeRightRail {
                 )
             })
             .child(
-                InputGroupButton::new("file-search-regex")
+                Button::new("file-search-regex")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .label(".*")
                     .selected(options.regex)
                     .tooltip(locale::text(
@@ -23279,7 +23284,10 @@ impl CodeRightRail {
                     })),
             )
             .child(
-                InputGroupButton::new("file-search-toggle-drawer")
+                Button::new("file-search-toggle-drawer")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .icon(Icon::default().path("icons/vibex/funnel.svg"))
                     .selected(drawer_open || has_filters)
                     .tooltip(locale::text(
@@ -23293,7 +23301,10 @@ impl CodeRightRail {
                     })),
             )
             .child(
-                InputGroupButton::new("toggle-file-search-mode")
+                Button::new("toggle-file-search-mode")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .label(mode.title())
                     .tooltip(mode.toggle_label())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_file_search_mode(cx))),
@@ -23301,118 +23312,133 @@ impl CodeRightRail {
         v_flex()
             .w_full()
             .flex_none()
-            .gap_1p5()
-            .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                InputGroup::new("file-search-field")
+                h_flex()
+                    .id("file-search-field")
                     .w_full()
-                    .input(
-                        InputGroupInput::new(&self.file_search_input).aria_label(locale::text(
-                            "Search files",
-                            "搜索文件",
-                            "搜尋檔案",
-                        )),
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
+                    .items_center()
+                    .gap_1p5()
+                    .pl_3()
+                    .pr_2()
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .flex_none()
+                            .text_color(cx.theme().muted_foreground),
                     )
-                    .addon(
-                        InputGroupAddon::new("file-search-leading")
-                            .align(InputGroupAddonAlignment::InlineStart)
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .xsmall()
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.file_search_input)
+                                .small()
+                                .appearance(false)
+                                .w_full()
+                                .aria_label(locale::text("Search files", "搜索文件", "搜尋檔案")),
+                        ),
                     )
-                    .addon(
-                        InputGroupAddon::new("file-search-options")
-                            .align(InputGroupAddonAlignment::InlineEnd)
-                            .child(trailing),
-                    ),
+                    .child(trailing),
             )
             .when_some(self.file_search_path_prefix.clone(), |this, prefix| {
                 this.child(
-                    h_flex().w_full().items_center().gap_1().child(
-                        h_flex()
-                            .min_w_0()
-                            .max_w_full()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(cx.theme().primary.opacity(0.12))
-                            .text_xs()
-                            .text_color(cx.theme().primary)
-                            .child(div().min_w_0().truncate().child(format!("in: {prefix}")))
-                            .child(
-                                Button::new("clear-file-search-prefix")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.file_search_path_prefix = None;
-                                        this.schedule_file_search(cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .pb_2()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(0.12))
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(div().min_w_0().truncate().child(format!("in: {prefix}")))
+                                .child(
+                                    Button::new("clear-file-search-prefix")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.file_search_path_prefix = None;
+                                            this.schedule_file_search(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
             })
             .when(drawer_open, |this| {
-                this.when(mode == FileSearchMode::Content, |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.file_search_replace_input).small()),
-                            )
-                            .child(
-                                Button::new("file-search-replace-all")
-                                    .xsmall()
-                                    .outline()
-                                    .disabled(replace_disabled)
-                                    .label(if self.file_search_replace_in_progress {
-                                        locale::text("Replacing...", "替换中...", "取代中...")
-                                    } else {
-                                        locale::text("Replace All", "全部替换", "全部取代")
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_replace_in_files(window, cx);
-                                    })),
-                            ),
-                    )
-                })
-                .child(
+                this.child(
                     v_flex()
                         .w_full()
-                        .gap_1()
-                        .child(Input::new(&self.file_search_include_input).small())
-                        .child(Input::new(&self.file_search_exclude_input).small())
+                        .gap_1p5()
+                        .px_3()
+                        .pb_2()
+                        .when(mode == FileSearchMode::Content, |this| {
+                            this.child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.file_search_replace_input).small(),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("file-search-replace-all")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(replace_disabled)
+                                            .label(if self.file_search_replace_in_progress {
+                                                locale::text(
+                                                    "Replacing...",
+                                                    "替换中...",
+                                                    "取代中...",
+                                                )
+                                            } else {
+                                                locale::text("Replace All", "全部替换", "全部取代")
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.confirm_replace_in_files(window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
                         .child(
-                            h_flex().w_full().items_center().justify_between().child(
-                                Button::new("file-search-include-ignored")
-                                    .xsmall()
-                                    .ghost()
-                                    .selected(options.include_ignored)
-                                    .label(locale::text(
-                                        "Include gitignored",
-                                        "包含忽略文件",
-                                        "包含忽略檔案",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_file_search_option(
-                                            FileSearchOption::IncludeIgnored,
-                                            cx,
-                                        )
-                                    })),
-                            ),
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Input::new(&self.file_search_include_input).small())
+                                .child(Input::new(&self.file_search_exclude_input).small())
+                                .child(
+                                    h_flex().w_full().items_center().justify_between().child(
+                                        Button::new("file-search-include-ignored")
+                                            .xsmall()
+                                            .ghost()
+                                            .selected(options.include_ignored)
+                                            .label(locale::text(
+                                                "Include gitignored",
+                                                "包含忽略文件",
+                                                "包含忽略檔案",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_file_search_option(
+                                                    FileSearchOption::IncludeIgnored,
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
+                                ),
                         ),
                 )
             })
