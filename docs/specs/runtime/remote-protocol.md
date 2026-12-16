@@ -238,8 +238,8 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
   - One slot in eight (at most four) is reserved for priority RPCs:
     `RemoteRpcRequestV2::is_priority`, meaning `interactive` requests and
     non-mutating catalogue reads (`info`, `health`, `handshake`, `catch_up`,
-    `list_sessions`, `list_runtime_options`, `list_workspaces`,
-    `get_sidebar_organization`). A burst of session reads therefore cannot
+    `list_sessions`, `list_sessions_since`, `list_runtime_options`,
+    `list_workspaces`, `get_sidebar_organization`). A burst of session reads therefore cannot
     lock out the catalogue.
   - The timeout class (10 s interactive, 30 s standard/unknown, 120 s
     long-running, the budgets the client waits) bounds the whole RPC, not only
@@ -264,6 +264,42 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
   the gateway finishes them do not push the connection over the limit. Four of
   the 24 are for priority RPCs. On `remote_rpc_concurrency_limit` it retries at
   most five times, waiting 250 ms × 2ⁿ (capped at 8 s) ±50 % jitter.
+- Catalogue revisions (`catalog_delta_v1`, advertised by the gateway) and
+  `sidebar` event payloads (`sidebar_event_payload_v1`, advertised by the
+  client in `hello`):
+  - The runtime keeps a monotonic catalogue revision per `catalog_epoch` (an id
+    of the log's lifetime, not the connection's `session_epoch`) and a ring of
+    the last 4096 changes: a session row changed (`SessionUpserted`), a session
+    was deleted (`SessionRemoved`), the workspace list changed, the sidebar
+    projection changed, or changes were lost (`Reset`, from a lagged session
+    broadcast). Every `publish_sidebar_invalidation` records a sidebar change;
+    session snapshots and removals record their ids
+    (`publish_session_catalog_changes`); workbench workspace mutations record a
+    workspace change.
+  - `ListSessionsSince { catalog_epoch?, since_revision? }` (agent operation,
+    read-only, priority, standard deadline) answers `{ catalog_epoch, revision,
+    full, upserted: [AgentSession], removed: [id], sidebar_changed,
+    workspaces_changed }`. `full: true` (the whole `ListSessions
+    { include_archived: false }` list in its order) when the client sent no
+    revision, another epoch, a revision ahead of the log or out of the ring, or
+    a span holding a `Reset`. Otherwise `upserted` is the current row of each
+    named session still in the root catalogue and `removed` every named id that
+    is not (deleted, archived, delegated). The revision is read before the rows,
+    so a change racing the read is answered again, never skipped. `upserted`
+    keeps the full `AgentSession` row: both clients store and act on whole rows
+    (Agent, workspace root, terminal facts), so a lite summary would force a
+    second read.
+  - A `sidebar` event carries `RemoteSidebarEventPayload { catalog_epoch,
+    revision, changed_session_ids[≤32], removed_session_ids[≤32], overflow }`
+    only on connections whose hello advertised `sidebar_event_payload_v1`; the
+    gateway strips it for every other connection, so an older client receives
+    the payload-less invalidation unchanged. The 250 ms leading/trailing
+    coalescing is unchanged; the trailing event names everything its window
+    recorded (or `overflow`) at the revision current when it leaves.
+  - A client sends `ListSessionsSince` only to a runtime advertising
+    `catalog_delta_v1` (an older one rejects the unknown variant) and keeps
+    `ListSessions` otherwise. The optional `session_summary` push topic is not
+    part of this revision.
 - Terminal binary frames carry raw bytes and sequence/generation. File binary
   framing is frozen but upload remains capability-gated until its transactional
   sink is implemented. Live attachments reauthenticate and validate their
@@ -488,6 +524,16 @@ codes and `Public` deployment mode:
   renaming the runtime stores one replaceable row; both reject invalid names and
   broadcast the new name in the `device` event payload; `/api/v2/info` reports
   the renamed runtime name; a read-only grant is refused.
+- Catalogue revision tests: `catalog::tests` (no revision / other epoch / ahead
+  -> full, ring overflow -> full, `Reset` -> full, delta names each id once,
+  event payload caps at 32 ids), gateway
+  `sidebar_events_carry_the_catalogue_change_behind_them`,
+  `sidebar_payloads_go_only_to_clients_that_advertise_them` (real sockets, old
+  and new hello), `list_sessions_since_answers_a_delta_or_the_whole_catalogue`;
+  client `an_older_runtime_is_never_sent_a_catalogue_delta_read`,
+  `a_sidebar_event_at_a_held_revision_is_not_passed_on`, and the
+  `catalog_delta_smoke` integration test (one event + one small delta read per
+  session update).
 - Run `cargo test -p vibex-core remote`, `cargo test -p vibex-db remote`,
   `cargo test -p vibex-remote`, and `cargo test -p vibex-desktop-runtime remote`.
 

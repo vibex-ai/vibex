@@ -185,7 +185,10 @@ CredentialStore / ClientIdentityStore
   started at most once per 3 s in the foreground and 30 s in the background,
   and never within 1 s of the previous pass ending. A burst of N invalidations
   costs at most two catalog reads. Reads the user is waiting on (a mutation
-  they made, a resume) are only coalesced (200 ms), not paced.
+  they made, a resume) are only coalesced (200 ms), not paced. Against a
+  runtime with `catalog_delta_v1` a pass reads `ListSessionsSince` first and
+  then only the projections it flags (see `remote-domain-apis.md`, "Session
+  Catalogue Revisions"), so a resume with nothing new costs one read.
 - `remote_rpc_timeout` and `remote_rpc_concurrency_limit` on a catalog read are
   back-off signals: retry after 2 s, 4 s, 8 s ... capped at 60 s with ±25%
   jitter, at most five automatic retries, reset on success. Relay or gateway
