@@ -14608,6 +14608,8 @@ pub struct VibexWorkbench {
     /// always starts from the compact shape.
     new_session_expanded: bool,
     new_session_workspace: NewSessionWorkspaceState,
+    new_session_instance_menu_open: bool,
+    pending_new_session_workspace_setup: Option<NewSessionOpenTarget>,
     new_session_workspace_mode_menu_open: bool,
     new_session_worktree_input_syncing: bool,
     new_session_eligibility_error: Option<String>,
@@ -16811,6 +16813,8 @@ impl VibexWorkbench {
             new_session_composer_geometry: ComposerGeometry::default(),
             new_session_expanded: false,
             new_session_workspace,
+            new_session_instance_menu_open: false,
+            pending_new_session_workspace_setup: None,
             new_session_workspace_mode_menu_open: false,
             new_session_worktree_input_syncing: false,
             new_session_eligibility_error: None,
@@ -26637,6 +26641,8 @@ impl VibexWorkbench {
         self.remote_sidebar_queue_sync_disabled = false;
         self.pending_remote_sidebar_mutations.clear();
         self.remote_sidebar_mutation_task = None;
+        self.new_session_instance_menu_open = false;
+        self.pending_new_session_workspace_setup = None;
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -29915,11 +29921,22 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime_registry.active_runtime_id() == runtime_id.as_str() {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
+        {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
             self.open_new_session(None, window, cx);
             return;
+        }
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::Single {
+                runtime_id: runtime_id.clone(),
+            };
+            self.queue_ui_state();
         }
         self.pending_scoped_session_focus = None;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
@@ -29936,11 +29953,22 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime_registry.active_runtime_id() == runtime_id.as_str() {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
+        {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
             self.open_new_session(Some(NewSessionOpenTarget::Project(project_id)), window, cx);
             return;
+        }
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::Single {
+                runtime_id: runtime_id.clone(),
+            };
+            self.queue_ui_state();
         }
         self.pending_scoped_session_focus = None;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
@@ -33648,40 +33676,18 @@ impl VibexWorkbench {
                                     this.queue_ui_state();
                                 }
                             }
+                            let mut scoped_new_session_target: Option<Option<ProjectId>> = None;
                             if let Some(target_rt) =
                                 this.pending_scoped_new_session_runtime.as_ref()
                                 && this.runtime_registry.active_runtime_id() == target_rt.as_str()
                             {
                                 this.pending_scoped_new_session_runtime = None;
-                                let target_project = this.pending_scoped_new_session_project.take();
+                                scoped_new_session_target =
+                                    Some(this.pending_scoped_new_session_project.take());
                                 this.new_session_open = true;
+                                this.new_session_folder_id = None;
+                                this.new_session_group_id = None;
                                 this.ui_state.workbench.active_tab = "agent".to_string();
-                                if let Some(project_id) = target_project
-                                    && let Some((project, origin_workspace)) =
-                                        this.current_checkout_for_project(&project_id)
-                                {
-                                    this.ui_state.workbench.selected_workspace_id =
-                                        Some(origin_workspace.id.as_str().to_string());
-                                    let preference = this
-                                        .ui_state
-                                        .sidebar
-                                        .project_location_preferences
-                                        .get(project.id.as_str())
-                                        .copied()
-                                        .unwrap_or(
-                                            this.ui_state.workbench.default_new_session_location,
-                                        );
-                                    let managed_root = this.new_session_managed_root();
-                                    let nonce = RequestId::new().to_string();
-                                    this.new_session_workspace.select_project(
-                                        &project,
-                                        &origin_workspace,
-                                        preference,
-                                        nonce,
-                                        managed_root,
-                                        None,
-                                    );
-                                }
                                 this.queue_ui_state();
                             }
                             let preferred = this
@@ -33865,6 +33871,22 @@ impl VibexWorkbench {
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
                             }
                             this.reconcile_sidebar_state();
+                            if let Some(explicit_project_id) = scoped_new_session_target {
+                                let target = explicit_project_id
+                                    .map(NewSessionOpenTarget::Project)
+                                    .or_else(|| this.inferred_new_session_target());
+                                if let Some(target) = target {
+                                    if let NewSessionOpenTarget::Project(project_id) = &target
+                                        && let Some((_, origin_workspace)) =
+                                            this.current_checkout_for_project(project_id)
+                                    {
+                                        this.ui_state.workbench.selected_workspace_id =
+                                            Some(origin_workspace.id.as_str().to_string());
+                                        this.queue_ui_state();
+                                    }
+                                    this.pending_new_session_workspace_setup = Some(target);
+                                }
+                            }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
                             this.sidebar_mirrors.upsert(focal_snapshot);
                             this.schedule_composer_queue_flush(cx);
@@ -57666,6 +57688,7 @@ impl VibexWorkbench {
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
         self.sync_agent_streaming_surface_visibility();
+        self.new_session_instance_menu_open = false;
         self.new_session_runtime_menu_open = false;
         self.runtime_choice_menu_open = None;
         self.new_session_runtime_menu_view = ComposerRuntimeMenuView::AuthSource;
@@ -84115,6 +84138,240 @@ impl VibexWorkbench {
             .trigger(mode_trigger)
             .child(mode_panel)
             .into_any_element();
+        let instance_control = (!self.runtime_registry.runtimes.is_empty()).then(|| {
+            let active_or_pending_id = self
+                .runtime_switch_pending
+                .as_deref()
+                .unwrap_or_else(|| self.runtime_registry.active_runtime_id())
+                .to_string();
+            let switching = self.runtime_switch_pending.is_some();
+            let active_instance_label = self.runtime_display_label(&active_or_pending_id);
+            let active_is_remote = active_or_pending_id != LOCAL_RUNTIME_ID;
+            let active_is_wsl = active_is_remote
+                && self
+                    .wsl_runtime_labels
+                    .contains_key(&active_or_pending_id);
+            let active_has_conflict = active_is_remote
+                && self
+                    .runtime_pool
+                    .pending_home_conflict(&active_or_pending_id)
+                    .is_some();
+            let active_online = self.is_runtime_online(&active_or_pending_id);
+            let active_dot_color = if active_has_conflict {
+                cx.theme().warning
+            } else if active_online {
+                cx.theme().success
+            } else {
+                cx.theme().muted_foreground.opacity(0.45)
+            };
+            let active_host_icon = if active_is_wsl {
+                Icon::new(IconName::SquareTerminal).size(px(14.0))
+            } else if active_is_remote {
+                Icon::default()
+                    .path("icons/vibex/server.svg")
+                    .size(px(14.0))
+            } else {
+                Icon::default()
+                    .path(RUNTIME_MANAGER_ICON)
+                    .size(px(14.0))
+            };
+            let instance_menu_open = self.new_session_instance_menu_open;
+            let instance_trigger = Button::new("new-session-instance-menu")
+                .small()
+                .ghost()
+                .h(px(32.0))
+                .px(px(6.0))
+                .selected(instance_menu_open)
+                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                .tooltip(locale::text(
+                    "Target instance",
+                    "目标实例",
+                    "目標執行個體",
+                ))
+                .text_color(muted_foreground)
+                .when(!instance_menu_open, |this| this.bg(cx.theme().transparent))
+                .when(instance_menu_open, |this| {
+                    this.bg(muted_color).text_color(popover_foreground)
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if switching {
+                            Spinner::new().xsmall().into_any_element()
+                        } else {
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(active_dot_color)
+                                .flex_none()
+                                .into_any_element()
+                        })
+                        .child(active_host_icon)
+                        .child(
+                            div()
+                                .max_w(px(148.0))
+                                .min_w_0()
+                                .truncate()
+                                .child(active_instance_label),
+                        )
+                        .child(Icon::new(IconName::ChevronDown).size(px(14.0))),
+                )
+                .disabled(self.agent_action_pending || switching);
+
+            let mut instance_entries = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+            instance_entries.push((
+                LOCAL_RUNTIME_ID.to_string(),
+                self.local_runtime_label(),
+                false,
+                false,
+                false,
+                self.is_runtime_online(LOCAL_RUNTIME_ID),
+                false,
+            ));
+            for rt in &self.runtime_registry.runtimes {
+                let is_wsl = self.wsl_runtime_labels.contains_key(&rt.id);
+                let is_ssh = self.ssh_profile_for_runtime(&rt.id).is_some();
+                let online = self.is_runtime_online(&rt.id);
+                let has_conflict = self.runtime_pool.pending_home_conflict(&rt.id).is_some();
+                instance_entries.push((
+                    rt.id.clone(),
+                    rt.display_label(),
+                    true,
+                    is_wsl,
+                    is_ssh,
+                    online,
+                    has_conflict,
+                ));
+            }
+            let instance_rows = instance_entries
+                .into_iter()
+                .map(
+                    |(rt_id, label, is_remote, is_wsl, is_ssh, online, has_conflict)| {
+                        let selected = active_or_pending_id == rt_id;
+                        let target_id = rt_id.clone();
+                        let dot_color = if has_conflict {
+                            cx.theme().warning
+                        } else if online {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground.opacity(0.45)
+                        };
+                        let row_icon = if is_wsl {
+                            Icon::new(IconName::SquareTerminal).size(px(14.0))
+                        } else if is_remote {
+                            Icon::default()
+                                .path("icons/vibex/server.svg")
+                                .size(px(14.0))
+                        } else {
+                            Icon::default()
+                                .path(RUNTIME_MANAGER_ICON)
+                                .size(px(14.0))
+                        };
+                        let tag = if has_conflict {
+                            locale::text("Action needed", "待处理", "待處理")
+                        } else if !online {
+                            locale::text("Offline", "离线", "離線")
+                        } else if !is_remote {
+                            locale::text("Local", "本机", "本機")
+                        } else if is_wsl {
+                            "WSL"
+                        } else if is_ssh {
+                            "SSH"
+                        } else {
+                            locale::text("Remote", "远程", "遠端")
+                        };
+                        Button::new(format!("new-session-instance-{rt_id}"))
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .h(px(32.0))
+                            .px_2()
+                            .selected(selected)
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(7.0)))
+                            .text_color(popover_foreground)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(row_icon)
+                                            .child(div().min_w_0().truncate().child(label)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color)
+                                                    .flex_none(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_foreground)
+                                                    .child(tag),
+                                            )
+                                            .when(selected, |this| {
+                                                this.child(
+                                                    Icon::new(IconName::Check).size(px(14.0)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.new_session_instance_menu_open = false;
+                                let already_active = this.runtime_registry.active_runtime_id()
+                                    == target_id.as_str()
+                                    && (target_id == LOCAL_RUNTIME_ID
+                                        || this.remote_client.is_some());
+                                if !already_active {
+                                    this.open_new_session_on_runtime(target_id.clone(), window, cx);
+                                }
+                                this.new_session_input
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    },
+                )
+                .collect::<Vec<_>>();
+            let instance_panel = v_flex()
+                .w(px(260.0))
+                .min_w_0()
+                .max_h(window.viewport_size().height - px(16.0))
+                .overflow_y_scrollbar()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(border_color)
+                .bg(popover_color)
+                .p_2()
+                .scroll_gutter()
+                .text_color(popover_foreground)
+                .shadow_lg()
+                .children(instance_rows);
+            Popover::new("new-session-instance-popover")
+                .appearance(false)
+                .anchor(Anchor::TopLeft)
+                .open(self.new_session_instance_menu_open)
+                .on_open_change(cx.listener(|this, open, _, cx| {
+                    this.new_session_instance_menu_open = *open;
+                    cx.notify();
+                }))
+                .trigger(instance_trigger)
+                .child(instance_panel)
+                .into_any_element()
+        });
         let workspace_controls = v_flex().w_full().min_w_0().mt_2().gap(px(6.0)).child(
             h_flex()
                 .w_full()
@@ -84124,6 +84381,9 @@ impl VibexWorkbench {
                 .justify_start()
                 .gap_2()
                 .px_2()
+                .when_some(instance_control, |this, instance_control| {
+                    this.child(div().flex_none().child(instance_control))
+                })
                 .child(div().flex_none().child(workspace_button))
                 .when(show_location_control, |this| {
                     this.child(div().flex_none().child(location_control))
@@ -122397,6 +122657,16 @@ impl Render for VibexWorkbench {
                 });
             });
         }
+        if let Some(target) = self.pending_new_session_workspace_setup.take() {
+            let workbench = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = workbench.update(cx, |this, cx| {
+                    if this.new_session_open {
+                        this.select_new_session_target(target, window, cx);
+                    }
+                });
+            });
+        }
         if self.session_removal_new_session_pending {
             self.session_removal_new_session_pending = false;
             let workbench = cx.weak_entity();
@@ -157433,11 +157703,16 @@ Intro paragraph.
         assert!(workspace_rows < new_worktree);
         assert!(mode_panel.contains(".child(settings_panel)"));
 
+        assert!(panel.contains("new-session-instance-menu"));
+        assert!(panel.contains("new-session-instance-popover"));
         let workspace_toolbar = panel
             .split_once("        let workspace_controls =")
             .and_then(|(_, tail)| tail.split_once("        let worktree_form_valid ="))
             .map(|(body, _)| body)
             .expect("workspace toolbar should remain inspectable");
+        let instance_control = workspace_toolbar
+            .find("instance_control")
+            .expect("target instance control should remain in the workspace toolbar");
         let project_control = workspace_toolbar
             .find("workspace_button")
             .expect("project control should remain in the workspace toolbar");
@@ -157447,6 +157722,7 @@ Intro paragraph.
         let branch_control = workspace_toolbar
             .find("base_ref_button")
             .expect("base branch should remain in the workspace toolbar");
+        assert!(instance_control < project_control);
         assert!(project_control < location_control);
         assert!(location_control < branch_control);
 
