@@ -674,7 +674,11 @@ impl RelayClientRuntime {
                     let refusal = relay_error.refusal();
                     if refusal != RelayRefusal::Other {
                         return RelayLoopExit::Refused(RefusedExit {
-                            retry_after: ws_handshake_retry_after(&err),
+                            // The body's millisecond hint is more precise than
+                            // the header's whole seconds; older Relays send
+                            // neither.
+                            retry_after: relay_error_retry_after(&relay_error)
+                                .or_else(|| ws_handshake_retry_after(&err)),
                             error: relay_error,
                             refusal,
                             reset_backoff: false,
@@ -707,6 +711,9 @@ impl RelayClientRuntime {
                     "websocket_frames".to_string(),
                     "opaque_peer_routing".to_string(),
                     "http_bridge".to_string(),
+                    // Ask to be told when the Relay refuses a frame at a
+                    // queue or bandwidth limit; see `handle_peer_message`.
+                    vibex_core::RELAY_CAPABILITY_SENDER_FEEDBACK_V1.to_string(),
                 ];
                 hello.crypto_suite = Some(RELAY_CRYPTO_SUITE_V2.to_string());
                 RelayControlMessage::Hello(hello)
@@ -901,9 +908,9 @@ impl RelayClientRuntime {
                         {
                             let refusal = err.refusal();
                             return RelayLoopExit::Refused(RefusedExit {
+                                retry_after: relay_error_retry_after(&err),
                                 error: err,
                                 refusal,
-                                retry_after: None,
                                 reset_backoff: received_heartbeat_ack,
                             });
                         }
@@ -1192,11 +1199,17 @@ impl RelayClientRuntime {
                     );
                 }
             } else {
+                // Includes the Relay's notice that it refused one of our
+                // frames to this peer at a queue or bandwidth limit
+                // (`sender_feedback_v1`). The session stays up, and nothing
+                // is sent back: an answering peer `Error` would reach the
+                // device, which ends its session on any `Error` frame.
                 tracing::debug!(
                     room_id = peer.room_id.as_str(),
                     peer_id = peer.sender_peer_id.as_str(),
                     code = error.code.as_str(),
                     reason = error.message.as_str(),
+                    retry_after_ms = error.retry_after_ms,
                     "ignored inbound relay peer error"
                 );
             }
@@ -1827,6 +1840,14 @@ fn parse_ws_handshake_relay_error(
     };
     let body = response.body().as_ref()?;
     serde_json::from_slice::<RelayError>(body).ok()
+}
+
+/// The wait a refusal's body asks for (`retryAfterMs`, else `bannedUntilMs`),
+/// when the Relay sent one. Relays before these fields send neither.
+fn relay_error_retry_after(error: &RelayError) -> Option<Duration> {
+    error
+        .retry_after(unix_timestamp_ms())
+        .map(|wait| wait.min(RELAY_MAX_RETRY_AFTER))
 }
 
 /// `Retry-After` (in seconds) on a refused WebSocket upgrade, when present.
@@ -3152,6 +3173,135 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refusal_body_hints_are_read_and_bounded() {
+        let legacy = RelayError::new(
+            RelayErrorCode::RateLimit,
+            vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+        );
+        assert_eq!(relay_error_retry_after(&legacy), None);
+        let hinted = legacy.clone().with_retry_after_ms(Some(90_000));
+        assert_eq!(
+            relay_error_retry_after(&hinted),
+            Some(Duration::from_secs(90))
+        );
+        let until_only = legacy
+            .clone()
+            .with_banned_until_ms(Some(unix_timestamp_ms() + 120_000));
+        let wait = relay_error_retry_after(&until_only).unwrap();
+        assert!(wait > Duration::from_secs(110) && wait <= Duration::from_secs(120));
+        let absurd = legacy.with_retry_after_ms(Some(u64::MAX));
+        assert_eq!(
+            relay_error_retry_after(&absurd),
+            Some(RELAY_MAX_RETRY_AFTER)
+        );
+    }
+
+    /// A Relay that names when a ban lifts in the 429 body (and sends no
+    /// `Retry-After`) is believed: the desktop waits that long rather than
+    /// its own first-strike guess.
+    #[tokio::test]
+    async fn relay_ban_body_hint_sets_the_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::to_string(
+                &RelayError::new(
+                    RelayErrorCode::RateLimit,
+                    vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+                )
+                .with_retry_after_ms(Some(1_200))
+                .with_banned_until_ms(Some(unix_timestamp_ms() + 1_200)),
+            )
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            drop(stream);
+            let refused_at = std::time::Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the client must reconnect once the hinted ban has lifted")
+            .unwrap();
+        let _ = runtime.stop().await;
+        // Without the hint the quick test backoff would retry after ~400 ms.
+        assert!(
+            waited >= Duration::from_millis(1_150),
+            "the reconnect came after {waited:?}, inside the hinted ban"
+        );
+    }
+
+    /// A daily-allowance refusal at hello that names its reset is believed
+    /// instead of the local 00:00 UTC computation, and the desktop's hello
+    /// asks for the Relay's refused-frame notices.
+    #[tokio::test]
+    async fn relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(hello))) = socket.next().await else {
+                panic!("PC hello expected");
+            };
+            let RelayControlMessage::Hello(hello) = serde_json::from_str(&hello).unwrap() else {
+                panic!("PC hello expected");
+            };
+            assert!(
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == vibex_core::RELAY_CAPABILITY_SENDER_FEEDBACK_V1)
+            );
+            let refusal = RelayControlMessage::Error(
+                RelayError::new(
+                    RelayErrorCode::BandwidthLimit,
+                    vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+                )
+                .with_retry_after_ms(Some(900)),
+            );
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&refusal).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            let _ = socket.close(None).await;
+            let refused_at = std::time::Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the client must come back when the Relay said the allowance resets")
+            .unwrap();
+        let _ = runtime.stop().await;
+        assert!(
+            waited >= Duration::from_millis(850),
+            "the reconnect came after {waited:?}, before the hinted reset"
+        );
+    }
+
     #[tokio::test]
     async fn authenticated_reconnect_with_new_peer_id_evicts_superseded_device_session() {
         let pc_key = RelayKeypair::generate();
@@ -3457,17 +3607,20 @@ mod tests {
         sessions.insert(offline_session_id.clone(), offline_session);
         sessions.insert(live_session_id.clone(), live_session);
 
-        // Non-PeerNotFound errors must not evict sessions or echo a reply.
+        // Non-PeerNotFound errors, such as the Relay's `sender_feedback_v1`
+        // notice that it refused a frame to this peer, must not evict
+        // sessions or echo a reply.
         let non_evict_responses = runtime
             .handle_peer_message(
                 RelayPeerMessage {
                     room_id: room_id.clone(),
                     sender_peer_id: offline_peer_id.clone(),
                     recipient_peer_id: pc_peer_id.clone(),
-                    message: RelayControlMessage::Error(RelayError::new(
-                        RelayErrorCode::QueueLimit,
-                        "backpressure",
-                    )),
+                    message: RelayControlMessage::Error(
+                        RelayError::new(RelayErrorCode::QueueLimit, "relay device queue is full")
+                            .retryable(true)
+                            .with_retry_after_ms(Some(1_000)),
+                    ),
                 },
                 &mut sessions,
             )
