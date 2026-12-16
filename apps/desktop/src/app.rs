@@ -14835,6 +14835,7 @@ pub struct VibexWorkbench {
     runtime_choice_menu_open: Option<String>,
     new_session_command_entry: Option<AgentCommandEntry>,
     new_session_schedule: Option<MessageSchedule>,
+    new_session_rephrase: Option<ComposerRephrase>,
     /// The schedule popover currently mounted for one Composer target. The
     /// editor lives here, not in the popover's element state, so the picker's
     /// calendar and countdown inputs survive the surface's own re-renders.
@@ -16134,6 +16135,7 @@ impl VibexWorkbench {
                     }
                     InputEvent::Change => {
                         this.sync_inline_composer_attachments(true, cx);
+                        this.new_session_rephrase_draft_edited(cx);
                         this.sync_composer_command_entry(ComposerTarget::NewSession, cx);
                         this.refresh_new_session_worktree_suggestions(window, cx);
                         this.refresh_suggestions(ComposerTarget::NewSession, window, cx);
@@ -16929,6 +16931,7 @@ impl VibexWorkbench {
             runtime_choice_menu_open: None,
             new_session_command_entry: None,
             new_session_schedule: None,
+            new_session_rephrase: None,
             message_schedule_editor: None,
             message_schedule_open: None,
             message_schedule_task: None,
@@ -57972,6 +57975,7 @@ impl VibexWorkbench {
             self.new_session_attachments.clear();
             self.new_session_command_entry = None;
             self.new_session_schedule = None;
+            self.reset_new_session_rephrase();
             let preferred_agent = self
                 .selected_runtime_selection()
                 .map(|selection| selection.agent_id)
@@ -58013,6 +58017,8 @@ impl VibexWorkbench {
             self.new_session_workspace.preference =
                 self.ui_state.workbench.default_new_session_location;
             self.new_session_draft_initialized = true;
+        } else {
+            self.close_new_session_rephrase(cx);
         }
         let target = target.or_else(|| {
             initialize_draft
@@ -58050,6 +58056,7 @@ impl VibexWorkbench {
         self.new_session_attachments.clear();
         self.new_session_command_entry = None;
         self.new_session_schedule = None;
+        self.reset_new_session_rephrase();
         self.new_session_input
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
@@ -58062,6 +58069,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_new_session_rephrase();
         self.new_session_input
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.new_session_attachments = attachments;
@@ -58086,6 +58094,7 @@ impl VibexWorkbench {
         self.new_session_attachments.clear();
         self.new_session_command_entry = None;
         self.new_session_schedule = None;
+        self.reset_new_session_rephrase();
         self.new_session_input.update(cx, |input, cx| {
             input.set_value(prompt, window, cx);
             let end = input.value().len();
@@ -68230,7 +68239,8 @@ impl VibexWorkbench {
         });
     }
 
-    /// The rephraser's shortcut acts on the selected session's Composer: the
+    /// The rephraser's shortcut acts on whichever prompt Composer is on screen
+    /// — the new-session home page or the selected session's Composer: the
     /// first press opens the panel, a press on an open, ready panel runs it.
     fn on_rephrase_composer_draft(
         &mut self,
@@ -68238,13 +68248,18 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Only where the session Composer is the one on screen: not over a
-        // terminal (the Composer's own terminal mode or a terminal session)
-        // and not in the bot space, whose composer has no wand.
-        if self.onboarding.open
-            || !self.conversation_context_active()
+        // Only where a prompt Composer with the wand is on screen: not during
+        // onboarding, not in the bot space, and not over a terminal (the
+        // Composer's own terminal mode or a terminal session).
+        if self.onboarding.open || self.bot_shell.bot_mode {
+            return;
+        }
+        if self.ui_state.workbench.active_tab == "agent" && self.new_session_open {
+            self.toggle_new_session_rephrase_from_shortcut(window, cx);
+            return;
+        }
+        if !self.conversation_context_active()
             || self.composer_terminal_mode
-            || self.bot_shell.bot_mode
             || self
                 .selected_session()
                 .is_some_and(AgentSession::is_terminal)
@@ -84781,6 +84796,8 @@ impl VibexWorkbench {
             && !self.agent_action_pending
             && !creation_pending;
         let new_session_slogan = new_session_slogan_line(self, cx);
+        let new_session_rephrase_undo =
+            self.render_new_session_rephrase_undo(!creation_pending, cx);
         let input_geometry_entity = cx.weak_entity();
         let surface_geometry_entity = cx.weak_entity();
         let content = v_flex()
@@ -84879,6 +84896,15 @@ impl VibexWorkbench {
                                         .text_color(cx.theme().muted_foreground)
                                         .child(Icon::new(IconName::Inbox).size(px(15.0)))
                                         .child(strings.new_session_no_agents),
+                                )
+                            })
+                            .when_some(new_session_rephrase_undo, |this, undo| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                        .child(undo),
                                 )
                             })
                             .child(
@@ -85195,6 +85221,10 @@ impl VibexWorkbench {
                                                     )
                                                     .child(self.render_message_schedule_button(
                                                         MessageScheduleTarget::NewSession,
+                                                        !creation_pending,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_new_session_rephrase_control(
                                                         !creation_pending,
                                                         cx,
                                                     )),
@@ -102009,15 +102039,21 @@ impl VibexWorkbench {
         // slim bar's own row or the full box's control row — so the branch
         // that mounts it takes it out of the slot.
         let mut primary_action = Some(primary_action);
-        // The prompt rephraser's wand rides the bottom-right controls just
-        // before the run configuration, in either density, and takes the
-        // seat size of the row it lands on. Its Undo pill rides above the
-        // surface, so it never chooses the density.
+        // The prompt rephraser's wand sits right after the attachment button in
+        // either density, taking the seat size of the row it lands on and
+        // anchoring leftwards from the slim row or rightwards from the full
+        // box's left-side cluster. Its Undo pill rides above the surface, so it
+        // never chooses the density.
         let mut rephrase_control = Some(self.render_composer_rephrase_control(
             if composer_is_slim {
                 COMPOSER_SLIM_ROW_CONTROL_SIZE
             } else {
                 primary_action_size
+            },
+            if composer_is_slim {
+                Anchor::BottomRight
+            } else {
+                Anchor::BottomLeft
             },
             composer_draft.as_str(),
             enabled,
@@ -102877,6 +102913,7 @@ impl VibexWorkbench {
                                                         },
                                                     )),
                                             ))
+                                            .children(rephrase_control.take())
                                             .child(composer_instrument_hover_target(
                                                 COMPOSER_EXPAND_HOVER_KEY,
                                                 cx.entity_id(),
@@ -102915,7 +102952,6 @@ impl VibexWorkbench {
                                                         cx.notify();
                                                     })),
                                             ))
-                                            .children(rephrase_control.take())
                                             .children(runtime_controls_cascade.take())
                                             .children(primary_action.take())
                                         } else {
@@ -103024,6 +103060,7 @@ impl VibexWorkbench {
                                                         },
                                                     )),
                                             ))
+                                            .children(rephrase_control.take())
                                             .children(runtime_controls_other)
                                     )
                                     .child(
@@ -103062,7 +103099,6 @@ impl VibexWorkbench {
                                                     )
                                                 },
                                             )
-                                            .children(rephrase_control.take())
                                             .children(runtime_controls_cascade.take()),
                                     )
                                     .child(
