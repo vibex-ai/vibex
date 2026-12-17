@@ -65,6 +65,7 @@ use crate::catalog::RuntimeOptionCatalogService;
 use crate::sidebar_organization::SessionGroupPresentationBridge;
 
 mod budget;
+mod forge;
 mod operations;
 pub(crate) use budget::load_budget_policy;
 #[cfg(test)]
@@ -109,6 +110,7 @@ pub struct VibexUseService {
     >,
     bots: std::sync::OnceLock<crate::BotHandle>,
     git: std::sync::OnceLock<crate::GitHandle>,
+    forge: std::sync::OnceLock<crate::ForgeHandle>,
 }
 
 impl VibexUseService {
@@ -134,6 +136,7 @@ impl VibexUseService {
             operation_gates: Default::default(),
             bots: std::sync::OnceLock::new(),
             git: std::sync::OnceLock::new(),
+            forge: std::sync::OnceLock::new(),
         })
     }
 
@@ -143,6 +146,10 @@ impl VibexUseService {
 
     pub fn attach_git(&self, git: crate::GitHandle) {
         let _ = self.git.set(git);
+    }
+
+    pub fn attach_forge(&self, forge: crate::ForgeHandle) {
+        let _ = self.forge.set(forge);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -528,6 +535,7 @@ impl VibexUseService {
                 &actor.session_id,
             )?
             .is_some(),
+            forge_tools_available: self.forge_tools_available_for_actor(conn, actor),
             presentation,
             available_tools: Vec::new(),
         };
@@ -6088,6 +6096,27 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
                 VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
+                VibexUseTool::ForgeGetStatus
+                | VibexUseTool::ForgeListPrs
+                | VibexUseTool::ForgeGetPr
+                | VibexUseTool::ForgeGetPrDiff
+                | VibexUseTool::ForgeListIssues
+                | VibexUseTool::ForgeGetIssue
+                | VibexUseTool::ForgeListCiRuns
+                | VibexUseTool::ForgeGetFailedCiLog
+                | VibexUseTool::ForgeListLabels
+                | VibexUseTool::ForgeStageReviewDraft
+                | VibexUseTool::ForgeLinkSession
+                | VibexUseTool::ForgeAddReaction
+                | VibexUseTool::ForgeUpdateLabels
+                | VibexUseTool::ForgePostComment
+                | VibexUseTool::ForgeReplyReviewThread
+                | VibexUseTool::ForgeResolveThread
+                | VibexUseTool::ForgeSubmitReview
+                | VibexUseTool::ForgeCreatePr
+                | VibexUseTool::ForgeRerunCi => {
+                    self.dispatch_forge_tool(&actor, tool, &arguments).await
+                }
             };
             if result.is_ok()
                 && !matches!(tool, VibexUseTool::BotNoop)

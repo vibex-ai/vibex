@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BotItemId, BotItemStatus, VibexSessionId, WorkspaceId};
+use crate::{BotId, BotItemId, BotItemStatus, ProjectId, VibexSessionId, WorkspaceId};
 
 /// Supported Git hosting platforms.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1140,6 +1140,522 @@ pub struct ForgeProjectBoard {
     pub columns: Vec<ForgeProjectColumn>,
 }
 
+// ---------------------------------------------------------------------------
+// Bot Repository Authorization (L2) & Steward Automation (L3)
+// ---------------------------------------------------------------------------
+
+/// Remote repository access level granted to a persistent Bot (L2).
+///
+/// L1 (`BotRecord.allowed_project_ids`) automatically grants `ReadOnly`
+/// visibility to the project's bound remote repository without permitting
+/// external writes. L2 grants elevate or explicitly revoke remote access.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeRepoAccessLevel {
+    #[default]
+    None,
+    ReadOnly,
+    AskToWrite,
+    PolicyAutoWrite,
+}
+
+impl ForgeRepoAccessLevel {
+    pub const fn can_read(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn can_write_with_approval(self) -> bool {
+        matches!(self, Self::AskToWrite | Self::PolicyAutoWrite)
+    }
+
+    pub const fn can_auto_write(self) -> bool {
+        matches!(self, Self::PolicyAutoWrite)
+    }
+}
+
+/// Persisted L2 grant linking a Bot to a canonical `repo_key`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotForgeRepoGrant {
+    pub bot_id: BotId,
+    pub repo_key: String,
+    pub access_level: ForgeRepoAccessLevel,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Resolved effective access for a Bot on a specific repository combining
+/// L1 (`allowed_project_ids`), L2 (`forge_bot_repo_grants`), and L3
+/// (`forge_repo_steward_bindings`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveBotRepoAccess {
+    pub bot_id: BotId,
+    pub repo_key: String,
+    pub access_level: ForgeRepoAccessLevel,
+    pub is_primary_steward: bool,
+    pub steward_enabled: bool,
+    pub has_local_project_access: bool,
+    #[serde(default)]
+    pub primary_project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub primary_workspace_id: Option<WorkspaceId>,
+}
+
+/// Execution mode for one repository automation rule.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationRuleMode {
+    Off,
+    #[default]
+    DraftOrAsk,
+    Auto,
+}
+
+/// Depth of AI PR code review run by a repository steward.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStrictness {
+    #[default]
+    Standard,
+    DeepMultiExpert,
+}
+
+/// Default list of well-known automated PR review bot logins recognized as
+/// `RepoActorTrust::TrustedBot`.
+pub fn default_trusted_review_bot_logins() -> Vec<String> {
+    [
+        "coderabbitai[bot]",
+        "chatgpt-codex-connector[bot]",
+        "copilot-pull-request-reviewer[bot]",
+        "qodo-merge-pro[bot]",
+        "greptile-apps[bot]",
+        "sourcery-ai[bot]",
+        "graphite-app[bot]",
+        "sonarcloud[bot]",
+        "codecov[bot]",
+        "dependabot[bot]",
+        "renovate[bot]",
+        "github-actions[bot]",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// Per-repository automation policy owned by the L3 primary steward binding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoAutomationPolicy {
+    #[serde(default = "default_auto_mode")]
+    pub issue_triage_and_label: AutomationRuleMode,
+    #[serde(default = "default_auto_mode")]
+    pub issue_auto_reply: AutomationRuleMode,
+    #[serde(default = "default_implement_label")]
+    pub issue_implement_on_label: Option<String>,
+    #[serde(default)]
+    pub issue_implement_mode: AutomationRuleMode,
+
+    #[serde(default)]
+    pub pr_ai_review: AutomationRuleMode,
+    #[serde(default)]
+    pub pr_review_strictness: ReviewStrictness,
+    #[serde(default = "default_auto_mode")]
+    pub pr_address_owner_feedback: AutomationRuleMode,
+    #[serde(default = "default_auto_mode")]
+    pub pr_address_trusted_bot_feedback: AutomationRuleMode,
+    #[serde(default)]
+    pub pr_address_external_feedback: AutomationRuleMode,
+    #[serde(default = "default_auto_mode")]
+    pub pr_resolve_conflicts: AutomationRuleMode,
+    #[serde(default)]
+    pub pr_merge_when_green: AutomationRuleMode,
+
+    #[serde(default = "default_auto_mode")]
+    pub ci_triage_and_rerun_flake: AutomationRuleMode,
+    #[serde(default = "default_auto_mode")]
+    pub ci_auto_fix_pr: AutomationRuleMode,
+    #[serde(default)]
+    pub ci_watch_default_branch: AutomationRuleMode,
+    #[serde(default)]
+    pub workflow_dispatch: AutomationRuleMode,
+
+    #[serde(default = "default_trusted_review_bot_logins")]
+    pub trusted_bot_logins: Vec<String>,
+    #[serde(default)]
+    pub trusted_collaborator_logins: Vec<String>,
+    #[serde(default = "default_true")]
+    pub emoji_progress_reactions: bool,
+    #[serde(default)]
+    pub allow_fork_code_execution: bool,
+}
+
+impl Default for RepoAutomationPolicy {
+    fn default() -> Self {
+        Self {
+            issue_triage_and_label: AutomationRuleMode::Auto,
+            issue_auto_reply: AutomationRuleMode::Auto,
+            issue_implement_on_label: default_implement_label(),
+            issue_implement_mode: AutomationRuleMode::DraftOrAsk,
+            pr_ai_review: AutomationRuleMode::DraftOrAsk,
+            pr_review_strictness: ReviewStrictness::Standard,
+            pr_address_owner_feedback: AutomationRuleMode::Auto,
+            pr_address_trusted_bot_feedback: AutomationRuleMode::Auto,
+            pr_address_external_feedback: AutomationRuleMode::DraftOrAsk,
+            pr_resolve_conflicts: AutomationRuleMode::Auto,
+            pr_merge_when_green: AutomationRuleMode::DraftOrAsk,
+            ci_triage_and_rerun_flake: AutomationRuleMode::Auto,
+            ci_auto_fix_pr: AutomationRuleMode::Auto,
+            ci_watch_default_branch: AutomationRuleMode::DraftOrAsk,
+            workflow_dispatch: AutomationRuleMode::DraftOrAsk,
+            trusted_bot_logins: default_trusted_review_bot_logins(),
+            trusted_collaborator_logins: Vec::new(),
+            emoji_progress_reactions: true,
+            allow_fork_code_execution: false,
+        }
+    }
+}
+
+impl RepoAutomationPolicy {
+    /// Disables local code-mutation rules when a steward runs in remote-only
+    /// mode (no bound local project / worktree).
+    pub fn downgrade_to_remote_only(&mut self) {
+        self.issue_implement_mode = AutomationRuleMode::DraftOrAsk;
+        self.pr_address_owner_feedback = AutomationRuleMode::DraftOrAsk;
+        self.pr_address_trusted_bot_feedback = AutomationRuleMode::DraftOrAsk;
+        self.pr_resolve_conflicts = AutomationRuleMode::DraftOrAsk;
+        self.ci_auto_fix_pr = AutomationRuleMode::DraftOrAsk;
+    }
+}
+
+const fn default_auto_mode() -> AutomationRuleMode {
+    AutomationRuleMode::Auto
+}
+
+fn default_implement_label() -> Option<String> {
+    Some("bot:implement".to_string())
+}
+
+/// L3 binding assigning exactly one primary steward Bot to a canonical repo.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoStewardBinding {
+    pub repo_key: String,
+    pub repo: ForgeRepoRef,
+    #[serde(default)]
+    pub primary_project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub primary_workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub account_login: Option<String>,
+    pub bot_id: BotId,
+    pub enabled: bool,
+    pub policy: RepoAutomationPolicy,
+    pub poll_interval_secs: u32,
+    #[serde(default)]
+    pub daily_budget_micro_usd: Option<u64>,
+    pub max_concurrent_workers: u32,
+    #[serde(default)]
+    pub webhook_secret_ref: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Stream tracked by `RepoEventWatcher` per repository.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoEventStreamKind {
+    Issues,
+    Prs,
+    Comments,
+    CiRuns,
+}
+
+/// Durable cursor watermark for incremental repository event polling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeEventCursor {
+    pub repo_key: String,
+    pub stream_kind: RepoEventStreamKind,
+    pub last_updated_at_ms: i64,
+    #[serde(default)]
+    pub last_etag: Option<String>,
+    #[serde(default)]
+    pub last_seen_ids: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Trust tier assigned to the actor who triggered a GitHub repository event.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoActorTrust {
+    Owner,
+    Collaborator,
+    TrustedBot,
+    External,
+}
+
+/// Policy gate outcome recorded for one observed repository event.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeAutomationPolicyDecision {
+    Auto,
+    Ask,
+    Skipped,
+    BudgetBlocked,
+}
+
+/// Execution lifecycle state for one row in `forge_automation_runs`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeAutomationRunStatus {
+    Queued,
+    Running,
+    WaitingApproval,
+    Done,
+    Failed,
+    Canceled,
+}
+
+/// Audited repository automation execution entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeAutomationRun {
+    pub id: String,
+    pub repo_key: String,
+    pub bot_id: BotId,
+    pub event_kind: String,
+    pub entity_kind: String,
+    pub entity_ref: String,
+    pub dedup_digest: String,
+    #[serde(default)]
+    pub actor_login: Option<String>,
+    pub actor_trust: RepoActorTrust,
+    pub policy_decision: ForgeAutomationPolicyDecision,
+    pub status: ForgeAutomationRunStatus,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub linked_bot_item_id: Option<BotItemId>,
+    #[serde(default)]
+    pub linked_session_id: Option<VibexSessionId>,
+    #[serde(default)]
+    pub linked_offer_id: Option<String>,
+    #[serde(default)]
+    pub tokens_used: u64,
+    #[serde(default)]
+    pub estimated_cost_micro_usd: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Normalized repository event emitted by `RepoEventWatcher` (or future inbound
+/// webhooks) to wake the primary steward Bot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RepoStewardEvent {
+    IssueOpened {
+        repo: ForgeRepoRef,
+        number: u64,
+        author: String,
+        title: String,
+        #[serde(default)]
+        labels: Vec<String>,
+        html_url: String,
+    },
+    IssueCommented {
+        repo: ForgeRepoRef,
+        number: u64,
+        comment_id: String,
+        author: String,
+        body: String,
+        html_url: String,
+    },
+    IssueLabeled {
+        repo: ForgeRepoRef,
+        number: u64,
+        label: String,
+        actor: String,
+        html_url: String,
+    },
+    PrOpenedOrReady {
+        repo: ForgeRepoRef,
+        number: u64,
+        head_sha: String,
+        author: String,
+        title: String,
+        is_fork: bool,
+        html_url: String,
+    },
+    PrSynchronized {
+        repo: ForgeRepoRef,
+        number: u64,
+        old_sha: Option<String>,
+        new_sha: String,
+        html_url: String,
+    },
+    PrReviewCommented {
+        repo: ForgeRepoRef,
+        number: u64,
+        thread_id: String,
+        author: String,
+        body: String,
+        html_url: String,
+    },
+    PrMergeConflictDetected {
+        repo: ForgeRepoRef,
+        number: u64,
+        head_sha: String,
+        html_url: String,
+    },
+    CiRunFailed {
+        repo: ForgeRepoRef,
+        run_id: u64,
+        workflow_name: String,
+        branch: String,
+        pr_number: Option<u64>,
+        head_sha: String,
+        html_url: String,
+    },
+    PrReadyToMerge {
+        repo: ForgeRepoRef,
+        number: u64,
+        head_sha: String,
+        html_url: String,
+    },
+    PrMerged {
+        repo: ForgeRepoRef,
+        number: u64,
+        head_ref: String,
+        html_url: String,
+    },
+}
+
+/// Reaction emoji supported by GitHub / Forge reaction endpoints for progress
+/// feedback (`eyes` -> `rocket` -> `thumbs_up` / `thumbs_down`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeReactionEmoji {
+    Eyes,
+    Rocket,
+    ThumbsUp,
+    ThumbsDown,
+    Confused,
+}
+
+impl ForgeReactionEmoji {
+    pub const fn github_content(self) -> &'static str {
+        match self {
+            Self::Eyes => "eyes",
+            Self::Rocket => "rocket",
+            Self::ThumbsUp => "+1",
+            Self::ThumbsDown => "-1",
+            Self::Confused => "confused",
+        }
+    }
+
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eyes" | "👀" => Some(Self::Eyes),
+            "rocket" | "🚀" => Some(Self::Rocket),
+            "thumbs_up" | "+1" | "thumbsup" | "👍" => Some(Self::ThumbsUp),
+            "thumbs_down" | "-1" | "thumbsdown" | "👎" => Some(Self::ThumbsDown),
+            "confused" | "😕" => Some(Self::Confused),
+            _ => None,
+        }
+    }
+}
+
+/// Entity type receiving a Forge reaction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeReactionTargetKind {
+    Issue,
+    IssueComment,
+    PullRequestReviewComment,
+}
+
+/// Input to add a progress reaction emoji on an issue or comment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddForgeReactionInput {
+    pub repo: ForgeRepoRef,
+    pub target_kind: ForgeReactionTargetKind,
+    /// Issue/PR number for `Issue`, or numeric comment ID for comments.
+    pub target_id: u64,
+    pub emoji: ForgeReactionEmoji,
+}
+
+/// Repository label definition returned by `list_repo_labels`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeRepoLabel {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Input to bind (or transfer) a repository's unique L3 primary steward Bot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BindRepoStewardInput {
+    pub repo: ForgeRepoRef,
+    pub bot_id: BotId,
+    #[serde(default)]
+    pub primary_project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub primary_workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub account_login: Option<String>,
+    #[serde(default = "default_true")]
+    pub also_grant_project: bool,
+    #[serde(default)]
+    pub policy: Option<RepoAutomationPolicy>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u32>,
+    #[serde(default)]
+    pub daily_budget_micro_usd: Option<u64>,
+    #[serde(default)]
+    pub max_concurrent_workers: Option<u32>,
+}
+
+/// Result of binding a repository steward, including any linked L1/L2 sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BindRepoStewardOutcome {
+    pub binding: RepoStewardBinding,
+    #[serde(default)]
+    pub previous_steward_bot_id: Option<BotId>,
+    pub granted_local_project: bool,
+    pub remote_only_mode: bool,
+}
+
+/// Input to set an explicit L2 repository access grant for a Bot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetBotRepoGrantInput {
+    pub bot_id: BotId,
+    pub repo_key: String,
+    pub access_level: ForgeRepoAccessLevel,
+}
+
+/// Behavior when revoking L1 local project access from a Bot that is currently
+/// acting as L3 steward for a repository bound to that project.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StewardRevokeAction {
+    /// Pause the steward binding so no local or remote automation runs.
+    #[default]
+    PauseSteward,
+    /// Keep remote-only triage/review active while detaching local project
+    /// coding rules.
+    KeepRemoteOnly,
+    /// Fully remove the steward binding.
+    UnbindSteward,
+}
+
 /// Authoritative RPC action routed over LAN/Relay E2EE transport to `RemoteForgeService`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -1210,6 +1726,10 @@ pub enum RemoteForgeAction {
         repo: Option<ForgeRepoRef>,
         limit: u32,
     },
+    ListRepoLabels {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    },
     CreateChangeRequest {
         idempotency_key: String,
         input: CreateChangeRequestInput,
@@ -1237,6 +1757,10 @@ pub enum RemoteForgeAction {
     PostComment {
         idempotency_key: String,
         input: PostCommentInput,
+    },
+    AddReaction {
+        idempotency_key: String,
+        input: AddForgeReactionInput,
     },
     CreateIssue {
         idempotency_key: String,
@@ -1308,6 +1832,27 @@ pub enum RemoteForgeAction {
         input: TeardownPrPreviewInput,
     },
     ReconcileUnknownLedger,
+    ListRepoStewards,
+    BindRepoSteward {
+        input: BindRepoStewardInput,
+    },
+    UnbindRepoSteward {
+        repo_key: String,
+    },
+    SetRepoStewardEnabled {
+        repo_key: String,
+        enabled: bool,
+    },
+    SetBotRepoGrant {
+        input: SetBotRepoGrantInput,
+    },
+    ListBotRepoGrants {
+        bot_id: Option<BotId>,
+    },
+    ListAutomationRuns {
+        repo_key: Option<String>,
+        limit: u32,
+    },
 }
 
 impl RemoteForgeAction {
@@ -1328,9 +1873,13 @@ impl RemoteForgeAction {
                 | Self::ListReleases { .. }
                 | Self::GetRelease { .. }
                 | Self::ListProjectBoards { .. }
+                | Self::ListRepoLabels { .. }
                 | Self::ListReviewDrafts { .. }
                 | Self::ListSessionLinks { .. }
                 | Self::ListPendingCleanupOffers
+                | Self::ListRepoStewards
+                | Self::ListBotRepoGrants { .. }
+                | Self::ListAutomationRuns { .. }
         )
     }
 }

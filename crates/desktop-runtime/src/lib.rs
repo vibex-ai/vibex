@@ -16,6 +16,7 @@ mod computer;
 mod events;
 mod fixture;
 mod forge;
+mod forge_watcher;
 pub mod helper_ai;
 mod home_lock;
 mod home_owner;
@@ -101,6 +102,7 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
+pub use forge_watcher::{RepoWatcherTickReport, poll_steward_repos_once};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_quota::AgentSubscriptionQuotaService;
@@ -3595,6 +3597,7 @@ impl DesktopRuntime {
         bots.attach_forge(forge.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
+        vibex_use.attach_forge(forge.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let remote_dispatcher = remote_dispatcher
@@ -4470,6 +4473,7 @@ impl DesktopRuntime {
         })?;
         let manager = Arc::downgrade(&self.agent.manager);
         let bots = self.bots.clone();
+        let forge = self.forge.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -4477,6 +4481,7 @@ impl DesktopRuntime {
             let mut last_triage_ms: std::collections::HashMap<vibex_core::BotId, i64> =
                 std::collections::HashMap::new();
             let mut triage_backoff_until_ms: i64 = 0;
+            let mut steward_backoff_until_ms: i64 = 0;
             loop {
                 interval.tick().await;
                 let Some(manager) = manager.upgrade() else {
@@ -4541,6 +4546,38 @@ impl DesktopRuntime {
                                     "forge pre-review triage routine skipped"
                                 );
                             }
+                        }
+                    }
+                }
+
+                // Bound Repo Steward incremental polling: cold-starts silently by
+                // seeding cursors, enforces daily budget & dedup, and backs off on
+                // Forge rate limits.
+                if now_ms >= steward_backoff_until_ms {
+                    match forge_watcher::poll_steward_repos_once(&forge, &bots, now_ms).await {
+                        Ok(report) => {
+                            if report.events_dispatched > 0 || report.cold_starts_seeded > 0 {
+                                tracing::debug!(
+                                    target: "vibex_forge",
+                                    repos_polled = report.repos_polled,
+                                    cold_starts_seeded = report.cold_starts_seeded,
+                                    events_detected = report.events_detected,
+                                    events_dispatched = report.events_dispatched,
+                                    events_deduped = report.events_deduped,
+                                    events_budget_blocked = report.events_budget_blocked,
+                                    "repo steward watcher tick completed"
+                                );
+                            }
+                            if report.rate_limited {
+                                steward_backoff_until_ms = now_ms.saturating_add(15 * 60_000);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "vibex_forge",
+                                error_code = %error.code,
+                                "repo steward watcher tick failed"
+                            );
                         }
                     }
                 }

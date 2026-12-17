@@ -7627,6 +7627,98 @@ impl crate::ForgeBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn list_repo_labels(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeRepoLabel>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_repo_labels(workspace_id.as_ref(), repo)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn add_reaction(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddForgeReactionInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .add_reaction(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_repo_stewards(&self) -> BackendFuture<'_, Vec<vibex_core::RepoStewardBinding>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_repo_stewards().map_err(Into::into) })
+    }
+
+    fn bind_repo_steward(
+        &self,
+        input: vibex_core::BindRepoStewardInput,
+    ) -> BackendFuture<'_, vibex_core::BindRepoStewardOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.bind_repo_steward(input).map_err(Into::into) })
+    }
+
+    fn unbind_repo_steward(&self, repo_key: String) -> BackendFuture<'_, bool> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.unbind_repo_steward(&repo_key).map_err(Into::into) })
+    }
+
+    fn set_repo_steward_enabled(
+        &self,
+        repo_key: String,
+        enabled: bool,
+    ) -> BackendFuture<'_, Option<vibex_core::RepoStewardBinding>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .set_repo_steward_enabled(&repo_key, enabled)
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_bot_repo_grant(
+        &self,
+        input: vibex_core::SetBotRepoGrantInput,
+    ) -> BackendFuture<'_, vibex_core::BotForgeRepoGrant> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.set_bot_repo_grant(input).map_err(Into::into) })
+    }
+
+    fn list_bot_repo_grants(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotForgeRepoGrant>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_bot_repo_grants(bot_id.as_ref())
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_automation_runs(
+        &self,
+        repo_key: Option<String>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_automation_runs(repo_key.as_deref(), limit)
+                .map_err(Into::into)
+        })
+    }
 }
 
 #[cfg(test)]

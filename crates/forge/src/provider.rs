@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vibex_core::{
-    AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
-    ChangeRequestSummary, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
+    AddForgeReactionInput, AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery,
+    ChangeRequestPage, ChangeRequestSummary, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
     CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
     ForgeEntityKind, ForgeIssueDetail, ForgeKind, ForgeProjectBoard, ForgeReadiness,
-    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoRef, IssueListQuery, IssuePage,
-    MergeChangeRequestInput, PostCommentInput, RedactedLogTail, ReplyReviewThreadInput,
+    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoLabel, ForgeRepoRef, IssueListQuery,
+    IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail, ReplyReviewThreadInput,
     RerunCiInput, SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput,
 };
@@ -211,6 +211,26 @@ pub trait IssueProvider: Send + Sync {
     ) -> ForgeResult<RemoteWriteOutcome> {
         Err(ForgeError::Unsupported(
             "closing or reopening issues is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn list_repo_labels(
+        &self,
+        _repo: &ForgeRepoRef,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeRepoLabel>> {
+        Err(ForgeError::Unsupported(
+            "listing repository labels is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn add_reaction(
+        &self,
+        _input: &AddForgeReactionInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "adding emoji reactions is not supported by this provider".to_string(),
         ))
     }
 }

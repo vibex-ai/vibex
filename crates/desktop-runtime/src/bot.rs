@@ -1999,9 +1999,19 @@ impl BotService {
         if let Some(execution_policy) = request.execution_policy {
             bot.execution_policy = execution_policy;
         }
-        if let Some(allowed_project_ids) = request.allowed_project_ids {
-            bot.allowed_project_ids = allowed_project_ids;
-        }
+        let removed_project_ids: Vec<ProjectId> =
+            if let Some(allowed_project_ids) = request.allowed_project_ids {
+                let removed = bot
+                    .allowed_project_ids
+                    .iter()
+                    .filter(|prev| !allowed_project_ids.contains(prev))
+                    .cloned()
+                    .collect();
+                bot.allowed_project_ids = allowed_project_ids;
+                removed
+            } else {
+                Vec::new()
+            };
         if let Some(skill_project_ids) = request.skill_project_ids {
             bot.skill_project_ids = skill_project_ids;
         }
@@ -2014,6 +2024,14 @@ impl BotService {
         }
         bot.updated_at_ms = unix_timestamp_ms();
         BotRepository::update(&conn, &bot)?;
+        for revoked_project_id in &removed_project_ids {
+            let _ = vibex_db::ForgeStewardRepository::apply_project_revocation_to_stewards(
+                &conn,
+                &bot.id,
+                revoked_project_id,
+                vibex_core::StewardRevokeAction::PauseSteward,
+            );
+        }
         if look_around_updated {
             let _ = self.sync_look_around_routine(&conn, &bot);
         }
@@ -2614,6 +2632,10 @@ impl BotService {
             Vec::new()
         };
 
+        let authorized_forge_repos = self
+            .forge_handle()
+            .and_then(|forge| forge.list_bot_accessible_repos(&bot.id).ok())
+            .unwrap_or_default();
         let prompt_ctx = BotPromptContext {
             bot: &bot,
             paths: &paths,
@@ -2622,6 +2644,7 @@ impl BotService {
             active_workers: &active_workers,
             memory_deltas: &memory_deltas,
             allowed_project_labels: &allowed_project_labels,
+            authorized_forge_repos: &authorized_forge_repos,
             today_iso: None,
         };
         let assembled = BotPromptBuilder::assemble(&prompt_ctx);
@@ -5596,6 +5619,10 @@ impl BotService {
             let conn = self.open()?;
             let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
             let allowed_project_labels = self.resolve_allowed_project_labels(&conn, &bot)?;
+            let authorized_forge_repos = self
+                .forge_handle()
+                .and_then(|forge| forge.list_bot_accessible_repos(&bot.id).ok())
+                .unwrap_or_default();
             let prompt_ctx = BotPromptContext {
                 bot: &bot,
                 paths: &paths,
@@ -5604,6 +5631,7 @@ impl BotService {
                 active_workers: &[],
                 memory_deltas: &[],
                 allowed_project_labels: &allowed_project_labels,
+                authorized_forge_repos: &authorized_forge_repos,
                 today_iso: None,
             };
             format!(

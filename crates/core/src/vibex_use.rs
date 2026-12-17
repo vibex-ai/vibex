@@ -865,6 +865,10 @@ pub struct VibexUseCapabilitySnapshot {
     /// `vibex_bot_*` memory, item, wait, noop, and offer tools.
     #[serde(default)]
     pub bot_tools_available: bool,
+    /// Whether this session has authorized Forge/GitHub repository access and
+    /// may invoke `vibex_forge_*` read/draft/write tools.
+    #[serde(default)]
+    pub forge_tools_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -949,10 +953,29 @@ pub enum VibexUseTool {
     BotMessagePeer,
     BotRoutineCreate,
     BotUpdateAvatar,
+    ForgeGetStatus,
+    ForgeListPrs,
+    ForgeGetPr,
+    ForgeGetPrDiff,
+    ForgeListIssues,
+    ForgeGetIssue,
+    ForgeListCiRuns,
+    ForgeGetFailedCiLog,
+    ForgeListLabels,
+    ForgeStageReviewDraft,
+    ForgeLinkSession,
+    ForgeAddReaction,
+    ForgeUpdateLabels,
+    ForgePostComment,
+    ForgeReplyReviewThread,
+    ForgeResolveThread,
+    ForgeSubmitReview,
+    ForgeCreatePr,
+    ForgeRerunCi,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 61] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -995,6 +1018,25 @@ impl VibexUseTool {
         Self::BotMessagePeer,
         Self::BotRoutineCreate,
         Self::BotUpdateAvatar,
+        Self::ForgeGetStatus,
+        Self::ForgeListPrs,
+        Self::ForgeGetPr,
+        Self::ForgeGetPrDiff,
+        Self::ForgeListIssues,
+        Self::ForgeGetIssue,
+        Self::ForgeListCiRuns,
+        Self::ForgeGetFailedCiLog,
+        Self::ForgeListLabels,
+        Self::ForgeStageReviewDraft,
+        Self::ForgeLinkSession,
+        Self::ForgeAddReaction,
+        Self::ForgeUpdateLabels,
+        Self::ForgePostComment,
+        Self::ForgeReplyReviewThread,
+        Self::ForgeResolveThread,
+        Self::ForgeSubmitReview,
+        Self::ForgeCreatePr,
+        Self::ForgeRerunCi,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1041,6 +1083,25 @@ impl VibexUseTool {
             Self::BotMessagePeer => "vibex_bot_message_peer",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
             Self::BotUpdateAvatar => "vibex_bot_update_avatar",
+            Self::ForgeGetStatus => "vibex_forge_get_status",
+            Self::ForgeListPrs => "vibex_forge_list_prs",
+            Self::ForgeGetPr => "vibex_forge_get_pr",
+            Self::ForgeGetPrDiff => "vibex_forge_get_pr_diff",
+            Self::ForgeListIssues => "vibex_forge_list_issues",
+            Self::ForgeGetIssue => "vibex_forge_get_issue",
+            Self::ForgeListCiRuns => "vibex_forge_list_ci_runs",
+            Self::ForgeGetFailedCiLog => "vibex_forge_get_failed_ci_log",
+            Self::ForgeListLabels => "vibex_forge_list_labels",
+            Self::ForgeStageReviewDraft => "vibex_forge_stage_review_draft",
+            Self::ForgeLinkSession => "vibex_forge_link_session",
+            Self::ForgeAddReaction => "vibex_forge_add_reaction",
+            Self::ForgeUpdateLabels => "vibex_forge_update_labels",
+            Self::ForgePostComment => "vibex_forge_post_comment",
+            Self::ForgeReplyReviewThread => "vibex_forge_reply_review_thread",
+            Self::ForgeResolveThread => "vibex_forge_resolve_thread",
+            Self::ForgeSubmitReview => "vibex_forge_submit_review",
+            Self::ForgeCreatePr => "vibex_forge_create_pr",
+            Self::ForgeRerunCi => "vibex_forge_rerun_ci",
         }
     }
 
@@ -1066,6 +1127,33 @@ impl VibexUseTool {
         )
     }
 
+    /// Whether the tool operates on Forge / GitHub repositories and requires
+    /// `forge_tools_available`.
+    pub const fn is_forge_tool(self) -> bool {
+        matches!(
+            self,
+            Self::ForgeGetStatus
+                | Self::ForgeListPrs
+                | Self::ForgeGetPr
+                | Self::ForgeGetPrDiff
+                | Self::ForgeListIssues
+                | Self::ForgeGetIssue
+                | Self::ForgeListCiRuns
+                | Self::ForgeGetFailedCiLog
+                | Self::ForgeListLabels
+                | Self::ForgeStageReviewDraft
+                | Self::ForgeLinkSession
+                | Self::ForgeAddReaction
+                | Self::ForgeUpdateLabels
+                | Self::ForgePostComment
+                | Self::ForgeReplyReviewThread
+                | Self::ForgeResolveThread
+                | Self::ForgeSubmitReview
+                | Self::ForgeCreatePr
+                | Self::ForgeRerunCi
+        )
+    }
+
     /// Whether the tool only reads. Read tools never need a write grant.
     pub const fn is_read_only(self) -> bool {
         matches!(
@@ -1082,6 +1170,15 @@ impl VibexUseTool {
                 | Self::ListGroups
                 | Self::ReadApprovals
                 | Self::BotNoop
+                | Self::ForgeGetStatus
+                | Self::ForgeListPrs
+                | Self::ForgeGetPr
+                | Self::ForgeGetPrDiff
+                | Self::ForgeListIssues
+                | Self::ForgeGetIssue
+                | Self::ForgeListCiRuns
+                | Self::ForgeGetFailedCiLog
+                | Self::ForgeListLabels
         )
     }
 
@@ -1166,6 +1263,9 @@ pub fn vibex_use_tool_definitions(
         .filter(|tool| {
             if tool.is_bot_only() {
                 return capability.bot_tools_available;
+            }
+            if tool.is_forge_tool() {
+                return capability.forge_tools_available;
             }
             if matches!(tool, VibexUseTool::React) {
                 return capability.reactions_available;
@@ -1418,6 +1518,77 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              custom 2D monochrome SVG silhouette in a 0 0 100 100 viewBox with parametric eyes \
              (the renderer infers 3D volume, lighting, blinking, gaze, and live state motion \
              automatically), or changing its palette color."
+        }
+        VibexUseTool::ForgeGetStatus => {
+            "Inspect authorized Forge/GitHub repositories, effective access levels, steward \
+             status, and readiness for a repository or workspace."
+        }
+        VibexUseTool::ForgeListPrs => {
+            "List Pull Requests / Merge Requests in an authorized Forge repository with optional \
+             state, author, label, or search filters."
+        }
+        VibexUseTool::ForgeGetPr => {
+            "Fetch detailed metadata, comments, reviews, and review threads for a specific Pull \
+             Request in an authorized repository."
+        }
+        VibexUseTool::ForgeGetPrDiff => {
+            "Fetch changed files and bounded unified diff patches for a Pull Request."
+        }
+        VibexUseTool::ForgeListIssues => {
+            "List Issues in an authorized Forge repository with optional state, assignee, label, \
+             or search filters."
+        }
+        VibexUseTool::ForgeGetIssue => {
+            "Fetch the full body, labels, assignees, and comments of a specific Issue."
+        }
+        VibexUseTool::ForgeListCiRuns => {
+            "List recent CI workflow / pipeline runs for an authorized repository or branch."
+        }
+        VibexUseTool::ForgeGetFailedCiLog => {
+            "Fetch a redacted, bounded log tail and failure classification for a failed CI run."
+        }
+        VibexUseTool::ForgeListLabels => {
+            "List existing labels defined on an authorized repository before applying triage labels."
+        }
+        VibexUseTool::ForgeStageReviewDraft => {
+            "Save a local inline PR review draft note in Vibex without publishing to the remote \
+             hosting platform yet."
+        }
+        VibexUseTool::ForgeLinkSession => {
+            "Link the current or specified Vibex session to a Pull Request or Issue in an \
+             authorized repository."
+        }
+        VibexUseTool::ForgeAddReaction => {
+            "Add a progress emoji reaction (eyes, rocket, thumbs_up, thumbs_down, confused) to an \
+             Issue, PR, or comment. Subject to Bot repository write policy."
+        }
+        VibexUseTool::ForgeUpdateLabels => {
+            "Add or remove labels on an Issue or Pull Request. Subject to Bot repository write \
+             policy."
+        }
+        VibexUseTool::ForgePostComment => {
+            "Post a comment on an Issue or Pull Request with idempotency protection and vibex-op \
+             attribution. Subject to Bot repository write policy."
+        }
+        VibexUseTool::ForgeReplyReviewThread => {
+            "Reply directly to an existing Pull Request inline review thread. Subject to Bot \
+             repository write policy."
+        }
+        VibexUseTool::ForgeResolveThread => {
+            "Resolve or unresolve a Pull Request review thread after addressing its feedback. \
+             Subject to Bot repository write policy."
+        }
+        VibexUseTool::ForgeSubmitReview => {
+            "Submit a Pull Request review with COMMENT or REQUEST_CHANGES (APPROVE is strictly \
+             forbidden for Bots). Subject to Bot repository write policy."
+        }
+        VibexUseTool::ForgeCreatePr => {
+            "Create a new Pull Request (prefer draft=true unless explicitly requested). Subject \
+             to Bot repository write policy."
+        }
+        VibexUseTool::ForgeRerunCi => {
+            "Re-run a failed CI workflow run (failed jobs only by default). Subject to Bot \
+             repository write policy."
         }
     }
 }
@@ -2128,6 +2299,202 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "required": ["bodyPath", "eyes"]
                 }
             }
+        }),
+        VibexUseTool::ForgeGetStatus => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Optional repository key ('github.com/owner/repo' or 'owner/repo'). Omit to list all authorized repositories.")
+            }
+        }),
+        VibexUseTool::ForgeListPrs => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "state": { "type": "string", "enum": ["open", "closed", "merged", "all"] },
+                "author": string("Filter by author login."),
+                "reviewRequested": { "type": "boolean", "description": "Filter PRs where review is requested." },
+                "search": string("Optional search keywords."),
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "required": ["repo"]
+        }),
+        VibexUseTool::ForgeGetPr => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "number": { "type": "integer", "minimum": 1, "description": "Pull Request number." }
+            },
+            "required": ["repo", "number"]
+        }),
+        VibexUseTool::ForgeGetPrDiff => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "number": { "type": "integer", "minimum": 1, "description": "Pull Request number." },
+                "headSha": string("Optional commit SHA for cache lookup.")
+            },
+            "required": ["repo", "number"]
+        }),
+        VibexUseTool::ForgeListIssues => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                "assignee": string("Filter by assignee login."),
+                "label": string("Filter by label name."),
+                "search": string("Optional search keywords."),
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "required": ["repo"]
+        }),
+        VibexUseTool::ForgeGetIssue => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "number": { "type": "integer", "minimum": 1, "description": "Issue number." }
+            },
+            "required": ["repo", "number"]
+        }),
+        VibexUseTool::ForgeListCiRuns => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "branch": string("Optional git branch name filter."),
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "required": ["repo"]
+        }),
+        VibexUseTool::ForgeGetFailedCiLog => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "runId": { "type": "integer", "minimum": 1, "description": "CI workflow run ID." },
+                "maxBytes": { "type": "integer", "minimum": 256, "maximum": 65536 }
+            },
+            "required": ["repo", "runId"]
+        }),
+        VibexUseTool::ForgeListLabels => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo').")
+            },
+            "required": ["repo"]
+        }),
+        VibexUseTool::ForgeStageReviewDraft => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "headSha": string("Commit SHA the inline review note applies to."),
+                "filePath": string("Repository-relative file path."),
+                "lineNumber": { "type": "integer", "minimum": 1 },
+                "side": { "type": "string", "enum": ["LEFT", "RIGHT"] },
+                "body": string("Draft review comment body.")
+            },
+            "required": ["repo", "prNumber", "headSha", "filePath", "body"]
+        }),
+        VibexUseTool::ForgeLinkSession => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "entityKind": { "type": "string", "enum": ["pr", "issue"] },
+                "entityNumber": { "type": "integer", "minimum": 1 },
+                "sessionRef": string("Optional target session reference (defaults to caller session).")
+            },
+            "required": ["repo", "entityKind", "entityNumber"]
+        }),
+        VibexUseTool::ForgeAddReaction => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "targetKind": { "type": "string", "enum": ["issue", "issue_comment", "pull_request_review_comment"] },
+                "targetId": { "type": "integer", "minimum": 1, "description": "Issue/PR number (for targetKind='issue') or numeric comment ID." },
+                "emoji": { "type": "string", "enum": ["eyes", "rocket", "thumbs_up", "thumbs_down", "confused"] },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "targetKind", "targetId", "emoji"]
+        }),
+        VibexUseTool::ForgeUpdateLabels => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "entityKind": { "type": "string", "enum": ["issue", "pr"] },
+                "number": { "type": "integer", "minimum": 1 },
+                "addLabels": { "type": "array", "items": { "type": "string" } },
+                "removeLabels": { "type": "array", "items": { "type": "string" } },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "entityKind", "number"]
+        }),
+        VibexUseTool::ForgePostComment => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "entityKind": { "type": "string", "enum": ["issue", "pr"] },
+                "number": { "type": "integer", "minimum": 1 },
+                "body": string("Markdown comment body."),
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "entityKind", "number", "body"]
+        }),
+        VibexUseTool::ForgeReplyReviewThread => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "threadId": string("Pull Request review thread node ID."),
+                "body": string("Markdown reply body."),
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "prNumber", "threadId", "body"]
+        }),
+        VibexUseTool::ForgeResolveThread => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "threadId": string("Pull Request review thread node ID."),
+                "resolved": { "type": "boolean", "description": "True to resolve, false to unresolve." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "prNumber", "threadId", "resolved"]
+        }),
+        VibexUseTool::ForgeSubmitReview => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "event": { "type": "string", "enum": ["comment", "request_changes"], "description": "Review verdict. APPROVE is forbidden for Bots." },
+                "body": string("Top-level review summary."),
+                "commitSha": string("Optional head commit SHA for idempotency."),
+                "includeLocalDrafts": { "type": "boolean", "description": "Attach staged local inline review drafts to this review." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "prNumber", "event", "body"]
+        }),
+        VibexUseTool::ForgeCreatePr => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "title": string("Pull Request title."),
+                "body": string("Pull Request description."),
+                "headBranch": string("Source branch name."),
+                "baseBranch": string("Target base branch name (e.g. main)."),
+                "draft": { "type": "boolean", "description": "Create as draft PR (recommended default: true)." },
+                "closesIssue": { "type": "integer", "minimum": 1, "description": "Optional issue number to close." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "title", "body", "headBranch", "baseBranch"]
+        }),
+        VibexUseTool::ForgeRerunCi => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "runId": { "type": "integer", "minimum": 1, "description": "CI workflow run ID to re-run." },
+                "failedOnly": { "type": "boolean", "description": "Re-run failed jobs only (default: true)." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "runId"]
         }),
     }
 }
@@ -3721,6 +4088,7 @@ mod tests {
             intelligent_ui_available: true,
             intelligent_ui_html_available: true,
             bot_tools_available: false,
+            forge_tools_available: false,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -3736,11 +4104,14 @@ mod tests {
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
         assert!(!names.contains(&"vibex_bot_update_avatar"));
+        assert!(!names.contains(&"vibex_forge_get_status"));
+        assert!(!names.contains(&"vibex_forge_post_comment"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
 
         let mut bot_on = capability.clone();
         bot_on.bot_tools_available = true;
+        bot_on.forge_tools_available = true;
         let bot_names: Vec<String> = vibex_use_tool_definitions(&bot_on)
             .into_iter()
             .map(|t| t.name)
@@ -3748,6 +4119,8 @@ mod tests {
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_update_avatar"));
+        assert!(bot_names.iter().any(|n| n == "vibex_forge_get_status"));
+        assert!(bot_names.iter().any(|n| n == "vibex_forge_submit_review"));
 
         let mut reactions_off = capability.clone();
         reactions_off.reactions_available = false;

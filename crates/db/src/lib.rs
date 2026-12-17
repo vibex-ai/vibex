@@ -97,6 +97,8 @@ mod bot;
 pub use bot::*;
 mod forge;
 pub use forge::*;
+mod forge_steward;
+pub use forge_steward::*;
 
 pub type DbConnection = Connection;
 
@@ -111,7 +113,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 100;
+pub const CURRENT_SCHEMA_VERSION: i64 = 102;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13407,6 +13409,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // Recorded last; it only adds a defaulted column to the remote audit log,
     // which nothing earlier in this list reads.
     apply_remote_audit_event_count(conn, &mut applied)?;
+    apply_forge_repo_steward(conn, &mut applied)?;
     Ok(applied)
 }
 

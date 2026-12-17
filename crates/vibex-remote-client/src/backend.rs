@@ -10532,6 +10532,70 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary> {
         self.forge_rpc(vibex_core::RemoteForgeAction::ReconcileUnknownLedger)
     }
+
+    fn list_repo_labels(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeRepoLabel>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListRepoLabels { workspace_id, repo })
+    }
+
+    fn add_reaction(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddForgeReactionInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::AddReaction {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn list_repo_stewards(&self) -> BackendFuture<'_, Vec<vibex_core::RepoStewardBinding>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListRepoStewards)
+    }
+
+    fn bind_repo_steward(
+        &self,
+        input: vibex_core::BindRepoStewardInput,
+    ) -> BackendFuture<'_, vibex_core::BindRepoStewardOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::BindRepoSteward { input })
+    }
+
+    fn unbind_repo_steward(&self, repo_key: String) -> BackendFuture<'_, bool> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::UnbindRepoSteward { repo_key })
+    }
+
+    fn set_repo_steward_enabled(
+        &self,
+        repo_key: String,
+        enabled: bool,
+    ) -> BackendFuture<'_, Option<vibex_core::RepoStewardBinding>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetRepoStewardEnabled { repo_key, enabled })
+    }
+
+    fn set_bot_repo_grant(
+        &self,
+        input: vibex_core::SetBotRepoGrantInput,
+    ) -> BackendFuture<'_, vibex_core::BotForgeRepoGrant> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetBotRepoGrant { input })
+    }
+
+    fn list_bot_repo_grants(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotForgeRepoGrant>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListBotRepoGrants { bot_id })
+    }
+
+    fn list_automation_runs(
+        &self,
+        repo_key: Option<String>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListAutomationRuns { repo_key, limit })
+    }
 }
 
 #[cfg(test)]

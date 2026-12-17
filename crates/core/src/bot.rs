@@ -61,6 +61,7 @@ pub const BOT_FIRST_LOOK_GREETING_POLICY_ID: &str = "bot:first_look_greeting";
 #[serde(rename_all = "snake_case")]
 pub enum BotTemplateId {
     EngineeringPartner,
+    RepoSteward,
     PrReviewer,
     BugDetective,
     RepoHealthWatcher,
@@ -69,8 +70,9 @@ pub enum BotTemplateId {
 }
 
 impl BotTemplateId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::EngineeringPartner,
+        Self::RepoSteward,
         Self::PrReviewer,
         Self::BugDetective,
         Self::RepoHealthWatcher,

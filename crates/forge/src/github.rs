@@ -10,13 +10,14 @@ use chrono::DateTime;
 use semver::Version;
 use serde_json::Value;
 use vibex_core::{
-    AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
-    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage,
-    CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities,
-    ForgeCheckRun, ForgeCiJob, ForgeCiStep, ForgeComment, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeKind, ForgeProjectBoard, ForgeProjectColumn,
-    ForgeProjectItem, ForgeReadiness, ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
+    AddForgeReactionInput, AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery,
+    ChangeRequestPage, ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
+    CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
+    ForgeCapabilities, ForgeCheckRun, ForgeCiJob, ForgeCiStep, ForgeComment, ForgeDiffFile,
+    ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind, ForgeProjectBoard,
+    ForgeProjectColumn, ForgeProjectItem, ForgeReactionTargetKind, ForgeReadiness,
+    ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoLabel, ForgeRepoRef,
+    ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
     MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail,
     ReplyReviewThreadInput, RerunCiInput, ReviewEvent, SetIssueStateInput,
     SetReviewThreadResolvedInput, SubmitReviewInput, UpdateForgeEntityInput,
@@ -1651,6 +1652,98 @@ query($owner: String!, $name: String!, $number: Int!) {
             } else {
                 "Issue reopened".to_string()
             }),
+        })
+    }
+
+    async fn list_repo_labels(
+        &self,
+        repo: &ForgeRepoRef,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeRepoLabel>> {
+        let args = vec![
+            "label".to_string(),
+            "list".to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(repo),
+            "--limit".to_string(),
+            "100".to_string(),
+            "--json".to_string(),
+            "name,color,description".to_string(),
+        ];
+        let dedup = format!("gh:list_labels:{}", repo.repo_key());
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+        let raw: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid label list JSON: {e}")))?;
+        let labels = raw
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let color = item
+                            .get("color")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                        let description = item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                        Some(ForgeRepoLabel {
+                            name,
+                            color,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(labels)
+    }
+
+    async fn add_reaction(
+        &self,
+        input: &AddForgeReactionInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let endpoint = match input.target_kind {
+            ForgeReactionTargetKind::Issue => format!(
+                "repos/{}/{}/issues/{}/reactions",
+                input.repo.owner, input.repo.name, input.target_id
+            ),
+            ForgeReactionTargetKind::IssueComment => format!(
+                "repos/{}/{}/issues/comments/{}/reactions",
+                input.repo.owner, input.repo.name, input.target_id
+            ),
+            ForgeReactionTargetKind::PullRequestReviewComment => format!(
+                "repos/{}/{}/pulls/comments/{}/reactions",
+                input.repo.owner, input.repo.name, input.target_id
+            ),
+        };
+        let args = vec![
+            "api".to_string(),
+            "-X".to_string(),
+            "POST".to_string(),
+            "--hostname".to_string(),
+            input.repo.host.clone(),
+            endpoint,
+            "-f".to_string(),
+            format!("content={}", input.emoji.github_content()),
+        ];
+        self.run_gh(&input.repo.host, args, None, None, ctx, true)
+            .await?;
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.target_id),
+            html_url: None,
+            message: Some(format!("Reaction '{}' added", input.emoji.github_content())),
         })
     }
 }
@@ -3441,5 +3534,75 @@ mod tests {
             Some("Draft issue added to project")
         );
         assert_eq!(mock.recorded_requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn labels_and_reactions_dispatch_expected_gh_commands() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "label",
+            r#"[
+                {"name":"bug","color":"d73a4a","description":"Something isn't working"},
+                {"name":"bot:implement","color":"0e8a16","description":""}
+            ]"#,
+        );
+        mock.push_ok_json("reactions", r#"{"id":99,"content":"eyes"}"#);
+        mock.push_ok_json("reactions", r#"{"id":100,"content":"+1"}"#);
+
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+        let labels = provider
+            .list_repo_labels(&sample_repo(), &ForgeCallContext::default())
+            .await
+            .expect("list labels");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].name, "bug");
+        assert_eq!(labels[0].color.as_deref(), Some("d73a4a"));
+        assert_eq!(labels[1].name, "bot:implement");
+        assert_eq!(labels[1].description, None);
+
+        let r1 = provider
+            .add_reaction(
+                &AddForgeReactionInput {
+                    repo: sample_repo(),
+                    target_kind: ForgeReactionTargetKind::Issue,
+                    target_id: 42,
+                    emoji: vibex_core::ForgeReactionEmoji::Eyes,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("issue reaction");
+        assert_eq!(r1.entity_number, Some(42));
+
+        let r2 = provider
+            .add_reaction(
+                &AddForgeReactionInput {
+                    repo: sample_repo(),
+                    target_kind: ForgeReactionTargetKind::IssueComment,
+                    target_id: 7788,
+                    emoji: vibex_core::ForgeReactionEmoji::ThumbsUp,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("comment reaction");
+        assert_eq!(r2.entity_number, Some(7788));
+
+        let calls = mock.recorded_requests();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].args[0], "label");
+        assert_eq!(calls[0].args[1], "list");
+        assert!(
+            calls[1]
+                .args
+                .contains(&"repos/vibex-ai/vibex/issues/42/reactions".to_string())
+        );
+        assert!(calls[1].args.contains(&"content=eyes".to_string()));
+        assert!(
+            calls[2]
+                .args
+                .contains(&"repos/vibex-ai/vibex/issues/comments/7788/reactions".to_string())
+        );
+        assert!(calls[2].args.contains(&"content=+1".to_string()));
     }
 }

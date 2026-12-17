@@ -220,6 +220,7 @@ pub fn bot_template_label_for_locale(template: BotTemplateId, locale: Locale) ->
         BotTemplateId::EngineeringPartner => {
             locale.text("Engineering Partner", "工程搭档", "工程搭檔")
         }
+        BotTemplateId::RepoSteward => locale.text("Repo Steward", "仓库管家", "倉庫管家"),
         BotTemplateId::PrReviewer => locale.text("PR Reviewer", "PR 评审", "PR 評審"),
         BotTemplateId::BugDetective => locale.text("Bug Detective", "Bug 侦探", "Bug 偵探"),
         BotTemplateId::RepoHealthWatcher => {

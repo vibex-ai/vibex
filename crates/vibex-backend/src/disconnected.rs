@@ -2614,6 +2614,67 @@ impl crate::ForgeBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary> {
         disconnected_future!()
     }
+
+    fn list_repo_labels(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeRepoLabel>> {
+        disconnected_future!()
+    }
+
+    fn add_reaction(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::AddForgeReactionInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn list_repo_stewards(&self) -> BackendFuture<'_, Vec<vibex_core::RepoStewardBinding>> {
+        disconnected_future!()
+    }
+
+    fn bind_repo_steward(
+        &self,
+        _input: vibex_core::BindRepoStewardInput,
+    ) -> BackendFuture<'_, vibex_core::BindRepoStewardOutcome> {
+        disconnected_future!()
+    }
+
+    fn unbind_repo_steward(&self, _repo_key: String) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn set_repo_steward_enabled(
+        &self,
+        _repo_key: String,
+        _enabled: bool,
+    ) -> BackendFuture<'_, Option<vibex_core::RepoStewardBinding>> {
+        disconnected_future!()
+    }
+
+    fn set_bot_repo_grant(
+        &self,
+        _input: vibex_core::SetBotRepoGrantInput,
+    ) -> BackendFuture<'_, vibex_core::BotForgeRepoGrant> {
+        disconnected_future!()
+    }
+
+    fn list_bot_repo_grants(
+        &self,
+        _bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotForgeRepoGrant>> {
+        disconnected_future!()
+    }
+
+    fn list_automation_runs(
+        &self,
+        _repo_key: Option<String>,
+        _limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>> {
+        disconnected_future!()
+    }
 }
 
 #[cfg(test)]

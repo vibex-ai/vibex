@@ -246,4 +246,47 @@ pub trait ForgeBackend: BackendBound {
     fn reconcile_unknown_ledger(
         &self,
     ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary>;
+
+    fn list_repo_labels(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeRepoLabel>>;
+
+    fn add_reaction(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddForgeReactionInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn list_repo_stewards(&self) -> BackendFuture<'_, Vec<vibex_core::RepoStewardBinding>>;
+
+    fn bind_repo_steward(
+        &self,
+        input: vibex_core::BindRepoStewardInput,
+    ) -> BackendFuture<'_, vibex_core::BindRepoStewardOutcome>;
+
+    fn unbind_repo_steward(&self, repo_key: String) -> BackendFuture<'_, bool>;
+
+    fn set_repo_steward_enabled(
+        &self,
+        repo_key: String,
+        enabled: bool,
+    ) -> BackendFuture<'_, Option<vibex_core::RepoStewardBinding>>;
+
+    fn set_bot_repo_grant(
+        &self,
+        input: vibex_core::SetBotRepoGrantInput,
+    ) -> BackendFuture<'_, vibex_core::BotForgeRepoGrant>;
+
+    fn list_bot_repo_grants(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotForgeRepoGrant>>;
+
+    fn list_automation_runs(
+        &self,
+        repo_key: Option<String>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>>;
 }

@@ -450,6 +450,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                         active_workers: &[],
                         memory_deltas: &[],
                         allowed_project_labels: &allowed_project_labels,
+                        authorized_forge_repos: &[],
                         today_iso: None,
                     });
 

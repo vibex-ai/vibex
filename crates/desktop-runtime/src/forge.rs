@@ -10,26 +10,29 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use vibex_core::{
-    AddProjectDraftIssueInput, BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal,
+    AddForgeReactionInput, AddProjectDraftIssueInput, BindRepoStewardInput, BindRepoStewardOutcome,
+    BotForgeRepoGrant, BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal,
     BotTodayForgeHighlights, BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus,
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
     ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
     CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary,
-    ForgeActionReceipt, ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkspaceBinding,
-    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
-    LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
-    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail,
-    ReplyReviewThreadInput, RequestId, RerunCiInput, SessionForgeLink, SetIssueStateInput,
+    EffectiveBotRepoAccess, ForgeActionReceipt, ForgeActionState, ForgeAutomationRun,
+    ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
+    ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
+    ForgeReactionTargetKind, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoAccessLevel, ForgeRepoConventions, ForgeRepoLabel, ForgeRepoRef, ForgeReviewDraft,
+    ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery,
+    IssuePage, LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput,
+    MergeCleanupOffer, MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
+    ProjectId, RedactedLogTail, ReplyReviewThreadInput, RepoStewardBinding, RequestId,
+    RerunCiInput, SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput,
     SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
     WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
-    WorkspaceRepository, open_database,
+    ForgeStewardRepository, WorkspaceRepository, open_database,
 };
 use vibex_forge::{
     CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, RateLimitBreaker,
@@ -1521,6 +1524,412 @@ impl ForgeHandle {
             },
         )
         .await
+    }
+
+    pub async fn list_repo_labels(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        explicit_repo: Option<ForgeRepoRef>,
+    ) -> VibexResult<Vec<ForgeRepoLabel>> {
+        let (repo, ctx) = self
+            .resolve_repo_and_ctx(workspace_id, explicit_repo)
+            .await?;
+        let repo_key = repo.repo_key();
+        if let Some(cached) =
+            self.load_fresh_cached::<Vec<ForgeRepoLabel>>(&repo_key, "repo_labels", "all")
+        {
+            return Ok(cached);
+        }
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let issues = provider.issues().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Repository labels not supported")
+        })?;
+        match issues.list_repo_labels(&repo, &ctx).await {
+            Ok(labels) => {
+                self.save_snapshot(&repo_key, "repo_labels", "all", &labels, 120_000);
+                Ok(labels)
+            }
+            Err(err) => {
+                if let Some(stale) =
+                    self.load_cached::<Vec<ForgeRepoLabel>>(&repo_key, "repo_labels", "all")
+                {
+                    return Ok(stale);
+                }
+                Err(err.into_vibex_error())
+            }
+        }
+    }
+
+    pub async fn add_reaction(
+        &self,
+        idempotency_key: &str,
+        input: AddForgeReactionInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let target_id = input.target_id;
+        let entity_kind = match input.target_kind {
+            ForgeReactionTargetKind::PullRequestReviewComment => ForgeEntityKind::Pr,
+            ForgeReactionTargetKind::Issue | ForgeReactionTargetKind::IssueComment => {
+                ForgeEntityKind::Issue
+            }
+        };
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let issues = provider.issues().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Reactions not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "add_reaction",
+            &repo,
+            Some(target_id),
+            None,
+            entity_kind,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { issues.add_reaction(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 3-Tier Bot Repository Authorization (L1/L2/L3) & Steward Management
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn db_path(&self) -> &std::path::Path {
+        &self.inner.db_path
+    }
+
+    pub(crate) fn is_rate_limited(&self, host: &str, account_login: Option<&str>) -> bool {
+        self.inner
+            .breaker
+            .active_reset_at_ms(host, account_login)
+            .is_some()
+    }
+
+    pub fn list_repo_stewards(&self) -> VibexResult<Vec<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_steward_bindings(&conn, false)
+    }
+
+    pub fn get_repo_steward(&self, repo_key: &str) -> VibexResult<Option<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::get_steward_binding(&conn, repo_key)
+    }
+
+    /// Binds (or transfers) a repository's unique L3 primary steward Bot,
+    /// performing forward linkage to L1 (`allowed_project_ids`) and L2
+    /// (`forge_bot_repo_grants`) or downgrading local coding rules to
+    /// remote-only mode when no local project is attached.
+    pub fn bind_repo_steward(
+        &self,
+        input: BindRepoStewardInput,
+    ) -> VibexResult<BindRepoStewardOutcome> {
+        let mut repo = input.repo;
+        let normalized_host = normalize_forge_host(&repo.host);
+        if normalized_host != repo.host {
+            repo.host = normalized_host;
+            repo.kind = infer_forge_kind(&repo.host);
+        }
+        let repo_key = repo.repo_key();
+        let conn = open_database(&self.inner.db_path)?;
+        let mut bot = BotRepository::get(&conn, &input.bot_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_not_found",
+                format!("bot '{}' was not found", input.bot_id.as_str()),
+            )
+        })?;
+
+        let mut primary_project_id = input.primary_project_id;
+        let mut primary_workspace_id = input.primary_workspace_id;
+
+        if let Some(ws_id) = primary_workspace_id.as_ref()
+            && primary_project_id.is_none()
+            && let Some((proj, _)) = WorkspaceRepository::get(&conn, ws_id)?
+        {
+            primary_project_id = Some(proj.id);
+        }
+
+        if let Some(proj_id) = primary_project_id.as_ref()
+            && primary_workspace_id.is_none()
+        {
+            let candidates = WorkspaceRepository::list(&conn)?;
+            let mut fallback_ws: Option<WorkspaceId> = None;
+            for (proj, ws) in candidates {
+                if &proj.id != proj_id || ws.id == bot.home_workspace_id {
+                    continue;
+                }
+                if fallback_ws.is_none() {
+                    fallback_ws = Some(ws.id.clone());
+                }
+                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)?
+                    && wb.repo.repo_key().eq_ignore_ascii_case(&repo_key)
+                {
+                    primary_workspace_id = Some(ws.id);
+                    break;
+                }
+            }
+            if primary_workspace_id.is_none() {
+                primary_workspace_id = fallback_ws;
+            }
+        }
+
+        let now = unix_timestamp_ms();
+        let mut granted_local_project = false;
+        if input.also_grant_project
+            && let Some(proj_id) = primary_project_id.as_ref()
+            && !bot.allowed_project_ids.contains(proj_id)
+        {
+            bot.allowed_project_ids.push(proj_id.clone());
+            bot.updated_at_ms = now;
+            BotRepository::update(&conn, &bot)?;
+            granted_local_project = true;
+        }
+
+        let has_local_access = primary_project_id
+            .as_ref()
+            .is_some_and(|pid| bot.allowed_project_ids.contains(pid));
+        let remote_only_mode = !has_local_access;
+
+        let mut policy = input.policy.unwrap_or_default();
+        if remote_only_mode {
+            policy.downgrade_to_remote_only();
+        }
+
+        let account_login = input
+            .account_login
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ForgeRepository::find_account_login_for_repo(
+                    &conn,
+                    &repo.host,
+                    &repo.owner,
+                    &repo.name,
+                )
+                .ok()
+                .flatten()
+            });
+
+        let binding = RepoStewardBinding {
+            repo_key: repo_key.clone(),
+            repo,
+            primary_project_id,
+            primary_workspace_id,
+            account_login,
+            bot_id: input.bot_id.clone(),
+            enabled: true,
+            policy,
+            poll_interval_secs: input.poll_interval_secs.unwrap_or(120).max(15),
+            daily_budget_micro_usd: input.daily_budget_micro_usd,
+            max_concurrent_workers: input.max_concurrent_workers.unwrap_or(2).max(1),
+            webhook_secret_ref: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        let (saved, previous_steward_bot_id) =
+            ForgeStewardRepository::upsert_steward_binding(&conn, &binding)?;
+        ForgeStewardRepository::upsert_bot_repo_grant(
+            &conn,
+            &input.bot_id,
+            &saved.repo_key,
+            ForgeRepoAccessLevel::PolicyAutoWrite,
+        )?;
+
+        Ok(BindRepoStewardOutcome {
+            binding: saved,
+            previous_steward_bot_id,
+            granted_local_project,
+            remote_only_mode,
+        })
+    }
+
+    pub fn unbind_repo_steward(&self, repo_key: &str) -> VibexResult<bool> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::unbind_steward(&conn, repo_key)
+    }
+
+    pub fn set_repo_steward_enabled(
+        &self,
+        repo_key: &str,
+        enabled: bool,
+    ) -> VibexResult<Option<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)
+    }
+
+    pub fn set_bot_repo_grant(
+        &self,
+        input: SetBotRepoGrantInput,
+    ) -> VibexResult<BotForgeRepoGrant> {
+        let conn = open_database(&self.inner.db_path)?;
+        if BotRepository::get(&conn, &input.bot_id)?.is_none() {
+            return Err(VibexError::validation(
+                "bot_not_found",
+                format!("bot '{}' was not found", input.bot_id.as_str()),
+            ));
+        }
+        ForgeStewardRepository::upsert_bot_repo_grant(
+            &conn,
+            &input.bot_id,
+            &input.repo_key,
+            input.access_level,
+        )
+    }
+
+    pub fn list_bot_repo_grants(
+        &self,
+        bot_id: Option<&BotId>,
+    ) -> VibexResult<Vec<BotForgeRepoGrant>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_bot_repo_grants(&conn, bot_id)
+    }
+
+    pub fn list_automation_runs(
+        &self,
+        repo_key: Option<&str>,
+        limit: u32,
+    ) -> VibexResult<Vec<ForgeAutomationRun>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_automation_runs(&conn, repo_key, limit)
+    }
+
+    /// Resolves effective Bot repository access by combining:
+    /// - L1: `bot.allowed_project_ids` mapped via `forge_workspace_bindings` -> default `ReadOnly`
+    /// - L2: explicit `forge_bot_repo_grants` override (including explicit `None` deny)
+    /// - L3: `forge_repo_steward_bindings` primary steward assignment
+    pub fn resolve_bot_repo_access(
+        &self,
+        bot_id: &BotId,
+        repo_key: &str,
+    ) -> VibexResult<EffectiveBotRepoAccess> {
+        let normalized_key = repo_key.trim().to_ascii_lowercase();
+        let conn = open_database(&self.inner.db_path)?;
+        let Some(bot) = BotRepository::get(&conn, bot_id)? else {
+            return Ok(EffectiveBotRepoAccess {
+                bot_id: bot_id.clone(),
+                repo_key: normalized_key,
+                access_level: ForgeRepoAccessLevel::None,
+                is_primary_steward: false,
+                steward_enabled: false,
+                has_local_project_access: false,
+                primary_project_id: None,
+                primary_workspace_id: None,
+            });
+        };
+
+        let mut matched_project_id: Option<ProjectId> = None;
+        let mut matched_workspace_id: Option<WorkspaceId> = None;
+        if !bot.allowed_project_ids.is_empty() {
+            let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
+            for (project, ws) in WorkspaceRepository::list(&conn)? {
+                if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
+                    continue;
+                }
+                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)?
+                    && wb.repo.repo_key().eq_ignore_ascii_case(&normalized_key)
+                {
+                    matched_project_id = Some(project.id);
+                    matched_workspace_id = Some(ws.id);
+                    break;
+                }
+            }
+        }
+
+        let steward = ForgeStewardRepository::get_steward_binding(&conn, &normalized_key)?;
+        let is_primary_steward = steward.as_ref().is_some_and(|s| &s.bot_id == bot_id);
+        let steward_enabled = is_primary_steward && steward.as_ref().is_some_and(|s| s.enabled);
+
+        if is_primary_steward
+            && let Some(ref s) = steward
+            && matched_project_id.is_none()
+            && let Some(ref pid) = s.primary_project_id
+            && bot.allowed_project_ids.contains(pid)
+        {
+            matched_project_id = Some(pid.clone());
+            matched_workspace_id = s.primary_workspace_id.clone();
+        }
+
+        let has_local_project_access = matched_project_id.is_some();
+        let explicit_grant =
+            ForgeStewardRepository::get_bot_repo_grant(&conn, bot_id, &normalized_key)?;
+
+        let access_level = if let Some(grant) = explicit_grant {
+            grant.access_level
+        } else if steward_enabled {
+            ForgeRepoAccessLevel::PolicyAutoWrite
+        } else if has_local_project_access || is_primary_steward {
+            ForgeRepoAccessLevel::ReadOnly
+        } else {
+            ForgeRepoAccessLevel::None
+        };
+
+        Ok(EffectiveBotRepoAccess {
+            bot_id: bot_id.clone(),
+            repo_key: normalized_key,
+            access_level,
+            is_primary_steward,
+            steward_enabled,
+            has_local_project_access,
+            primary_project_id: matched_project_id,
+            primary_workspace_id: matched_workspace_id,
+        })
+    }
+
+    /// Lists all repositories a Bot has at least `ReadOnly` effective access to
+    /// across L1 (`allowed_project_ids`), L2 (`forge_bot_repo_grants`), and L3
+    /// (`forge_repo_steward_bindings`).
+    pub fn list_bot_accessible_repos(
+        &self,
+        bot_id: &BotId,
+    ) -> VibexResult<Vec<EffectiveBotRepoAccess>> {
+        let conn = open_database(&self.inner.db_path)?;
+        let Some(bot) = BotRepository::get(&conn, bot_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut candidate_keys: HashSet<String> = HashSet::new();
+
+        if !bot.allowed_project_ids.is_empty() {
+            let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
+            for (project, ws) in WorkspaceRepository::list(&conn)? {
+                if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
+                    continue;
+                }
+                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)? {
+                    candidate_keys.insert(wb.repo.repo_key());
+                }
+            }
+        }
+        for grant in ForgeStewardRepository::list_bot_repo_grants(&conn, Some(bot_id))? {
+            candidate_keys.insert(grant.repo_key);
+        }
+        for steward in ForgeStewardRepository::list_stewards_for_bot(&conn, bot_id)? {
+            candidate_keys.insert(steward.repo_key);
+        }
+        drop(conn);
+
+        let mut sorted: Vec<String> = candidate_keys.into_iter().collect();
+        sorted.sort();
+        let mut out = Vec::new();
+        for key in sorted {
+            let effective = self.resolve_bot_repo_access(bot_id, &key)?;
+            if effective.access_level.can_read() {
+                out.push(effective);
+            }
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -3093,6 +3502,9 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 self.list_project_boards(workspace_id.as_ref(), repo, limit)
                     .await?,
             )),
+            A::ListRepoLabels { workspace_id, repo } => encode(serde_json::to_value(
+                self.list_repo_labels(workspace_id.as_ref(), repo).await?,
+            )),
             A::CreateChangeRequest {
                 idempotency_key,
                 input,
@@ -3135,6 +3547,12 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.post_comment(&idempotency_key, input).await?,
+            )),
+            A::AddReaction {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.add_reaction(&idempotency_key, input).await?,
             )),
             A::CreateIssue {
                 idempotency_key,
@@ -3233,6 +3651,25 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             }
             A::ReconcileUnknownLedger => encode(serde_json::to_value(
                 self.reconcile_unknown_ledger_entries().await?,
+            )),
+            A::ListRepoStewards => encode(serde_json::to_value(self.list_repo_stewards()?)),
+            A::BindRepoSteward { input } => {
+                encode(serde_json::to_value(self.bind_repo_steward(input)?))
+            }
+            A::UnbindRepoSteward { repo_key } => {
+                encode(serde_json::to_value(self.unbind_repo_steward(&repo_key)?))
+            }
+            A::SetRepoStewardEnabled { repo_key, enabled } => encode(serde_json::to_value(
+                self.set_repo_steward_enabled(&repo_key, enabled)?,
+            )),
+            A::SetBotRepoGrant { input } => {
+                encode(serde_json::to_value(self.set_bot_repo_grant(input)?))
+            }
+            A::ListBotRepoGrants { bot_id } => encode(serde_json::to_value(
+                self.list_bot_repo_grants(bot_id.as_ref())?,
+            )),
+            A::ListAutomationRuns { repo_key, limit } => encode(serde_json::to_value(
+                self.list_automation_runs(repo_key.as_deref(), limit)?,
             )),
         }
     }
