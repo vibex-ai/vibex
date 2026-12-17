@@ -1708,7 +1708,7 @@ fn auth_state(data: &ManagementData, agent_id: &vibex_core::AgentId) -> AuthStat
         .find(|context| context.status == vibex_core::AgentAuthContextStatus::Authenticated);
     match authenticated {
         Some(context) => AuthState::SignedIn {
-            account: context.account_hint.clone(),
+            account: context.display_account_summary(),
         },
         None => AuthState::Required {
             methods: contexts.len(),

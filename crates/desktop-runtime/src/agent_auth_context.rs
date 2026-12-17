@@ -87,6 +87,99 @@ impl AgentAuthContextService {
         Ok(context)
     }
 
+    /// Runs zero-process Tier 0 local credential discovery for `agent_id` using
+    /// the captured host shell environment snapshot.
+    ///
+    /// When Tier 0 confirms valid local credentials, fast-path promotes an
+    /// `Unverified` context to `Authenticated` (`LocalConfigFastPath`), records
+    /// structured display metadata (email, plan tier, account kind), and seeds a
+    /// provisional `AgentDefaultOnly` model catalog snapshot (with
+    /// `runtime_options_complete = false`) so the user can chat immediately
+    /// while background model discovery backfills the full model list.
+    pub fn apply_tier0_local_discovery(
+        &self,
+        agent_id: &vibex_core::AgentId,
+        host_env: &crate::shell_env::HostShellEnvSnapshot,
+    ) -> VibexResult<Option<AgentAuthContext>> {
+        let Some(home) = crate::agent_local_account::resolve_user_home(host_env) else {
+            return Ok(None);
+        };
+        self.apply_tier0_local_discovery_with_home(agent_id, &home, host_env)
+    }
+
+    pub(crate) fn apply_tier0_local_discovery_with_home(
+        &self,
+        agent_id: &vibex_core::AgentId,
+        home: &std::path::Path,
+        host_env: &crate::shell_env::HostShellEnvSnapshot,
+    ) -> VibexResult<Option<AgentAuthContext>> {
+        if !self.supports_agent_account(agent_id) {
+            return Ok(None);
+        }
+        let detection =
+            crate::agent_local_account::detect_local_agent_account(agent_id, home, host_env);
+        let metadata = detection.to_metadata_update();
+        let has_metadata = metadata.account_hint.is_some()
+            || metadata.account_kind.is_some()
+            || metadata.plan_label.is_some()
+            || metadata.plan_tier.is_some()
+            || metadata.account_email.is_some()
+            || metadata.sign_in_expires_at_ms.is_some();
+        if !detection.authenticated && !has_metadata {
+            return Ok(None);
+        }
+
+        let current = self.ensure_default(agent_id)?;
+        let conn = open_database(&self.db_path)?;
+        let Some(updated) = AgentAuthContextRepository::apply_local_discovery(
+            &conn,
+            &current.id,
+            current.revision,
+            detection.authenticated,
+            &metadata,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        if updated.status == AgentAuthContextStatus::Authenticated {
+            let existing_usable = AgentAuthModelCatalogRepository::latest_usable(
+                &conn,
+                &updated.id,
+                updated.revision,
+            )?;
+            if existing_usable.is_none() {
+                let fingerprint = self
+                    .acp_runtime
+                    .current_agent_account_catalog_fingerprint(&updated)
+                    .unwrap_or_else(|_| "tier0-local-fast-path".to_string());
+                let now = unix_timestamp_ms();
+                let provisional = AgentAuthModelCatalogSnapshot {
+                    auth_context_id: updated.id.clone(),
+                    auth_context_revision: updated.revision,
+                    runtime_fingerprint: fingerprint,
+                    discovery_source: vibex_core::AgentModelDiscoverySource::AgentDefault,
+                    status: AgentAuthModelCatalogStatus::AgentDefaultOnly,
+                    models: Vec::new(),
+                    runtime_options_complete: false,
+                    model_names_complete: false,
+                    default_reasoning_efforts: Vec::new(),
+                    default_modes: Vec::new(),
+                    default_features: Vec::new(),
+                    last_success_at_ms: Some(now),
+                    last_attempt_at_ms: now,
+                    last_error_code: None,
+                };
+                let _ = AgentAuthModelCatalogRepository::upsert(&conn, &provisional);
+            }
+        }
+
+        if updated != current {
+            self.notify_changed(&updated);
+        }
+        Ok(Some(updated))
+    }
+
     pub fn supports_agent_account(&self, agent_id: &vibex_core::AgentId) -> bool {
         self.acp_runtime.supports_agent_account(agent_id)
     }

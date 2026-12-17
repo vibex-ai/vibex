@@ -131,6 +131,17 @@ pub trait ProviderProfileChangeListener: Send + Sync {
     fn on_provider_profile_deleted(&self, _provider_profile_id: &ProviderProfileId) {}
 }
 
+/// A built-in Agent whose user-installed CLI or ACP binary was discovered on
+/// the local host during decoupled candidate scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBuiltinAgentCandidate {
+    pub agent_id: AgentId,
+    pub binary_path: String,
+    pub install_method: vibex_core::CliInstallMethod,
+    pub already_added: bool,
+    pub eligible_for_auto_add: bool,
+}
+
 #[derive(Clone)]
 pub struct ProviderConfigService {
     db_path: PathBuf,
@@ -275,6 +286,138 @@ impl ProviderConfigService {
             .and_then(|record| record.install_root)
             .filter(|root| !root.trim().is_empty())
             .map(PathBuf::from))
+    }
+
+    /// Scans all user-visible built-in Agents to discover locally installed
+    /// user CLIs without spawning child processes or mutating database state.
+    ///
+    /// Unlike `low_cost_agent_discovery`, this scan inspects unadded built-in
+    /// candidates so first-start zero-config onboarding can register them, while
+    /// strictly skipping any Agent the user has explicitly removed
+    /// (`deleted_at_ms.is_some()`) or disabled (`enabled == false`).
+    pub fn scan_local_builtin_agent_candidates(
+        &self,
+    ) -> VibexResult<Vec<LocalBuiltinAgentCandidate>> {
+        self.scan_local_builtin_agent_candidates_with_resolver(resolve_binary_path)
+    }
+
+    /// Testable variant of [`Self::scan_local_builtin_agent_candidates`] that
+    /// accepts a custom binary resolver.
+    pub fn scan_local_builtin_agent_candidates_with_resolver<F>(
+        &self,
+        resolve_bin: F,
+    ) -> VibexResult<Vec<LocalBuiltinAgentCandidate>>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let conn = self.open_connection()?;
+        let configs: HashMap<AgentId, AgentConfig> = AgentConfigRepository::list(&conn)?
+            .into_iter()
+            .map(|config| (config.agent_id.clone(), config))
+            .collect();
+        let managed: HashMap<AgentId, AgentManagedInstallationRecord> =
+            AgentManagedInstallationRepository::list(&conn)?
+                .into_iter()
+                .map(|record| (record.agent_id.clone(), record))
+                .collect();
+
+        let mut candidates = Vec::new();
+        for definition in builtin_agent_definitions()
+            .into_iter()
+            .filter(|definition| vibex_core::is_user_visible_agent(&definition.id))
+        {
+            let existing = configs.get(&definition.id);
+            if let Some(config) = existing
+                && (config.deleted_at_ms.is_some() || !config.enabled)
+            {
+                continue;
+            }
+            let managed_record = managed.get(&definition.id);
+            let managed_root = managed_record
+                .and_then(|record| record.install_root.as_deref())
+                .filter(|root| !root.trim().is_empty())
+                .map(PathBuf::from);
+            let resolved = program_resolution::resolve_agent_program_with_resolver(
+                &definition,
+                existing,
+                managed_record,
+                &resolve_bin,
+            );
+            let detected_user_binary = match &resolved.origin {
+                ResolvedAgentProgramOrigin::UserCli {
+                    binary_path,
+                    install_method,
+                    ..
+                } => Some((binary_path.clone(), *install_method)),
+                ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                    cli_path,
+                    cli_install_method,
+                    ..
+                } => Some((cli_path.clone(), *cli_install_method)),
+                _ => {
+                    // For agents that require a managed ACP bridge (like Claude
+                    // or Codex), the native CLI may already be installed on the
+                    // user's machine even before the managed ACP bridge is
+                    // downloaded. Detect the user's native CLI directly!
+                    let native_names =
+                        vibex_core::builtin_agent_user_native_cli_names(&definition.id);
+                    native_names.iter().find_map(|name| {
+                        let path = resolve_bin(name)?;
+                        let candidate_path = Path::new(&path);
+                        if is_macos_gui_app_binary(candidate_path) {
+                            return None;
+                        }
+                        let method =
+                            classify_cli_install_method(candidate_path, managed_root.as_deref());
+                        if method == vibex_core::CliInstallMethod::VibexManaged {
+                            return None;
+                        }
+                        Some((path, method))
+                    })
+                }
+            };
+
+            if let Some((binary_path, install_method)) = detected_user_binary {
+                let already_added = existing.is_some_and(|config| config.deleted_at_ms.is_none());
+                candidates.push(LocalBuiltinAgentCandidate {
+                    agent_id: definition.id,
+                    binary_path,
+                    install_method,
+                    already_added,
+                    eligible_for_auto_add: existing.is_none(),
+                });
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Auto-registers a discovered built-in Agent during first-start zero-config
+    /// onboarding.
+    ///
+    /// Never resurrects an Agent that already has a durable `agent_configs` row
+    /// (whether soft-deleted, disabled, or already configured).
+    pub fn auto_register_discovered_builtin_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> VibexResult<Option<AgentSnapshotEntry>> {
+        let conn = self.open_connection()?;
+        if AgentConfigRepository::get(&conn, agent_id)?.is_some() {
+            return Ok(None);
+        }
+        drop(conn);
+        let entry = self.update_agent_config(AgentUpdateConfigRequest {
+            agent_id: agent_id.clone(),
+            added: Some(true),
+            enabled: Some(true),
+            label_override: None,
+            description_override: None,
+            order_index: None,
+            command: None,
+            env: None,
+            params: None,
+            program_preference: Some(AgentProgramPreference::PreferUser),
+        })?;
+        Ok(Some(entry))
     }
 
     /// Refreshes binary identities needed by descriptor-driven provider forms.
@@ -15282,5 +15425,119 @@ mod shared_provider_probe_tests {
         let managed_runtime = service.get_agent_acp_runtime_config(&agent_id).unwrap();
         assert_eq!(managed_runtime.command, managed_bin.to_string_lossy());
         assert_eq!(managed_runtime.args, vec!["acp".to_string()]);
+    }
+
+    #[test]
+    fn scan_local_builtin_agent_candidates_discovers_unadded_and_skips_removed_or_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let service = ProviderConfigService::new(db_path);
+        let claude = AgentId::parse("claude").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let gemini = AgentId::parse("gemini").unwrap();
+
+        let resolver = |name: &str| match name {
+            "claude" => Some("/opt/homebrew/bin/claude".to_string()),
+            "codex" => Some("/opt/homebrew/bin/codex".to_string()),
+            "gemini" => Some("/opt/homebrew/bin/gemini".to_string()),
+            _ => None,
+        };
+
+        // Fresh DB: all 3 detected as eligible_for_auto_add without mutating DB.
+        let initial = service
+            .scan_local_builtin_agent_candidates_with_resolver(resolver)
+            .unwrap();
+        let found_ids: HashSet<&str> = initial.iter().map(|c| c.agent_id.as_str()).collect();
+        assert!(found_ids.contains("claude"));
+        assert!(found_ids.contains("codex"));
+        assert!(found_ids.contains("gemini"));
+        assert!(
+            initial
+                .iter()
+                .all(|c| !c.already_added && c.eligible_for_auto_add)
+        );
+
+        // Auto-register claude -> added + enabled + PreferUser.
+        let registered = service
+            .auto_register_discovered_builtin_agent(&claude)
+            .unwrap()
+            .expect("unadded builtin agent should auto-register");
+        assert!(registered.added);
+        assert!(registered.enabled);
+        assert_eq!(
+            registered.program_preference,
+            AgentProgramPreference::PreferUser
+        );
+
+        // Second auto-register is a no-op.
+        assert!(
+            service
+                .auto_register_discovered_builtin_agent(&claude)
+                .unwrap()
+                .is_none()
+        );
+
+        // User explicitly removes codex (added = false -> deleted_at_ms set).
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: codex.clone(),
+                added: Some(false),
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: None,
+            })
+            .unwrap();
+
+        // User adds and explicitly disables gemini.
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: gemini.clone(),
+                added: Some(true),
+                enabled: Some(false),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: None,
+            })
+            .unwrap();
+
+        let rescanned = service
+            .scan_local_builtin_agent_candidates_with_resolver(resolver)
+            .unwrap();
+        assert!(
+            rescanned
+                .iter()
+                .any(|c| c.agent_id == claude && c.already_added && !c.eligible_for_auto_add)
+        );
+        assert!(
+            !rescanned.iter().any(|c| c.agent_id == codex),
+            "removed agent must not appear as auto-add candidate"
+        );
+        assert!(
+            !rescanned.iter().any(|c| c.agent_id == gemini),
+            "disabled agent must not appear as auto-add candidate"
+        );
+        assert!(
+            service
+                .auto_register_discovered_builtin_agent(&codex)
+                .unwrap()
+                .is_none(),
+            "auto_register must never resurrect a removed agent"
+        );
+        assert!(
+            service
+                .auto_register_discovered_builtin_agent(&gemini)
+                .unwrap()
+                .is_none(),
+            "auto_register must never re-enable a disabled agent"
+        );
     }
 }

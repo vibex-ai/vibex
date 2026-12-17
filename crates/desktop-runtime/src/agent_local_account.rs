@@ -1,0 +1,1216 @@
+//! Zero-process Tier 0 local native credential & account metadata reader.
+//!
+//! Reads only local host configuration/auth files and the captured
+//! [`HostShellEnvSnapshot`] — spawning **zero** child processes and making
+//! **zero** OS keychain calls (avoiding macOS Keychain permission popups on
+//! startup).
+//!
+//! Security invariant: raw tokens, API keys, refresh tokens, and JWT strings
+//! are inspected in memory strictly for presence or non-secret payload claims
+//! (such as email, plan tier, and expiration timestamp) and are **never**
+//! stored, returned, persisted, or logged.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use serde_json::Value;
+use url::Url;
+use vibex_core::{AgentAccountKind, AgentId, unix_timestamp_ms};
+use vibex_db::AgentAuthContextMetadataUpdate;
+
+use crate::shell_env::HostShellEnvSnapshot;
+
+/// Non-secret result of Tier 0 local credential discovery for one Agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalAgentAccountDetection {
+    /// `true` when Tier 0 found positive, non-expired evidence of local
+    /// authentication (subscription login, API key, gateway, or cloud auth)
+    /// sufficient to fast-path promote an `Unverified` context.
+    pub authenticated: bool,
+    /// `true` when credentials may exist in opaque/keychain storage that Tier 0
+    /// intentionally avoids querying synchronously.
+    pub pending_background_check: bool,
+    pub account_kind: Option<AgentAccountKind>,
+    pub plan_label: Option<String>,
+    pub plan_tier: Option<String>,
+    pub account_email: Option<String>,
+    pub account_hint: Option<String>,
+    pub sign_in_expires_at_ms: Option<i64>,
+    pub authenticated_via_method: Option<String>,
+}
+
+impl LocalAgentAccountDetection {
+    pub fn to_metadata_update(&self) -> AgentAuthContextMetadataUpdate {
+        let computed_hint = self.account_hint.clone().or_else(|| {
+            match (
+                self.account_email.as_deref(),
+                self.plan_label.as_deref().or(self.plan_tier.as_deref()),
+            ) {
+                (Some(email), Some(plan)) => Some(format!("{email} · {plan}")),
+                (Some(email), None) => Some(email.to_string()),
+                (None, Some(plan)) => Some(plan.to_string()),
+                (None, None) => None,
+            }
+        });
+        AgentAuthContextMetadataUpdate {
+            account_hint: computed_hint,
+            account_kind: self.account_kind,
+            plan_label: self.plan_label.clone(),
+            plan_tier: self.plan_tier.clone(),
+            account_email: self.account_email.clone(),
+            sign_in_expires_at_ms: self.sign_in_expires_at_ms,
+            authenticated_via_method: self.authenticated_via_method.clone(),
+        }
+    }
+}
+
+/// Resolves the current user's home directory across Unix and Windows without
+/// invoking external commands.
+pub fn resolve_user_home(host_env: &HostShellEnvSnapshot) -> Option<PathBuf> {
+    host_env
+        .get("HOME")
+        .or_else(|| host_env.get("USERPROFILE"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+/// Runs zero-process Tier 0 local credential discovery for `agent_id`.
+pub fn detect_local_agent_account(
+    agent_id: &AgentId,
+    home: &Path,
+    host_env: &HostShellEnvSnapshot,
+) -> LocalAgentAccountDetection {
+    match agent_id.as_str() {
+        "claude" => detect_claude(home, host_env),
+        "codex" => detect_codex(home, host_env),
+        "gemini" => detect_gemini(home, host_env),
+        "opencode" => detect_opencode(home, host_env),
+        "copilot" => detect_copilot(home, host_env),
+        "kimi" => detect_kimi(home, host_env),
+        "cursor" => detect_cursor(home, host_env),
+        "qwen" => detect_qwen(home, host_env),
+        "grok" => detect_grok(home, host_env),
+        "devin" => detect_env_api_key(host_env, &["DEVIN_API_KEY"], "Devin API"),
+        "codebuddy-code" => detect_env_api_key(
+            host_env,
+            &["CODEBUDDY_API_KEY", "TENCENT_CODEBUDDY_API_KEY"],
+            "CodeBuddy API",
+        ),
+        "antigravity" => detect_antigravity(home, host_env),
+        _ => LocalAgentAccountDetection {
+            pending_background_check: true,
+            ..Default::default()
+        },
+    }
+}
+
+fn detect_claude(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    let config_dir = env_dir(host_env, "CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+    let settings = read_json_file(&config_dir.join("settings.json"));
+    let settings_local = read_json_file(&config_dir.join("settings.local.json"));
+
+    let setting_env = |key: &str| -> Option<String> {
+        settings_local
+            .as_ref()
+            .and_then(|v| json_env_string(v, key))
+            .or_else(|| settings.as_ref().and_then(|v| json_env_string(v, key)))
+            .or_else(|| non_empty_env(host_env, key))
+    };
+
+    if is_truthy_opt(setting_env("CLAUDE_CODE_USE_BEDROCK").as_deref()) {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ExternalCloud),
+            plan_label: Some("Amazon Bedrock".to_string()),
+            plan_tier: Some("bedrock".to_string()),
+            authenticated_via_method: Some("local_cloud_env".to_string()),
+            ..Default::default()
+        };
+    }
+    if is_truthy_opt(setting_env("CLAUDE_CODE_USE_VERTEX").as_deref()) {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ExternalCloud),
+            plan_label: Some("Google Vertex AI".to_string()),
+            plan_tier: Some("vertex".to_string()),
+            authenticated_via_method: Some("local_cloud_env".to_string()),
+            ..Default::default()
+        };
+    }
+
+    let base_url = setting_env("ANTHROPIC_BASE_URL");
+    let has_api_key = setting_env("ANTHROPIC_API_KEY").is_some();
+    let has_auth_token = setting_env("ANTHROPIC_AUTH_TOKEN").is_some();
+    if has_api_key || has_auth_token {
+        if let Some(url) = base_url.as_deref()
+            && !is_default_anthropic_url(url)
+        {
+            let host = extract_host_label(url);
+            return LocalAgentAccountDetection {
+                authenticated: true,
+                account_kind: Some(AgentAccountKind::Gateway),
+                plan_label: Some("Custom Gateway".to_string()),
+                account_hint: host.map(|h| format!("Gateway ({h})")),
+                authenticated_via_method: Some("local_gateway_env".to_string()),
+                ..Default::default()
+            };
+        }
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("Anthropic API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+
+    // Check `~/.claude.json` and `<CLAUDE_CONFIG_DIR>/.claude.json` for OAuth account metadata.
+    let claude_json = read_json_file(&config_dir.join(".claude.json"))
+        .or_else(|| read_json_file(&home.join(".claude.json")));
+    let credentials_json = read_json_file(&config_dir.join(".credentials.json"));
+    let has_oauth_env = setting_env("CLAUDE_CODE_OAUTH_TOKEN").is_some();
+
+    let mut email: Option<String> = None;
+    let mut raw_tier: Option<String> = None;
+    let mut expires_at_ms: Option<i64> = None;
+    let mut has_oauth_record = has_oauth_env;
+
+    if let Some(doc) = claude_json.as_ref()
+        && let Some(oauth_account) = doc.get("oauthAccount").and_then(Value::as_object)
+    {
+        email = oauth_account
+            .get("emailAddress")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        raw_tier = oauth_account
+            .get("subscriptionType")
+            .or_else(|| oauth_account.get("billingType"))
+            .or_else(|| oauth_account.get("rateLimitTier"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        if email.is_some()
+            || oauth_account
+                .get("accountUuid")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            has_oauth_record = true;
+        }
+    }
+
+    if let Some(creds) = credentials_json.as_ref()
+        && let Some(oauth) = creds.get("claudeAiOauth").and_then(Value::as_object)
+    {
+        let has_token = oauth
+            .get("accessToken")
+            .or_else(|| oauth.get("refreshToken"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_token {
+            has_oauth_record = true;
+        }
+        if raw_tier.is_none() {
+            raw_tier = oauth
+                .get("subscriptionType")
+                .or_else(|| oauth.get("rateLimitTier"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        expires_at_ms = oauth.get("expiresAt").and_then(parse_timestamp_ms);
+    }
+
+    if has_oauth_record {
+        let (plan_label, plan_tier) = normalize_claude_plan(raw_tier.as_deref());
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some(plan_label),
+            plan_tier,
+            account_email: email,
+            sign_in_expires_at_ms: expires_at_ms,
+            authenticated_via_method: Some("local_oauth".to_string()),
+            ..Default::default()
+        };
+    }
+
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_codex(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    let codex_home = env_dir(host_env, "CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+    let auth_json = read_json_file(&codex_home.join("auth.json"));
+    let config_toml = fs::read_to_string(codex_home.join("config.toml")).ok();
+    let custom_model_provider = config_toml
+        .as_deref()
+        .and_then(|raw| extract_toml_string_key(raw, "model_provider"))
+        .filter(|provider| !provider.eq_ignore_ascii_case("openai"));
+    let custom_base_url = non_empty_env(host_env, "OPENAI_BASE_URL").or_else(|| {
+        config_toml
+            .as_deref()
+            .and_then(|raw| extract_toml_string_key(raw, "base_url"))
+    });
+
+    if let Some(doc) = auth_json.as_ref() {
+        let auth_mode = doc
+            .get("auth_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let tokens = doc.get("tokens").and_then(Value::as_object);
+        let id_token = tokens
+            .and_then(|t| t.get("id_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let has_oauth_token = id_token.is_some()
+            || tokens
+                .and_then(|t| t.get("access_token").or_else(|| t.get("refresh_token")))
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty());
+
+        let prefers_api_key = auth_mode.as_deref() == Some("apikey")
+            || auth_mode.as_deref() == Some("api_key")
+            || custom_model_provider.is_some();
+
+        if has_oauth_token && !prefers_api_key {
+            let claims = id_token.and_then(decode_jwt_payload_claims);
+            let email = claims.as_ref().and_then(|c| c.email.clone());
+            let raw_plan = claims.as_ref().and_then(|c| c.plan_type.clone());
+            let expires_at_ms = claims.as_ref().and_then(|c| c.expires_at_ms);
+            let (plan_label, plan_tier) = normalize_codex_plan(raw_plan.as_deref());
+            return LocalAgentAccountDetection {
+                authenticated: true,
+                account_kind: Some(AgentAccountKind::Subscription),
+                plan_label: Some(plan_label),
+                plan_tier,
+                account_email: email,
+                sign_in_expires_at_ms: expires_at_ms,
+                authenticated_via_method: Some("local_chatgpt_oauth".to_string()),
+                ..Default::default()
+            };
+        }
+
+        let file_api_key = doc
+            .get("OPENAI_API_KEY")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        if file_api_key {
+            return build_codex_api_detection(
+                custom_model_provider.as_deref(),
+                custom_base_url.as_deref(),
+            );
+        }
+    }
+
+    if host_env.has_non_empty("OPENAI_API_KEY") || host_env.has_non_empty("CODEX_API_KEY") {
+        return build_codex_api_detection(
+            custom_model_provider.as_deref(),
+            custom_base_url.as_deref(),
+        );
+    }
+
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn build_codex_api_detection(
+    custom_model_provider: Option<&str>,
+    custom_base_url: Option<&str>,
+) -> LocalAgentAccountDetection {
+    let is_gateway = custom_model_provider.is_some()
+        || custom_base_url.is_some_and(|url| !is_default_openai_url(url));
+    if is_gateway {
+        let label = custom_model_provider
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Custom Gateway".to_string());
+        let hint = custom_base_url
+            .and_then(extract_host_label)
+            .map(|host| format!("{label} ({host})"))
+            .or_else(|| Some(label.clone()));
+        LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Gateway),
+            plan_label: Some(label),
+            account_hint: hint,
+            authenticated_via_method: Some("local_gateway_env".to_string()),
+            ..Default::default()
+        }
+    } else {
+        LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("OpenAI API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        }
+    }
+}
+
+fn detect_gemini(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if is_truthy_opt(host_env.get("GOOGLE_GENAI_USE_VERTEXAI"))
+        || (host_env.has_non_empty("GOOGLE_CLOUD_PROJECT")
+            && host_env.has_non_empty("GOOGLE_APPLICATION_CREDENTIALS"))
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ExternalCloud),
+            plan_label: Some("Google Vertex AI".to_string()),
+            plan_tier: Some("vertex".to_string()),
+            authenticated_via_method: Some("local_cloud_env".to_string()),
+            ..Default::default()
+        };
+    }
+
+    if host_env.has_non_empty("GEMINI_API_KEY") || host_env.has_non_empty("GOOGLE_API_KEY") {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("Gemini API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+
+    let gemini_dir = home.join(".gemini");
+    let accounts_json = read_json_file(&gemini_dir.join("google_accounts.json"));
+    let oauth_json = read_json_file(&gemini_dir.join("oauth_creds.json"));
+    let settings_json = read_json_file(&gemini_dir.join("settings.json"));
+
+    let mut email = accounts_json
+        .as_ref()
+        .and_then(|v| v.get("active"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut expires_at_ms = None;
+    let mut has_oauth = false;
+
+    if let Some(oauth) = oauth_json.as_ref().and_then(Value::as_object) {
+        let has_refresh = oauth
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_access = oauth
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        expires_at_ms = oauth.get("expiry_date").and_then(parse_timestamp_ms);
+        let access_not_expired = expires_at_ms.is_none_or(|exp| exp > unix_timestamp_ms());
+        if has_refresh || (has_access && access_not_expired) {
+            has_oauth = true;
+        }
+        if email.is_none()
+            && let Some(id_token) = oauth.get("id_token").and_then(Value::as_str)
+            && let Some(claims) = decode_jwt_payload_claims(id_token)
+        {
+            email = claims.email;
+        }
+    }
+
+    let selected_auth = settings_json.as_ref().and_then(|v| {
+        v.pointer("/security/auth/selectedType")
+            .or_else(|| v.get("selectedAuthType"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    if has_oauth || (email.is_some() && selected_auth.is_some()) {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some("Google Account".to_string()),
+            account_email: email,
+            sign_in_expires_at_ms: expires_at_ms,
+            authenticated_via_method: Some("local_google_oauth".to_string()),
+            ..Default::default()
+        };
+    }
+
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_opencode(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    let auth_candidates = opencode_auth_paths(home, host_env);
+    for path in auth_candidates {
+        let Some(Value::Object(map)) = read_json_file(&path) else {
+            continue;
+        };
+        let mut providers: Vec<String> = Vec::new();
+        let mut has_oauth = false;
+        let mut has_api = false;
+        for (provider_id, entry) in &map {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let valid = match entry_type {
+                "oauth" => {
+                    let ok = obj
+                        .get("access")
+                        .or_else(|| obj.get("refresh"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty());
+                    if ok {
+                        has_oauth = true;
+                    }
+                    ok
+                }
+                "api" => {
+                    let ok = obj
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty());
+                    if ok {
+                        has_api = true;
+                    }
+                    ok
+                }
+                _ => obj
+                    .get("key")
+                    .or_else(|| obj.get("access"))
+                    .or_else(|| obj.get("token"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty()),
+            };
+            if valid {
+                providers.push(provider_id.clone());
+            }
+        }
+        if !providers.is_empty() {
+            providers.sort();
+            let preview = if providers.len() <= 2 {
+                providers.join(", ")
+            } else {
+                format!("{}, +{}", providers[..2].join(", "), providers.len() - 2)
+            };
+            let kind = if has_oauth {
+                AgentAccountKind::Subscription
+            } else if has_api {
+                AgentAccountKind::ApiKey
+            } else {
+                AgentAccountKind::Unknown
+            };
+            return LocalAgentAccountDetection {
+                authenticated: true,
+                account_kind: Some(kind),
+                plan_label: Some(format!("OpenCode ({preview})")),
+                authenticated_via_method: Some("local_opencode_auth".to_string()),
+                ..Default::default()
+            };
+        }
+    }
+
+    // Fallback: check if user configured OpenCode config + standard API key env.
+    let config_exists = opencode_config_paths(home, host_env)
+        .into_iter()
+        .any(|path| path.is_file());
+    if config_exists
+        && (host_env.has_non_empty("OPENROUTER_API_KEY")
+            || host_env.has_non_empty("ANTHROPIC_API_KEY")
+            || host_env.has_non_empty("OPENAI_API_KEY"))
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("OpenCode API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_copilot(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if host_env.has_non_empty("GH_TOKEN")
+        || host_env.has_non_empty("GITHUB_TOKEN")
+        || host_env.has_non_empty("COPILOT_GITHUB_TOKEN")
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some("GitHub Copilot".to_string()),
+            authenticated_via_method: Some("local_github_token".to_string()),
+            ..Default::default()
+        };
+    }
+
+    let gh_hosts_candidates = [
+        env_dir(host_env, "GH_CONFIG_DIR").map(|d| d.join("hosts.yml")),
+        env_dir(host_env, "XDG_CONFIG_HOME").map(|d| d.join("gh").join("hosts.yml")),
+        Some(home.join(".config").join("gh").join("hosts.yml")),
+        env_dir(host_env, "APPDATA").map(|d| d.join("GitHub CLI").join("hosts.yml")),
+    ];
+    for path in gh_hosts_candidates.into_iter().flatten() {
+        if let Ok(content) = fs::read_to_string(&path)
+            && content.contains("github.com")
+        {
+            let user = extract_yaml_simple_value(&content, "user");
+            if user.is_some() || content.contains("oauth_token:") {
+                return LocalAgentAccountDetection {
+                    authenticated: true,
+                    account_kind: Some(AgentAccountKind::Subscription),
+                    plan_label: Some("GitHub Copilot".to_string()),
+                    account_hint: user.map(|u| format!("@{u} · GitHub Copilot")),
+                    authenticated_via_method: Some("local_gh_hosts".to_string()),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_kimi(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if host_env.has_non_empty("KIMI_API_KEY") || host_env.has_non_empty("MOONSHOT_API_KEY") {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("Kimi API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+    let kimi_home = env_dir(host_env, "KIMI_CODE_HOME")
+        .or_else(|| env_dir(host_env, "KIMI_HOME"))
+        .unwrap_or_else(|| home.join(".kimi"));
+    if let Some(creds) = read_json_file(&kimi_home.join("credentials.json"))
+        && let Some(obj) = creds.as_object()
+        && obj
+            .get("access_token")
+            .or_else(|| obj.get("refresh_token"))
+            .or_else(|| obj.get("api_key"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some("Kimi Code".to_string()),
+            authenticated_via_method: Some("local_oauth".to_string()),
+            ..Default::default()
+        };
+    }
+    if let Ok(config) = fs::read_to_string(kimi_home.join("config.toml"))
+        && extract_toml_string_key(&config, "api_key").is_some()
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("Kimi API".to_string()),
+            authenticated_via_method: Some("local_config".to_string()),
+            ..Default::default()
+        };
+    }
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_cursor(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if host_env.has_non_empty("CURSOR_API_KEY") {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("Cursor API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+    if let Some(doc) = read_json_file(&home.join(".cursor").join("auth.json"))
+        && let Some(obj) = doc.as_object()
+        && obj
+            .get("accessToken")
+            .or_else(|| obj.get("token"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        let email = obj
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some("Cursor".to_string()),
+            account_email: email,
+            authenticated_via_method: Some("local_oauth".to_string()),
+            ..Default::default()
+        };
+    }
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_qwen(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if host_env.has_non_empty("DASHSCOPE_API_KEY") {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("DashScope API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+    if let Some(oauth) = read_json_file(&home.join(".qwen").join("oauth_creds.json"))
+        && let Some(obj) = oauth.as_object()
+        && obj
+            .get("access_token")
+            .or_else(|| obj.get("refresh_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some("Qwen Account".to_string()),
+            sign_in_expires_at_ms: obj.get("expiry_date").and_then(parse_timestamp_ms),
+            authenticated_via_method: Some("local_oauth".to_string()),
+            ..Default::default()
+        };
+    }
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_grok(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if host_env.has_non_empty("XAI_API_KEY") || host_env.has_non_empty("GROK_API_KEY") {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("xAI API".to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+    if let Some(cfg) = read_json_file(&home.join(".grok").join("user-settings.json"))
+        .or_else(|| read_json_file(&home.join(".grok").join("config.json")))
+        && cfg
+            .get("apiKey")
+            .or_else(|| cfg.get("api_key"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("xAI API".to_string()),
+            authenticated_via_method: Some("local_config".to_string()),
+            ..Default::default()
+        };
+    }
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_antigravity(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
+    if let Some(doc) = read_json_file(&home.join(".gemini").join("antigravity").join("auth.json"))
+        .or_else(|| read_json_file(&home.join(".gemini").join("antigravity_accounts.json")))
+        && let Some(obj) = doc.as_object()
+        && !obj.is_empty()
+    {
+        let email = obj
+            .get("email")
+            .or_else(|| obj.get("active"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        let has_cred = email.is_some()
+            || obj
+                .get("access_token")
+                .or_else(|| obj.get("refresh_token"))
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty());
+        if has_cred {
+            return LocalAgentAccountDetection {
+                authenticated: true,
+                account_kind: Some(AgentAccountKind::Subscription),
+                plan_label: Some("Google Account".to_string()),
+                account_email: email,
+                authenticated_via_method: Some("local_oauth".to_string()),
+                ..Default::default()
+            };
+        }
+    }
+    // Fall back to Gemini local auth if Antigravity shares Google credentials.
+    let _ = host_env;
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn detect_env_api_key(
+    host_env: &HostShellEnvSnapshot,
+    keys: &[&str],
+    label: &str,
+) -> LocalAgentAccountDetection {
+    if keys.iter().any(|key| host_env.has_non_empty(key)) {
+        return LocalAgentAccountDetection {
+            authenticated: true,
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some(label.to_string()),
+            authenticated_via_method: Some("local_api_key".to_string()),
+            ..Default::default()
+        };
+    }
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
+    }
+}
+
+fn opencode_auth_paths(home: &Path, host_env: &HostShellEnvSnapshot) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(xdg) = env_dir(host_env, "XDG_DATA_HOME") {
+        paths.push(xdg.join("opencode").join("auth.json"));
+    }
+    paths.push(
+        home.join(".local")
+            .join("share")
+            .join("opencode")
+            .join("auth.json"),
+    );
+    if let Some(appdata) = env_dir(host_env, "APPDATA") {
+        paths.push(appdata.join("opencode").join("auth.json"));
+    }
+    if let Some(local_appdata) = env_dir(host_env, "LOCALAPPDATA") {
+        paths.push(local_appdata.join("opencode").join("auth.json"));
+    }
+    paths
+}
+
+fn opencode_config_paths(home: &Path, host_env: &HostShellEnvSnapshot) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(xdg) = env_dir(host_env, "XDG_CONFIG_HOME") {
+        paths.push(xdg.join("opencode").join("opencode.json"));
+    }
+    paths.push(home.join(".config").join("opencode").join("opencode.json"));
+    if let Some(appdata) = env_dir(host_env, "APPDATA") {
+        paths.push(appdata.join("opencode").join("opencode.json"));
+    }
+    paths
+}
+
+#[derive(Debug, Default)]
+struct JwtAccountClaims {
+    email: Option<String>,
+    plan_type: Option<String>,
+    expires_at_ms: Option<i64>,
+}
+
+/// Decodes ONLY the non-secret JSON payload segment of a JWT using base64url.
+/// Never performs signature verification and never returns or retains the token.
+fn decode_jwt_payload_claims(jwt: &str) -> Option<JwtAccountClaims> {
+    let mut parts = jwt.trim().split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    if payload_b64.is_empty() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let json: Value = serde_json::from_slice(&decoded).ok()?;
+    let auth_ns = json
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object);
+    let profile_ns = json
+        .get("https://api.openai.com/profile")
+        .and_then(Value::as_object);
+
+    let email = json
+        .get("email")
+        .or_else(|| profile_ns.and_then(|ns| ns.get("email")))
+        .or_else(|| auth_ns.and_then(|ns| ns.get("email")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+
+    let plan_type = auth_ns
+        .and_then(|ns| ns.get("chatgpt_plan_type"))
+        .or_else(|| json.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+
+    let expires_at_ms = json
+        .get("exp")
+        .and_then(Value::as_i64)
+        .filter(|exp| *exp > 0)
+        .map(|exp_secs| exp_secs.saturating_mul(1000));
+
+    Some(JwtAccountClaims {
+        email,
+        plan_type,
+        expires_at_ms,
+    })
+}
+
+fn normalize_claude_plan(raw: Option<&str>) -> (String, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return ("Claude Account".to_string(), None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("max") {
+        ("Claude Max".to_string(), Some("max".to_string()))
+    } else if lower.contains("pro") {
+        ("Claude Pro".to_string(), Some("pro".to_string()))
+    } else if lower.contains("team") {
+        ("Claude Team".to_string(), Some("team".to_string()))
+    } else if lower.contains("enterprise") {
+        (
+            "Claude Enterprise".to_string(),
+            Some("enterprise".to_string()),
+        )
+    } else if lower.contains("free") {
+        ("Claude Free".to_string(), Some("free".to_string()))
+    } else {
+        ("Claude Account".to_string(), Some(lower))
+    }
+}
+
+fn normalize_codex_plan(raw: Option<&str>) -> (String, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return ("ChatGPT Account".to_string(), None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    let label = match lower.as_str() {
+        "plus" => "ChatGPT Plus".to_string(),
+        "pro" => "ChatGPT Pro".to_string(),
+        "team" => "ChatGPT Team".to_string(),
+        "enterprise" => "ChatGPT Enterprise".to_string(),
+        "edu" => "ChatGPT Edu".to_string(),
+        "go" => "ChatGPT Go".to_string(),
+        "free" => "ChatGPT Free".to_string(),
+        _ => format!("ChatGPT {}", capitalize_ascii(&lower)),
+    };
+    (label, Some(lower))
+}
+
+fn capitalize_ascii(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn json_env_string(doc: &Value, key: &str) -> Option<String> {
+    doc.get("env")
+        .and_then(|env| env.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn non_empty_env(host_env: &HostShellEnvSnapshot, key: &str) -> Option<String> {
+    host_env
+        .get(key)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn env_dir(host_env: &HostShellEnvSnapshot, key: &str) -> Option<PathBuf> {
+    non_empty_env(host_env, key).map(PathBuf::from)
+}
+
+fn is_truthy_opt(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+fn parse_timestamp_ms(value: &Value) -> Option<i64> {
+    let raw = value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))?;
+    if raw <= 0 {
+        return None;
+    }
+    // Distinguish seconds (10 digits) from milliseconds (13 digits).
+    if raw < 10_000_000_000 {
+        Some(raw.saturating_mul(1000))
+    } else {
+        Some(raw)
+    }
+}
+
+fn is_default_anthropic_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.anthropic.com")
+}
+
+fn is_default_openai_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.openai.com")
+}
+
+fn extract_host_label(raw: &str) -> Option<String> {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(ToOwned::to_owned))
+}
+
+fn extract_toml_string_key(content: &str, key: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let value = rhs.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value)
+            .trim();
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+fn extract_yaml_simple_value(content: &str, key: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let value = rhs.trim().trim_matches('"').trim_matches('\'').trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use vibex_core::ShellEnvSource;
+
+    use super::*;
+
+    fn env_with(pairs: &[(&str, &str)]) -> HostShellEnvSnapshot {
+        HostShellEnvSnapshot {
+            source: ShellEnvSource::LoginShell,
+            search_paths: Vec::new(),
+            vars: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    fn fake_jwt(payload_json: &str) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json);
+        format!("{header}.{payload}.signature")
+    }
+
+    #[test]
+    fn claude_detects_oauth_subscription_gateway_and_bedrock() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = AgentId::parse("claude").unwrap();
+
+        // Empty home -> not authenticated, pending background check
+        let empty = detect_local_agent_account(&claude, home.path(), &env_with(&[]));
+        assert!(!empty.authenticated);
+        assert!(empty.pending_background_check);
+
+        // OAuth account in ~/.claude.json
+        fs::write(
+            home.path().join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"dev@example.com","subscriptionType":"max_20x"}}"#,
+        )
+        .unwrap();
+        let oauth = detect_local_agent_account(&claude, home.path(), &env_with(&[]));
+        assert!(oauth.authenticated);
+        assert_eq!(oauth.account_kind, Some(AgentAccountKind::Subscription));
+        assert_eq!(oauth.account_email.as_deref(), Some("dev@example.com"));
+        assert_eq!(oauth.plan_label.as_deref(), Some("Claude Max"));
+        assert_eq!(oauth.plan_tier.as_deref(), Some("max"));
+
+        // Gateway via settings.json env overrides OAuth
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        fs::write(
+            home.path().join(".claude").join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://llm.corp.internal","ANTHROPIC_AUTH_TOKEN":"tok-redacted"}}"#,
+        )
+        .unwrap();
+        let gateway = detect_local_agent_account(&claude, home.path(), &env_with(&[]));
+        assert!(gateway.authenticated);
+        assert_eq!(gateway.account_kind, Some(AgentAccountKind::Gateway));
+        assert_eq!(
+            gateway.account_hint.as_deref(),
+            Some("Gateway (llm.corp.internal)")
+        );
+        // Never leak raw secret token
+        assert!(!format!("{gateway:?}").contains("tok-redacted"));
+
+        // Bedrock env
+        let bedrock = detect_local_agent_account(
+            &claude,
+            home.path(),
+            &env_with(&[("CLAUDE_CODE_USE_BEDROCK", "1")]),
+        );
+        assert!(bedrock.authenticated);
+        assert_eq!(bedrock.account_kind, Some(AgentAccountKind::ExternalCloud));
+        assert_eq!(bedrock.plan_label.as_deref(), Some("Amazon Bedrock"));
+    }
+
+    #[test]
+    fn codex_decodes_chatgpt_jwt_claims_and_distinguishes_gateway() {
+        let home = tempfile::tempdir().unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let codex_dir = home.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let jwt = fake_jwt(
+            r#"{"email":"codex@example.com","exp":1893456000,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        fs::write(
+            codex_dir.join("auth.json"),
+            format!(r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"{jwt}"}}}}"#),
+        )
+        .unwrap();
+
+        let sub = detect_local_agent_account(&codex, home.path(), &env_with(&[]));
+        assert!(sub.authenticated);
+        assert_eq!(sub.account_kind, Some(AgentAccountKind::Subscription));
+        assert_eq!(sub.account_email.as_deref(), Some("codex@example.com"));
+        assert_eq!(sub.plan_label.as_deref(), Some("ChatGPT Pro"));
+        assert_eq!(sub.plan_tier.as_deref(), Some("pro"));
+        assert_eq!(sub.sign_in_expires_at_ms, Some(1_893_456_000_000));
+        assert!(!format!("{sub:?}").contains(&jwt));
+
+        // Custom model_provider + API key -> Gateway
+        fs::write(
+            codex_dir.join("config.toml"),
+            "model_provider = \"corp_proxy\"\nbase_url = \"https://openai.corp.example/v1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-secret-never-logged"}"#,
+        )
+        .unwrap();
+        let gw = detect_local_agent_account(&codex, home.path(), &env_with(&[]));
+        assert!(gw.authenticated);
+        assert_eq!(gw.account_kind, Some(AgentAccountKind::Gateway));
+        assert_eq!(gw.plan_label.as_deref(), Some("corp_proxy"));
+        assert!(!format!("{gw:?}").contains("sk-secret-never-logged"));
+    }
+
+    #[test]
+    fn gemini_and_opencode_detect_local_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let gemini = AgentId::parse("gemini").unwrap();
+        let gemini_dir = home.path().join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"guser@gmail.com"}"#,
+        )
+        .unwrap();
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            r#"{"refresh_token":"rt-secret","expiry_date":1900000000000}"#,
+        )
+        .unwrap();
+        let g = detect_local_agent_account(&gemini, home.path(), &env_with(&[]));
+        assert!(g.authenticated);
+        assert_eq!(g.account_kind, Some(AgentAccountKind::Subscription));
+        assert_eq!(g.account_email.as_deref(), Some("guser@gmail.com"));
+        assert!(!format!("{g:?}").contains("rt-secret"));
+
+        let opencode = AgentId::parse("opencode").unwrap();
+        let oc_dir = home.path().join(".local").join("share").join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        fs::write(
+            oc_dir.join("auth.json"),
+            r#"{"anthropic":{"type":"oauth","access":"oa-secret"},"openai":{"type":"api","key":"sk-secret"}}"#,
+        )
+        .unwrap();
+        let oc = detect_local_agent_account(&opencode, home.path(), &env_with(&[]));
+        assert!(oc.authenticated);
+        assert_eq!(oc.account_kind, Some(AgentAccountKind::Subscription));
+        assert_eq!(
+            oc.plan_label.as_deref(),
+            Some("OpenCode (anthropic, openai)")
+        );
+        assert!(!format!("{oc:?}").contains("oa-secret"));
+        assert!(!format!("{oc:?}").contains("sk-secret"));
+    }
+}

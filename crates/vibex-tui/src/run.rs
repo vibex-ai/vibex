@@ -3263,18 +3263,18 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                     );
                 }
                 if open {
-                    let body =
-                        app.management_data
-                            .agent_auth
-                            .iter()
-                            .map(|context| {
-                                let account = context.account_hint.clone().unwrap_or_else(|| {
-                                    app.strings.config_result_signed_out().into()
-                                });
-                                format!("{}  ·  {account}", context.agent_id)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                    let body = app
+                        .management_data
+                        .agent_auth
+                        .iter()
+                        .map(|context| {
+                            let account = context
+                                .display_account_summary()
+                                .unwrap_or_else(|| app.strings.config_result_signed_out().into());
+                            format!("{}  ·  {account}", context.agent_id)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     app.overlay = Some(Overlay::TextView {
                         title: app.strings.management_login().to_string(),
                         body,

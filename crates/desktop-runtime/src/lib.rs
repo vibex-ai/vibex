@@ -5,6 +5,7 @@ mod agent_auth_browser_bridge;
 mod agent_auth_context;
 mod agent_daemons;
 mod agent_install;
+pub mod agent_local_account;
 mod agent_quota;
 mod auth_catalog;
 mod bot;
@@ -14,6 +15,7 @@ pub mod composer;
 mod composer_drafts;
 mod computer;
 mod events;
+mod first_start;
 mod fixture;
 mod forge;
 mod forge_watcher;
@@ -4600,9 +4602,28 @@ impl DesktopRuntime {
         let runtime_catalog = self.agent.runtime_catalog();
         let auth_contexts = self.agent.auth_contexts();
         let provider_config = self.providers.service();
+        let db_path = provider_config.database_path().to_path_buf();
+        let ui_state_path = self.ui_state_path();
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
         tasks.push(tokio::spawn(async move {
+            if !cfg!(test)
+                && let Err(error) = first_start::run_first_start_agent_discovery(
+                    db_path,
+                    ui_state_path,
+                    provider_config.clone(),
+                    auth_contexts.clone(),
+                    runtime_option_events.clone(),
+                    runtime_option_gateway.clone(),
+                )
+                .await
+            {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    "first-start zero-config Agent auto-discovery failed"
+                );
+            }
             if install_managed_adapters {
                 let agent_ids = match install_service.bootstrap_agent_ids() {
                     Ok(agent_ids) => agent_ids,
@@ -4658,6 +4679,7 @@ impl DesktopRuntime {
                     let _ = runtime_option_gateway.publish_provider_invalidation();
                 }
             }
+            let host_env = shell_env::host_shell_env_snapshot();
             match provider_config.list_agents(vibex_core::AgentListRequest {
                 include_disabled: false,
             }) {
@@ -4679,6 +4701,15 @@ impl DesktopRuntime {
                                 );
                                 continue;
                             }
+                        };
+                        let context = if !cfg!(test) {
+                            auth_contexts
+                                .apply_tier0_local_discovery(&agent.id, &host_env)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(context)
+                        } else {
+                            context
                         };
                         if context.status != vibex_core::AgentAuthContextStatus::Unverified {
                             continue;

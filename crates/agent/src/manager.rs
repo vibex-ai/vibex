@@ -9,7 +9,7 @@ use tokio::time::{Duration, sleep};
 use vibex_config_switch::ProviderConfigService;
 use vibex_config_switch::secrets::resolve_provider_secret_reference;
 use vibex_core::{
-    AgentAuthCatalog, AgentAuthContextStatus, AgentAuthenticateRequest, AgentAuthenticateResult,
+    AgentAuthCatalog, AgentAuthenticateRequest, AgentAuthenticateResult,
     AgentAuthenticationCancelRequest, AgentCommandDiscoverRequest, AgentCommandDiscoverResponse,
     AgentCommandEntry, AgentCommandExecuteRequest, AgentCommandExecuteResult,
     AgentCommandExecuteStatus, AgentCommandExecutionBehavior, AgentCommandSelectionBehavior,
@@ -2302,7 +2302,7 @@ impl AgentManager {
                         "Agent authentication context belongs to another Agent",
                     ));
                 }
-                if context.status != AgentAuthContextStatus::Authenticated {
+                if !context.allows_session_launch() {
                     return Err(VibexError::validation(
                         "agent_authentication_required",
                         "Agent account must be verified before creating a session",

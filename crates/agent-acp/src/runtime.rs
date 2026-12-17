@@ -67,12 +67,11 @@ use vibex_config_switch::{
 use vibex_config_switch::{CodexProviderRuntimeConfig, codex_runtime_config_from_profile};
 use vibex_core::{
     AcpAdapterId, AcpProcessStrategy, AcpProviderConfig, AcpProviderEnvSource, ActiveWorkKind,
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextStatus, AgentAuthMethodKind,
-    AgentAuthModelCatalogSnapshot, AgentAuthModelCatalogStatus, AgentAuthModelDescriptor,
-    AgentAuthStatus, AgentAuthenticateRequest, AgentAuthenticateResult,
-    AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
-    AgentAuthenticationOperationId, AgentCommandConfig, AgentEventRawOutput,
-    AgentEventRawOutputMode, AgentId, AgentLogoutRequest, AgentMessagePhase,
+    AgentAuthCatalog, AgentAuthContext, AgentAuthMethodKind, AgentAuthModelCatalogSnapshot,
+    AgentAuthModelCatalogStatus, AgentAuthModelDescriptor, AgentAuthStatus,
+    AgentAuthenticateRequest, AgentAuthenticateResult, AgentAuthenticationCancelRequest,
+    AgentAuthenticationCompleteRequest, AgentAuthenticationOperationId, AgentCommandConfig,
+    AgentEventRawOutput, AgentEventRawOutputMode, AgentId, AgentLogoutRequest, AgentMessagePhase,
     AgentModelCapabilities, AgentModelDiscoverySource, AgentModelListRequest, AgentModelListSource,
     AgentProviderProjectionRegistry, AgentReasoningEffort, AgentRuntimeProbeStatus,
     AgentRuntimeRouteKey, AgentSessionConfigProbe, AgentSessionRestoreCompatibility,
@@ -9639,7 +9638,7 @@ impl AcpRuntimeSwitchBridge {
                         "agent_auth_context_agent_mismatch",
                     ));
                 }
-                if context.status != AgentAuthContextStatus::Authenticated {
+                if !context.allows_session_launch() {
                     return Err(runtime_configuration_unavailable(
                         "agent_authentication_required",
                     ));
@@ -11007,11 +11006,12 @@ impl RuntimeSelectionResolver for AcpRuntimeSwitchBridge {
                         .iter()
                         .find(|model| model.model_id == *model_id)
                 }
+                (RuntimeModelSelection::AgentDefault, None) => None,
                 (RuntimeModelSelection::AgentDefault, Some(snapshot))
-                    if matches!(
+                    if !matches!(
                         snapshot.status,
-                        AgentAuthModelCatalogStatus::Available
-                            | AgentAuthModelCatalogStatus::AgentDefaultOnly
+                        AgentAuthModelCatalogStatus::AuthenticationRequired
+                            | AgentAuthModelCatalogStatus::Unavailable
                     ) =>
                 {
                     None
@@ -13187,12 +13187,34 @@ impl AcpRuntimeClient {
     }
 
     /// Credentials cleared before launching under the agent's own account.
+    /// Returns environment variables that must always be scrubbed for normal
+    /// `AgentAccount` launches and model discovery.
     ///
-    /// Only this path scrubs: signing in through the agent's CLI is exactly
-    /// the case where an inherited API key from a dev shell would be picked up
-    /// and validated instead of the browser-login credential. A provider
-    /// profile declares its credentials explicitly and stays authoritative.
+    /// Preserves host shell native credentials, custom gateways, and custom
+    /// state-home overrides (such as `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
+    /// `CLAUDE_CONFIG_DIR`, `OPENAI_API_KEY`, `CODEX_HOME`) so zero-config CLI
+    /// users keep their existing terminal setup, while still scrubbing
+    /// Vibex-internal projection markers and security-mandatory remote bridge
+    /// tokens.
     fn agent_account_env_unsets(&self, agent_id: &AgentId) -> Vec<String> {
+        self.agent_account_auth_env_unsets(agent_id)
+            .into_iter()
+            .filter(|key| {
+                matches!(
+                    key.as_str(),
+                    "__VIBEX_PROVIDER_PROJECTION_FINGERPRINT"
+                        | "ZCODE_ACP_REMOTE_TOKEN"
+                        | "DEFAULT_AUTH_REQUEST"
+                )
+            })
+            .collect()
+    }
+
+    /// Returns the full credential unset list used exclusively during explicit
+    /// CLI/browser sign-in operations (`AcpProcessPurpose::Authentication`) so
+    /// an ambient API key from a dev shell is not picked up instead of the
+    /// interactive login credential.
+    fn agent_account_auth_env_unsets(&self, agent_id: &AgentId) -> Vec<String> {
         if let Some(descriptor) = self.compatibility_registry.for_agent(agent_id) {
             return descriptor.auth_context.credential_env_keys_to_unset.clone();
         }
@@ -16153,6 +16175,16 @@ impl AcpRuntimeClient {
             started,
             result.as_ref().err(),
         );
+        if result.is_ok()
+            && let RuntimeAuthSource::AgentAccount { auth_context_id } = &process.auth_source
+            && let Ok(conn) = open_database(self.config_service.database_path())
+        {
+            let _ = AgentAuthContextRepository::promote_optimistic_session(
+                &conn,
+                auth_context_id,
+                process.auth_source_revision,
+            );
+        }
         result
     }
 
@@ -17897,7 +17929,7 @@ impl AcpRuntimeClient {
                             "Agent authentication context was not found for ACP session launch",
                         )
                     })?;
-                if context.status != AgentAuthContextStatus::Authenticated {
+                if !context.allows_session_launch() {
                     return Err(VibexError::provider(
                         "agent_authentication_required",
                         "Agent account must be authenticated before the session can run",
@@ -18130,7 +18162,7 @@ impl AcpRuntimeClient {
                 AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?.is_some_and(
                     |context| {
                         context.agent_id == required_runtime.agent_id
-                            && context.status == AgentAuthContextStatus::Authenticated
+                            && context.allows_session_launch()
                             && context.revision == process.auth_source_revision
                     },
                 )
@@ -21021,7 +21053,7 @@ async fn launch_agent_auth_process(
                 context.revision,
                 config,
                 cwd,
-                client.agent_account_env_unsets(agent_id),
+                client.agent_account_auth_env_unsets(agent_id),
             )
         };
     for key in extra_env_unsets {
@@ -25143,7 +25175,8 @@ mod tests {
     use super::*;
     use vibex_agent::AgentProvider;
     use vibex_core::{
-        AgentAuthenticationOperation, AgentAuthenticationOperationState, UserMessageDelivery,
+        AgentAuthContextStatus, AgentAuthenticationOperation, AgentAuthenticationOperationState,
+        UserMessageDelivery,
     };
 
     #[test]
@@ -25405,7 +25438,49 @@ mod tests {
             last_verified_at_ms: Some(1),
             created_at_ms: 1,
             updated_at_ms: 1,
+            account_kind: None,
+            plan_label: None,
+            plan_tier: None,
+            account_email: None,
+            sign_in_expires_at_ms: None,
+            verification_source: None,
         };
+
+        // Verify normal AgentAccount session launches preserve host native
+        // credentials/gateways while explicit auth flows still scrub them.
+        let claude_id = AgentId::parse("claude").unwrap();
+        let claude_session_unsets = client.agent_account_env_unsets(&claude_id);
+        assert!(
+            claude_session_unsets
+                .iter()
+                .any(|k| k == "__VIBEX_PROVIDER_PROJECTION_FINGERPRINT")
+        );
+        assert!(
+            !claude_session_unsets
+                .iter()
+                .any(|k| k == "ANTHROPIC_API_KEY")
+        );
+        assert!(
+            !claude_session_unsets
+                .iter()
+                .any(|k| k == "ANTHROPIC_BASE_URL")
+        );
+        assert!(
+            !claude_session_unsets
+                .iter()
+                .any(|k| k == "CLAUDE_CONFIG_DIR")
+        );
+        let claude_auth_unsets = client.agent_account_auth_env_unsets(&claude_id);
+        assert!(claude_auth_unsets.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+
+        let zcode_id = AgentId::parse("zcode").unwrap();
+        assert!(
+            client
+                .agent_account_env_unsets(&zcode_id)
+                .iter()
+                .any(|k| k == "ZCODE_ACP_REMOTE_TOKEN"),
+            "security-mandatory ZCODE_ACP_REMOTE_TOKEN must always stay unset"
+        );
 
         let old = test_acp_config(
             "node",

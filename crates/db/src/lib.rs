@@ -113,7 +113,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 102;
+pub const CURRENT_SCHEMA_VERSION: i64 = 103;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13413,7 +13413,109 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_remote_audit_event_count(conn, &mut applied)?;
     apply_agent_program_preference(conn, &mut applied)?;
     apply_forge_repo_steward(conn, &mut applied)?;
+    apply_zero_config_bootstrap_and_auth_metadata(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Adds structured native account metadata columns to `agent_auth_contexts`,
+/// creates `runtime_bootstrap_state` for one-time first-start milestones, and
+/// marks upgrading databases with existing user configuration so first-start
+/// auto-discovery never resurrects removed Agents or overwrites existing
+/// selections.
+fn apply_zero_config_bootstrap_and_auth_metadata(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 103;
+    const NAME: &str = "zero_config_bootstrap_and_auth_metadata";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start zero-config bootstrap migration transaction",
+    ))?;
+
+    for (column, column_def) in [
+        ("account_kind", "TEXT"),
+        ("plan_label", "TEXT"),
+        ("plan_tier", "TEXT"),
+        ("account_email", "TEXT"),
+        ("sign_in_expires_at_ms", "INTEGER"),
+        ("verification_source", "TEXT"),
+    ] {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('agent_auth_contexts') WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            tx.execute_batch(&format!(
+                "ALTER TABLE agent_auth_contexts ADD COLUMN {column} {column_def};"
+            ))
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to add metadata column to agent_auth_contexts",
+            ))?;
+        }
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS runtime_bootstrap_state (
+            key TEXT PRIMARY KEY,
+            value_text TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );",
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create runtime_bootstrap_state table",
+    ))?;
+
+    let has_existing_user_state: i64 = tx
+        .query_row(
+            "SELECT CASE WHEN
+                EXISTS(SELECT 1 FROM agent_configs WHERE deleted_at_ms IS NULL AND enabled = 1)
+                OR EXISTS(SELECT 1 FROM agent_configs WHERE deleted_at_ms IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM agent_sessions)
+                OR EXISTS(SELECT 1 FROM provider_profiles)
+            THEN 1 ELSE 0 END",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if has_existing_user_state != 0 {
+        tx.execute(
+            "INSERT OR IGNORE INTO runtime_bootstrap_state (key, value_text, updated_at_ms)
+             VALUES (?1, 'legacy_upgrade', ?2)",
+            params![
+                RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
+                unix_timestamp_ms(),
+            ],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to backfill legacy upgrade bootstrap state",
+        ))?;
+    }
+
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record zero-config bootstrap migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit zero-config bootstrap migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Persists each Agent's binary source preference (`prefer_user`,

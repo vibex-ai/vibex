@@ -1604,7 +1604,10 @@ pub fn append_agent_account_runtime_options(
         label: vibex_core::AGENT_ACCOUNT_LABEL.to_string(),
         kind: RuntimeAuthSourceKind::AgentAccount,
         availability,
-        account_hint: context.account_hint.as_deref().map(bounded_catalog_label),
+        account_hint: context
+            .display_account_summary()
+            .as_deref()
+            .map(bounded_catalog_label),
         model_catalog_status,
         supported_actions,
     });
@@ -2733,6 +2736,12 @@ mod tests {
             last_verified_at_ms: Some(10),
             created_at_ms: 1,
             updated_at_ms: 10,
+            account_kind: None,
+            plan_label: None,
+            plan_tier: None,
+            account_email: None,
+            sign_in_expires_at_ms: None,
+            verification_source: None,
         };
         let snapshot = AgentAuthModelCatalogSnapshot {
             auth_context_id: context.id.clone(),

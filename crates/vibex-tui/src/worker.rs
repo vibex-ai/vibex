@@ -2183,7 +2183,9 @@ impl Dispatch {
                         Some(record),
                         crate::app::MutationOutcome::Auth {
                             methods: 0,
-                            account: Some(result.context.account_hint.clone().unwrap_or_default()),
+                            account: Some(
+                                result.context.display_account_summary().unwrap_or_default(),
+                            ),
                             authenticated: result.context.status
                                 == vibex_core::AgentAuthContextStatus::Authenticated,
                         },
@@ -2721,7 +2723,7 @@ impl Dispatch {
                     });
                     crate::app::MutationOutcome::Auth {
                         methods: mine.len(),
-                        account: signed_in.and_then(|context| context.account_hint.clone()),
+                        account: signed_in.and_then(|context| context.display_account_summary()),
                         authenticated: signed_in.is_some(),
                     }
                 });
@@ -3203,7 +3205,7 @@ impl Dispatch {
                 if result.context.status == vibex_core::AgentAuthContextStatus::Authenticated {
                     return Ok(crate::app::MutationOutcome::Auth {
                         methods: 0,
-                        account: result.context.account_hint.clone(),
+                        account: result.context.display_account_summary(),
                         authenticated: true,
                     });
                 }
@@ -3216,7 +3218,7 @@ impl Dispatch {
                     .as_ref()
                     .map(|terminal| terminal.title.clone())
                     .filter(|title| !title.trim().is_empty())
-                    .or_else(|| result.context.account_hint.clone());
+                    .or_else(|| result.context.display_account_summary());
                 Ok(crate::app::MutationOutcome::AuthWaiting {
                     location: result.execution_location,
                     detail,

@@ -27445,7 +27445,7 @@ impl ManagementCenter {
                         .when_some(
                             context
                                 .as_ref()
-                                .and_then(|context| context.account_hint.clone()),
+                                .and_then(|context| context.display_account_summary()),
                             |header, hint| {
                                 header.child(
                                     div()
@@ -50706,6 +50706,12 @@ fn save(cx: &mut Context<Self>) {
             agent_id: AgentId::parse("opencode").expect("valid Agent id"),
             status: AgentAuthContextStatus::Authenticated,
             account_hint: None,
+            account_kind: None,
+            plan_label: None,
+            plan_tier: None,
+            account_email: None,
+            sign_in_expires_at_ms: None,
+            verification_source: None,
             authenticated_via_method: Some("opencode-login".to_string()),
             revision,
             last_verified_at_ms: Some(2),
@@ -50952,7 +50958,7 @@ fn save(cx: &mut Context<Self>) {
         assert!(load.contains("list_agent_auth_methods("));
         assert!(render.contains("context.as_ref().map(|context| context.status)"));
         assert!(render.contains("shared with the external Agent CLI"));
-        assert!(render.contains("context.account_hint.clone()"));
+        assert!(render.contains("context.display_account_summary()"));
         assert!(render.contains("agent-auth-refresh-models"));
         assert!(render.contains("Models available to this account"));
         assert!(render.contains("Signing out also affects the external CLI and Vibex sessions"));

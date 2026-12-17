@@ -1,13 +1,27 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
-    AgentAuthContext, AgentAuthContextId, AgentAuthContextStatus, AgentAuthModelCatalogSnapshot,
-    AgentAuthModelDescriptor, AgentAuthenticationOperation, AgentAuthenticationOperationId,
+    AgentAccountKind, AgentAuthContext, AgentAuthContextId, AgentAuthContextStatus,
+    AgentAuthModelCatalogSnapshot, AgentAuthModelDescriptor, AgentAuthVerificationSource,
+    AgentAuthenticationOperation, AgentAuthenticationOperationId,
     AgentAuthenticationOperationState, AgentId, SessionConfigValue, SessionRuntimeFeature,
     VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 
 use crate::{enum_from_db, enum_to_db, json_from_db, json_to_db, parse_id, storage_err};
+
+/// Structured non-secret account metadata populated by local credential
+/// discovery without touching or persisting raw credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentAuthContextMetadataUpdate {
+    pub account_hint: Option<String>,
+    pub account_kind: Option<AgentAccountKind>,
+    pub plan_label: Option<String>,
+    pub plan_tier: Option<String>,
+    pub account_email: Option<String>,
+    pub sign_in_expires_at_ms: Option<i64>,
+    pub authenticated_via_method: Option<String>,
+}
 
 pub struct AgentAuthContextRepository;
 
@@ -95,15 +109,28 @@ impl AgentAuthContextRepository {
             ));
         }
         let next_revision = expected_revision + i64::from(increment_revision);
-        let changed = conn
-            .execute(
+        let clear_metadata =
+            status == AgentAuthContextStatus::AuthenticationRequired && account_hint.is_none();
+        let verification_source_update = if status == AgentAuthContextStatus::Authenticated {
+            Some(enum_to_db(&AgentAuthVerificationSource::AcpVerify)?)
+        } else {
+            None
+        };
+        let changed = if clear_metadata {
+            conn.execute(
                 "UPDATE agent_auth_contexts
                  SET status = ?3,
                      account_hint_redacted = ?4,
                      authenticated_via_method = ?5,
                      revision = ?6,
                      last_verified_at_ms = ?7,
-                     updated_at_ms = ?8
+                     updated_at_ms = ?8,
+                     account_kind = NULL,
+                     plan_label = NULL,
+                     plan_tier = NULL,
+                     account_email = NULL,
+                     sign_in_expires_at_ms = NULL,
+                     verification_source = NULL
                  WHERE auth_context_id = ?1 AND revision = ?2",
                 params![
                     auth_context_id.as_str(),
@@ -116,10 +143,34 @@ impl AgentAuthContextRepository {
                     unix_timestamp_ms(),
                 ],
             )
-            .map_err(storage_err(
-                "agent_auth_context_update_failed",
-                "failed to update the Agent authentication context",
-            ))?;
+        } else {
+            conn.execute(
+                "UPDATE agent_auth_contexts
+                 SET status = ?3,
+                     account_hint_redacted = ?4,
+                     authenticated_via_method = ?5,
+                     revision = ?6,
+                     last_verified_at_ms = ?7,
+                     updated_at_ms = ?8,
+                     verification_source = COALESCE(?9, verification_source)
+                 WHERE auth_context_id = ?1 AND revision = ?2",
+                params![
+                    auth_context_id.as_str(),
+                    expected_revision,
+                    enum_to_db(&status)?,
+                    account_hint,
+                    authenticated_via_method,
+                    next_revision,
+                    last_verified_at_ms,
+                    unix_timestamp_ms(),
+                    verification_source_update,
+                ],
+            )
+        }
+        .map_err(storage_err(
+            "agent_auth_context_update_failed",
+            "failed to update the Agent authentication context",
+        ))?;
         if changed == 0 {
             return Err(VibexError::conflict(
                 "agent_auth_context_revision_conflict",
@@ -135,6 +186,168 @@ impl AgentAuthContextRepository {
                 "updated Agent authentication context could not be read",
             )
         })
+    }
+
+    /// Applies Tier 0 local credential discovery metadata to an existing
+    /// `AgentAuthContext`.
+    ///
+    /// When `promote_to_authenticated` is `true` and the current status is
+    /// `Unverified`, transitions the context to `Authenticated` with
+    /// `LocalConfigFastPath` without bumping `revision`. When already
+    /// `Authenticated`, enriches structured display fields without changing
+    /// status or revision. Never overrides an explicit `AuthenticationRequired`
+    /// state (such as after user logout or an explicit auth failure).
+    pub fn apply_local_discovery(
+        conn: &Connection,
+        auth_context_id: &AgentAuthContextId,
+        expected_revision: i64,
+        promote_to_authenticated: bool,
+        metadata: &AgentAuthContextMetadataUpdate,
+    ) -> VibexResult<Option<AgentAuthContext>> {
+        if expected_revision <= 0 {
+            return Err(VibexError::validation(
+                "agent_auth_context_revision_invalid",
+                "Agent authentication context revision must be positive",
+            ));
+        }
+        let Some(current) = Self::get_by_id(conn, auth_context_id)? else {
+            return Ok(None);
+        };
+        if current.revision != expected_revision {
+            return Ok(None);
+        }
+        if current.status == AgentAuthContextStatus::AuthenticationRequired
+            || current.status == AgentAuthContextStatus::Verifying
+        {
+            return Ok(Some(current));
+        }
+        let now = unix_timestamp_ms();
+        let next_status =
+            if promote_to_authenticated && current.status == AgentAuthContextStatus::Unverified {
+                AgentAuthContextStatus::Authenticated
+            } else {
+                current.status
+            };
+        let next_verification_source =
+            if promote_to_authenticated && current.status == AgentAuthContextStatus::Unverified {
+                Some(AgentAuthVerificationSource::LocalConfigFastPath)
+            } else {
+                current.verification_source
+            };
+        let next_verified_at_ms =
+            if promote_to_authenticated && current.status == AgentAuthContextStatus::Unverified {
+                Some(now)
+            } else {
+                current.last_verified_at_ms
+            };
+        let next_hint = metadata
+            .account_hint
+            .as_deref()
+            .or(current.account_hint.as_deref());
+        let next_method = current
+            .authenticated_via_method
+            .as_deref()
+            .or(metadata.authenticated_via_method.as_deref());
+        let next_kind = metadata.account_kind.or(current.account_kind);
+        let next_plan_label = metadata
+            .plan_label
+            .as_deref()
+            .or(current.plan_label.as_deref());
+        let next_plan_tier = metadata
+            .plan_tier
+            .as_deref()
+            .or(current.plan_tier.as_deref());
+        let next_email = metadata
+            .account_email
+            .as_deref()
+            .or(current.account_email.as_deref());
+        let next_expires = metadata
+            .sign_in_expires_at_ms
+            .or(current.sign_in_expires_at_ms);
+
+        let account_kind_db = next_kind.map(|kind| enum_to_db(&kind)).transpose()?;
+        let verification_source_db = next_verification_source
+            .map(|source| enum_to_db(&source))
+            .transpose()?;
+
+        let changed = conn
+            .execute(
+                "UPDATE agent_auth_contexts
+                 SET status = ?3,
+                     account_hint_redacted = ?4,
+                     authenticated_via_method = ?5,
+                     last_verified_at_ms = ?6,
+                     updated_at_ms = ?7,
+                     account_kind = ?8,
+                     plan_label = ?9,
+                     plan_tier = ?10,
+                     account_email = ?11,
+                     sign_in_expires_at_ms = ?12,
+                     verification_source = ?13
+                 WHERE auth_context_id = ?1 AND revision = ?2",
+                params![
+                    auth_context_id.as_str(),
+                    expected_revision,
+                    enum_to_db(&next_status)?,
+                    next_hint,
+                    next_method,
+                    next_verified_at_ms,
+                    now,
+                    account_kind_db,
+                    next_plan_label,
+                    next_plan_tier,
+                    next_email,
+                    next_expires,
+                    verification_source_db,
+                ],
+            )
+            .map_err(storage_err(
+                "agent_auth_context_update_failed",
+                "failed to persist local credential discovery metadata",
+            ))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get_by_id(conn, auth_context_id)
+    }
+
+    /// Promotes an `Unverified` context to `Authenticated` after an optimistic
+    /// ACP session launch succeeds, keeping `revision` stable so the active
+    /// session fence remains valid.
+    pub fn promote_optimistic_session(
+        conn: &Connection,
+        auth_context_id: &AgentAuthContextId,
+        expected_revision: i64,
+    ) -> VibexResult<Option<AgentAuthContext>> {
+        if expected_revision <= 0 {
+            return Ok(None);
+        }
+        let now = unix_timestamp_ms();
+        let changed = conn
+            .execute(
+                "UPDATE agent_auth_contexts
+                 SET status = 'authenticated',
+                     last_verified_at_ms = COALESCE(last_verified_at_ms, ?3),
+                     updated_at_ms = ?3,
+                     verification_source = COALESCE(verification_source, ?4)
+                 WHERE auth_context_id = ?1
+                   AND revision = ?2
+                   AND status = 'unverified'",
+                params![
+                    auth_context_id.as_str(),
+                    expected_revision,
+                    now,
+                    enum_to_db(&AgentAuthVerificationSource::OptimisticSession)?,
+                ],
+            )
+            .map_err(storage_err(
+                "agent_auth_context_update_failed",
+                "failed to promote optimistically verified Agent authentication context",
+            ))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get_by_id(conn, auth_context_id)
     }
 
     pub fn delete_agent(conn: &Connection, agent_id: &AgentId) -> VibexResult<()> {
@@ -196,7 +409,8 @@ impl AgentAuthContextRepository {
     const COLUMNS: &'static str = "
         auth_context_id, agent_id, status, account_hint_redacted,
         authenticated_via_method, revision, last_verified_at_ms,
-        created_at_ms, updated_at_ms
+        created_at_ms, updated_at_ms, account_kind, plan_label,
+        plan_tier, account_email, sign_in_expires_at_ms, verification_source
     ";
 
     fn query_one(
@@ -232,6 +446,12 @@ impl AgentAuthContextRepository {
             last_verified_at_ms: row.get(6)?,
             created_at_ms: row.get(7)?,
             updated_at_ms: row.get(8)?,
+            account_kind: row.get(9)?,
+            plan_label: row.get(10)?,
+            plan_tier: row.get(11)?,
+            account_email: row.get(12)?,
+            sign_in_expires_at_ms: row.get(13)?,
+            verification_source: row.get(14)?,
         })
     }
 
@@ -246,6 +466,12 @@ impl AgentAuthContextRepository {
             last_verified_at_ms: raw.last_verified_at_ms,
             created_at_ms: raw.created_at_ms,
             updated_at_ms: raw.updated_at_ms,
+            account_kind: raw.account_kind.map(enum_from_db).transpose()?,
+            plan_label: raw.plan_label,
+            plan_tier: raw.plan_tier,
+            account_email: raw.account_email,
+            sign_in_expires_at_ms: raw.sign_in_expires_at_ms,
+            verification_source: raw.verification_source.map(enum_from_db).transpose()?,
         })
     }
 }
@@ -260,6 +486,63 @@ struct RawAgentAuthContext {
     last_verified_at_ms: Option<i64>,
     created_at_ms: i64,
     updated_at_ms: i64,
+    account_kind: Option<String>,
+    plan_label: Option<String>,
+    plan_tier: Option<String>,
+    account_email: Option<String>,
+    sign_in_expires_at_ms: Option<i64>,
+    verification_source: Option<String>,
+}
+
+/// Durable key/value store for one-time runtime bootstrap milestones (such as
+/// first-start Agent auto-discovery).
+pub struct RuntimeBootstrapStateRepository;
+
+impl RuntimeBootstrapStateRepository {
+    pub const FIRST_START_AGENT_DISCOVERY_KEY: &'static str = "first_start_agent_discovery_v1";
+
+    pub fn get(conn: &Connection, key: &str) -> VibexResult<Option<String>> {
+        conn.query_row(
+            "SELECT value_text FROM runtime_bootstrap_state WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage_err(
+            "runtime_bootstrap_state_get_failed",
+            "failed to read runtime bootstrap state",
+        ))
+    }
+
+    pub fn set(conn: &Connection, key: &str, value: &str) -> VibexResult<()> {
+        conn.execute(
+            "INSERT INTO runtime_bootstrap_state (key, value_text, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value_text = excluded.value_text,
+                updated_at_ms = excluded.updated_at_ms",
+            params![key, value, unix_timestamp_ms()],
+        )
+        .map_err(storage_err(
+            "runtime_bootstrap_state_set_failed",
+            "failed to persist runtime bootstrap state",
+        ))?;
+        Ok(())
+    }
+
+    pub fn set_if_absent(conn: &Connection, key: &str, value: &str) -> VibexResult<bool> {
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO runtime_bootstrap_state (key, value_text, updated_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![key, value, unix_timestamp_ms()],
+            )
+            .map_err(storage_err(
+                "runtime_bootstrap_state_set_failed",
+                "failed to persist runtime bootstrap state",
+            ))?;
+        Ok(changed > 0)
+    }
 }
 
 pub struct AgentAuthenticationOperationRepository;
@@ -1036,6 +1319,187 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn local_discovery_and_optimistic_promotion_preserve_revision_and_clear_on_logout() {
+        let connection = migrated_connection();
+        let agent_id = AgentId::parse("claude").unwrap();
+        let initial = AgentAuthContextRepository::ensure_default(&connection, &agent_id).unwrap();
+        assert_eq!(initial.status, AgentAuthContextStatus::Unverified);
+        assert_eq!(initial.account_kind, None);
+        assert_eq!(initial.verification_source, None);
+
+        let metadata = AgentAuthContextMetadataUpdate {
+            account_hint: Some("alice@example.com · Max".to_string()),
+            account_kind: Some(AgentAccountKind::Subscription),
+            plan_label: Some("Claude Max".to_string()),
+            plan_tier: Some("max".to_string()),
+            account_email: Some("alice@example.com".to_string()),
+            sign_in_expires_at_ms: Some(1_900_000_000_000),
+            authenticated_via_method: Some("local_oauth".to_string()),
+        };
+        let promoted = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &initial.id,
+            initial.revision,
+            true,
+            &metadata,
+        )
+        .unwrap()
+        .expect("local discovery should update context");
+        assert_eq!(promoted.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(promoted.revision, initial.revision);
+        assert_eq!(promoted.account_kind, Some(AgentAccountKind::Subscription));
+        assert_eq!(promoted.plan_label.as_deref(), Some("Claude Max"));
+        assert_eq!(promoted.plan_tier.as_deref(), Some("max"));
+        assert_eq!(promoted.account_email.as_deref(), Some("alice@example.com"));
+        assert_eq!(promoted.sign_in_expires_at_ms, Some(1_900_000_000_000));
+        assert_eq!(
+            promoted.verification_source,
+            Some(AgentAuthVerificationSource::LocalConfigFastPath)
+        );
+        assert_eq!(
+            promoted.display_account_summary().as_deref(),
+            Some("alice@example.com · Claude Max")
+        );
+
+        // Signing out clears structured metadata and prevents local discovery
+        // from silently re-promoting an explicitly signed-out context.
+        let logged_out = AgentAuthContextRepository::compare_and_set(
+            &connection,
+            &promoted.id,
+            promoted.revision,
+            AgentAuthContextStatus::AuthenticationRequired,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(logged_out.account_email, None);
+        assert_eq!(logged_out.plan_label, None);
+        assert_eq!(logged_out.account_kind, None);
+        assert_eq!(logged_out.verification_source, None);
+
+        let unchanged = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &logged_out.id,
+            logged_out.revision,
+            true,
+            &metadata,
+        )
+        .unwrap()
+        .expect("signed-out context should be returned unchanged");
+        assert_eq!(
+            unchanged.status,
+            AgentAuthContextStatus::AuthenticationRequired
+        );
+        assert_eq!(unchanged.account_email, None);
+
+        // Optimistic session promotion transitions Unverified -> Authenticated
+        // without changing revision.
+        let codex = AgentId::parse("codex").unwrap();
+        let unverified = AgentAuthContextRepository::ensure_default(&connection, &codex).unwrap();
+        let optimistic = AgentAuthContextRepository::promote_optimistic_session(
+            &connection,
+            &unverified.id,
+            unverified.revision,
+        )
+        .unwrap()
+        .expect("unverified context should promote optimistically");
+        assert_eq!(optimistic.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(optimistic.revision, unverified.revision);
+        assert_eq!(
+            optimistic.verification_source,
+            Some(AgentAuthVerificationSource::OptimisticSession)
+        );
+        assert!(
+            AgentAuthContextRepository::promote_optimistic_session(
+                &connection,
+                &optimistic.id,
+                optimistic.revision,
+            )
+            .unwrap()
+            .is_none(),
+            "second promotion on already authenticated context is a no-op"
+        );
+    }
+
+    #[test]
+    fn migration_103_leaves_fresh_db_ready_for_first_start_and_marks_legacy_db() {
+        let fresh = migrated_connection();
+        assert_eq!(
+            RuntimeBootstrapStateRepository::get(
+                &fresh,
+                RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            RuntimeBootstrapStateRepository::set_if_absent(
+                &fresh,
+                RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
+                "completed",
+            )
+            .unwrap()
+        );
+        assert!(
+            !RuntimeBootstrapStateRepository::set_if_absent(
+                &fresh,
+                RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
+                "second",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            RuntimeBootstrapStateRepository::get(
+                &fresh,
+                RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("completed")
+        );
+
+        // Simulate upgrading a database that already had a configured agent at v102.
+        let mut legacy = migrated_connection();
+        legacy
+            .execute(
+                "DELETE FROM schema_migrations WHERE version = 103",
+                params![],
+            )
+            .unwrap();
+        legacy
+            .execute("DELETE FROM runtime_bootstrap_state", params![])
+            .unwrap();
+        legacy
+            .execute(
+                "INSERT INTO agent_configs (
+                    agent_id, runtime_kind, source_kind, enabled, order_index,
+                    env_json, params_json, created_at_ms, updated_at_ms, program_preference
+                 ) VALUES ('claude', 'acp', 'builtin', 1, 0, '{}', '{}', 1, 1, 'prefer_user')",
+                params![],
+            )
+            .unwrap();
+
+        let applied = crate::apply_migrations(&mut legacy).unwrap();
+        assert!(
+            applied
+                .iter()
+                .any(|entry| entry == "103:zero_config_bootstrap_and_auth_metadata"),
+            "expected migration 103 to run on legacy v102 database: {applied:?}"
+        );
+        assert_eq!(
+            RuntimeBootstrapStateRepository::get(
+                &legacy,
+                RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("legacy_upgrade")
         );
     }
 }

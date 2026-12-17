@@ -92,6 +92,35 @@ pub enum AgentAuthContextStatus {
     Unavailable,
 }
 
+/// High-level classification of how an Agent's local native credentials authenticate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAccountKind {
+    Subscription,
+    ApiKey,
+    Gateway,
+    ExternalCloud,
+    Unknown,
+}
+
+/// Records which mechanism confirmed that an `AgentAuthContext` is authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAuthVerificationSource {
+    AcpVerify,
+    LocalConfigFastPath,
+    OptimisticSession,
+}
+
+/// Indicates whether the captured host shell environment came from a real login
+/// shell probe or fell back to the current process environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellEnvSource {
+    LoginShell,
+    FallbackProcessEnv,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAuthContext {
@@ -104,6 +133,57 @@ pub struct AgentAuthContext {
     pub last_verified_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_kind: Option<AgentAccountKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_source: Option<AgentAuthVerificationSource>,
+}
+
+impl AgentAuthContext {
+    /// Returns `true` when this account context is permitted to attempt launching
+    /// an ACP session (confirmed `Authenticated`, or `Unverified` for optimistic
+    /// first-turn launch that will promote on success or surface inline sign-in).
+    pub fn allows_session_launch(&self) -> bool {
+        matches!(
+            self.status,
+            AgentAuthContextStatus::Authenticated | AgentAuthContextStatus::Unverified
+        )
+    }
+
+    /// Formats a concise non-secret summary combining discovered email/plan
+    /// metadata when present, falling back to `account_hint`.
+    pub fn display_account_summary(&self) -> Option<String> {
+        let email = self
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let plan = self
+            .plan_label
+            .as_deref()
+            .or(self.plan_tier.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match (email, plan) {
+            (Some(email), Some(plan)) => Some(format!("{email} · {plan}")),
+            (Some(email), None) => Some(email.to_string()),
+            (None, Some(plan)) => Some(plan.to_string()),
+            (None, None) => self
+                .account_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
