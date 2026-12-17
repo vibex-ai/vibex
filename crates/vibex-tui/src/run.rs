@@ -3665,6 +3665,18 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             if let vibex_backend::BackendEvent::SessionInterrupted(session_id) = &event {
                 app.auto_continue.pause_next(session_id);
             }
+            if let vibex_backend::BackendEvent::AgentQuotaLimitNotice(notice) = &event {
+                let locale = app.strings.locale;
+                let title = vibex_ui::format_quota_limit_notice_title(notice, locale);
+                let body = vibex_ui::format_quota_limit_notice_body(notice, locale);
+                let message = format!("{title} — {body}");
+                let toast = match notice.kind {
+                    vibex_core::AgentQuotaLimitNoticeKind::Warning90 => Toast::warning(message),
+                    vibex_core::AgentQuotaLimitNoticeKind::Exhausted => Toast::danger(message),
+                    vibex_core::AgentQuotaLimitNoticeKind::Recovered => Toast::success(message),
+                };
+                app.toast(toast);
+            }
             let decision = app.agent.apply_event(event);
             match decision {
                 vibex_ui::AgentEventDecision::Applied => {

@@ -63,7 +63,7 @@ pub struct BackendRefetch {
     pub projection: Option<BackendProjection>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum BackendEvent {
     Timeline(TimelineLiveEvent),
@@ -93,6 +93,10 @@ pub enum BackendEvent {
     /// This carries in-progress state, unlike every other event here: the
     /// route graph draws a request while it runs.
     ModelGateway(vibex_core::GatewayEvent),
+    /// Authoritative subscription quota snapshot pushed for an Agent.
+    AgentQuotaUpdated(Box<vibex_core::AgentSubscriptionQuota>),
+    /// Deduplicated 90%/100%/reset quota threshold notice for an Agent window.
+    AgentQuotaLimitNotice(vibex_core::AgentQuotaLimitNotice),
     Lagged {
         stream: BackendEventStream,
         skipped: u64,

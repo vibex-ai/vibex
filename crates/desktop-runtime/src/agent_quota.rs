@@ -32,7 +32,135 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(4);
 const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(8);
 const ANTIGRAVITY_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_ACP_SERVER_TIMEOUT: Duration = Duration::from_secs(14);
+const KEYCHAIN_DENIAL_BACKOFF_MS: i64 = 10 * 60 * 1_000;
+const BACKOFF_SCHEDULE_MS: [i64; 3] = [60_000, 5 * 60_000, 15 * 60_000];
+const WARMUP_MAX_CONCURRENCY: usize = 4;
 const USER_AGENT: &str = "Vibex-Desktop/0.1";
+
+/// Explicit HTTPS-only origin allowlist for read-only vendor quota/balance probes.
+///
+/// Every direct HTTP quota request must pass [`Self::validate_url`] before
+/// sending any credential header, and always uses [`build_http_client`] which
+/// disables automatic redirects so `Authorization` headers cannot leak across
+/// origins.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadOnlyVendorProbe {
+    pub(crate) allowed_origins: &'static [&'static str],
+}
+
+impl ReadOnlyVendorProbe {
+    pub(crate) const DEEPSEEK_BALANCE: Self = Self {
+        allowed_origins: &["https://api.deepseek.com"],
+    };
+
+    pub(crate) fn validate_url(&self, raw_url: &str) -> Result<reqwest::Url, &'static str> {
+        let parsed = reqwest::Url::parse(raw_url).map_err(|_| "invalid_probe_url")?;
+        if parsed.scheme() != "https" {
+            return Err("probe_url_must_be_https");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("probe_url_userinfo_forbidden");
+        }
+        let origin = parsed.origin().ascii_serialization();
+        if !self
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+        {
+            return Err("probe_url_origin_not_allowlisted");
+        }
+        Ok(parsed)
+    }
+}
+
+/// Ephemeral in-memory credential wrapper used only during a single read-only
+/// vendor request. Its `Debug` output is always redacted and its byte buffer
+/// is overwritten with zeroes when dropped.
+pub(crate) struct TransientSecret {
+    inner: String,
+}
+
+impl TransientSecret {
+    pub(crate) fn new(secret: String) -> Self {
+        Self { inner: secret }
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.inner
+    }
+}
+
+impl std::fmt::Debug for TransientSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for TransientSecret {
+    fn drop(&mut self) {
+        // SAFETY: overwriting UTF-8 string bytes with ASCII NUL preserves valid UTF-8.
+        unsafe {
+            for byte in self.inner.as_bytes_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        self.inner.clear();
+    }
+}
+
+/// Records temporary 10-minute backoffs when an OS keychain/secret lookup is
+/// denied or cancelled so background probes never repeatedly prompt the user.
+#[derive(Default)]
+pub(crate) struct KeychainBackoffTracker {
+    blocked_until_ms: Mutex<HashMap<String, i64>>,
+}
+
+impl KeychainBackoffTracker {
+    #[allow(dead_code)]
+    pub(crate) fn record_denial(&self, key: &str, now_ms: i64) {
+        if let Ok(mut guard) = self.blocked_until_ms.lock() {
+            guard.insert(
+                key.to_string(),
+                now_ms.saturating_add(KEYCHAIN_DENIAL_BACKOFF_MS),
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_blocked(&self, key: &str, now_ms: i64) -> bool {
+        self.blocked_until_ms
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).copied())
+            .is_some_and(|until| now_ms < until)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbeBackoffEntry {
+    consecutive_failures: u32,
+    next_allowed_at_ms: i64,
+}
+
+impl ProbeBackoffEntry {
+    fn record_failure(&mut self, now_ms: i64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let idx = usize::try_from(self.consecutive_failures.saturating_sub(1))
+            .unwrap_or(BACKOFF_SCHEDULE_MS.len() - 1)
+            .min(BACKOFF_SCHEDULE_MS.len() - 1);
+        self.next_allowed_at_ms = now_ms.saturating_add(BACKOFF_SCHEDULE_MS[idx]);
+    }
+
+    fn is_cooling_down(&self, now_ms: i64) -> bool {
+        self.consecutive_failures > 0 && now_ms < self.next_allowed_at_ms
+    }
+}
+
+#[derive(Clone)]
+struct QuotaEventPublishers {
+    events: tokio::sync::broadcast::Sender<crate::DesktopEvent>,
+    remote_gateway: vibex_remote::RemoteGateway,
+}
 
 #[derive(Debug, Clone)]
 struct CachedQuota {
@@ -43,6 +171,12 @@ struct CachedQuota {
 #[derive(Clone, Default)]
 pub struct AgentSubscriptionQuotaService {
     cache: Arc<Mutex<HashMap<String, CachedQuota>>>,
+    backoff: Arc<Mutex<HashMap<String, ProbeBackoffEntry>>>,
+    in_flight_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    limit_notices: Arc<crate::agent_limit_notices::AgentLimitNoticeTracker>,
+    publishers: Arc<Mutex<Option<QuotaEventPublishers>>>,
+    #[allow(dead_code)]
+    keychain_backoff: Arc<KeychainBackoffTracker>,
     managed_installs: Option<Arc<crate::AgentInstallService>>,
 }
 
@@ -53,8 +187,67 @@ impl AgentSubscriptionQuotaService {
 
     pub fn with_managed_installs(managed_installs: Arc<crate::AgentInstallService>) -> Self {
         Self {
-            cache: Arc::new(Mutex::new(HashMap::new())),
             managed_installs: Some(managed_installs),
+            ..Self::default()
+        }
+    }
+
+    /// Attaches the runtime event bus and remote gateway so refreshed quotas
+    /// and deduplicated limit notices are pushed proactively to all clients.
+    pub(crate) fn attach_event_publishers(
+        &self,
+        events: tokio::sync::broadcast::Sender<crate::DesktopEvent>,
+        remote_gateway: vibex_remote::RemoteGateway,
+    ) {
+        if let Ok(mut guard) = self.publishers.lock() {
+            *guard = Some(QuotaEventPublishers {
+                events,
+                remote_gateway,
+            });
+        }
+    }
+
+    /// Returns the currently cached quota snapshot for `agent_id` without I/O.
+    pub fn cached_quota(&self, agent_id: &AgentId) -> Option<(AgentSubscriptionQuota, i64)> {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(agent_id.as_str()).cloned())
+            .map(|entry| (entry.snapshot, entry.cached_at_ms))
+    }
+
+    fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .in_flight_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(agent_id.as_str().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn publish_snapshot(&self, snapshot: &AgentSubscriptionQuota) {
+        let notices = self.limit_notices.observe(snapshot);
+        let publishers = self.publishers.lock().ok().and_then(|guard| guard.clone());
+        let Some(publishers) = publishers else {
+            return;
+        };
+        let _ = publishers
+            .events
+            .send(crate::DesktopEvent::AgentQuotaUpdated(Box::new(
+                snapshot.clone(),
+            )));
+        let _ = publishers
+            .remote_gateway
+            .publish_agent_quota_updated(snapshot);
+        for notice in notices {
+            let _ = publishers
+                .events
+                .send(crate::DesktopEvent::AgentQuotaLimitNotice(notice.clone()));
+            let _ = publishers
+                .remote_gateway
+                .publish_agent_quota_limit_notice(&notice);
         }
     }
 
@@ -71,18 +264,74 @@ impl AgentSubscriptionQuotaService {
         {
             return entry.snapshot.clone();
         }
+        if !force_refresh
+            && let Ok(backoff) = self.backoff.lock()
+            && let Some(entry) = backoff.get(agent_id.as_str())
+            && entry.is_cooling_down(now_ms)
+            && let Ok(cache) = self.cache.lock()
+            && let Some(cached) = cache.get(agent_id.as_str())
+        {
+            return cached.snapshot.clone();
+        }
+
+        let agent_lock = self.lock_for_agent(agent_id);
+        let _single_flight = agent_lock.lock().await;
+
+        let recheck_ms = unix_timestamp_ms();
+        if !force_refresh
+            && let Ok(cache) = self.cache.lock()
+            && let Some(entry) = cache.get(agent_id.as_str())
+            && recheck_ms.saturating_sub(entry.cached_at_ms) < CACHE_TTL_MS
+        {
+            return entry.snapshot.clone();
+        }
 
         let snapshot = collect_for_agent(agent_id, self.managed_installs.as_deref()).await;
+        let finished_ms = unix_timestamp_ms();
+        if let Ok(mut backoff) = self.backoff.lock() {
+            if snapshot.status == AgentQuotaStatus::Error {
+                backoff
+                    .entry(agent_id.as_str().to_string())
+                    .or_default()
+                    .record_failure(finished_ms);
+            } else {
+                backoff.remove(agent_id.as_str());
+            }
+        }
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(
                 agent_id.as_str().to_string(),
                 CachedQuota {
                     snapshot: snapshot.clone(),
-                    cached_at_ms: unix_timestamp_ms(),
+                    cached_at_ms: finished_ms,
                 },
             );
         }
+        self.publish_snapshot(&snapshot);
         snapshot
+    }
+
+    /// Background Tier-1 / Tier-2 warmup for a bounded list of eligible Agents.
+    ///
+    /// Respects per-Agent single-flight locks, TTL cache, and failure backoff
+    /// without ever starting persistent ACP daemons.
+    pub async fn warm_subscription_quotas(&self, agent_ids: Vec<AgentId>, force_refresh: bool) {
+        use futures_util::stream::{self, StreamExt as _};
+
+        if agent_ids.is_empty() {
+            return;
+        }
+        let service = self.clone();
+        stream::iter(agent_ids)
+            .map(move |agent_id| {
+                let service = service.clone();
+                async move {
+                    let _ = service.get_agent_quota(&agent_id, force_refresh).await;
+                }
+            })
+            .buffer_unordered(WARMUP_MAX_CONCURRENCY)
+            .collect::<Vec<()>>()
+            .await;
     }
 
     pub async fn list_all_quotas(&self, force_refresh: bool) -> AgentSubscriptionQuotaList {
@@ -102,6 +351,29 @@ impl AgentSubscriptionQuotaService {
     }
 }
 
+/// Anti-wake eligibility guard for background Tier-1/Tier-2 quota probes.
+///
+/// Skips third-party gateways, unauthenticated contexts, and plain API-key
+/// configurations without a public balance endpoint so background refreshes
+/// never waste subprocesses or network requests.
+pub(crate) fn is_eligible_for_background_quota_probe(
+    agent_id: &AgentId,
+    auth_status: vibex_core::AgentAuthContextStatus,
+    account_kind: Option<vibex_core::AgentAccountKind>,
+) -> bool {
+    match account_kind {
+        Some(vibex_core::AgentAccountKind::Gateway) => false,
+        Some(vibex_core::AgentAccountKind::ApiKey) => agent_id.as_str() == "deepseek-harness",
+        Some(
+            vibex_core::AgentAccountKind::Subscription
+            | vibex_core::AgentAccountKind::ExternalCloud,
+        ) => true,
+        Some(vibex_core::AgentAccountKind::Unknown) | None => {
+            auth_status == vibex_core::AgentAuthContextStatus::Authenticated
+        }
+    }
+}
+
 fn agent_display_label(agent_id: &AgentId) -> String {
     builtin_agent_definitions()
         .into_iter()
@@ -111,9 +383,12 @@ fn agent_display_label(agent_id: &AgentId) -> String {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    let snapshot = crate::shell_env::host_shell_env_snapshot();
+    crate::agent_local_account::resolve_user_home(&snapshot).or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    })
 }
 
 fn build_http_client() -> Option<reqwest::Client> {
@@ -121,6 +396,7 @@ fn build_http_client() -> Option<reqwest::Client> {
         crate::network_proxy::async_client_builder().unwrap_or_else(|_| reqwest::Client::builder());
     builder
         .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT)
         .build()
         .ok()
@@ -361,6 +637,12 @@ fn hidden_quota_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     vibex_agent_acp::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_agent_acp::apply_windows_node_preload_hook_to_command(cmd.as_std_mut());
+    let host_env = crate::shell_env::host_shell_env_snapshot();
+    if let Some(host_path) = host_env.vars.get("PATH")
+        && !host_path.trim().is_empty()
+    {
+        cmd.env("PATH", host_path);
+    }
     cmd
 }
 
@@ -2427,7 +2709,7 @@ async fn collect_deepseek_harness(agent_id: &AgentId, home: &Path) -> AgentSubsc
         push_detail(&mut snapshot.details, "Standalone model", model);
     }
 
-    let api_key = discover_deepseek_api_key(&dsh_home);
+    let api_key = discover_deepseek_api_key(&dsh_home).map(TransientSecret::new);
     let Some(api_key) = api_key else {
         if dsh_home.join("settings.yaml").is_file() {
             snapshot.status = AgentQuotaStatus::LocalOnly;
@@ -2438,10 +2720,12 @@ async fn collect_deepseek_harness(agent_id: &AgentId, home: &Path) -> AgentSubsc
     };
 
     snapshot.auth_mode = Some("API Key".to_string());
-    if let Some(client) = build_http_client()
+    if let Ok(url) =
+        ReadOnlyVendorProbe::DEEPSEEK_BALANCE.validate_url("https://api.deepseek.com/user/balance")
+        && let Some(client) = build_http_client()
         && let Ok(resp) = client
-            .get("https://api.deepseek.com/user/balance")
-            .header("Authorization", format!("Bearer {api_key}"))
+            .get(url)
+            .header("Authorization", format!("Bearer {}", api_key.expose()))
             .header("Accept", "application/json")
             .send()
             .await
@@ -3529,5 +3813,91 @@ done
         assert!(production.contains("fn hidden_quota_command("));
         assert!(production.contains("sanitize_inherited_appimage_environment"));
         assert!(production.contains("apply_windows_node_preload_hook_to_command"));
+        assert!(
+            production.contains("reqwest::redirect::Policy::none()"),
+            "quota HTTP client must disable redirects so credentials cannot leak"
+        );
+    }
+
+    #[test]
+    fn read_only_vendor_probe_enforces_https_origin_allowlist() {
+        let probe = ReadOnlyVendorProbe::DEEPSEEK_BALANCE;
+        assert!(
+            probe
+                .validate_url("https://api.deepseek.com/user/balance")
+                .is_ok()
+        );
+        assert_eq!(
+            probe.validate_url("http://api.deepseek.com/user/balance"),
+            Err("probe_url_must_be_https")
+        );
+        assert_eq!(
+            probe.validate_url("https://evil.example/user/balance"),
+            Err("probe_url_origin_not_allowlisted")
+        );
+        assert_eq!(
+            probe.validate_url("https://api.deepseek.com:8443/user/balance"),
+            Err("probe_url_origin_not_allowlisted")
+        );
+        assert_eq!(
+            probe.validate_url("https://user:pass@api.deepseek.com/user/balance"),
+            Err("probe_url_userinfo_forbidden")
+        );
+    }
+
+    #[test]
+    fn transient_secret_redacts_debug_and_keychain_backoff_enforces_10m_window() {
+        let secret = TransientSecret::new("sk-top-secret-token".to_string());
+        let debug = format!("{secret:?}");
+        assert_eq!(debug, "[REDACTED]");
+        assert!(!debug.contains("sk-top-secret-token"));
+        assert_eq!(secret.expose(), "sk-top-secret-token");
+
+        let tracker = KeychainBackoffTracker::default();
+        assert!(!tracker.is_blocked("claude:oauth", 1_000));
+        tracker.record_denial("claude:oauth", 1_000);
+        assert!(tracker.is_blocked("claude:oauth", 1_000 + KEYCHAIN_DENIAL_BACKOFF_MS - 1));
+        assert!(!tracker.is_blocked("claude:oauth", 1_000 + KEYCHAIN_DENIAL_BACKOFF_MS));
+    }
+
+    #[test]
+    fn probe_backoff_escalates_1m_5m_15m_and_anti_wake_skips_gateways() {
+        let mut backoff = ProbeBackoffEntry::default();
+        backoff.record_failure(0);
+        assert_eq!(backoff.next_allowed_at_ms, 60_000);
+        backoff.record_failure(60_000);
+        assert_eq!(backoff.next_allowed_at_ms, 60_000 + 5 * 60_000);
+        backoff.record_failure(360_000);
+        assert_eq!(backoff.next_allowed_at_ms, 360_000 + 15 * 60_000);
+        backoff.record_failure(1_260_000);
+        assert_eq!(backoff.next_allowed_at_ms, 1_260_000 + 15 * 60_000);
+
+        let claude = AgentId::parse("claude").unwrap();
+        let deepseek = AgentId::parse("deepseek-harness").unwrap();
+        assert!(is_eligible_for_background_quota_probe(
+            &claude,
+            vibex_core::AgentAuthContextStatus::Authenticated,
+            Some(vibex_core::AgentAccountKind::Subscription),
+        ));
+        assert!(!is_eligible_for_background_quota_probe(
+            &claude,
+            vibex_core::AgentAuthContextStatus::Authenticated,
+            Some(vibex_core::AgentAccountKind::Gateway),
+        ));
+        assert!(!is_eligible_for_background_quota_probe(
+            &claude,
+            vibex_core::AgentAuthContextStatus::Authenticated,
+            Some(vibex_core::AgentAccountKind::ApiKey),
+        ));
+        assert!(is_eligible_for_background_quota_probe(
+            &deepseek,
+            vibex_core::AgentAuthContextStatus::Authenticated,
+            Some(vibex_core::AgentAccountKind::ApiKey),
+        ));
+        assert!(!is_eligible_for_background_quota_probe(
+            &claude,
+            vibex_core::AgentAuthContextStatus::Unverified,
+            None,
+        ));
     }
 }

@@ -221,6 +221,8 @@ fn map_desktop_event(event: DesktopEvent) -> BackendEvent {
             BackendEvent::ProjectionInvalidated(BackendProjection::Management)
         }
         DesktopEvent::ModelGateway(event) => BackendEvent::ModelGateway(event),
+        DesktopEvent::AgentQuotaUpdated(quota) => BackendEvent::AgentQuotaUpdated(quota),
+        DesktopEvent::AgentQuotaLimitNotice(notice) => BackendEvent::AgentQuotaLimitNotice(notice),
         DesktopEvent::UsageInvalidated => {
             BackendEvent::ProjectionInvalidated(BackendProjection::Usage)
         }

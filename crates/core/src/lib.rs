@@ -125,8 +125,9 @@ pub use agent_model_source::{
 };
 pub use agent_provider_runtime::*;
 pub use agent_quota::{
-    AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaStatus, AgentQuotaWindow,
-    AgentQuotaWindowKind, AgentSubscriptionQuota, AgentSubscriptionQuotaList,
+    AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaLimitNotice, AgentQuotaLimitNoticeKind,
+    AgentQuotaStatus, AgentQuotaWindow, AgentQuotaWindowKind, AgentSubscriptionQuota,
+    AgentSubscriptionQuotaList,
 };
 pub use automation_graph::{
     AutomationAgentPromptConfig, AutomationApprovalGateConfig, AutomationEdge,

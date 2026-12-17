@@ -63,7 +63,7 @@ impl AuthoritativeRefetch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum DesktopEvent {
@@ -97,6 +97,10 @@ pub enum DesktopEvent {
     /// The graph draws a request while it runs, so this is the only event that
     /// carries in-progress state rather than a completed fact.
     ModelGateway(vibex_core::GatewayEvent),
+    /// Authoritative subscription quota snapshot refreshed for an Agent.
+    AgentQuotaUpdated(Box<vibex_core::AgentSubscriptionQuota>),
+    /// Deduplicated 90%/100%/reset quota threshold notice for an Agent window.
+    AgentQuotaLimitNotice(vibex_core::AgentQuotaLimitNotice),
     UsageInvalidated,
     Lagged {
         stream: DesktopEventStream,

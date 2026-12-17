@@ -7525,6 +7525,10 @@ fn map_backend_event(event: BackendEvent) -> Option<DesktopEvent> {
         BackendEvent::Runtime(event) => Some(DesktopEvent::Runtime(event)),
         BackendEvent::RuntimeSelection(event) => Some(DesktopEvent::RuntimeSelection(event)),
         BackendEvent::ModelGateway(event) => Some(DesktopEvent::ModelGateway(event)),
+        BackendEvent::AgentQuotaUpdated(quota) => Some(DesktopEvent::AgentQuotaUpdated(quota)),
+        BackendEvent::AgentQuotaLimitNotice(notice) => {
+            Some(DesktopEvent::AgentQuotaLimitNotice(notice))
+        }
         BackendEvent::ProjectionInvalidated(BackendProjection::Management) => {
             Some(DesktopEvent::ProviderConfigChanged(
                 vibex_desktop_runtime::ProviderConfigChangedEvent {
@@ -7568,7 +7572,7 @@ fn map_backend_event(event: BackendEvent) -> Option<DesktopEvent> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum RuntimeUiSignal {
     Event(Box<DesktopEvent>),
     /// The remote transport dropped its connection. Unlike a runtime shutdown
@@ -14408,6 +14412,8 @@ pub struct VibexWorkbench {
     forge_refresh_in_flight: bool,
     agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
     agent_quota_loading: BTreeSet<String>,
+    agent_auth_contexts: BTreeMap<String, AgentAuthContext>,
+    agent_auth_contexts_loading: bool,
     composer_usage_hover_tab: ComposerUsageHoverTab,
     /// Active NSH host for the global search / command palette overlay.
     global_search_nsh: Option<crate::topbar_nsh::GlobalSearchNshHost>,
@@ -16857,6 +16863,8 @@ impl VibexWorkbench {
             forge_refresh_in_flight: false,
             agent_subscription_quotas: BTreeMap::new(),
             agent_quota_loading: BTreeSet::new(),
+            agent_auth_contexts: BTreeMap::new(),
+            agent_auth_contexts_loading: false,
             composer_usage_hover_tab: ComposerUsageHoverTab::Session,
             global_search_nsh: None,
             command_palette_open: false,
@@ -27139,6 +27147,8 @@ impl VibexWorkbench {
         self.agent_snapshots.clear();
         self.agent_subscription_quotas.clear();
         self.agent_quota_loading.clear();
+        self.agent_auth_contexts.clear();
+        self.agent_auth_contexts_loading = false;
         self.sidebar_projection_cache = None;
         self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
         self.bot_shell.reset_for_backend_switch();
@@ -34362,6 +34372,7 @@ impl VibexWorkbench {
                             }
                             this.runtime_provider_profiles = profiles;
                             this.agent_snapshots = agents;
+                            this.refresh_agent_auth_contexts(cx);
                             if this.reconcile_new_session_runtime_selection()
                                 && this.new_session_open
                             {
@@ -34827,6 +34838,7 @@ impl VibexWorkbench {
                                 }
                                 this.runtime_provider_profiles = profiles;
                                 this.agent_snapshots = agents;
+                                this.refresh_agent_auth_contexts(cx);
                                 this.watch_new_session_agent_downloads(cx);
                             }
                             // Same rule the per-snapshot merge keeps: an
@@ -47687,6 +47699,7 @@ impl VibexWorkbench {
             DesktopEvent::ProviderConfigChanged(event) => {
                 self.management_view
                     .update(cx, |management, cx| management.refresh(cx));
+                self.refresh_agent_auth_contexts(cx);
                 match event.phase {
                     ProviderConfigChangePhase::ProfilesChanged => {
                         self.load_agent_configured_catalog(cx)
@@ -47749,6 +47762,16 @@ impl VibexWorkbench {
                 self.usage_view
                     .update(cx, |usage, cx| usage.invalidate(visible, cx));
                 visible
+            }
+            DesktopEvent::AgentQuotaUpdated(quota) => {
+                let key = quota.agent_id.as_str().to_string();
+                self.agent_quota_loading.remove(&key);
+                self.agent_subscription_quotas.insert(key, *quota);
+                true
+            }
+            DesktopEvent::AgentQuotaLimitNotice(notice) => {
+                self.present_agent_quota_limit_notice(&notice, cx);
+                false
             }
             DesktopEvent::Lagged {
                 stream,
@@ -68863,6 +68886,442 @@ impl VibexWorkbench {
         .detach();
     }
 
+    fn refresh_agent_auth_contexts(&mut self, cx: &mut Context<Self>) {
+        if self.agent_auth_contexts_loading {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let authority_generation = self.authority_generation;
+        self.agent_auth_contexts_loading = true;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().list_agent_auth_contexts().await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.authority_generation != authority_generation {
+                        return;
+                    }
+                    this.agent_auth_contexts_loading = false;
+                    if let Ok(Ok(contexts)) = outcome {
+                        let mut by_agent: BTreeMap<String, AgentAuthContext> = BTreeMap::new();
+                        for context in contexts {
+                            let key = context.agent_id.as_str().to_string();
+                            let replace = match by_agent.get(&key) {
+                                None => true,
+                                Some(existing) => {
+                                    let new_auth = context.status
+                                        == vibex_core::AgentAuthContextStatus::Authenticated;
+                                    let old_auth = existing.status
+                                        == vibex_core::AgentAuthContextStatus::Authenticated;
+                                    (new_auth && !old_auth)
+                                        || (new_auth == old_auth
+                                            && context.updated_at_ms > existing.updated_at_ms)
+                                }
+                            };
+                            if replace {
+                                by_agent.insert(key, context);
+                            }
+                        }
+                        this.agent_auth_contexts = by_agent;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn present_agent_quota_limit_notice(
+        &mut self,
+        notice: &vibex_core::AgentQuotaLimitNotice,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = locale::current_locale().shared();
+        let title = vibex_ui::format_quota_limit_notice_title(notice, locale);
+        let body = vibex_ui::format_quota_limit_notice_body(notice, locale);
+        let tone = match notice.kind {
+            vibex_core::AgentQuotaLimitNoticeKind::Warning90 => NotificationType::Warning,
+            vibex_core::AgentQuotaLimitNoticeKind::Exhausted => NotificationType::Error,
+            vibex_core::AgentQuotaLimitNoticeKind::Recovered => NotificationType::Success,
+        };
+        let message = format!("{title} — {body}");
+        if let Some(handle) = cx.active_window() {
+            let hint = hint_notification(tone, message.clone());
+            let delivered = cx
+                .update_window(handle, move |_, window, cx| {
+                    hint_layer::push(window, hint, cx);
+                })
+                .is_ok();
+            if delivered {
+                return;
+            }
+        }
+        if self.ui_state.desktop_behavior.notifications_enabled {
+            cx.show_system_notification(SystemNotification {
+                tag: SharedString::from(format!(
+                    "agent-quota:{}:{}",
+                    notice.agent_id.as_str(),
+                    notice.window_id
+                )),
+                title: SharedString::from(title),
+                body: SharedString::from(body),
+                actions: Vec::new(),
+            });
+        }
+    }
+
+    fn render_new_session_readiness_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let agent_id = self.new_session_agent_id.as_ref()?;
+        let agent = self.agent_snapshot(agent_id)?;
+        let auth_context = self.agent_auth_contexts.get(agent_id.as_str());
+        let quota = self.agent_subscription_quotas.get(agent_id.as_str());
+        let summary = vibex_ui::project_agent_readiness_summary(&agent, auth_context, quota);
+        let locale = locale::current_locale().shared();
+        let origin_label = summary.origin_badge.label(locale);
+        let remaining_label = summary.remaining_label(locale);
+        let reset_hint = summary.reset_hint(unix_timestamp_ms(), locale);
+        let tone_color = match summary.quota_tone {
+            vibex_ui::AgentQuotaTone::Healthy => cx.theme().success,
+            vibex_ui::AgentQuotaTone::Warning => cx.theme().warning,
+            vibex_ui::AgentQuotaTone::Critical => cx.theme().danger,
+            vibex_ui::AgentQuotaTone::Unknown => cx.theme().muted_foreground,
+        };
+        let remaining_text_color = match summary.quota_tone {
+            vibex_ui::AgentQuotaTone::Warning => cx.theme().warning,
+            vibex_ui::AgentQuotaTone::Critical => cx.theme().danger,
+            vibex_ui::AgentQuotaTone::Healthy | vibex_ui::AgentQuotaTone::Unknown => {
+                cx.theme().muted_foreground
+            }
+        };
+        let sign_in_agent_id = agent_id.clone();
+
+        Some(
+            h_flex()
+                .id("new-session-readiness-strip")
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary.opacity(0.75))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(origin_label),
+                        )
+                        .when_some(summary.plan_capsule.clone(), |this, plan| {
+                            this.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.72))
+                                    .text_color(cx.theme().foreground)
+                                    .font_medium()
+                                    .child(plan),
+                            )
+                        })
+                        .when_some(summary.account_label.clone(), |this, account| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(px(220.0))
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(account),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .when(summary.needs_sign_in, |this| {
+                            this.child(div().text_color(cx.theme().warning).child(locale.text(
+                                "Sign in required",
+                                "需要登录",
+                                "需要登入",
+                            )))
+                            .child(
+                                Button::new("new-session-readiness-sign-in")
+                                    .xsmall()
+                                    .outline()
+                                    .label(locale.text("Sign in", "去登录", "前往登入"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_agent_auth_management(
+                                            sign_in_agent_id.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(!summary.needs_sign_in, |this| {
+                            this.when_some(summary.tightest_remaining_percent, |this, remaining| {
+                                let fill_width =
+                                    px((48.0 * (remaining / 100.0).clamp(0.0, 1.0)) as f32);
+                                this.child(
+                                    div()
+                                        .w(px(48.0))
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(cx.theme().muted)
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(fill_width)
+                                                .rounded_full()
+                                                .bg(tone_color),
+                                        ),
+                                )
+                                .when_some(remaining_label.clone(), |this, label| {
+                                    this.child(div().text_color(remaining_text_color).child(label))
+                                })
+                                .when_some(
+                                    reset_hint.clone(),
+                                    |this, hint| {
+                                        this.child(
+                                            div()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(hint),
+                                        )
+                                    },
+                                )
+                            })
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_zero_agent_onboarding(
+        &self,
+        empty_subtitle: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locale = locale::current_locale().shared();
+        let offers = vibex_ui::recommended_zero_agent_install_offers();
+        let rows: Vec<_> = offers
+            .chunks(2)
+            .enumerate()
+            .map(|(row_index, chunk)| {
+                h_flex()
+                    .id(SharedString::from(format!("zero-agent-row-{row_index}")))
+                    .w_full()
+                    .min_w_0()
+                    .gap_2p5()
+                    .children(chunk.iter().map(|offer| {
+                        let agent_id = offer.agent_id.to_string();
+                        let installing = self
+                            .onboarding
+                            .installing_agent_ids
+                            .contains(offer.agent_id);
+                        let install_error = self
+                            .onboarding
+                            .agent_install_errors
+                            .get(offer.agent_id)
+                            .cloned();
+                        let copy_cmd = offer.official_install_command;
+                        let copied_notice = locale.text_filled(
+                            "Copied install command for {agent}",
+                            "已复制 {agent} 安装命令",
+                            "已複製 {agent} 安裝指令",
+                            &[("agent", offer.label.to_string())],
+                        );
+
+                        v_flex()
+                            .id(SharedString::from(format!(
+                                "zero-agent-card-{}",
+                                offer.agent_id
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.65))
+                            .bg(cx.theme().background)
+                            .p_3()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(offer.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(offer.managed_hint(locale)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(offer.tagline(locale)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(cx.theme().muted.opacity(0.6))
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(offer.official_install_command),
+                            )
+                            .when_some(install_error, |this, error| {
+                                this.child(
+                                    div().text_xs().text_color(cx.theme().danger).child(error),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_0p5()
+                                    .when(offer.supports_managed_install, |this| {
+                                        let install_id = agent_id.clone();
+                                        this.child(
+                                            Button::new(SharedString::from(format!(
+                                                "zero-agent-install-{}",
+                                                offer.agent_id
+                                            )))
+                                            .xsmall()
+                                            .primary()
+                                            .loading(installing)
+                                            .disabled(installing)
+                                            .label(if installing {
+                                                locale.text("Installing", "安装中", "安裝中")
+                                            } else {
+                                                locale.text("Install", "一键安装", "一鍵安裝")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.onboarding_install_managed_agent(
+                                                    install_id.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "zero-agent-copy-{}",
+                                            offer.agent_id
+                                        )))
+                                        .xsmall()
+                                        .outline()
+                                        .label(locale.text("Copy command", "复制命令", "複製指令"))
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_cmd.to_string(),
+                                                ));
+                                                hint_layer::push(
+                                                    window,
+                                                    hint_notification(
+                                                        NotificationType::Success,
+                                                        copied_notice.clone(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    ),
+                            )
+                    }))
+            })
+            .collect();
+
+        v_flex()
+            .id("zero-agent-onboarding")
+            .w_full()
+            .min_w_0()
+            .rounded(px(16.0))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.72))
+            .bg(cx.theme().secondary.opacity(0.35))
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale.text(
+                                        "Add your first Agent",
+                                        "安装或添加第一个 Agent",
+                                        "安裝或新增第一個 Agent",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(empty_subtitle),
+                            ),
+                    )
+                    .child(
+                        Button::new("zero-agent-open-config-center")
+                            .xsmall()
+                            .ghost()
+                            .label(locale.text(
+                                "Open Config Center",
+                                "打开配置中心",
+                                "開啟設定中心",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_management_and_discover_agents(cx);
+                            })),
+                    ),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
     fn open_management_and_discover_agents(&mut self, cx: &mut Context<Self>) {
         self.open_management(cx);
         self.management_view.update(cx, |management, cx| {
@@ -85949,19 +86408,17 @@ impl VibexWorkbench {
                                         this.child(agent_sort_control)
                                     }),
                             )
+                            .when_some(
+                                has_agent_choices
+                                    .then(|| self.render_new_session_readiness_strip(cx))
+                                    .flatten(),
+                                |this, strip| this.child(strip),
+                            )
                             .when(!has_agent_choices, |this| {
-                                this.child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap_1p5()
-                                        .py_1()
-                                        .text_center()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(Icon::new(IconName::Inbox).size(px(15.0)))
-                                        .child(strings.new_session_no_agents),
-                                )
+                                this.child(self.render_zero_agent_onboarding(
+                                    strings.new_session_no_agents,
+                                    cx,
+                                ))
                             })
                             .when_some(new_session_rephrase_undo, |this, undo| {
                                 this.child(

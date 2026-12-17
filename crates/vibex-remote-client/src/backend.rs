@@ -1190,6 +1190,18 @@ fn map_remote_event(event: RemoteInboundEvent) -> BackendEvent {
         {
             return BackendEvent::DeviceRenamed(renamed);
         }
+        if channel == "agent_quota"
+            && let Ok(quota) =
+                serde_json::from_value::<vibex_core::AgentSubscriptionQuota>(payload.clone())
+        {
+            return BackendEvent::AgentQuotaUpdated(Box::new(quota));
+        }
+        if channel == "agent_quota_notice"
+            && let Ok(notice) =
+                serde_json::from_value::<vibex_core::AgentQuotaLimitNotice>(payload.clone())
+        {
+            return BackendEvent::AgentQuotaLimitNotice(notice);
+        }
     }
     if let Some(projection) = projection_for_domain(channel) {
         return BackendEvent::ProjectionInvalidated(projection);

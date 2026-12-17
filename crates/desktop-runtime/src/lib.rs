@@ -5,6 +5,7 @@ mod agent_auth_browser_bridge;
 mod agent_auth_context;
 mod agent_daemons;
 mod agent_install;
+mod agent_limit_notices;
 pub mod agent_local_account;
 mod agent_quota;
 mod auth_catalog;
@@ -108,6 +109,7 @@ pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
 pub use forge_watcher::{RepoWatcherTickReport, poll_steward_repos_once};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
+pub use agent_limit_notices::AgentLimitNoticeTracker;
 pub use agent_quota::AgentSubscriptionQuotaService;
 pub use auth_catalog::AgentAuthCatalogService;
 pub use catalog::{
@@ -3902,6 +3904,9 @@ impl DesktopRuntime {
             home_lock: Mutex::new(home_lock),
             shutting_down: AtomicBool::new(false),
         });
+        runtime
+            .agent_quota
+            .attach_event_publishers(runtime.events.clone(), runtime.remote.gateway.clone());
         {
             let bot_tasks = runtime.bots.start_background_tasks();
             if let Ok(mut guard) = runtime.tasks.lock() {
@@ -4169,6 +4174,9 @@ impl DesktopRuntime {
         startup_stage("agent_daemon_sweep_spawn", || {
             runtime.spawn_agent_daemon_sweep()
         })?;
+        startup_stage("agent_quota_refresh_spawn", || {
+            runtime.spawn_agent_quota_refresh_loop()
+        })?;
         let bootstrap_started = Instant::now();
         eprintln!("vibex-startup: stage-begin stage=managed_agent_bootstrap_spawn");
         let bootstrap = (|| {
@@ -4281,6 +4289,99 @@ impl DesktopRuntime {
                     }
                 })
                 .await;
+            }
+        }));
+        Ok(())
+    }
+
+    /// Periodically refreshes subscription quotas only for Agents with active
+    /// sessions (or whose tightest quota window just crossed its reset boundary).
+    /// Performs zero network or subprocess work when no sessions are active.
+    fn spawn_agent_quota_refresh_loop(self: &Arc<Self>) -> VibexResult<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let weak_runtime = Arc::downgrade(self);
+        tasks.push(tokio::spawn(async move {
+            const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+            const ACTIVE_SESSION_LOOKBACK_MS: i64 = 15 * 60 * 1_000;
+            const QUOTA_STALE_MS: i64 = 5 * 60 * 1_000;
+
+            let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate tick: Tier 1 cold-start warmup already handles
+            // initial quota loading shortly after bootstrap.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(runtime) = weak_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let sessions = match runtime.agent.list_sessions(false).await {
+                    Ok(sessions) => sessions,
+                    Err(_) => continue,
+                };
+                let now_ms = unix_timestamp_ms();
+                let active_agent_ids: BTreeSet<AgentId> = sessions
+                    .into_iter()
+                    .filter(|session| {
+                        session.archived_at_ms.is_none()
+                            && session.deleted_at_ms.is_none()
+                            && (matches!(
+                                session.state,
+                                vibex_core::AgentSessionState::Initializing
+                                    | vibex_core::AgentSessionState::Running
+                                    | vibex_core::AgentSessionState::NeedsInput
+                            ) || (!matches!(
+                                session.state,
+                                vibex_core::AgentSessionState::Closed
+                                    | vibex_core::AgentSessionState::Archived
+                            ) && now_ms.saturating_sub(
+                                session.last_message_at_ms.max(session.updated_at_ms),
+                            ) <= ACTIVE_SESSION_LOOKBACK_MS))
+                    })
+                    .map(|session| session.agent_id)
+                    .collect();
+                if active_agent_ids.is_empty() {
+                    continue;
+                }
+                let eligible = collect_eligible_background_quota_agents(
+                    &runtime.providers.service(),
+                    &runtime.agent.auth_contexts(),
+                    Some(&active_agent_ids),
+                );
+                let due: Vec<AgentId> = eligible
+                    .into_iter()
+                    .filter(
+                        |agent_id| match runtime.agent_quota.cached_quota(agent_id) {
+                            None => true,
+                            Some((snapshot, cached_at_ms)) => {
+                                let stale = now_ms.saturating_sub(cached_at_ms) >= QUOTA_STALE_MS;
+                                let reset_crossed = snapshot
+                                    .tightest_window()
+                                    .and_then(|window| window.resets_at_ms)
+                                    .is_some_and(|resets_at_ms| resets_at_ms <= now_ms);
+                                stale || reset_crossed
+                            }
+                        },
+                    )
+                    .collect();
+                if due.is_empty() {
+                    continue;
+                }
+                runtime
+                    .agent_quota
+                    .warm_subscription_quotas(due, true)
+                    .await;
             }
         }));
         Ok(())
@@ -4606,6 +4707,7 @@ impl DesktopRuntime {
         let ui_state_path = self.ui_state_path();
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
+        let agent_quota = self.agent_quota.clone();
         tasks.push(tokio::spawn(async move {
             if !cfg!(test)
                 && let Err(error) = first_start::run_first_start_agent_discovery(
@@ -4807,6 +4909,17 @@ impl DesktopRuntime {
                         error_code = %error.code,
                         "Remote runtime option catalog invalidation failed"
                     );
+                }
+            }
+            if !cfg!(test) {
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                let eligible = collect_eligible_background_quota_agents(
+                    &provider_config,
+                    &auth_contexts,
+                    None,
+                );
+                if !eligible.is_empty() {
+                    agent_quota.warm_subscription_quotas(eligible, false).await;
                 }
             }
         }));
@@ -6671,6 +6784,61 @@ impl Drop for DesktopRuntime {
             lock.take();
         }
     }
+}
+
+fn collect_eligible_background_quota_agents(
+    provider_config: &ProviderConfigService,
+    auth_contexts: &AgentAuthContextService,
+    only_agents: Option<&BTreeSet<AgentId>>,
+) -> Vec<AgentId> {
+    let Ok(agent_list) = provider_config.list_agents(vibex_core::AgentListRequest {
+        include_disabled: false,
+    }) else {
+        return Vec::new();
+    };
+    let mut contexts_by_agent: BTreeMap<String, AgentAuthContext> = BTreeMap::new();
+    if let Ok(contexts) = auth_contexts.list() {
+        for context in contexts {
+            let key = context.agent_id.as_str().to_string();
+            let replace = match contexts_by_agent.get(&key) {
+                None => true,
+                Some(existing) => {
+                    let new_auth =
+                        context.status == vibex_core::AgentAuthContextStatus::Authenticated;
+                    let old_auth =
+                        existing.status == vibex_core::AgentAuthContextStatus::Authenticated;
+                    (new_auth && !old_auth)
+                        || (new_auth == old_auth && context.updated_at_ms > existing.updated_at_ms)
+                }
+            };
+            if replace {
+                contexts_by_agent.insert(key, context);
+            }
+        }
+    }
+    agent_list
+        .agents
+        .into_iter()
+        .filter(|agent| agent.added && agent.enabled && agent.installed)
+        .filter(|agent| only_agents.is_none_or(|allowed| allowed.contains(&agent.id)))
+        .filter(|agent| {
+            let (status, account_kind) = contexts_by_agent
+                .get(agent.id.as_str())
+                .map(|ctx| (ctx.status, ctx.account_kind))
+                .unwrap_or_else(|| {
+                    if agent.id.as_str() == "deepseek-harness" {
+                        (
+                            vibex_core::AgentAuthContextStatus::Unverified,
+                            Some(vibex_core::AgentAccountKind::ApiKey),
+                        )
+                    } else {
+                        (vibex_core::AgentAuthContextStatus::Unverified, None)
+                    }
+                });
+            agent_quota::is_eligible_for_background_quota_probe(&agent.id, status, account_kind)
+        })
+        .map(|agent| agent.id)
+        .collect()
 }
 
 fn build_agent_manager(

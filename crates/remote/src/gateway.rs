@@ -870,6 +870,46 @@ impl RemoteGateway {
         )
     }
 
+    /// Publishes an updated Agent subscription quota snapshot to connected
+    /// remote clients so they reflect fresh quotas without polling.
+    pub fn publish_agent_quota_updated(
+        &self,
+        quota: &vibex_core::AgentSubscriptionQuota,
+    ) -> VibexResult<()> {
+        let payload = serde_json::to_value(quota).map_err(|error| {
+            VibexError::process(
+                "remote_agent_quota_encode_failed",
+                format!("failed to encode Agent quota event: {error}"),
+            )
+        })?;
+        self.inner.domain_events.publish_with_payload(
+            "agent_quota",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+            Some(payload),
+        )
+    }
+
+    /// Publishes a deduplicated Agent quota threshold notice (90%, 100%, or
+    /// window reset) to connected remote clients.
+    pub fn publish_agent_quota_limit_notice(
+        &self,
+        notice: &vibex_core::AgentQuotaLimitNotice,
+    ) -> VibexResult<()> {
+        let payload = serde_json::to_value(notice).map_err(|error| {
+            VibexError::process(
+                "remote_agent_quota_notice_encode_failed",
+                format!("failed to encode Agent quota limit notice: {error}"),
+            )
+        })?;
+        self.inner.domain_events.publish_with_payload(
+            "agent_quota_notice",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+            Some(payload),
+        )
+    }
+
     /// The Desktop shell owns sidebar ordering and placement. Connected clients
     /// refetch that projection after this notification rather than treating the
     /// event itself as a second source of sidebar state.

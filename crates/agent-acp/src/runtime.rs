@@ -2243,30 +2243,139 @@ fn credential_shape_reason(message: &str) -> &'static str {
     }
 }
 
-fn provider_access_requires_user_action(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderAccessFailureKind {
+    OutOfCredit,
+    QuotaExceeded,
+    RateLimit,
+}
+
+impl ProviderAccessFailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => "out_of_credit",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::RateLimit => "rate_limit",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => {
+                "The model provider rejected the request because account credits are exhausted"
+            }
+            Self::QuotaExceeded => {
+                "The model provider rejected the request because the current quota limit was reached"
+            }
+            Self::RateLimit => {
+                "The model provider rejected the request because account usage is unavailable"
+            }
+        }
+    }
+
+    fn recovery_hint(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => {
+                "Top up account credits, switch to another Agent account, or select a configured provider/model."
+            }
+            Self::QuotaExceeded => {
+                "Wait for the subscription quota window to reset, switch to another Agent account, or select a configured provider/model."
+            }
+            Self::RateLimit => {
+                "Wait briefly and retry, or switch to another Agent account or configured provider/model."
+            }
+        }
+    }
+}
+
+fn contains_http_402_signal(lower: &str) -> bool {
     [
+        "http 402",
+        "http/1.1 402",
+        "http/2 402",
+        "status 402",
+        "status code 402",
+        "status: 402",
+        "status_code\":402",
+        "status_code\": 402",
+        "statuscode\":402",
+        "statuscode\": 402",
+        "error 402",
+        "code 402",
+        "code\":402",
+        "code\": 402",
+        "402 payment required",
+        "(402)",
+        "[402]",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailureKind> {
+    let lower = message.to_ascii_lowercase();
+    if contains_http_402_signal(&lower)
+        || [
+            "credit balance is too low",
+            "ai credits balance is too low",
+            "out of credits",
+            "credits exhausted",
+            "insufficient account balance",
+            "insufficient account funds",
+            "insufficient balance",
+            "insufficient credit",
+            "insufficient funds",
+            "payment required",
+            "billing limit",
+            "spending limit reached",
+            "余额不足",
+            "无可用资源包",
+            "请充值",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return Some(ProviderAccessFailureKind::OutOfCredit);
+    }
+
+    if [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "you exceeded your current quota",
+        "quota exceeded",
+        "quota limit reached",
+        "usage limit reached",
+        "usage limit exceeded",
         "free usage exceeded",
+        "plan limit reached",
+        "额度已用尽",
+        "额度不足",
+        "配额已用尽",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(ProviderAccessFailureKind::QuotaExceeded);
+    }
+
+    if [
         "rate limit exceeded",
         "rate limit reached",
         "rate limited",
         "too many requests",
-        "usage limit reached",
-        "usage limit exceeded",
-        "quota exceeded",
-        "insufficient account balance",
-        "insufficient account funds",
-        "insufficient balance",
-        "insufficient credit",
-        "insufficient funds",
-        "payment required",
-        "billing limit",
-        "余额不足",
-        "无可用资源包",
-        "请充值",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+    {
+        return Some(ProviderAccessFailureKind::RateLimit);
+    }
+
+    None
+}
+
+#[cfg(test)]
+fn provider_access_requires_user_action(message: &str) -> bool {
+    classify_provider_access_failure(message).is_some()
 }
 
 /// The model gateway's stable error codes, with the sentence to show for each.
@@ -7691,19 +7800,17 @@ impl AcpProcess {
                     .with_diagnostic("rpcMessage", rpc_message)
                     .with_diagnostic("stderrSummary", stderr_summary))
                 } else if method == AcpOperation::SessionPrompt.method()
-                    && provider_access_requires_user_action(&rpc_message)
+                    && let Some(failure_kind) = classify_provider_access_failure(&rpc_message)
                 {
-                    Err(VibexError::provider(
-                        "provider_access_unavailable",
-                        "The model provider rejected the request because account usage is unavailable",
+                    Err(
+                        VibexError::provider("provider_access_unavailable", failure_kind.message())
+                            .with_recovery_hint(failure_kind.recovery_hint())
+                            .with_diagnostic("accessFailureKind", failure_kind.as_str())
+                            .with_diagnostic("method", method)
+                            .with_diagnostic("rpcCode", failure.code)
+                            .with_diagnostic("rpcMessage", rpc_message)
+                            .with_diagnostic("stderrSummary", stderr_summary),
                     )
-                    .with_recovery_hint(
-                        "Recharge or enable a usable resource package for this API key, or switch to another configured provider/model.",
-                    )
-                    .with_diagnostic("method", method)
-                    .with_diagnostic("rpcCode", failure.code)
-                    .with_diagnostic("rpcMessage", rpc_message)
-                    .with_diagnostic("stderrSummary", stderr_summary))
                 } else {
                     // §7.2 error taxonomy: `-32601` is a single-operation
                     // downgrade signal; callers inspect `protocolErrorKind`
@@ -27561,12 +27668,40 @@ mod tests {
     /// so a retry cannot fix it.
     #[test]
     fn account_exhaustion_is_an_account_failure_in_rpc_text_too() {
-        assert!(provider_access_requires_user_action(
-            "Upstream request failed: Insufficient account funds"
-        ));
-        assert!(provider_access_requires_user_action(
-            "AI_APICallError: Insufficient funds"
-        ));
+        assert_eq!(
+            classify_provider_access_failure("Upstream request failed: Insufficient account funds"),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("AI_APICallError: Insufficient funds"),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure(
+                "HTTP 402: Your credit balance is too low to access the API"
+            ),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("AI credits balance is too low"),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("{\"error\":{\"code\":\"insufficient_quota\"}}"),
+            Some(ProviderAccessFailureKind::QuotaExceeded)
+        );
+        assert_eq!(
+            classify_provider_access_failure("You exceeded your current quota"),
+            Some(ProviderAccessFailureKind::QuotaExceeded)
+        );
+        assert_eq!(
+            classify_provider_access_failure("Rate limit exceeded, retry after 30s"),
+            Some(ProviderAccessFailureKind::RateLimit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("Request id 4020 timed out on socket"),
+            None
+        );
     }
 
     #[tokio::test]

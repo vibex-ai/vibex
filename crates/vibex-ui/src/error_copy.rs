@@ -45,6 +45,18 @@ const RUNTIME_ERRORS: &[ErrorCopy] = &[
         zh_tw: "模型供應商拒絕了請求，因為帳戶用量無法使用",
     },
     ErrorCopy {
+        code: "provider_access_unavailable",
+        en: "The model provider rejected the request because account credits are exhausted",
+        zh_cn: "账户余额或积分已耗尽，请充值、切换其他 Agent 账号或配置备用供应商",
+        zh_tw: "帳戶餘額或額度已耗盡，請加值、切換其他 Agent 帳號或設定備用供應商",
+    },
+    ErrorCopy {
+        code: "provider_access_unavailable",
+        en: "The model provider rejected the request because the current quota limit was reached",
+        zh_cn: "当前订阅额度窗口已达上限，请等待重置、切换其他 Agent 账号或使用备用供应商",
+        zh_tw: "目前訂閱額度視窗已達上限，請等待重設、切換其他 Agent 帳號或使用備用供應商",
+    },
+    ErrorCopy {
         code: "provider_authentication_required",
         en: "Agent authentication is required",
         zh_cn: "需要先完成 Agent 身份验证",

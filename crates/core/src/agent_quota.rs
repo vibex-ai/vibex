@@ -239,6 +239,52 @@ impl AgentSubscriptionQuota {
             .filter_map(AgentQuotaWindow::effective_remaining_percent)
             .min_by(|left, right| left.total_cmp(right))
     }
+
+    /// Returns the most constrained non-unlimited quota window, falling back to
+    /// [`Self::primary_window`] when no percentage window is available.
+    pub fn tightest_window(&self) -> Option<&AgentQuotaWindow> {
+        self.windows
+            .iter()
+            .filter(|window| !window.unlimited)
+            .filter_map(|window| {
+                window
+                    .effective_remaining_percent()
+                    .map(|remaining| (window, remaining))
+            })
+            .min_by(|(_, left), (_, right)| left.total_cmp(right))
+            .map(|(window, _)| window)
+            .or_else(|| self.primary_window())
+    }
+}
+
+/// Lifecycle transition reported for an Agent's subscription quota window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentQuotaLimitNoticeKind {
+    /// Usage crossed 90% of the window allowance.
+    Warning90,
+    /// Usage reached 100% and requests may be blocked until reset.
+    Exhausted,
+    /// A previously warned or exhausted window reset and quota is available again.
+    Recovered,
+}
+
+/// Deduplicated quota-threshold notice pushed from the authoritative runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQuotaLimitNotice {
+    pub agent_id: AgentId,
+    pub agent_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    pub window_id: String,
+    pub window_label: String,
+    pub kind: AgentQuotaLimitNoticeKind,
+    /// Rounded used percentage (`0..=100`).
+    pub used_percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    pub observed_at_ms: i64,
 }
 
 /// Snapshot of subscription quotas across all supported user-visible Agents.
