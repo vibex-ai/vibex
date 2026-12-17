@@ -52,7 +52,7 @@ use gpui::{
     SystemWindowTab, Task, TextInputConfiguration, TextInputStateChange, ThermalState,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButtonLayout,
     WindowControlArea, WindowControls, WindowDecorations, WindowInsets, WindowParams,
-    WindowVisibility, WindowingRequest, accesskit, layer_shell,
+    WindowVisibility, WindowingRequest, accesskit,
 };
 #[cfg(target_os = "windows")]
 use raw_window_handle::{
@@ -971,10 +971,6 @@ impl PlatformWindow for WindowsFrameScheduleWindow {
 
     fn set_exclusive_zone(&self, zone: Pixels) {
         self.inner.set_exclusive_zone(zone);
-    }
-
-    fn set_exclusive_edge(&self, edge: layer_shell::Anchor) {
-        self.inner.set_exclusive_edge(edge);
     }
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
