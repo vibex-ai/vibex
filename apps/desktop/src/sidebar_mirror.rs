@@ -442,6 +442,25 @@ impl SidebarMirrorRegistry {
         cache_changed
     }
 
+    /// Updates only the organization snapshot of an existing mirror in place,
+    /// returning `true` when the cached mirror payload changed.
+    pub fn update_organization(
+        &mut self,
+        runtime_id: &str,
+        organization: RemoteSidebarOrganizationSnapshot,
+    ) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if mirror.organization.as_ref() == Some(&organization) {
+            return false;
+        }
+        mirror.organization = Some(organization);
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
     pub fn mark_offline(&mut self, runtime_id: &str) {
         if let Some(mirror) = self.mirrors.get_mut(runtime_id) {
             mirror.is_live = false;

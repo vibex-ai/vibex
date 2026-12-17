@@ -612,6 +612,74 @@ impl SidebarOrganizationState {
         true
     }
 
+    /// Re-keys an existing folder from `from` to `to` across `folders`,
+    /// `placements`, collapse state, and archived parent pointers.
+    ///
+    /// Used when a client creates a folder optimistically with a local ID and
+    /// later receives the authoritative server-minted ID while follow-up edits
+    /// (such as an active inline rename) are still pending.
+    pub fn remap_folder_id(&mut self, from: &str, to: &str) -> bool {
+        let Some(to) = bounded_text(to, SIDEBAR_ITEM_ID_MAX_CHARS) else {
+            return false;
+        };
+        if from == to || self.folders.contains_key(&to) {
+            return false;
+        }
+        let Some(folder) = self.folders.remove(from) else {
+            return false;
+        };
+        self.folders.insert(to.clone(), folder);
+        for placement in &mut self.placements {
+            if matches!(&placement.item, SidebarOrganizationItem::Folder(id) if id == from) {
+                placement.item = SidebarOrganizationItem::Folder(to.clone());
+            }
+            if placement.parent_folder_id.as_deref() == Some(from) {
+                placement.parent_folder_id = Some(to.clone());
+            }
+        }
+        if self.collapsed_folder_ids.remove(from) {
+            self.collapsed_folder_ids.insert(to.clone());
+        }
+        for archived in self.archived_folders.values_mut() {
+            if archived.original_parent_folder_id.as_deref() == Some(from) {
+                archived.original_parent_folder_id = Some(to.clone());
+            }
+            if archived.archived_parent_folder_id.as_deref() == Some(from) {
+                archived.archived_parent_folder_id = Some(to.clone());
+            }
+        }
+        for archived in self.archived_groups.values_mut() {
+            if archived.original_parent_folder_id.as_deref() == Some(from) {
+                archived.original_parent_folder_id = Some(to.clone());
+            }
+        }
+        true
+    }
+
+    /// Re-keys an existing session group from `from` to `to` across `groups`,
+    /// `placements`, and collapse state.
+    pub fn remap_group_id(&mut self, from: &str, to: &str) -> bool {
+        let Some(to) = bounded_text(to, SIDEBAR_ITEM_ID_MAX_CHARS) else {
+            return false;
+        };
+        if from == to || self.groups.contains_key(&to) {
+            return false;
+        }
+        let Some(group) = self.groups.remove(from) else {
+            return false;
+        };
+        self.groups.insert(to.clone(), group);
+        for placement in &mut self.placements {
+            if matches!(&placement.item, SidebarOrganizationItem::Group(id) if id == from) {
+                placement.item = SidebarOrganizationItem::Group(to.clone());
+            }
+        }
+        if self.collapsed_group_ids.remove(from) {
+            self.collapsed_group_ids.insert(to);
+        }
+        true
+    }
+
     pub fn folder_name_available(&self, folder_id: &str, name: &str) -> bool {
         let Some(name) = bounded_text(name, SIDEBAR_FOLDER_NAME_MAX_CHARS) else {
             return false;
@@ -4969,5 +5037,60 @@ mod tests {
                 "sort={sort:?} should keep a new session filed in a folder below pinned and above subfolders/groups"
             );
         }
+    }
+
+    #[test]
+    fn remap_folder_and_group_ids_rekey_placements_collapse_and_allow_immediate_rename() {
+        let mut state = SidebarOrganizationState::default();
+        assert!(state.create_folder("local-folder", "New Folder", Some("proj-1".into()), None));
+        state.collapsed_folder_ids.insert("local-folder".into());
+        state.placements.push(SidebarOrganizationPlacement {
+            item: SidebarOrganizationItem::Session("sess-1".into()),
+            parent_folder_id: Some("local-folder".into()),
+        });
+        assert!(state.create_group(
+            "local-group",
+            "Draft Group",
+            "proj-1",
+            "ws-1",
+            &["sess-2".to_string()],
+            &BTreeMap::from([("sess-2".into(), "ws-1".into())]),
+            Some("local-folder".into()),
+        ));
+        state.collapsed_group_ids.insert("local-group".into());
+
+        assert!(state.remap_folder_id("local-folder", "server-folder"));
+        assert!(!state.folders.contains_key("local-folder"));
+        assert!(state.folders.contains_key("server-folder"));
+        assert!(state.collapsed_folder_ids.contains("server-folder"));
+        assert!(!state.collapsed_folder_ids.contains("local-folder"));
+        assert_eq!(
+            state.parent_of(&SidebarOrganizationItem::Session("sess-1".into())),
+            Some("server-folder".into())
+        );
+        assert_eq!(
+            state.parent_of(&SidebarOrganizationItem::Group("local-group".into())),
+            Some("server-folder".into())
+        );
+        assert!(state.rename_folder("server-folder", "Renamed Folder"));
+        assert_eq!(
+            state.folder("server-folder").map(|f| f.name.as_str()),
+            Some("Renamed Folder")
+        );
+
+        assert!(state.remap_group_id("local-group", "server-group"));
+        assert!(!state.groups.contains_key("local-group"));
+        assert!(state.groups.contains_key("server-group"));
+        assert!(state.collapsed_group_ids.contains("server-group"));
+        assert!(!state.collapsed_group_ids.contains("local-group"));
+        assert_eq!(
+            state.parent_of(&SidebarOrganizationItem::Group("server-group".into())),
+            Some("server-folder".into())
+        );
+        assert!(state.rename_group("server-group", "Final Group"));
+        assert_eq!(
+            state.group("server-group").map(|g| g.name.as_str()),
+            Some("Final Group")
+        );
     }
 }

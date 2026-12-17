@@ -1336,7 +1336,95 @@ impl SidebarOrganizationView {
                     }
                     _ => false,
                 };
-                if moved || project_order_changed {
+                let session_order_changed = if moving
+                    .iter()
+                    .any(|item| matches!(item, SidebarOrganizationItem::Session(_)))
+                {
+                    let explicit_session_reorder = match (anchor, position) {
+                        (
+                            Some(RemoteSidebarItemRef {
+                                kind: RemoteSidebarItemKind::Session,
+                                id: target_id,
+                            }),
+                            RemoteSidebarDropPosition::Before | RemoteSidebarDropPosition::After,
+                        ) if moving
+                            .iter()
+                            .all(|item| matches!(item, SidebarOrganizationItem::Session(_))) =>
+                        {
+                            Some((
+                                target_id.as_str(),
+                                matches!(position, RemoteSidebarDropPosition::After),
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let moving_session_ids = moving
+                        .iter()
+                        .filter_map(|item| match item {
+                            SidebarOrganizationItem::Session(id) => Some(id.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if moved {
+                        let mut seen = BTreeSet::new();
+                        let mut next_order = self
+                            .organization
+                            .placements
+                            .iter()
+                            .filter_map(|placement| match &placement.item {
+                                SidebarOrganizationItem::Session(id) if seen.insert(id.clone()) => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        for id in &self.session_order {
+                            if seen.insert(id.clone()) {
+                                next_order.push(id.clone());
+                            }
+                        }
+                        if let Some((target_id, after)) = explicit_session_reorder {
+                            let _ = move_workspace_ids_relative(
+                                &mut next_order,
+                                &moving_session_ids,
+                                Some(target_id),
+                                after,
+                            );
+                        }
+                        let changed = next_order != self.session_order
+                            || (explicit_session_reorder.is_some()
+                                && self.session_order_anchored_at_ms == 0);
+                        if changed {
+                            self.session_order = next_order;
+                            self.session_order_anchored_at_ms =
+                                current_unix_timestamp_ms().max(self.session_order_anchored_at_ms);
+                        }
+                        changed
+                    } else if let Some((target_id, after)) = explicit_session_reorder
+                        && !self.session_order.is_empty()
+                    {
+                        let mut next_order = self.session_order.clone();
+                        let outcome = move_workspace_ids_relative(
+                            &mut next_order,
+                            &moving_session_ids,
+                            Some(target_id),
+                            after,
+                        );
+                        if matches!(outcome, WorkspaceMoveOutcome::Moved) {
+                            self.session_order = next_order;
+                            self.session_order_anchored_at_ms =
+                                current_unix_timestamp_ms().max(self.session_order_anchored_at_ms);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if moved || project_order_changed || session_order_changed {
                     SidebarMutationEffect::ORGANIZATION.into()
                 } else {
                     SidebarMutationOutcome::AlreadyApplied
@@ -1869,6 +1957,14 @@ enum WorkspaceMoveOutcome {
     Illegal,
     Moved,
     Unchanged,
+}
+
+fn current_unix_timestamp_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// Root-level children under `parent_folder_id`: root folders and projects, in
@@ -4044,6 +4140,147 @@ mod tests {
                 SidebarOrganizationItem::Session("session-a".into()),
                 SidebarOrganizationItem::Session("session-b".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_remote_session_reorder_updates_session_order_and_survives_reconciliation() {
+        let mut view = view_with_folder();
+        view.session_order = vec!["session-a".to_string(), "session-b".to_string()];
+
+        let outcome = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::MoveItems {
+                    items: vec![RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Session,
+                        id: "session-b".to_string(),
+                    }],
+                    anchor: Some(RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Session,
+                        id: "session-a".to_string(),
+                    }),
+                    position: RemoteSidebarDropPosition::Before,
+                    project_id: Some("project-1".to_string()),
+                },
+                &session_projects(),
+                &session_workspaces(),
+                "unused",
+                "unused",
+            )
+            .expect("reordering sessions within a project is legal");
+        assert!(matches!(
+            outcome,
+            SidebarMutationOutcome::Applied(effect) if effect.organization
+        ));
+        assert_eq!(
+            view.session_order,
+            vec!["session-b".to_string(), "session-a".to_string()]
+        );
+        assert!(view.session_order_anchored_at_ms > 0);
+
+        // Round-trip through DesktopUiStateV1 persistence and wire snapshot.
+        let mut ui_state = crate::DesktopUiStateV1::default();
+        view.apply_to_desktop_ui_state(&mut ui_state);
+        let reloaded = SidebarOrganizationView::from_remote(
+            &SidebarOrganizationView::from_desktop_ui_state(&ui_state).to_remote(),
+        );
+        assert_eq!(
+            reloaded.session_order,
+            vec!["session-b".to_string(), "session-a".to_string()]
+        );
+        assert_eq!(
+            reloaded.session_order_anchored_at_ms,
+            view.session_order_anchored_at_ms
+        );
+
+        // Reconciling with reloaded session_order keeps session-b ahead of session-a.
+        let mut reconciled = reloaded.organization.clone();
+        let ordered_session_projects = reloaded
+            .session_order
+            .iter()
+            .map(|id| (id.clone(), "project-1".to_string()))
+            .collect::<Vec<_>>();
+        let valid_sessions = BTreeSet::from(["session-a".to_string(), "session-b".to_string()]);
+        reconciled.reconcile_with_group_members_and_pins(
+            &["project-1".to_string()],
+            &ordered_session_projects,
+            &valid_sessions,
+            &BTreeSet::new(),
+        );
+        let items = sidebar_project_items(
+            &reconciled,
+            "project-1",
+            &reloaded.session_order,
+            &BTreeSet::new(),
+            None,
+        );
+        let session_items = items
+            .into_iter()
+            .filter(|item| matches!(item, SidebarOrganizationItem::Session(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            session_items,
+            vec![
+                SidebarOrganizationItem::Session("session-b".into()),
+                SidebarOrganizationItem::Session("session-a".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn moving_a_session_relative_to_a_folder_also_persists_session_order() {
+        let mut view = view_with_folder();
+        view.session_order = vec!["session-a".to_string(), "session-b".to_string()];
+        // Move session-b before folder-1 (currently [session-a, session-b, folder-1] ->
+        // first move folder-1 before session-a so root is [folder-1, session-a, session-b]).
+        let _ = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::MoveItems {
+                    items: vec![RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Folder,
+                        id: "folder-1".to_string(),
+                    }],
+                    anchor: Some(RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Session,
+                        id: "session-a".to_string(),
+                    }),
+                    position: RemoteSidebarDropPosition::Before,
+                    project_id: Some("project-1".to_string()),
+                },
+                &session_projects(),
+                &session_workspaces(),
+                "unused",
+                "unused",
+            )
+            .expect("moving folder before session is legal");
+
+        let outcome = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::MoveItems {
+                    items: vec![RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Session,
+                        id: "session-b".to_string(),
+                    }],
+                    anchor: Some(RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Folder,
+                        id: "folder-1".to_string(),
+                    }),
+                    position: RemoteSidebarDropPosition::Before,
+                    project_id: Some("project-1".to_string()),
+                },
+                &session_projects(),
+                &session_workspaces(),
+                "unused",
+                "unused",
+            )
+            .expect("moving session before folder is legal");
+        assert!(matches!(
+            outcome,
+            SidebarMutationOutcome::Applied(effect) if effect.organization
+        ));
+        assert_eq!(
+            view.session_order,
+            vec!["session-b".to_string(), "session-a".to_string()]
         );
     }
 }
