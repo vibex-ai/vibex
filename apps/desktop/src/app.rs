@@ -14284,6 +14284,8 @@ pub struct VibexWorkbench {
     pending_scoped_new_session_runtime: Option<String>,
     /// Optional project target paired with `pending_scoped_new_session_runtime`.
     pending_scoped_new_session_project: Option<ProjectId>,
+    /// Whether `pending_scoped_new_session_runtime` should also open the project picker menu on arrival.
+    pending_scoped_new_project_menu: bool,
     /// Background L1 mirror pump keeping `"local"` live while a remote is focal.
     local_sidebar_pump_task: Option<Task<()>>,
     /// Active drop target (runtime id + before/after) while dragging an instance tab or grouped section.
@@ -14808,6 +14810,7 @@ pub struct VibexWorkbench {
     new_session_workspace: NewSessionWorkspaceState,
     new_session_instance_menu_open: bool,
     pending_new_session_workspace_setup: Option<NewSessionOpenTarget>,
+    pending_new_session_open_project_menu: bool,
     new_session_workspace_mode_menu_open: bool,
     new_session_worktree_input_syncing: bool,
     new_session_eligibility_error: Option<String>,
@@ -16805,6 +16808,7 @@ impl VibexWorkbench {
             pending_scoped_session_locate: false,
             pending_scoped_new_session_runtime: None,
             pending_scoped_new_session_project: None,
+            pending_scoped_new_project_menu: false,
             local_sidebar_pump_task: None,
             sidebar_runtime_drop_target: None,
             sidebar_runtime_dragging_id: None,
@@ -17032,6 +17036,7 @@ impl VibexWorkbench {
             new_session_workspace,
             new_session_instance_menu_open: false,
             pending_new_session_workspace_setup: None,
+            pending_new_session_open_project_menu: false,
             new_session_workspace_mode_menu_open: false,
             new_session_worktree_input_syncing: false,
             new_session_eligibility_error: None,
@@ -29212,6 +29217,7 @@ impl VibexWorkbench {
         // finish draining even if the user immediately focuses another machine.
         self.new_session_instance_menu_open = false;
         self.pending_new_session_workspace_setup = None;
+        self.pending_new_session_open_project_menu = false;
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -32286,6 +32292,7 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
         self.runtime_pool.release_loopback_port(&pending_id);
         self.runtime_note = None;
         self.runtime_status = RuntimeStatus::Ready;
@@ -32761,6 +32768,7 @@ impl VibexWorkbench {
         }
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
         self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
         self.pending_scoped_session_record_history = record_history;
         self.pending_scoped_session_locate = locate_in_sidebar;
@@ -32784,6 +32792,7 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_project_menu = false;
             self.open_new_session(None, window, cx);
             return;
         }
@@ -32798,6 +32807,44 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
+        self.switch_to_runtime(runtime_id, cx);
+    }
+
+    /// Opens the new-project chooser flow targeting `runtime_id`. Swaps focal
+    /// authority on demand when the requested runtime is not currently focal,
+    /// then opens the new-session project picker menu upon arrival.
+    fn open_new_project_on_runtime(
+        &mut self,
+        runtime_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
+        {
+            self.pending_scoped_new_session_runtime = None;
+            self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_project_menu = false;
+            self.open_new_project_session(window, cx);
+            return;
+        }
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::Single {
+                runtime_id: runtime_id.clone(),
+            };
+            self.queue_ui_state();
+        }
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
+        self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = true;
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -32819,6 +32866,7 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_project_menu = false;
             self.open_new_session(Some(NewSessionOpenTarget::Project(project_id)), window, cx);
             return;
         }
@@ -32833,6 +32881,7 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = Some(project_id);
+        self.pending_scoped_new_project_menu = false;
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -34373,6 +34422,22 @@ impl VibexWorkbench {
                 });
             }),
         );
+        let project_entity = menu_entity.clone();
+        let project_rt_id = menu_rt_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text(
+                "New project on this instance",
+                "在此实例新建项目",
+                "在此執行個體新建專案",
+            ))
+            .icon(IconName::FolderOpen)
+            .disabled(!editable)
+            .on_click(move |_, window, cx| {
+                let _ = project_entity.update(cx, |this, cx| {
+                    this.open_new_project_on_runtime(project_rt_id.clone(), window, cx);
+                });
+            }),
+        );
         let folder_entity = menu_entity.clone();
         let folder_rt_id = menu_rt_id.clone();
         menu = menu.item(
@@ -35752,6 +35817,7 @@ impl VibexWorkbench {
                                 }
                             }
                             let mut scoped_new_session_target: Option<Option<ProjectId>> = None;
+                            let mut scoped_open_project_menu = false;
                             if let Some(target_rt) =
                                 this.pending_scoped_new_session_runtime.as_ref()
                                 && this.runtime_registry.active_runtime_id() == target_rt.as_str()
@@ -35759,6 +35825,8 @@ impl VibexWorkbench {
                                 this.pending_scoped_new_session_runtime = None;
                                 scoped_new_session_target =
                                     Some(this.pending_scoped_new_session_project.take());
+                                scoped_open_project_menu =
+                                    std::mem::take(&mut this.pending_scoped_new_project_menu);
                                 this.new_session_open = true;
                                 this.new_session_folder_id = None;
                                 this.new_session_group_id = None;
@@ -35970,6 +36038,9 @@ impl VibexWorkbench {
                                         this.queue_ui_state();
                                     }
                                     this.pending_new_session_workspace_setup = Some(target);
+                                }
+                                if scoped_open_project_menu {
+                                    this.pending_new_session_open_project_menu = true;
                                 }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
@@ -75630,31 +75701,33 @@ impl VibexWorkbench {
                                         this.locate_selected_session(window, cx)
                                     })),
                             )
-                            .child(
-                                Button::new("sidebar-new-project")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .icon(IconName::Plus)
-                                    .tooltip(strings.sidebar_new_project)
-                                    .disabled(new_project_disabled)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(target_rt) =
-                                            new_project_target_runtime_id.as_deref()
-                                            && !this.is_focal_sidebar_runtime(target_rt)
-                                        {
-                                            this.open_new_session_on_runtime(
-                                                target_rt.to_string(),
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
-                                            this.open_new_project_session(window, cx);
-                                        }
-                                    })),
-                            ),
+                            .when(!is_grouped_mode, |this| {
+                                this.child(
+                                    Button::new("sidebar-new-project")
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .icon(IconName::Plus)
+                                        .tooltip(strings.sidebar_new_project)
+                                        .disabled(new_project_disabled)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(target_rt) =
+                                                new_project_target_runtime_id.as_deref()
+                                                && !this.is_focal_sidebar_runtime(target_rt)
+                                            {
+                                                this.open_new_project_on_runtime(
+                                                    target_rt.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.open_new_project_session(window, cx);
+                                            }
+                                        })),
+                                )
+                            }),
                     ),
             )
             .when_some(aggregated_tabs_strip, |this, strip| this.child(strip))
@@ -127371,11 +127444,24 @@ impl Render for VibexWorkbench {
             });
         }
         if let Some(target) = self.pending_new_session_workspace_setup.take() {
+            let open_project_menu = std::mem::take(&mut self.pending_new_session_open_project_menu);
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = workbench.update(cx, |this, cx| {
                     if this.new_session_open {
                         this.select_new_session_target(target, window, cx);
+                        if open_project_menu {
+                            this.set_new_session_project_menu_open(true, window, cx);
+                        }
+                    }
+                });
+            });
+        } else if std::mem::take(&mut self.pending_new_session_open_project_menu) {
+            let workbench = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = workbench.update(cx, |this, cx| {
+                    if this.new_session_open {
+                        this.set_new_session_project_menu_open(true, window, cx);
                     }
                 });
             });
@@ -171048,6 +171134,7 @@ mod route_picker_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(gpui_component::init);
+        cx.update(gpui_tokio::init);
         let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
         let slot = workbench.clone();
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -171318,6 +171405,48 @@ mod route_picker_tests {
             );
             assert_eq!(this.selected_session_id, Some(focal_sess));
         });
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                // Non-focal New Project routes to the requested runtime and marks the project picker
+                // menu to open once the runtime switch arrives.
+                this.open_new_project_on_runtime("remote-c".to_string(), window, cx);
+                assert_eq!(
+                    this.pending_scoped_new_session_runtime.as_deref(),
+                    Some("remote-c")
+                );
+                assert!(this.pending_scoped_new_project_menu);
+
+                // Reset pending switch state and confirm New Session does NOT set project-menu flag.
+                this.runtime_switch_pending = None;
+                this.open_new_session_on_runtime("remote-c".to_string(), window, cx);
+                assert_eq!(
+                    this.pending_scoped_new_session_runtime.as_deref(),
+                    Some("remote-c")
+                );
+                assert!(!this.pending_scoped_new_project_menu);
+                this.boot_task = None;
+                this.runtime_switch_pending = None;
+            });
+        });
+
+        // Verify top-toolbar New Project is hidden in Grouped mode and routed via
+        // `open_new_project_on_runtime` in Tabs mode and each Grouped instance menu.
+        let source = include_str!("app.rs");
+        let sidebar = source
+            .split_once("    fn render_agent_sidebar(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_sidebar_toolbar_more_menu("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar should remain inspectable");
+        assert!(sidebar.contains(".when(!is_grouped_mode, |this| {"));
+        assert!(sidebar.contains("this.open_new_project_on_runtime("));
+
+        let instance_menu = source
+            .split_once("    fn build_aggregated_runtime_menu(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_aggregated_instance_tabs("))
+            .map(|(body, _)| body)
+            .expect("build_aggregated_runtime_menu should remain inspectable");
+        assert!(instance_menu.contains("this.open_new_project_on_runtime("));
     }
 
     #[gpui::test]
