@@ -11246,6 +11246,7 @@ dependencies = [
  "vibex-git",
  "vibex-relay",
  "vibex-terminal",
+ "vibex-workspace-snapshot",
  "x25519-dalek",
 ]
 

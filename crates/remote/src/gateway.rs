@@ -7568,6 +7568,8 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "create_pairing_offer"
             | "cancel_pairing_offer"
             | "revoke_device"
+            | "project_port_export_start"
+            | "project_port_release"
     )
 }
 
@@ -8215,6 +8217,7 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_CATALOG_DELTA_V1,
         REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
         REMOTE_CAPABILITY_EVENT_REPLAY_V1,
+        vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1,
     ]
     .into_iter()
     .map(str::to_string)
@@ -13968,6 +13971,87 @@ mod tests {
             .expect("shutdown must abort the in-flight task");
         assert_eq!(rpcs.in_flight(), 0);
         assert!(rpcs.acquire(&request).is_ok());
+    }
+
+    /// The Project Port RPCs are advertised, and classified like every other
+    /// workbench request.
+    #[test]
+    fn project_port_rpcs_are_advertised_classified_and_idempotent() {
+        use vibex_core::project_port::{
+            ProjectPortChunkRequest, ProjectPortExportStartRequest, ProjectPortTransferRequest,
+            REMOTE_CAPABILITY_PROJECT_PORT_V1,
+        };
+        use vibex_core::remote::{
+            RemoteProjectPortChunkRequest, RemoteProjectPortExportStartRequest,
+            RemoteProjectPortTransferRequest,
+        };
+        assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_PROJECT_PORT_V1.to_string()));
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let transfer = ProjectPortTransferRequest {
+            transfer_id: "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21".to_string(),
+        };
+        let rpc = |payload: vibex_core::RemoteWorkbenchRequest| {
+            let kind = serde_json::to_value(&payload).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (
+                kind,
+                RemoteRpcRequestV2::new(
+                    RemoteOperationKind::WorkspaceFile,
+                    Some(serde_json::to_value(payload).unwrap()),
+                ),
+            )
+        };
+        let (start_kind, start) = rpc(vibex_core::RemoteWorkbenchRequest::ProjectPortExportStart(
+            RemoteProjectPortExportStartRequest {
+                auth: auth.clone(),
+                request: ProjectPortExportStartRequest {
+                    project_id: vibex_core::ProjectId::new(),
+                    selection: Default::default(),
+                },
+            },
+        ));
+        let (release_kind, release) = rpc(vibex_core::RemoteWorkbenchRequest::ProjectPortRelease(
+            RemoteProjectPortTransferRequest {
+                auth: auth.clone(),
+                request: transfer.clone(),
+            },
+        ));
+        let (status_kind, status) =
+            rpc(vibex_core::RemoteWorkbenchRequest::ProjectPortExportStatus(
+                RemoteProjectPortTransferRequest {
+                    auth: auth.clone(),
+                    request: transfer.clone(),
+                },
+            ));
+        let (chunk_kind, chunk) = rpc(
+            vibex_core::RemoteWorkbenchRequest::ProjectPortDownloadChunk(
+                RemoteProjectPortChunkRequest {
+                    auth,
+                    request: ProjectPortChunkRequest {
+                        transfer_id: transfer.transfer_id,
+                        part_id: "manifest".to_string(),
+                        chunk_index: 0,
+                    },
+                },
+            ),
+        );
+        // Starting and releasing change state on the source: never cut short,
+        // and a retry needs an idempotency key so it cannot start twice.
+        assert!(!rpc_is_cancellable(&start));
+        assert!(!rpc_is_cancellable(&release));
+        assert!(mutation_requires_idempotency(&start_kind));
+        assert!(mutation_requires_idempotency(&release_kind));
+        // Status and chunk reads are reads.
+        assert!(rpc_is_cancellable(&status));
+        assert!(rpc_is_cancellable(&chunk));
+        assert!(!mutation_requires_idempotency(&status_kind));
+        assert!(!mutation_requires_idempotency(&chunk_kind));
+        assert!(!status.is_priority() && !chunk.is_priority() && !start.is_priority());
     }
 
     /// Only an operation the server classifies as read-only is cancelled. A
