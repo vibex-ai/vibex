@@ -1894,6 +1894,11 @@ impl RemoteGateway {
                 if let Some(outbound) = session_outbound {
                     let connection_auth =
                         attachment_tasks.connection_auth(&self.inner.db_path, proof)?;
+                    let outbound = if request.is_priority() {
+                        outbound.clone()
+                    } else {
+                        attachment_tasks.bulk_or(outbound)
+                    };
                     let rpcs =
                         attachment_tasks.rpcs(state.config.max_in_flight_rpcs_per_connection);
                     let permit = match rpcs.acquire(&request) {
@@ -1905,7 +1910,6 @@ impl RemoteGateway {
                     let state = state.clone();
                     let proof = proof.clone();
                     let device_role = ticket.auth.device_role;
-                    let outbound = outbound.clone();
                     rpcs.spawn(async move {
                         let response = run_rpc_isolated(
                             state,
@@ -2029,7 +2033,7 @@ impl RemoteGateway {
                                 request.resource_id,
                                 request.after_sequence,
                                 context.session_epoch,
-                                outbound.clone(),
+                                attachment_tasks.bulk_or(outbound),
                             );
                             attachment_tasks.insert(request.attachment_id.clone(), task)?;
                         } else {
@@ -2049,7 +2053,7 @@ impl RemoteGateway {
                                 request.attachment_id.clone(),
                                 context.session_epoch,
                                 request.after_sequence,
-                                outbound.clone(),
+                                attachment_tasks.bulk_or(outbound),
                             );
                             attachment_tasks.insert(request.attachment_id.clone(), task)?;
                         } else {
@@ -2746,6 +2750,9 @@ pub struct RelayAttachmentTasks {
     /// The session's authentication, established at its first RPC and
     /// answering for every RPC after it; see `connection_auth`.
     connection_auth: Option<ConnectionAuth>,
+    /// Where bulk traffic goes when the desktop's Relay writer keeps it apart
+    /// from everything else; see [`RelayAttachmentTasks::set_bulk_outbound`].
+    bulk_outbound: Option<mpsc::Sender<RelayRemoteOutbound>>,
 }
 
 impl std::fmt::Debug for RelayAttachmentTasks {
@@ -2762,6 +2769,32 @@ impl std::fmt::Debug for RelayAttachmentTasks {
 }
 
 impl RelayAttachmentTasks {
+    /// Sends this session's bulk traffic on `sender` instead of the session
+    /// outbound: the responses to RPCs that are not
+    /// [`RemoteRpcRequestV2::is_priority`], and binary attachment streams
+    /// (terminal output, file downloads). Interactive responses, events,
+    /// keepalives and `Close` stay on the session outbound.
+    ///
+    /// A Relay writer that paces a slow device can then stop reading bulk
+    /// traffic when too much of it waits, and the producers block on this
+    /// channel (a background RPC keeps its pending slot until its response
+    /// is queued), while the session outbound is always read: nothing urgent
+    /// ever waits behind a backlog of bulk frames.
+    pub fn set_bulk_outbound(&mut self, sender: mpsc::Sender<RelayRemoteOutbound>) {
+        self.bulk_outbound = Some(sender);
+    }
+
+    /// The channel for bulk traffic: the one set by
+    /// [`Self::set_bulk_outbound`], else the session outbound.
+    fn bulk_or(
+        &self,
+        session_outbound: &mpsc::Sender<RelayRemoteOutbound>,
+    ) -> mpsc::Sender<RelayRemoteOutbound> {
+        self.bulk_outbound
+            .clone()
+            .unwrap_or_else(|| session_outbound.clone())
+    }
+
     /// The session's connection context for `proof`, established from the
     /// store the first time. A context that was rejected stays rejected: it
     /// answers every later RPC with its error until the session is replaced,
@@ -13507,6 +13540,66 @@ mod tests {
             }
             other => panic!("expected synchronous RpcResponse, got {other:?}"),
         }
+
+        // 6. With a bulk outbound set (the desktop's paced Relay writer), a
+        //    background RPC answers there, and an interactive one still
+        //    answers on the session outbound, which is never throttled.
+        let (bulk_tx, mut bulk_rx) = mpsc::channel(4);
+        attachments.set_bulk_outbound(bulk_tx);
+        release.notify_one();
+        let background_id = RequestId::new();
+        assert!(
+            gateway
+                .relay_process_json(
+                    &ctx,
+                    make_discover_rpc(background_id.clone()),
+                    &subs,
+                    Some(&auth),
+                    Some(&outbound_tx),
+                    &mut attachments,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let background = tokio::time::timeout(Duration::from_secs(1), bulk_rx.recv())
+            .await
+            .expect("a background RPC answers on the bulk outbound")
+            .unwrap();
+        assert!(matches!(
+            background,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(ref resp))
+                if resp.request_id == background_id
+        ));
+        release.notify_one();
+        let interactive_id = RequestId::new();
+        let mut interactive = make_discover_rpc(interactive_id.clone());
+        if let RemoteJsonMessageV2::RpcRequest(request) = &mut interactive {
+            request.timeout_class = vibex_core::RemoteTimeoutClass::Interactive;
+        }
+        gateway
+            .relay_process_json(
+                &ctx,
+                interactive,
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        let interactive_resp = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(resp)) = frame {
+                    return resp;
+                }
+            }
+            panic!("session_outbound closed before the interactive RpcResponse arrived");
+        })
+        .await
+        .expect("an interactive RPC answers on the session outbound");
+        assert_eq!(interactive_resp.request_id, interactive_id);
+        assert!(bulk_rx.try_recv().is_err());
     }
 
     /// A command-discovery source that parks until released and reports when
