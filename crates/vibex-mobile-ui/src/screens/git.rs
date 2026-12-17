@@ -1504,8 +1504,23 @@ fn history_list(
             })
         })
         .estimated_item_size(px(HISTORY_ROW_HEIGHT))
-        // Reaching the end walks one more page back through the history.
-        .on_load_more(move || on_load_more())
+        // Reaching the end walks one more page back through the history, and
+        // `on_prefetch` starts fetching once downward lookahead reaches the
+        // tail of the loaded commits.
+        .on_load_more({
+            let on_load_more = on_load_more.clone();
+            move || on_load_more()
+        })
+        .on_prefetch(move |range: &std::ops::RangeInclusive<usize>| {
+            let len = history.with_untracked(Vec::len);
+            if len > 0
+                && *range.end() + 1 >= len
+                && has_more.get_untracked()
+                && !loading.get_untracked()
+            {
+                on_load_more();
+            }
+        })
         .footer(history_footer(history, has_more, loading))
         .flex_1(),
     )

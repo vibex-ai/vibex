@@ -410,21 +410,29 @@ impl Default for BotSpaceAppearance {
 }
 
 impl BotSpaceAppearance {
-    /// Combined NSH `font_scale` multiplier matching Vibex Desktop's scaled
+    /// Combined NSH scale multiplier matching Vibex Desktop's scaled
     /// interface font size (`interface_font_size_px / 14.0 * window_scale`).
     pub fn ui_font_scale(&self) -> f32 {
-        let base_size = f32::from(self.interface_font_size_px.clamp(8, 32));
-        let zoom = f32::from(self.window_scale_percent.clamp(50, 200)) / 100.0;
-        ((base_size / 14.0) * zoom).clamp(0.5, 3.0)
+        (self.font_scale() * self.ui_scale()).clamp(0.5, 3.0)
+    }
+
+    /// Proportional interface zoom factor for `nsh_platform_gpui::AppView::set_ui_scale`.
+    pub fn ui_scale(&self) -> f32 {
+        f32::from(self.window_scale_percent.clamp(50, 200)) / 100.0
+    }
+
+    /// Relative typography scale for `nsh_platform_gpui::AppView::set_font_scale`
+    /// when paired with [`Self::ui_scale`].
+    pub fn font_scale(&self) -> f32 {
+        (f32::from(self.interface_font_size_px.clamp(8, 32)) / 14.0).clamp(0.5, 3.0)
     }
 
     /// Unscaled NSH point size for code surfaces (fenced code blocks, Markdown
     /// doc editor, workspace file preview) so that once NSH multiplies by
-    /// [`Self::ui_font_scale`], the final rendered size equals
-    /// `code_font_size_px * window_scale_percent / 100.0`.
+    /// `ui_scale * font_scale` ([`Self::ui_font_scale`]), the final rendered
+    /// size equals `code_font_size_px * window_scale_percent / 100.0`.
     pub fn code_font_base_px(&self) -> f32 {
-        let zoom = f32::from(self.window_scale_percent.clamp(50, 200)) / 100.0;
-        let target_px = f32::from(self.code_font_size_px.clamp(8, 32)) * zoom;
+        let target_px = f32::from(self.code_font_size_px.clamp(8, 32)) * self.ui_scale();
         (target_px / self.ui_font_scale()).clamp(6.0, 48.0)
     }
 
@@ -1122,9 +1130,11 @@ mod tests {
     #[test]
     fn appearance_scales_interface_and_code_fonts_without_double_scaling() {
         let def = BotSpaceAppearance::default();
+        assert!((def.ui_scale() - 1.0).abs() < 1e-4);
+        assert!((def.font_scale() - 1.0).abs() < 1e-4);
         assert!((def.ui_font_scale() - 1.0).abs() < 1e-4);
         assert!((def.code_font_base_px() - 13.0).abs() < 1e-4);
-        assert!((def.code_font_base_px() * def.ui_font_scale() - 13.0).abs() < 1e-4);
+        assert!((def.code_font_base_px() * def.ui_scale() * def.font_scale() - 13.0).abs() < 1e-4);
 
         // Changing interface font size scales UI text without altering rendered code font size.
         let bigger_ui = BotSpaceAppearance {
@@ -1133,18 +1143,30 @@ mod tests {
             window_scale_percent: 100,
             ..Default::default()
         };
+        assert!((bigger_ui.ui_scale() - 1.0).abs() < 1e-4);
+        assert!((bigger_ui.font_scale() - (18.0 / 14.0)).abs() < 1e-4);
         assert!((bigger_ui.ui_font_scale() - (18.0 / 14.0)).abs() < 1e-4);
-        assert!((bigger_ui.code_font_base_px() * bigger_ui.ui_font_scale() - 13.0).abs() < 1e-3);
+        assert!(
+            (bigger_ui.code_font_base_px() * bigger_ui.ui_scale() * bigger_ui.font_scale() - 13.0)
+                .abs()
+                < 1e-3
+        );
 
-        // Window zoom scales both interface and code font sizes linearly.
+        // Window zoom scales both interface and code font sizes linearly via `ui_scale`.
         let zoomed = BotSpaceAppearance {
             interface_font_size_px: 16,
             code_font_size_px: 15,
             window_scale_percent: 125,
             ..Default::default()
         };
+        assert!((zoomed.ui_scale() - 1.25).abs() < 1e-4);
+        assert!((zoomed.font_scale() - (16.0 / 14.0)).abs() < 1e-4);
         assert!((zoomed.ui_font_scale() - ((16.0 / 14.0) * 1.25)).abs() < 1e-4);
-        assert!((zoomed.code_font_base_px() * zoomed.ui_font_scale() - (15.0 * 1.25)).abs() < 1e-3);
+        assert!(
+            (zoomed.code_font_base_px() * zoomed.ui_scale() * zoomed.font_scale() - (15.0 * 1.25))
+                .abs()
+                < 1e-3
+        );
     }
 
     #[test]

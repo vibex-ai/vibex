@@ -3336,6 +3336,54 @@ fn timeline_view(
                                         }
                                     }
                                 })
+                                // Proactive lookahead (`nsh 0.10.0`): while the
+                                // reader scrolls upward toward older history,
+                                // `on_prefetch` reports rows past the top of
+                                // the render window. Reaching index `0` only
+                                // occurs when traveling upward (`lead < 0`), so
+                                // starting the older-page fetch here loads the
+                                // next page before reaching `OLDER_TRIGGER`,
+                                // and upcoming remote Markdown images warm at
+                                // lowest priority before scrolling into view.
+                                .on_prefetch({
+                                    let on_load_older = on_load_older.clone();
+                                    move |range: &std::ops::RangeInclusive<usize>| {
+                                        if *range.start() == 0
+                                            && has_older.get_untracked()
+                                            && !loading_older.get_untracked()
+                                        {
+                                            on_load_older();
+                                        }
+                                        visible.with_untracked(|indices| {
+                                            source.with_untracked(|entries| {
+                                                for row_index in range.clone() {
+                                                    let Some(&entry_index) = indices.get(row_index)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let Some(entry) = entries.get(entry_index)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if entry.kind != EntryKind::Agent
+                                                        || !entry.body.contains("![")
+                                                    {
+                                                        continue;
+                                                    }
+                                                    for url in markdown_images(&entry.body) {
+                                                        if url.starts_with("http") {
+                                                            drop(
+                                                                nsh_core::prelude::prefetch_image(
+                                                                    url,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                })
                                 // The bar floats over the list rather than
                                 // sitting above it, so its height is the
                                 // list's own leading space: the first row

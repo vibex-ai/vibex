@@ -2135,6 +2135,70 @@ fn loading_older_history_keeps_reading_position_anchored() {
     );
 }
 
+#[component]
+fn PrefetchOlderShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let has_older = signal(true);
+    let loading = signal(false);
+    let mut entries = Vec::new();
+    for index in 0..36 {
+        let mut answer = entry(
+            &format!("s1:prefetch:{index}"),
+            EntryKind::Agent,
+            "Claude",
+            &format!(
+                "Prefetch transcript row {index}, long enough to span a couple of lines in the viewport."
+            ),
+        );
+        answer.conclusion = true;
+        entries.push(answer);
+    }
+    host.has_older = has_older;
+    host.loading_older = loading;
+    host.timeline = signal(entries);
+    host.on_load_older = Rc::new(move || loading.set(true));
+    view()
+        .size_full()
+        .child(session::session(host))
+        .child(text(move || format!("prefetch-loading={}", loading.get())))
+}
+
+#[test]
+fn older_history_prefetches_ahead_of_top_scroll_trigger() {
+    let mut config = EngineConfig::new(Root::of::<PrefetchOlderShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(700.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Good morning").unwrap();
+
+    // At rest on the latest turn, `on_prefetch` looks downward (towards the end)
+    // and must not eagerly fetch older history.
+    assert!(
+        app.screen().shows("prefetch-loading=false"),
+        "older history should not prefetch while idle at the bottom"
+    );
+
+    // Scroll upward partway through the transcript in moderate steps so the
+    // upward lookahead reaches row 0 before row 0 itself enters the viewport.
+    let mut triggered_before_top = false;
+    for _ in 0..20 {
+        app.scroll("id:transcript", px(-220.0)).unwrap();
+        if app.screen().shows("prefetch-loading=true") {
+            triggered_before_top = !app.screen().shows(
+                "Prefetch transcript row 0, long enough to span a couple of lines in the viewport.",
+            );
+            break;
+        }
+    }
+    assert!(
+        app.screen().shows("prefetch-loading=true"),
+        "scrolling upward should trigger older-history loading"
+    );
+    assert!(
+        triggered_before_top,
+        "List::on_prefetch should start loading older history before row 0 reaches the viewport"
+    );
+}
+
 #[test]
 fn short_non_scrollable_transcript_auto_loads_older_history() {
     let mut config = EngineConfig::new(Root::of::<ShortOlderShell>());

@@ -74,6 +74,7 @@ pub(super) struct BotNshHostState {
     pub _command_task: Task<()>,
     pub last_dark: bool,
     pub last_theme_overrides: Option<String>,
+    pub last_ui_scale: f32,
     pub last_font_scale: f32,
     pub last_nsh_locale: Option<nsh_core::platform::Locale>,
     pub text_system_font_count: usize,
@@ -168,7 +169,8 @@ impl VibexWorkbench {
         let animations_paused =
             reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
         let snapshot = self.build_bot_space_snapshot(cx);
-        let font_scale = snapshot.appearance.ui_font_scale();
+        let ui_scale = snapshot.appearance.ui_scale();
+        let font_scale = snapshot.appearance.font_scale();
         let nsh_locale = bot_locale_to_nsh_locale(snapshot.locale);
         let theme_overrides_json = build_bot_nsh_theme_overrides_json(&snapshot.appearance, cx);
 
@@ -202,6 +204,7 @@ impl VibexWorkbench {
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
                 let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
                 view
@@ -224,6 +227,7 @@ impl VibexWorkbench {
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
                 let _ = view.set_theme_overrides(Some(&main_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
                 view
@@ -247,6 +251,7 @@ impl VibexWorkbench {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
                 text_system_font_count,
@@ -278,6 +283,16 @@ impl VibexWorkbench {
                 });
                 host.main_view.update(cx, |v, cx| {
                     let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                });
+            }
+
+            if (host.last_ui_scale - ui_scale).abs() > 1e-4 {
+                host.last_ui_scale = ui_scale;
+                host.sidebar_view.update(cx, |v, cx| {
+                    v.set_ui_scale(ui_scale, cx);
+                });
+                host.main_view.update(cx, |v, cx| {
+                    v.set_ui_scale(ui_scale, cx);
                 });
             }
 
