@@ -259,6 +259,22 @@ impl RuntimeSidebarMirror {
             .count();
     }
 
+    /// Compares all user-visible fields (ignoring `synced_at_ms`) so background
+    /// mirror polls that produce an identical snapshot do not trigger redundant
+    /// UI redraws or projection cache invalidations.
+    pub fn visually_equivalent_to(&self, other: &Self) -> bool {
+        self.runtime_id == other.runtime_id
+            && self.display_name == other.display_name
+            && self.is_live == other.is_live
+            && self.projects == other.projects
+            && self.workspaces == other.workspaces
+            && self.sessions == other.sessions
+            && self.session_groups == other.session_groups
+            && self.organization == other.organization
+            && self.attention_session_ids == other.attention_session_ids
+            && self.running_session_count == other.running_session_count
+    }
+
     /// Compares only durable cached fields so transient running-state churn
     /// does not trigger redundant disk writes.
     pub fn cache_equivalent_to(&self, other: &Self) -> bool {
@@ -268,6 +284,17 @@ impl RuntimeSidebarMirror {
         b.synced_at_ms = None;
         a == b
     }
+}
+
+/// Outcome of upserting a [`RuntimeSidebarMirror`] into [`SidebarMirrorRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorUpsertOutcome {
+    /// Whether any visually observable field changed (caller should invalidate
+    /// that runtime's projection cache and notify the UI).
+    pub visual_changed: bool,
+    /// Whether any durable cached field changed (caller should schedule a
+    /// debounced offline-cache disk flush).
+    pub cache_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,20 +457,51 @@ impl SidebarMirrorRegistry {
     /// Updates the in-memory mirror and returns `true` when durable cached
     /// fields changed (meaning the caller should schedule a debounced flush).
     pub fn upsert(&mut self, mirror: RuntimeSidebarMirror) -> bool {
-        let cache_changed = self
-            .mirrors
-            .get(&mirror.runtime_id)
-            .is_none_or(|prev| !prev.cache_equivalent_to(&mirror));
+        self.upsert_with_barrier(mirror, false).cache_changed
+    }
+
+    /// Updates the in-memory mirror with an optional optimistic-organization
+    /// anti-rebound barrier.
+    ///
+    /// When `preserve_organization` is `true` (because the runtime has pending
+    /// or in-flight sidebar mutations), live projects, workspaces, sessions,
+    /// running counts, and attention badges are merged from `mirror` while the
+    /// existing optimistic `organization` and `session_groups` are preserved
+    /// until the mutation queue drains.
+    pub fn upsert_with_barrier(
+        &mut self,
+        mut mirror: RuntimeSidebarMirror,
+        preserve_organization: bool,
+    ) -> MirrorUpsertOutcome {
+        if preserve_organization
+            && let Some(prev) = self.mirrors.get(&mirror.runtime_id)
+            && prev.organization.is_some()
+        {
+            mirror.organization = prev.organization.clone();
+            mirror.session_groups = prev.session_groups.clone();
+        }
+        let (visual_changed, cache_changed) = match self.mirrors.get(&mirror.runtime_id) {
+            Some(prev) => (
+                !prev.visually_equivalent_to(&mirror),
+                !prev.cache_equivalent_to(&mirror),
+            ),
+            None => (true, true),
+        };
         self.mirrors.insert(mirror.runtime_id.clone(), mirror);
-        self.revision = self.revision.wrapping_add(1);
+        if visual_changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if cache_changed {
             self.dirty = true;
         }
-        cache_changed
+        MirrorUpsertOutcome {
+            visual_changed,
+            cache_changed,
+        }
     }
 
-    /// Updates only the organization snapshot of an existing mirror in place,
-    /// returning `true` when the cached mirror payload changed.
+    /// Updates only the organization snapshot (and derived `session_groups`) of
+    /// an existing mirror in place, returning `true` when the mirror changed.
     pub fn update_organization(
         &mut self,
         runtime_id: &str,
@@ -452,10 +510,26 @@ impl SidebarMirrorRegistry {
         let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
             return false;
         };
-        if mirror.organization.as_ref() == Some(&organization) {
+        let session_groups: Vec<SidebarSessionGroupMirror> = organization
+            .groups
+            .iter()
+            .map(|group| SidebarSessionGroupMirror {
+                id: group.id.clone(),
+                name: group.name.clone(),
+                session_ids: group
+                    .member_session_ids
+                    .iter()
+                    .filter_map(|id| VibexSessionId::parse(id.clone()).ok())
+                    .collect(),
+            })
+            .collect();
+        if mirror.organization.as_ref() == Some(&organization)
+            && mirror.session_groups == session_groups
+        {
             return false;
         }
         mirror.organization = Some(organization);
+        mirror.session_groups = session_groups;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -743,5 +817,91 @@ mod tests {
         assert_eq!(mirror.sessions[0].id.as_str(), "session_s1");
         assert!(mirror.attention_session_ids.is_empty());
         assert_eq!(mirror.running_session_count, 0);
+    }
+
+    #[test]
+    fn upsert_with_barrier_preserves_optimistic_organization_while_merging_live_sessions() {
+        let mut registry = SidebarMirrorRegistry::new(None);
+        let mut initial = sample_mirror("remote-b", vec![sample_session("s1", 500, false, false)]);
+        initial.organization = Some(RemoteSidebarOrganizationSnapshot {
+            revision: 3,
+            folders: vec![vibex_core::RemoteSidebarFolder {
+                id: "folder-1".to_string(),
+                name: "Optimistic Name".to_string(),
+                project_id: Some("project_1".to_string()),
+                workspace_id: None,
+                auto_archive_after_days: None,
+            }],
+            ..Default::default()
+        });
+        let first = registry.upsert_with_barrier(initial, false);
+        assert!(first.visual_changed);
+        assert!(first.cache_changed);
+
+        // Background poll returns a newer live session list paired with an older
+        // pre-mutation organization snapshot.
+        let mut stale_poll = sample_mirror(
+            "remote-b",
+            vec![
+                sample_session("s1", 500, true, false),
+                sample_session("s2", 600, false, true),
+            ],
+        );
+        stale_poll.synced_at_ms = Some(1_700_000_001_000);
+        stale_poll.organization = Some(RemoteSidebarOrganizationSnapshot {
+            revision: 2,
+            folders: vec![vibex_core::RemoteSidebarFolder {
+                id: "folder-1".to_string(),
+                name: "Stale Name".to_string(),
+                project_id: Some("project_1".to_string()),
+                workspace_id: None,
+                auto_archive_after_days: None,
+            }],
+            ..Default::default()
+        });
+
+        let guarded = registry.upsert_with_barrier(stale_poll, true);
+        assert!(guarded.visual_changed);
+        assert!(guarded.cache_changed);
+
+        let merged = registry.get("remote-b").expect("mirror present");
+        assert_eq!(
+            merged.sessions.len(),
+            2,
+            "live session updates must still merge while barrier is active"
+        );
+        assert_eq!(merged.running_session_count, 1);
+        assert_eq!(
+            merged
+                .organization
+                .as_ref()
+                .expect("organization preserved")
+                .folders[0]
+                .name,
+            "Optimistic Name",
+            "stale poll must not clobber optimistic organization while mutations are in flight"
+        );
+    }
+
+    #[test]
+    fn upsert_with_barrier_suppresses_visual_changed_when_only_synced_at_differs() {
+        let mut registry = SidebarMirrorRegistry::new(None);
+        let first = sample_mirror("remote-a", vec![sample_session("s1", 500, false, false)]);
+        assert!(
+            registry
+                .upsert_with_barrier(first.clone(), false)
+                .visual_changed
+        );
+        let rev_after_first = registry.revision();
+
+        let mut identical = first;
+        identical.synced_at_ms = Some(1_700_000_099_000);
+        let second = registry.upsert_with_barrier(identical, false);
+        assert!(
+            !second.visual_changed,
+            "identical poll differing only in synced_at_ms must not trigger UI redraws"
+        );
+        assert!(!second.cache_changed);
+        assert_eq!(registry.revision(), rev_after_first);
     }
 }

@@ -483,6 +483,7 @@ use crate::sidebar_mirror::{
     CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
     SidebarSessionMirror, SidebarWorkspaceMirror, fetch_runtime_sidebar_mirror, write_cache_atomic,
 };
+use crate::sidebar_store::{PendingRemoteSidebarMutation, RuntimeSidebarStore};
 
 /// Which stage of the runtime manager panel is showing. The panel keeps one
 /// floating surface and swaps its body, so management never stacks overlays.
@@ -7001,14 +7002,6 @@ fn sidebar_mutation_error(rejection: SidebarMutationRejection) -> vibex_core::Vi
     vibex_core::VibexError::validation(rejection.stable_code(), rejection.message())
 }
 
-#[derive(Clone)]
-struct PendingRemoteSidebarMutation {
-    mutation: vibex_core::RemoteSidebarOrganizationMutation,
-    local_created_folder_id: Option<String>,
-    local_created_group_id: Option<String>,
-    local_enqueued_message_id: Option<u64>,
-}
-
 fn remote_sidebar_item_ref(item: &SidebarOrganizationItem) -> vibex_core::RemoteSidebarItemRef {
     match item {
         SidebarOrganizationItem::Folder(id) => vibex_core::RemoteSidebarItemRef {
@@ -9330,11 +9323,6 @@ fn timeline_group_body_rows<'a>(
         .iter()
         .find(|group| group.id == group_id)?;
     turn.process_rows.get(group.start_row..group.end_row)
-}
-
-struct SidebarProjectionCache {
-    revision: u64,
-    groups: Rc<Vec<SidebarProjectProjection>>,
 }
 
 /// Where one sidebar session row belongs, for the move-selection comparisons.
@@ -14159,12 +14147,9 @@ pub struct VibexWorkbench {
     /// detail read failed, keyed by `(session_id, row_id)` so failed reads do
     /// not spin on every render.
     timeline_inline_attachment_detail_failed: BTreeSet<(String, String)>,
-    remote_sidebar_organization_revision: Option<u64>,
-    remote_sidebar_queue_sync_disabled: bool,
-    pending_remote_sidebar_mutations: VecDeque<PendingRemoteSidebarMutation>,
-    remote_sidebar_mutation_task: Option<Task<()>>,
-    remote_sidebar_sync_generation: u64,
-    remote_sidebar_mutation_epoch: u64,
+    /// Per-runtime sidebar sync state, independent remote mutation queues, and
+    /// isolated projection caches keyed by `runtime_id`.
+    sidebar_store: RuntimeSidebarStore,
     /// Monotonic counter incremented on every authority switch so detached
     /// background submission callbacks from a previous authority never mutate
     /// the newly installed authority's workbench state.
@@ -14611,7 +14596,6 @@ pub struct VibexWorkbench {
     optimistic_session_deletion_reconciliation_pending: bool,
     optimistic_project_deletion_reconciliation_pending: bool,
     sidebar_state: SidebarState,
-    sidebar_projection_revision: u64,
     /// The inputs the legacy sidebar-folder migration last ran against.
     ///
     /// The migration is a whole-sidebar index build, and a folder that is
@@ -14621,7 +14605,6 @@ pub struct VibexWorkbench {
     /// folders)`: every sidebar mutation bumps the projection revision, and
     /// the counts catch a list that changed without one.
     legacy_folder_reconcile_inputs: Option<(u64, usize, usize, usize)>,
-    sidebar_projection_cache: Option<SidebarProjectionCache>,
     sidebar_scroll: gpui::ScrollHandle,
     selected_session_scroll_anchor: gpui::ScrollAnchor,
     sidebar_batch_mode: bool,
@@ -16737,12 +16720,7 @@ impl VibexWorkbench {
             remote_client: None,
             remote_ui_browser_service: None,
             timeline_inline_attachment_detail_failed: BTreeSet::new(),
-            remote_sidebar_organization_revision: None,
-            remote_sidebar_queue_sync_disabled: false,
-            pending_remote_sidebar_mutations: VecDeque::new(),
-            remote_sidebar_mutation_task: None,
-            remote_sidebar_sync_generation: 0,
-            remote_sidebar_mutation_epoch: 0,
+            sidebar_store: RuntimeSidebarStore::default(),
             authority_generation: 0,
             ssh_provisioning: None,
             ssh_provisioning_start_task: None,
@@ -16940,9 +16918,7 @@ impl VibexWorkbench {
             optimistic_session_deletion_reconciliation_pending: false,
             optimistic_project_deletion_reconciliation_pending: false,
             sidebar_state,
-            sidebar_projection_revision: 0,
             legacy_folder_reconcile_inputs: None,
-            sidebar_projection_cache: None,
             sidebar_scroll,
             selected_session_scroll_anchor,
             sidebar_batch_mode: false,
@@ -19047,8 +19023,10 @@ impl VibexWorkbench {
     /// Legacy or unknown remote runtimes that do not advertise either kind
     /// still rely on the Desktop client to dispatch queued messages locally.
     pub(super) fn remote_authority_dispatches_composer_queue(&self) -> bool {
-        self.remote_client.is_some()
-            && !self.remote_sidebar_queue_sync_disabled
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return false;
+        };
+        !self.sidebar_store.queue_sync_disabled(&runtime_id)
             && matches!(
                 self.remote_server_kind(),
                 Some(
@@ -19113,7 +19091,6 @@ impl VibexWorkbench {
         self.composer_queue_interrupted_session_ids = parked.interrupted_session_ids;
         self.composer_queue_steering_dispatches = parked.steering_dispatches;
         self.composer_queue_dispatch_fences = parked.dispatch_fences;
-        self.remote_sidebar_queue_sync_disabled = false;
     }
 
     fn park_active_optimistic_submissions(&mut self, authority: &str) {
@@ -19305,16 +19282,22 @@ impl VibexWorkbench {
             self.in_flight_native_steer_message_ids
                 .insert(to, session_id);
         }
-        for queued in &mut self.pending_remote_sidebar_mutations {
-            if queued.local_enqueued_message_id == Some(from) {
-                queued.local_enqueued_message_id = Some(to);
-            }
-            remap_remote_sidebar_queued_message_id(&mut queued.mutation, from, to);
+        if let Some(runtime_id) = self.active_remote_runtime_id() {
+            self.sidebar_store
+                .for_each_pending_mutation_mut(&runtime_id, |queued| {
+                    if queued.local_enqueued_message_id == Some(from) {
+                        queued.local_enqueued_message_id = Some(to);
+                    }
+                    remap_remote_sidebar_queued_message_id(&mut queued.mutation, from, to);
+                });
         }
     }
 
     fn apply_remote_composer_queue_snapshot(&mut self, view: &SidebarOrganizationView) {
-        if self.remote_sidebar_queue_sync_disabled {
+        if self
+            .active_remote_runtime_id()
+            .is_some_and(|runtime_id| self.sidebar_store.queue_sync_disabled(&runtime_id))
+        {
             return;
         }
         let mut remaining_old = std::mem::take(&mut self.composer_queue);
@@ -19473,7 +19456,10 @@ impl VibexWorkbench {
         mutation: vibex_core::RemoteSidebarOrganizationMutation,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return;
+        };
+        if self.sidebar_store.queue_sync_disabled(&runtime_id) {
             return;
         }
         self.enqueue_remote_sidebar_mutation(mutation, cx);
@@ -19484,9 +19470,13 @@ impl VibexWorkbench {
         message: &ComposerQueueMessage,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return;
+        };
+        if self.sidebar_store.queue_sync_disabled(&runtime_id) {
             return;
         }
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
         let mutation = if let Some(scheduled_at_ms) = message.scheduled_at_ms {
             vibex_core::RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
                 session_id: message.session_id.as_str().to_string(),
@@ -19505,30 +19495,31 @@ impl VibexWorkbench {
                 desired_runtime: Some(message.desired_runtime.clone()),
             }
         };
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: None,
                 local_created_group_id: None,
                 local_enqueued_message_id: Some(message.id),
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn sync_unsynced_remote_composer_queue_messages(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return;
+        };
+        if self.sidebar_store.queue_sync_disabled(&runtime_id) {
             return;
         }
         let pending_new_session_id = self
             .pending_new_session
             .as_ref()
             .map(|pending| &pending.session_id);
-        let already_pending: BTreeSet<u64> = self
-            .pending_remote_sidebar_mutations
-            .iter()
-            .filter_map(|pending| pending.local_enqueued_message_id)
-            .collect();
+        let already_pending = self.sidebar_store.pending_enqueued_message_ids(&runtime_id);
         let unsynced: Vec<ComposerQueueMessage> = self
             .composer_queue
             .iter()
@@ -19555,7 +19546,9 @@ impl VibexWorkbench {
         // custom folders or ordering yet, so switching away and back always
         // restores queued messages from the remote authority.
         self.apply_remote_composer_queue_snapshot(&view);
-        self.remote_sidebar_organization_revision = Some(snapshot.revision);
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.sidebar_store
+            .set_organization_revision(&runtime_id, Some(snapshot.revision));
         self.ui_state.sidebar.organization = merge_remote_sidebar_organization_state(
             &self.ui_state.sidebar.organization,
             &view.organization,
@@ -19575,8 +19568,279 @@ impl VibexWorkbench {
         self.ui_state.sidebar.project_location_preferences = view.project_location_preferences;
         // `hierarchy_mode` and `session_sort` are global shell preferences and
         // stay controlled by this Desktop shell.
+        self.sidebar_mirrors
+            .update_organization(&runtime_id, snapshot.clone());
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
+    }
+
+    fn apply_parked_remote_sidebar_organization_snapshot(
+        &mut self,
+        runtime_id: &str,
+        authority: &str,
+        snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
+    ) {
+        let view = SidebarOrganizationView::from_remote(snapshot);
+        self.sidebar_store
+            .set_organization_revision(runtime_id, Some(snapshot.revision));
+        self.ui_state
+            .sidebar
+            .mutate_arrangement_for(authority, |arrangement| {
+                arrangement.organization = merge_remote_sidebar_organization_state(
+                    &arrangement.organization,
+                    &view.organization,
+                );
+                arrangement.project_order = view.project_order.clone();
+                arrangement.workspace_order = view.workspace_order.clone();
+                arrangement.collapsed_project_ids = view.collapsed_project_ids.clone();
+                arrangement.collapsed_workspace_ids = view.collapsed_workspace_ids.clone();
+                arrangement.pinned_session_ids = view.pinned_session_ids.clone();
+                arrangement.session_order = view.session_order.clone();
+                arrangement.session_order_anchored_at_ms = view.session_order_anchored_at_ms;
+                arrangement.project_appearances = view.project_appearances.clone();
+                arrangement.worktree_titles = view.worktree_titles.clone();
+                arrangement.project_location_preferences =
+                    view.project_location_preferences.clone();
+            });
+        self.sidebar_mirrors
+            .update_organization(runtime_id, snapshot.clone());
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.queue_agent_ui_state();
+    }
+
+    fn active_remote_runtime_id(&self) -> Option<String> {
+        self.remote_client
+            .as_ref()
+            .map(|client| client.runtime_id.clone())
+    }
+
+    fn active_sidebar_runtime_id(&self) -> String {
+        self.active_remote_runtime_id()
+            .unwrap_or_else(|| self.runtime_registry.active_runtime_id().to_string())
+    }
+
+    fn sidebar_authority_for_runtime(&self, runtime_id: &str) -> String {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            return SidebarUiState::LOCAL_AUTHORITY.to_string();
+        }
+        if let Some(client) = self.runtime_pool.online_client(runtime_id) {
+            return remote_authority_key(&client.credential);
+        }
+        if let Some(client) = self
+            .remote_client
+            .as_ref()
+            .filter(|client| client.runtime_id == runtime_id)
+        {
+            return remote_authority_key(&client.credential);
+        }
+        if let Some(runtime) = self.runtime_registry.remote(runtime_id) {
+            return remote_authority_key(&runtime.credential);
+        }
+        self.ui_state.sidebar.active_authority().to_string()
+    }
+
+    fn sidebar_mutation_backend_for_runtime(&self, runtime_id: &str) -> Option<BackendFacade> {
+        self.backend_facade_for_runtime(runtime_id).or_else(|| {
+            self.remote_client
+                .as_ref()
+                .filter(|client| client.runtime_id == runtime_id)
+                .and_then(|_| self.backend.clone())
+        })
+    }
+
+    fn apply_sidebar_organization_mutation_to_authority(
+        &mut self,
+        runtime_id: &str,
+        authority: &str,
+        mutation: &vibex_core::RemoteSidebarOrganizationMutation,
+        folder_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        (
+            SidebarMutationOutcome,
+            vibex_core::RemoteSidebarOrganizationSnapshot,
+        ),
+        SidebarMutationRejection,
+    > {
+        let showing_that_authority = self.ui_state.sidebar.active_authority() == authority;
+        let mut view = self.sidebar_organization_view_for(authority);
+        let (session_projects, session_workspaces) = if showing_that_authority {
+            (
+                self.sidebar_session_projects(),
+                self.sidebar_session_workspaces(),
+            )
+        } else if let Some(mirror) = self.sidebar_mirrors.get(runtime_id) {
+            if matches!(
+                mutation,
+                vibex_core::RemoteSidebarOrganizationMutation::MoveItems { .. }
+            ) {
+                let ordered_project_ids = mirror
+                    .projects
+                    .iter()
+                    .map(|project| project.id.as_str().to_string())
+                    .collect::<Vec<_>>();
+                let ordered_session_ids = mirror
+                    .sessions
+                    .iter()
+                    .filter(|session| session.deleted_at_ms.is_none())
+                    .map(|session| session.id.as_str().to_string())
+                    .collect::<Vec<_>>();
+                view.seed_missing_placements(&ordered_project_ids, &ordered_session_ids);
+            }
+            let session_projects = mirror
+                .sessions
+                .iter()
+                .filter(|session| session.deleted_at_ms.is_none())
+                .map(|session| {
+                    (
+                        session.id.as_str().to_string(),
+                        session.project_id.as_str().to_string(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let session_workspaces = mirror
+                .sessions
+                .iter()
+                .filter(|session| session.deleted_at_ms.is_none())
+                .map(|session| {
+                    (
+                        session.id.as_str().to_string(),
+                        session.workspace_id.as_str().to_string(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            (session_projects, session_workspaces)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+
+        let outcome = view.apply_remote(
+            mutation,
+            &session_projects,
+            &session_workspaces,
+            folder_id,
+            group_id,
+        )?;
+        if let SidebarMutationOutcome::Applied(effect) = &outcome {
+            self.ui_state
+                .sidebar
+                .mutate_arrangement_for(authority, |arrangement| {
+                    if effect.organization {
+                        arrangement.organization = view.organization.clone();
+                        arrangement.project_order = view.project_order.clone();
+                        arrangement.session_order = view.session_order.clone();
+                        arrangement.session_order_anchored_at_ms =
+                            view.session_order_anchored_at_ms;
+                    }
+                    if effect.navigation {
+                        arrangement.collapsed_project_ids = view.collapsed_project_ids.clone();
+                        arrangement.collapsed_workspace_ids = view.collapsed_workspace_ids.clone();
+                        arrangement.pinned_session_ids = view.pinned_session_ids.clone();
+                        arrangement.workspace_order = view.workspace_order.clone();
+                        arrangement.worktree_titles = view.worktree_titles.clone();
+                        arrangement.project_location_preferences =
+                            view.project_location_preferences.clone();
+                        arrangement.project_appearances = view.project_appearances.clone();
+                    }
+                });
+            if showing_that_authority {
+                if effect.organization {
+                    self.sidebar_state.row_order = self.ui_state.sidebar.session_order.clone();
+                }
+                if effect.navigation {
+                    self.sidebar_state.collapsed_ids =
+                        self.ui_state.sidebar.collapsed_project_ids.clone();
+                    self.sidebar_state.pinned_ids =
+                        self.ui_state.sidebar.pinned_session_ids.clone();
+                }
+            }
+            if matches!(
+                mutation,
+                vibex_core::RemoteSidebarOrganizationMutation::SetHierarchyMode { .. }
+            ) {
+                self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
+            }
+            self.sidebar_store.invalidate_projection(runtime_id);
+            self.queue_agent_ui_state();
+        }
+        let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
+        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+        snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
+        if matches!(outcome, SidebarMutationOutcome::Applied(_))
+            && self
+                .sidebar_mirrors
+                .update_organization(runtime_id, snapshot.clone())
+        {
+            self.schedule_sidebar_mirror_flush(cx);
+        }
+        Ok((outcome, snapshot))
+    }
+
+    /// Unified runtime-targeted sidebar mutation entrypoint.
+    ///
+    /// Routes `LOCAL_RUNTIME_ID` directly to `LOCAL_AUTHORITY` persistence and
+    /// embedded invalidation, while remote runtimes apply optimistically to
+    /// their own arrangement + mirror and drain serially through their own
+    /// `RuntimeSidebarStore` queue via `backend_facade_for_runtime(runtime_id)`
+    /// without disturbing the focal center workbench.
+    #[allow(dead_code)]
+    fn enqueue_sidebar_mutation_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SidebarMutationRejection> {
+        let authority_key = self.sidebar_authority_for_runtime(runtime_id);
+        let local_folder_id = RequestId::new().to_string();
+        let local_group_id = RequestId::new().to_string();
+        let (outcome, _snapshot) = self.apply_sidebar_organization_mutation_to_authority(
+            runtime_id,
+            &authority_key,
+            &mutation,
+            &local_folder_id,
+            &local_group_id,
+            cx,
+        )?;
+        if runtime_id == LOCAL_RUNTIME_ID {
+            if matches!(outcome, SidebarMutationOutcome::Applied(_)) {
+                self.publish_embedded_sidebar_invalidation();
+                cx.notify();
+            }
+            return Ok(());
+        }
+        if !matches!(outcome, SidebarMutationOutcome::Applied(_)) {
+            return Ok(());
+        }
+        let local_created_folder_id = matches!(
+            mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateFolder { .. }
+        )
+        .then_some(local_folder_id);
+        let local_created_group_id = matches!(
+            mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateGroup { .. }
+        )
+        .then_some(local_group_id);
+        self.sidebar_store.enqueue_mutation(
+            runtime_id,
+            PendingRemoteSidebarMutation {
+                mutation,
+                authority_key,
+                local_created_folder_id,
+                local_created_group_id,
+                local_enqueued_message_id: None,
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id.to_string(), cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn sync_focal_optimistic_organization_to_mirror(&mut self, runtime_id: &str) {
+        let optimistic_snapshot = self.sidebar_organization_view().to_remote();
+        self.sidebar_mirrors
+            .update_organization(runtime_id, optimistic_snapshot);
     }
 
     fn enqueue_remote_sidebar_mutation(
@@ -19584,18 +19848,22 @@ impl VibexWorkbench {
         mutation: vibex_core::RemoteSidebarOrganizationMutation,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        };
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: None,
                 local_created_group_id: None,
                 local_enqueued_message_id: None,
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn enqueue_remote_sidebar_mutation_with_created_folder(
@@ -19604,18 +19872,22 @@ impl VibexWorkbench {
         local_folder_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        };
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: Some(local_folder_id),
                 local_created_group_id: None,
                 local_enqueued_message_id: None,
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn enqueue_remote_sidebar_mutation_with_created_group(
@@ -19624,18 +19896,22 @@ impl VibexWorkbench {
         local_group_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        };
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: None,
                 local_created_group_id: Some(local_group_id),
                 local_enqueued_message_id: None,
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn sync_remote_group_membership(&mut self, group_id: &str, cx: &mut Context<Self>) {
@@ -19667,29 +19943,36 @@ impl VibexWorkbench {
     }
 
     fn drain_remote_sidebar_mutations(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() {
-            self.pending_remote_sidebar_mutations.clear();
-            self.remote_sidebar_mutation_task = None;
+        if let Some(runtime_id) = self.active_remote_runtime_id() {
+            self.drain_runtime_sidebar_mutations(runtime_id, cx);
+        }
+    }
+
+    fn drain_runtime_sidebar_mutations(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            self.sidebar_store.clear_pending_mutations(&runtime_id);
+            self.sidebar_store.set_mutation_task(&runtime_id, None);
             return;
         }
-        if self.remote_sidebar_mutation_task.is_some() {
+        if self.sidebar_store.mutation_task_active(&runtime_id) {
             return;
         }
-        let Some(pending) = self.pending_remote_sidebar_mutations.pop_front() else {
+        let Some(pending) = self.sidebar_store.pop_next_mutation(&runtime_id) else {
             return;
         };
-        let Some(backend) = self.backend.clone() else {
-            self.pending_remote_sidebar_mutations.clear();
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(&runtime_id) else {
+            self.sidebar_store.clear_pending_mutations(&runtime_id);
             return;
         };
-        let generation = self.remote_sidebar_sync_generation;
-        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let generation = self.sidebar_store.sync_generation(&runtime_id);
+        let authority = pending.authority_key.clone();
         let known_folder_ids = pending
             .local_created_folder_id
             .as_deref()
             .map(|local_id| {
                 self.ui_state
                     .sidebar
+                    .arrangement_for(&authority)
                     .organization
                     .folders
                     .keys()
@@ -19704,6 +19987,7 @@ impl VibexWorkbench {
             .map(|local_id| {
                 self.ui_state
                     .sidebar
+                    .arrangement_for(&authority)
                     .organization
                     .groups
                     .keys()
@@ -19713,7 +19997,16 @@ impl VibexWorkbench {
             })
             .unwrap_or_default();
         let known_queued_message_ids = if pending.local_enqueued_message_id.is_some() {
-            self.composer_queue_synced_remote_message_ids.clone()
+            if self.active_remote_runtime_id().as_deref() == Some(runtime_id.as_str())
+                && self.ui_state.sidebar.active_authority() == authority
+            {
+                self.composer_queue_synced_remote_message_ids.clone()
+            } else {
+                self.parked_composer_queues
+                    .get(&authority)
+                    .map(|parked| parked.synced_remote_message_ids.clone())
+                    .unwrap_or_default()
+            }
         } else {
             BTreeSet::new()
         };
@@ -19742,17 +20035,18 @@ impl VibexWorkbench {
                 .mutate_sidebar_organization(mutation, None)
                 .await
         });
-        self.remote_sidebar_mutation_task = Some(cx.spawn(
+        let task_runtime_id = runtime_id.clone();
+        let task = cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.remote_sidebar_sync_generation != generation
-                        || this.ui_state.sidebar.active_authority() != authority
-                        || this.remote_client.is_none()
-                    {
+                    if this.sidebar_store.sync_generation(&task_runtime_id) != generation {
                         return;
                     }
-                    this.remote_sidebar_mutation_task = None;
+                    this.sidebar_store.set_mutation_task(&task_runtime_id, None);
+                    let is_focal = this.active_remote_runtime_id().as_deref()
+                        == Some(task_runtime_id.as_str())
+                        && this.ui_state.sidebar.active_authority() == authority;
                     match outcome {
                         Ok(Ok(snapshot)) => {
                             if let Some(local_id) = local_created_folder_id.as_deref()
@@ -19763,42 +20057,57 @@ impl VibexWorkbench {
                                     .map(|folder| folder.id.clone())
                                 && server_id != local_id
                             {
-                                if this
-                                    .ui_state
-                                    .sidebar
-                                    .organization
-                                    .remap_folder_id(local_id, &server_id)
-                                {
-                                    this.invalidate_sidebar_projection_cache();
+                                let mut remapped = false;
+                                this.ui_state.sidebar.mutate_arrangement_for(
+                                    &authority,
+                                    |arrangement| {
+                                        remapped = arrangement
+                                            .organization
+                                            .remap_folder_id(local_id, &server_id);
+                                    },
+                                );
+                                if remapped {
+                                    this.sidebar_store.invalidate_projection(&task_runtime_id);
+                                    let updated_snapshot =
+                                        this.sidebar_organization_view_for(&authority).to_remote();
+                                    this.sidebar_mirrors
+                                        .update_organization(&task_runtime_id, updated_snapshot);
                                 }
-                                if matches!(
-                                    &this.sidebar_rename_target,
-                                    Some(SidebarRenameTarget::Folder(id)) if id == local_id
-                                ) {
-                                    this.sidebar_rename_target =
-                                        Some(SidebarRenameTarget::Folder(server_id.clone()));
+                                if is_focal {
+                                    if matches!(
+                                        &this.sidebar_rename_target,
+                                        Some(SidebarRenameTarget::Folder(id)) if id == local_id
+                                    ) {
+                                        this.sidebar_rename_target =
+                                            Some(SidebarRenameTarget::Folder(server_id.clone()));
+                                    }
+                                    if this.new_session_folder_id.as_deref() == Some(local_id) {
+                                        this.new_session_folder_id = Some(server_id.clone());
+                                    }
+                                    let local_item =
+                                        SidebarOrganizationItem::Folder(local_id.to_string());
+                                    let server_item =
+                                        SidebarOrganizationItem::Folder(server_id.clone());
+                                    if this.sidebar_move_selected_items.remove(&local_item) {
+                                        this.sidebar_move_selected_items
+                                            .insert(server_item.clone());
+                                    }
+                                    if this.sidebar_move_selection_anchor.as_ref()
+                                        == Some(&local_item)
+                                    {
+                                        this.sidebar_move_selection_anchor = Some(server_item);
+                                    }
                                 }
-                                if this.new_session_folder_id.as_deref() == Some(local_id) {
-                                    this.new_session_folder_id = Some(server_id.clone());
-                                }
-                                let local_item =
-                                    SidebarOrganizationItem::Folder(local_id.to_string());
-                                let server_item =
-                                    SidebarOrganizationItem::Folder(server_id.clone());
-                                if this.sidebar_move_selected_items.remove(&local_item) {
-                                    this.sidebar_move_selected_items.insert(server_item.clone());
-                                }
-                                if this.sidebar_move_selection_anchor.as_ref() == Some(&local_item)
-                                {
-                                    this.sidebar_move_selection_anchor = Some(server_item);
-                                }
-                                for queued in &mut this.pending_remote_sidebar_mutations {
-                                    remap_remote_sidebar_folder_id(
-                                        &mut queued.mutation,
-                                        local_id,
-                                        &server_id,
-                                    );
-                                }
+                                this.sidebar_store.for_each_pending_mutation_mut(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        remap_remote_sidebar_folder_id(
+                                            &mut queued.mutation,
+                                            local_id,
+                                            &server_id,
+                                        );
+                                    },
+                                );
                             }
                             if let Some(local_id) = local_created_group_id.as_deref()
                                 && let Some(server_id) = snapshot
@@ -19808,41 +20117,57 @@ impl VibexWorkbench {
                                     .map(|group| group.id.clone())
                                 && server_id != local_id
                             {
-                                if this
-                                    .ui_state
-                                    .sidebar
-                                    .organization
-                                    .remap_group_id(local_id, &server_id)
-                                {
-                                    this.invalidate_sidebar_projection_cache();
+                                let mut remapped = false;
+                                this.ui_state.sidebar.mutate_arrangement_for(
+                                    &authority,
+                                    |arrangement| {
+                                        remapped = arrangement
+                                            .organization
+                                            .remap_group_id(local_id, &server_id);
+                                    },
+                                );
+                                if remapped {
+                                    this.sidebar_store.invalidate_projection(&task_runtime_id);
+                                    let updated_snapshot =
+                                        this.sidebar_organization_view_for(&authority).to_remote();
+                                    this.sidebar_mirrors
+                                        .update_organization(&task_runtime_id, updated_snapshot);
                                 }
-                                if matches!(
-                                    &this.sidebar_rename_target,
-                                    Some(SidebarRenameTarget::Group(id)) if id == local_id
-                                ) {
-                                    this.sidebar_rename_target =
-                                        Some(SidebarRenameTarget::Group(server_id.clone()));
+                                if is_focal {
+                                    if matches!(
+                                        &this.sidebar_rename_target,
+                                        Some(SidebarRenameTarget::Group(id)) if id == local_id
+                                    ) {
+                                        this.sidebar_rename_target =
+                                            Some(SidebarRenameTarget::Group(server_id.clone()));
+                                    }
+                                    if this.new_session_group_id.as_deref() == Some(local_id) {
+                                        this.new_session_group_id = Some(server_id.clone());
+                                    }
+                                    let local_item =
+                                        SidebarOrganizationItem::Group(local_id.to_string());
+                                    let server_item =
+                                        SidebarOrganizationItem::Group(server_id.clone());
+                                    if this.sidebar_move_selected_items.remove(&local_item) {
+                                        this.sidebar_move_selected_items
+                                            .insert(server_item.clone());
+                                    }
+                                    if this.sidebar_move_selection_anchor.as_ref()
+                                        == Some(&local_item)
+                                    {
+                                        this.sidebar_move_selection_anchor = Some(server_item);
+                                    }
                                 }
-                                if this.new_session_group_id.as_deref() == Some(local_id) {
-                                    this.new_session_group_id = Some(server_id.clone());
-                                }
-                                let local_item =
-                                    SidebarOrganizationItem::Group(local_id.to_string());
-                                let server_item = SidebarOrganizationItem::Group(server_id.clone());
-                                if this.sidebar_move_selected_items.remove(&local_item) {
-                                    this.sidebar_move_selected_items.insert(server_item.clone());
-                                }
-                                if this.sidebar_move_selection_anchor.as_ref() == Some(&local_item)
-                                {
-                                    this.sidebar_move_selection_anchor = Some(server_item);
-                                }
-                                for queued in &mut this.pending_remote_sidebar_mutations {
-                                    remap_remote_sidebar_group_id(
-                                        &mut queued.mutation,
-                                        local_id,
-                                        &server_id,
-                                    );
-                                }
+                                this.sidebar_store.for_each_pending_mutation_mut(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        remap_remote_sidebar_group_id(
+                                            &mut queued.mutation,
+                                            local_id,
+                                            &server_id,
+                                        );
+                                    },
+                                );
                             }
                             if let Some(local_id) = local_enqueued_message_id
                                 && let Some((target_session_id, target_text, target_schedule)) =
@@ -19866,39 +20191,87 @@ impl VibexWorkbench {
                                     })
                                     .map(|entry| entry.message_id);
                                 if let Some(server_id) = server_id {
-                                    if server_id != local_id {
-                                        this.remap_local_composer_queue_message_id(
-                                            local_id, server_id,
-                                        );
+                                    if is_focal {
+                                        if server_id != local_id {
+                                            this.remap_local_composer_queue_message_id(
+                                                local_id, server_id,
+                                            );
+                                        }
+                                        this.composer_queue_synced_remote_message_ids
+                                            .insert(server_id);
+                                    } else if let Some(parked) =
+                                        this.parked_composer_queues.get_mut(&authority)
+                                    {
+                                        if server_id != local_id {
+                                            for message in &mut parked.queue {
+                                                if message.id == local_id {
+                                                    message.id = server_id;
+                                                }
+                                            }
+                                            parked.serial = parked.serial.max(server_id);
+                                            this.sidebar_store.for_each_pending_mutation_mut(
+                                                &task_runtime_id,
+                                                |queued| {
+                                                    if queued.local_enqueued_message_id
+                                                        == Some(local_id)
+                                                    {
+                                                        queued.local_enqueued_message_id =
+                                                            Some(server_id);
+                                                    }
+                                                    remap_remote_sidebar_queued_message_id(
+                                                        &mut queued.mutation,
+                                                        local_id,
+                                                        server_id,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                        parked.synced_remote_message_ids.insert(server_id);
                                     }
-                                    this.composer_queue_synced_remote_message_ids
-                                        .insert(server_id);
                                 }
                             }
-                            if this.pending_remote_sidebar_mutations.is_empty() {
-                                this.apply_remote_sidebar_organization_snapshot(&snapshot);
-                                this.reconcile_sidebar_state();
-                                this.schedule_composer_queue_flush(cx);
+                            if !this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                if is_focal {
+                                    this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                                    this.reconcile_sidebar_state();
+                                    this.schedule_composer_queue_flush(cx);
+                                } else {
+                                    this.apply_parked_remote_sidebar_organization_snapshot(
+                                        &task_runtime_id,
+                                        &authority,
+                                        &snapshot,
+                                    );
+                                }
+                                this.schedule_sidebar_mirror_flush(cx);
                                 cx.notify();
                             } else {
-                                this.remote_sidebar_organization_revision = Some(snapshot.revision);
-                                this.drain_remote_sidebar_mutations(cx);
+                                this.sidebar_store.set_organization_revision(
+                                    &task_runtime_id,
+                                    Some(snapshot.revision),
+                                );
+                                this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                             }
                         }
                         Ok(Err(error)) => {
                             tracing::warn!(
                                 target: "vibex_desktop",
+                                runtime_id = %task_runtime_id,
                                 error_code = %error.code,
                                 error_message = %error.message,
                                 "Remote sidebar organization mutation failed"
                             );
                             if error.code == "remote_sidebar_organization_shell_unavailable" {
-                                this.remote_sidebar_queue_sync_disabled = true;
-                                this.pending_remote_sidebar_mutations.clear();
+                                this.sidebar_store
+                                    .set_queue_sync_disabled(&task_runtime_id, true);
+                                this.sidebar_store.clear_pending_mutations(&task_runtime_id);
                                 if !is_queue_mutation {
                                     this.agent_error =
                                         Some(format!("{}: {}", error.code, error.message));
-                                    this.refresh_remote_sidebar_organization_snapshot(cx);
+                                    this.refresh_runtime_sidebar_organization_snapshot(
+                                        task_runtime_id,
+                                        authority,
+                                        cx,
+                                    );
                                     cx.notify();
                                 }
                             } else if is_queue_mutation
@@ -19907,74 +20280,110 @@ impl VibexWorkbench {
                                     "unsupported_mutation" | "invalid_request" | "method_not_found"
                                 )
                             {
-                                this.remote_sidebar_queue_sync_disabled = true;
-                                this.pending_remote_sidebar_mutations.retain(|queued| {
-                                    !remote_sidebar_mutation_is_queue_mutation(&queued.mutation)
-                                });
-                                if !this.pending_remote_sidebar_mutations.is_empty() {
-                                    this.drain_remote_sidebar_mutations(cx);
+                                this.sidebar_store
+                                    .set_queue_sync_disabled(&task_runtime_id, true);
+                                this.sidebar_store.retain_pending_mutations(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        !remote_sidebar_mutation_is_queue_mutation(&queued.mutation)
+                                    },
+                                );
+                                if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                    this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                                 }
                             } else {
-                                this.pending_remote_sidebar_mutations.clear();
-                                this.agent_error =
-                                    Some(format!("{}: {}", error.code, error.message));
-                                this.refresh_remote_sidebar_organization_snapshot(cx);
+                                this.sidebar_store.clear_pending_mutations(&task_runtime_id);
+                                if is_focal || !is_queue_mutation {
+                                    this.agent_error =
+                                        Some(format!("{}: {}", error.code, error.message));
+                                }
+                                this.refresh_runtime_sidebar_organization_snapshot(
+                                    task_runtime_id,
+                                    authority,
+                                    cx,
+                                );
                                 cx.notify();
                             }
                         }
                         Err(error) => {
                             tracing::warn!(
                                 target: "vibex_desktop",
+                                runtime_id = %task_runtime_id,
                                 error = %error,
                                 "Remote sidebar organization mutation task failed"
                             );
-                            this.pending_remote_sidebar_mutations.clear();
-                            this.agent_error = Some(format!("Remote sidebar sync failed: {error}"));
-                            this.refresh_remote_sidebar_organization_snapshot(cx);
+                            this.sidebar_store.clear_pending_mutations(&task_runtime_id);
+                            if is_focal || !is_queue_mutation {
+                                this.agent_error =
+                                    Some(format!("Remote sidebar sync failed: {error}"));
+                            }
+                            this.refresh_runtime_sidebar_organization_snapshot(
+                                task_runtime_id,
+                                authority,
+                                cx,
+                            );
                             cx.notify();
                         }
                     }
                 });
             },
-        ));
+        );
+        self.sidebar_store
+            .set_mutation_task(&runtime_id, Some(task));
     }
 
-    fn refresh_remote_sidebar_organization_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() || self.remote_sidebar_mutation_task.is_some() {
+    fn refresh_runtime_sidebar_organization_snapshot(
+        &mut self,
+        runtime_id: String,
+        authority: String,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == LOCAL_RUNTIME_ID || self.sidebar_store.mutation_task_active(&runtime_id) {
             return;
         }
-        let Some(backend) = self.backend.clone() else {
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(&runtime_id) else {
             return;
         };
-        let generation = self.remote_sidebar_sync_generation;
-        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let generation = self.sidebar_store.sync_generation(&runtime_id);
         let runner =
             gpui_tokio::Tokio::spawn(
                 cx,
                 async move { backend.sidebar().sidebar_organization().await },
             );
-        self.remote_sidebar_mutation_task = Some(cx.spawn(
+        let task_runtime_id = runtime_id.clone();
+        let task = cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.remote_sidebar_sync_generation != generation
-                        || this.ui_state.sidebar.active_authority() != authority
-                        || this.remote_client.is_none()
-                    {
+                    if this.sidebar_store.sync_generation(&task_runtime_id) != generation {
                         return;
                     }
-                    this.remote_sidebar_mutation_task = None;
+                    this.sidebar_store.set_mutation_task(&task_runtime_id, None);
+                    let is_focal = this.active_remote_runtime_id().as_deref()
+                        == Some(task_runtime_id.as_str())
+                        && this.ui_state.sidebar.active_authority() == authority;
                     if let Ok(Ok(snapshot)) = outcome {
-                        this.apply_remote_sidebar_organization_snapshot(&snapshot);
-                        this.reconcile_sidebar_state();
+                        if is_focal {
+                            this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                            this.reconcile_sidebar_state();
+                        } else {
+                            this.apply_parked_remote_sidebar_organization_snapshot(
+                                &task_runtime_id,
+                                &authority,
+                                &snapshot,
+                            );
+                        }
+                        this.schedule_sidebar_mirror_flush(cx);
                         cx.notify();
                     }
-                    if !this.pending_remote_sidebar_mutations.is_empty() {
-                        this.drain_remote_sidebar_mutations(cx);
+                    if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                        this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                     }
                 });
             },
-        ));
+        );
+        self.sidebar_store
+            .set_mutation_task(&runtime_id, Some(task));
     }
 
     fn serve_sidebar_organization(
@@ -20119,6 +20528,7 @@ impl VibexWorkbench {
                         {
                             self.schedule_sidebar_mirror_flush(cx);
                         }
+                        self.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
                         self.publish_embedded_sidebar_invalidation();
                         cx.notify();
                         request.respond(Ok(snapshot));
@@ -26962,6 +27372,7 @@ impl VibexWorkbench {
         };
         self.remote_reads.route = None;
         if !self.runtime_pool.has_online_client(&client.runtime_id) {
+            self.sidebar_store.disconnect_runtime(&client.runtime_id);
             gpui_tokio::Tokio::handle(cx).spawn(async move {
                 let _ = client.backend.disconnect().await;
             });
@@ -27074,12 +27485,9 @@ impl VibexWorkbench {
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
-        self.remote_sidebar_sync_generation = self.remote_sidebar_sync_generation.wrapping_add(1);
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.remote_sidebar_organization_revision = None;
-        self.remote_sidebar_queue_sync_disabled = false;
-        self.pending_remote_sidebar_mutations.clear();
-        self.remote_sidebar_mutation_task = None;
+        // Per-runtime sidebar mutation queues and tasks live in `sidebar_store`
+        // and survive focal workbench switches so edits on an online runtime
+        // finish draining even if the user immediately focuses another machine.
         self.new_session_instance_menu_open = false;
         self.pending_new_session_workspace_setup = None;
         self.new_session_eligibility_error = None;
@@ -27139,8 +27547,7 @@ impl VibexWorkbench {
         self.agent_snapshots.clear();
         self.agent_subscription_quotas.clear();
         self.agent_quota_loading.clear();
-        self.sidebar_projection_cache = None;
-        self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
+        self.invalidate_sidebar_projection_cache();
         self.bot_shell.reset_for_backend_switch();
     }
 
@@ -27301,6 +27708,7 @@ impl VibexWorkbench {
                 let _ = pooled_client.backend.disconnect().await;
             });
         }
+        self.sidebar_store.remove_runtime(&id);
         if self.sidebar_mirrors.remove(&id) {
             self.schedule_sidebar_mirror_flush(cx);
         }
@@ -29967,10 +30375,18 @@ impl VibexWorkbench {
                         }
                         match signal {
                             MirrorSignal::Snapshot(mirror) => {
-                                if this.sidebar_mirrors.upsert(*mirror) {
+                                let preserve_org =
+                                    this.sidebar_store.has_in_flight_mutations(&drain_id);
+                                let outcome = this
+                                    .sidebar_mirrors
+                                    .upsert_with_barrier(*mirror, preserve_org);
+                                if outcome.cache_changed {
                                     this.schedule_sidebar_mirror_flush(cx);
                                 }
-                                cx.notify();
+                                if outcome.visual_changed {
+                                    this.sidebar_store.invalidate_projection(&drain_id);
+                                    cx.notify();
+                                }
                                 true
                             }
                             MirrorSignal::Renamed(new_name) => {
@@ -29984,6 +30400,7 @@ impl VibexWorkbench {
                             }
                             MirrorSignal::Disconnected => {
                                 this.sidebar_mirrors.mark_offline(&drain_id);
+                                this.sidebar_store.disconnect_runtime(&drain_id);
                                 let paused = this
                                     .runtime_pool
                                     .state(&drain_id)
@@ -30104,6 +30521,7 @@ impl VibexWorkbench {
             self.runtime_pool.mark_paused(&runtime_id, kind);
         }
         self.sidebar_mirrors.mark_offline(&runtime_id);
+        self.sidebar_store.disconnect_runtime(&runtime_id);
         let was_active = self.runtime_registry.active_runtime_id() == runtime_id
             && self
                 .remote_client
@@ -30338,10 +30756,18 @@ impl VibexWorkbench {
                         if this.runtime_registry.active_runtime_id() == LOCAL_RUNTIME_ID {
                             return false;
                         }
-                        if this.sidebar_mirrors.upsert(mirror) {
+                        let preserve_org =
+                            this.sidebar_store.has_in_flight_mutations(LOCAL_RUNTIME_ID);
+                        let outcome = this
+                            .sidebar_mirrors
+                            .upsert_with_barrier(mirror, preserve_org);
+                        if outcome.cache_changed {
                             this.schedule_sidebar_mirror_flush(cx);
                         }
-                        cx.notify();
+                        if outcome.visual_changed {
+                            this.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
+                            cx.notify();
+                        }
                         true
                     });
                     if !matches!(keep_going, Ok(true)) {
@@ -34515,7 +34941,8 @@ impl VibexWorkbench {
             self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
         }
         let catalog_generation = self.agent_catalog_generation;
-        let sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch;
+        let overview_runtime_id = self.active_sidebar_runtime_id();
+        let sidebar_mutation_epoch = self.sidebar_store.mutation_epoch(&overview_runtime_id);
         let shared_agent = self
             .shared_workflow
             .as_ref()
@@ -34955,9 +35382,11 @@ impl VibexWorkbench {
                             let mut sidebar_installed = remote_sidebar_organization.is_none();
                             if let Some(snapshot) = remote_sidebar_organization.as_ref()
                                 && this.remote_client.is_some()
-                                && this.remote_sidebar_mutation_epoch == sidebar_mutation_epoch
-                                && this.remote_sidebar_mutation_task.is_none()
-                                && this.pending_remote_sidebar_mutations.is_empty()
+                                && this.sidebar_store.mutation_epoch(&overview_runtime_id)
+                                    == sidebar_mutation_epoch
+                                && !this
+                                    .sidebar_store
+                                    .has_in_flight_mutations(&overview_runtime_id)
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
@@ -34987,7 +35416,11 @@ impl VibexWorkbench {
                                 }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
-                            this.sidebar_mirrors.upsert(focal_snapshot);
+                            let preserve_org = this
+                                .sidebar_store
+                                .has_in_flight_mutations(&focal_snapshot.runtime_id);
+                            this.sidebar_mirrors
+                                .upsert_with_barrier(focal_snapshot, preserve_org);
                             this.schedule_composer_queue_flush(cx);
                             this.recover_session_group_presentations(cx);
                             this.publish_sidebar_invalidation();
@@ -37388,8 +37821,8 @@ impl VibexWorkbench {
     }
 
     fn invalidate_sidebar_projection_cache(&mut self) {
-        self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
-        self.sidebar_projection_cache = None;
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.sidebar_store.invalidate_projection(&runtime_id);
     }
 
     /// Parks the sidebar arrangement of the runtime authority the workbench is
@@ -37439,6 +37872,7 @@ impl VibexWorkbench {
         self.sidebar_state.clear_selection();
         self.sidebar_move_selected_items.clear();
         self.sidebar_move_selection_anchor = None;
+        self.legacy_folder_reconcile_inputs = None;
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
         cx.notify();
@@ -37563,11 +37997,11 @@ impl VibexWorkbench {
             self.invalidate_sidebar_projection_cache();
             self.queue_ui_state();
         }
+        let runtime_id = self.active_sidebar_runtime_id();
         if normalized_query.is_empty()
-            && let Some(cache) = self.sidebar_projection_cache.as_ref()
-            && cache.revision == self.sidebar_projection_revision
+            && let Some(cached) = self.sidebar_store.cached_projection(&runtime_id)
         {
-            return cache.groups.clone();
+            return cached;
         }
 
         let (workspaces, sessions) = self.sidebar_visible_workspaces_and_sessions();
@@ -37584,10 +38018,8 @@ impl VibexWorkbench {
             &normalized_query,
         ));
         if normalized_query.is_empty() {
-            self.sidebar_projection_cache = Some(SidebarProjectionCache {
-                revision: self.sidebar_projection_revision,
-                groups: groups.clone(),
-            });
+            self.sidebar_store
+                .store_projection(&runtime_id, groups.clone());
         }
         groups
     }
@@ -37598,8 +38030,9 @@ impl VibexWorkbench {
     /// Mixed-worktree folders remain project-scoped and are intentionally left
     /// unchanged.
     fn reconcile_legacy_sidebar_folder_worktree_owners(&mut self) -> bool {
+        let runtime_id = self.active_sidebar_runtime_id();
         let inputs = (
-            self.sidebar_projection_revision,
+            self.sidebar_store.projection_revision(&runtime_id),
             self.sessions.len(),
             self.workspaces.len(),
             self.ui_state.sidebar.organization.folders.len(),
@@ -59803,10 +60236,12 @@ impl VibexWorkbench {
             .collapsed_folder_ids
             .remove(&folder_id);
         self.queue_ui_state();
-        if self.remote_client.is_some() {
-            self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-            self.pending_remote_sidebar_mutations
-                .push_back(PendingRemoteSidebarMutation {
+        if let Some(runtime_id) = self.active_remote_runtime_id() {
+            let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+            self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+            self.sidebar_store.enqueue_mutation(
+                &runtime_id,
+                PendingRemoteSidebarMutation {
                     mutation: vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
                         items: vec![vibex_core::RemoteSidebarItemRef {
                             kind: vibex_core::RemoteSidebarItemKind::Session,
@@ -59819,20 +60254,25 @@ impl VibexWorkbench {
                         position: vibex_core::RemoteSidebarDropPosition::Into,
                         project_id: None,
                     },
+                    authority_key: authority_key.clone(),
                     local_created_folder_id: None,
                     local_created_group_id: None,
                     local_enqueued_message_id: None,
-                });
-            self.pending_remote_sidebar_mutations
-                .push_back(PendingRemoteSidebarMutation {
+                },
+            );
+            self.sidebar_store.enqueue_mutation(
+                &runtime_id,
+                PendingRemoteSidebarMutation {
                     mutation: vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
                         folder_id,
                         collapsed: false,
                     },
+                    authority_key,
                     local_created_folder_id: None,
                     local_created_group_id: None,
                     local_enqueued_message_id: None,
-                });
+                },
+            );
         }
     }
 
@@ -167454,8 +167894,187 @@ mod route_picker_tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn "))
             .map(|(body, _)| body)
             .expect("reset_authority_state should remain inspectable");
-        assert!(reset.contains("self.remote_sidebar_organization_revision = None;"));
-        assert!(reset.contains("self.pending_remote_sidebar_mutations.clear();"));
+        assert!(
+            !reset.contains("sidebar_store.disconnect_runtime")
+                && !reset.contains("clear_pending_mutations"),
+            "switching focal authority must not discard queued sidebar mutations for other online runtimes"
+        );
+        assert!(reset.contains("self.invalidate_sidebar_projection_cache();"));
+    }
+
+    #[gpui::test]
+    fn sidebar_store_preserves_remote_mutations_across_authority_switches_and_isolates_projections(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            assert!(ui_state.sidebar.organization.create_folder(
+                "local-folder",
+                "Local Old",
+                Some("project_local".to_string()),
+                None,
+            ));
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            // Seed a remote-b arrangement and mirror, plus a warm projection cache for remote-a.
+            let project_b = ProjectId::parse("project_remote_b").unwrap();
+            let ws_b = vibex_core::WorkspaceId::parse("workspace_remote_b").unwrap();
+            this.ui_state
+                .sidebar
+                .mutate_arrangement_for("server:remote-b", |arrangement| {
+                    assert!(arrangement.organization.create_folder(
+                        "folder-b",
+                        "Before B",
+                        Some(project_b.as_str().to_string()),
+                        None,
+                    ));
+                });
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-b".to_string(),
+                display_name: "Remote B".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: project_b.clone(),
+                    name: "Project B".to_string(),
+                    root_path: "/srv/project-b".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: ws_b,
+                    project_id: project_b,
+                    root_path: "/srv/project-b".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: Vec::new(),
+                session_groups: Vec::new(),
+                organization: Some(
+                    this.sidebar_organization_view_for("server:remote-b")
+                        .to_remote(),
+                ),
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+            let cached_a = Rc::new(Vec::new());
+            this.sidebar_store
+                .store_projection("remote-a", cached_a.clone());
+            let rev_a_before = this.sidebar_store.projection_revision("remote-a");
+
+            // Queue 3 mutations on remote-b directly without switching focal authority.
+            for (idx, name) in ["Step 1", "Step 2", "Step 3"].into_iter().enumerate() {
+                this.sidebar_store.enqueue_mutation(
+                    "remote-b",
+                    PendingRemoteSidebarMutation {
+                        mutation: vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                            folder_id: "folder-b".to_string(),
+                            name: name.to_string(),
+                        },
+                        authority_key: "server:remote-b".to_string(),
+                        local_created_folder_id: None,
+                        local_created_group_id: None,
+                        local_enqueued_message_id: None,
+                    },
+                );
+                assert_eq!(
+                    this.sidebar_store.mutation_epoch("remote-b"),
+                    idx as u64 + 1
+                );
+            }
+            assert!(this.sidebar_store.has_in_flight_mutations("remote-b"));
+
+            // Switch focal authority away (reset_authority_state + activate_sidebar_authority).
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-a", cx);
+
+            // Remote B's 3 queued mutations and sync generation must survive untouched.
+            assert_eq!(
+                this.sidebar_store
+                    .get("remote-b")
+                    .map(|entry| entry.pending_mutations.len()),
+                Some(3),
+                "focal authority switch must not drop another runtime's pending sidebar mutations"
+            );
+            assert_eq!(this.sidebar_store.sync_generation("remote-b"), 0);
+
+            // A stale mirror poll for remote-b while mutations are in flight must not clobber
+            // remote-b's optimistic organization.
+            let mut stale_mirror = this.sidebar_mirrors.get("remote-b").unwrap().clone();
+            stale_mirror.organization = Some(vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 0,
+                folders: vec![vibex_core::RemoteSidebarFolder {
+                    id: "folder-b".to_string(),
+                    name: "Stale Server Name".to_string(),
+                    project_id: Some("project_remote_b".to_string()),
+                    workspace_id: None,
+                    auto_archive_after_days: None,
+                }],
+                ..Default::default()
+            });
+            let preserve_org = this.sidebar_store.has_in_flight_mutations("remote-b");
+            assert!(preserve_org);
+            this.sidebar_mirrors
+                .upsert_with_barrier(stale_mirror, preserve_org);
+            assert_eq!(
+                this.sidebar_mirrors
+                    .get("remote-b")
+                    .and_then(|m| m.organization.as_ref())
+                    .and_then(|org| org.folders.first())
+                    .map(|f| f.name.as_str()),
+                Some("Before B"),
+                "anti-rebound barrier must protect optimistic organization while queue is non-empty"
+            );
+
+            // Editing parked LOCAL_RUNTIME_ID via the unified runtime mutation entrypoint works
+            // while focal authority stays on remote-a, and never invalidates remote-a's cache.
+            this.enqueue_sidebar_mutation_for_runtime(
+                LOCAL_RUNTIME_ID,
+                vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                    folder_id: "local-folder".to_string(),
+                    name: "Local Renamed While Parked".to_string(),
+                },
+                cx,
+            )
+            .expect("parked local mutation via unified entrypoint should succeed");
+            assert_eq!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .organization
+                    .folder("local-folder")
+                    .map(|f| f.name.as_str()),
+                Some("Local Renamed While Parked")
+            );
+            assert_eq!(this.ui_state.sidebar.active_authority(), "server:remote-a");
+            assert_eq!(
+                this.sidebar_store.projection_revision("remote-a"),
+                rev_a_before,
+                "invalidating local projection must not bump remote-a's projection revision"
+            );
+            assert!(
+                this.sidebar_store
+                    .cached_projection("remote-a")
+                    .is_some_and(|rc| Rc::ptr_eq(&rc, &cached_a)),
+                "remote-a's cached projection must stay warm when local or remote-b changes"
+            );
+
+            // Explicitly disconnecting remote-b clears only remote-b's queue and bumps its generation.
+            this.sidebar_store.disconnect_runtime("remote-b");
+            assert!(!this.sidebar_store.has_in_flight_mutations("remote-b"));
+            assert_eq!(this.sidebar_store.sync_generation("remote-b"), 1);
+            assert_eq!(this.sidebar_store.sync_generation("remote-a"), 0);
+        });
     }
 
     #[test]
