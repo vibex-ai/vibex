@@ -162683,6 +162683,7 @@ Intro paragraph.
             (SettingsSection::Browser, IconName::Globe.path()),
             (SettingsSection::Computer, "icons/vibex/monitor.svg".into()),
             (SettingsSection::Phone, "icons/vibex/smartphone.svg".into()),
+            (SettingsSection::ComputeWorkers, "icons/layers.svg".into()),
             (SettingsSection::Connections, IconName::Network.path()),
             (
                 SettingsSection::OperatorAccess,
@@ -163025,7 +163026,7 @@ Intro paragraph.
 
     #[test]
     fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
-        // Exhaustive check of all 17 SettingsSection variants: 7 ClientLocal + 10 InstanceScoped.
+        // Exhaustive check of all 18 SettingsSection variants: 7 ClientLocal + 11 InstanceScoped.
         let client_local = [
             SettingsSection::General,
             SettingsSection::Appearance,
@@ -163045,6 +163046,7 @@ Intro paragraph.
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::ComputeWorkers,
             SettingsSection::Data,
         ];
         for section in client_local {

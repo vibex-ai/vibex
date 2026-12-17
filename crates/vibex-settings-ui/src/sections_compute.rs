@@ -304,14 +304,10 @@ pub fn render_compute_workers_page(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    text(
-                        locale
-                            .tr("Pairing code", "配对码", "配對碼")
-                            .to_string(),
-                    )
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
+                    text(locale.tr("Pairing code", "配对码", "配對碼").to_string())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
                 )
                 .child(muted_pill(pairing.code.clone(), true, theme))
                 .child(
@@ -406,7 +402,7 @@ pub fn render_compute_workers_page(
     }
     let mut any_enabled = false;
     for worker in &cw.workers {
-        let busy = cw.busy_id.as_deref() == Some(worker.device_id.as_str());
+        let busy = cw.busy_ids.contains(&worker.device_id);
         let enabled = worker.enabled;
         any_enabled |= enabled && worker.active;
         let b_toggle = bridge.clone();
@@ -484,7 +480,7 @@ pub fn render_compute_workers_page(
         .child(secondary_btn(
             locale.tr("Add compute worker", "添加计算节点", "新增運算節點"),
             Some(icons::plus()),
-            cw.busy_id.as_deref() == Some("pairing"),
+            cw.busy_ids.iter().any(|id| id == "pairing"),
             false,
             26.0,
             theme,
@@ -544,7 +540,7 @@ pub fn render_compute_workers_page(
         if !job.finished {
             let b_cancel = bridge.clone();
             let job_id = job.job_id.clone();
-            let busy = cw.busy_id.as_deref() == Some(job.job_id.as_str());
+            let busy = cw.busy_ids.contains(&job.job_id);
             control = control.child(danger_btn(
                 locale.tr("Cancel job", "取消任务", "取消任務"),
                 None,

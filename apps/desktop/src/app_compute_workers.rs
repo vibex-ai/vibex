@@ -8,6 +8,7 @@
 //! page as unavailable: compute workers belong to the runtime they paired
 //! with.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,8 +32,13 @@ const COMPUTE_PAIRING_TTL_MS: u32 = 10 * 60 * 1000;
 /// How long the Cancel button waits for the worker's receipt.
 const COMPUTE_UI_CANCEL_WAIT: Duration = Duration::from_secs(65);
 const PAIRING_BUSY_ID: &str = "pairing";
+/// Job changes the runtime announces are folded into one read per interval.
+const COMPUTE_WATCH_DEBOUNCE: Duration = Duration::from_millis(750);
 
 /// What the page knows, and the work it has in flight.
+///
+/// Each kind of action has its own task slot, keyed by what it acts on, so
+/// toggling a worker or minting a code never drops an in-flight cancel.
 #[derive(Default)]
 pub(super) struct ComputeWorkersHost {
     /// `None` until the first read finishes; `Some(false)` without a local
@@ -40,12 +46,22 @@ pub(super) struct ComputeWorkersHost {
     available: Option<bool>,
     workers: Vec<ComputeWorkerSummary>,
     jobs: Vec<ComputeJobSummary>,
-    busy_id: Option<String>,
     error: Option<String>,
     pairing: Option<ComputeWorkerPairingRow>,
+    /// When the shown pairing code stops being claimable.
+    pairing_expires_at_ms: Option<i64>,
     read_task: Option<Task<()>>,
-    action_task: Option<Task<()>>,
+    jobs_task: Option<Task<()>>,
     poll_task: Option<Task<()>>,
+    /// In-flight enable/disable, per worker id.
+    toggle_tasks: HashMap<String, Task<()>>,
+    /// In-flight cancels, per job id.
+    cancel_tasks: HashMap<String, Task<()>>,
+    pairing_task: Option<Task<()>>,
+    pairing_expiry_task: Option<Task<()>>,
+    /// Forwards the runtime's job-change notices while the page is open.
+    watching: bool,
+    watch_task: Option<Task<()>>,
 }
 
 impl ComputeWorkersHost {
@@ -59,9 +75,23 @@ impl ComputeWorkersHost {
             },
             workers: self.workers.iter().map(worker_row).collect(),
             jobs: self.jobs.iter().map(|job| job_row(job, now)).collect(),
-            busy_id: self.busy_id.clone(),
+            busy_ids: self
+                .toggle_tasks
+                .keys()
+                .chain(self.cancel_tasks.keys())
+                .cloned()
+                .chain(
+                    self.pairing_task
+                        .is_some()
+                        .then(|| PAIRING_BUSY_ID.to_string()),
+                )
+                .collect(),
             error: self.error.clone(),
-            pairing: self.pairing.clone(),
+            // A code past its lifetime cannot be claimed; it is not shown.
+            pairing: self
+                .pairing
+                .clone()
+                .filter(|_| self.pairing_expires_at_ms.is_none_or(|at| now < at)),
         }
     }
 
@@ -139,7 +169,9 @@ impl FoundationSettings {
             .flatten();
         if runtime.is_none() {
             self.compute_workers.available = Some(false);
-            self.compute_workers.busy_id = None;
+            self.compute_workers.toggle_tasks.clear();
+            self.compute_workers.cancel_tasks.clear();
+            self.compute_workers.pairing_task = None;
             cx.notify();
         }
         runtime
@@ -154,9 +186,10 @@ impl FoundationSettings {
             return;
         };
         let compute = runtime.compute();
+        self.watch_compute_jobs(&compute, cx);
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let workers = compute.refresh_worker_statuses().await;
-            let jobs = compute.list_jobs(COMPUTE_JOBS_SHOWN);
+            let jobs = compute.list_jobs(COMPUTE_JOBS_SHOWN).await;
             (workers, jobs)
         });
         self.compute_workers.read_task = Some(cx.spawn(async move |entity, cx| {
@@ -184,6 +217,78 @@ impl FoundationSettings {
                 this.schedule_compute_poll(cx);
                 cx.notify();
             });
+        }));
+    }
+
+    /// Re-reads the job list only (no worker status round trips); used when
+    /// the runtime announces a job change.
+    fn refresh_compute_jobs(&mut self, cx: &mut Context<Self>) {
+        if self.compute_workers.jobs_task.is_some() || self.compute_workers.read_task.is_some() {
+            return;
+        }
+        let Some(runtime) = self.compute_local_runtime(cx) else {
+            return;
+        };
+        let compute = runtime.compute();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { compute.list_jobs(COMPUTE_JOBS_SHOWN).await },
+            );
+        self.compute_workers.jobs_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.compute_workers.jobs_task = None;
+                if let Ok(Ok(jobs)) = outcome {
+                    this.compute_workers.jobs = jobs;
+                }
+                this.schedule_compute_poll(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// While the page is open, a job an agent starts (or any job change)
+    /// shows up without waiting for a manual refresh. The watch ends once
+    /// the page is left.
+    fn watch_compute_jobs(
+        &mut self,
+        compute: &Arc<vibex_desktop_runtime::ComputeRuntime>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compute_workers.watching || self.active_section != SettingsSection::ComputeWorkers {
+            return;
+        }
+        self.compute_workers.watching = true;
+        let mut changes = compute.subscribe();
+        let (notices, mut received) = futures_channel::mpsc::unbounded::<()>();
+        let _forward = gpui_tokio::Tokio::spawn(cx, async move {
+            while changes.changed().await.is_ok() {
+                if notices.unbounded_send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        let debounce = cx.background_executor().clone();
+        self.compute_workers.watch_task = Some(cx.spawn(async move |entity, cx| {
+            use futures_util::StreamExt as _;
+            while received.next().await.is_some() {
+                debounce.timer(COMPUTE_WATCH_DEBOUNCE).await;
+                while received.try_recv().is_ok() {}
+                let keep = entity
+                    .update(cx, |this, cx| {
+                        if this.active_section != SettingsSection::ComputeWorkers {
+                            this.compute_workers.watching = false;
+                            return false;
+                        }
+                        this.refresh_compute_jobs(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
         }));
     }
 
@@ -217,31 +322,39 @@ impl FoundationSettings {
         let Some(runtime) = self.compute_local_runtime(cx) else {
             return;
         };
+        if self.compute_workers.toggle_tasks.contains_key(&device_id) {
+            return;
+        }
         let compute = runtime.compute();
-        self.compute_workers.busy_id = Some(device_id.clone());
         self.compute_workers.error = None;
+        let key = device_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            compute.set_worker_enabled(&device_id, enabled)
+            // A file write and an audit row: kept off the async threads.
+            tokio::task::spawn_blocking(move || compute.set_worker_enabled(&device_id, enabled))
+                .await
         });
-        self.compute_workers.action_task = Some(cx.spawn(async move |entity, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.compute_workers.action_task = None;
-                this.compute_workers.busy_id = None;
-                if !matches!(outcome, Ok(Ok(()))) {
-                    this.compute_workers.error = Some(
-                        locale::text(
-                            "The compute worker could not be updated.",
-                            "无法更新计算节点。",
-                            "無法更新運算節點。",
-                        )
-                        .to_string(),
-                    );
-                }
-                this.refresh_compute_workers(cx);
-                cx.notify();
-            });
-        }));
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |entity, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.compute_workers.toggle_tasks.remove(&key);
+                    if !matches!(outcome, Ok(Ok(Ok(())))) {
+                        this.compute_workers.error = Some(
+                            locale::text(
+                                "The compute worker could not be updated.",
+                                "无法更新计算节点。",
+                                "無法更新運算節點。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    this.refresh_compute_workers(cx);
+                    cx.notify();
+                });
+            }
+        });
+        self.compute_workers.toggle_tasks.insert(key, task);
         cx.notify();
     }
 
@@ -249,9 +362,12 @@ impl FoundationSettings {
         let Some(runtime) = self.compute_local_runtime(cx) else {
             return;
         };
+        if self.compute_workers.cancel_tasks.contains_key(&job_id) {
+            return;
+        }
         let compute = runtime.compute();
-        self.compute_workers.busy_id = Some(job_id.clone());
         self.compute_workers.error = None;
+        let key = job_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             compute
                 .cancel(
@@ -261,26 +377,47 @@ impl FoundationSettings {
                 )
                 .await
         });
-        self.compute_workers.action_task = Some(cx.spawn(async move |entity, cx| {
-            let outcome = runner.await;
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |entity, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.compute_workers.cancel_tasks.remove(&key);
+                    if !matches!(outcome, Ok(Ok(_))) {
+                        this.compute_workers.error = Some(
+                            locale::text(
+                                "The job could not be cancelled.",
+                                "无法取消该任务。",
+                                "無法取消該任務。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    this.refresh_compute_workers(cx);
+                    cx.notify();
+                });
+            }
+        });
+        self.compute_workers.cancel_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Forgets the shown code once it can no longer be claimed.
+    fn clear_compute_pairing_at(&mut self, expires_at_ms: i64, cx: &mut Context<Self>) {
+        let wait = Duration::from_millis(
+            u64::try_from(expires_at_ms.saturating_sub(unix_timestamp_ms())).unwrap_or(0),
+        );
+        let timer = cx.background_executor().timer(wait);
+        self.compute_workers.pairing_expiry_task = Some(cx.spawn(async move |entity, cx| {
+            timer.await;
             let _ = entity.update(cx, |this, cx| {
-                this.compute_workers.action_task = None;
-                this.compute_workers.busy_id = None;
-                if !matches!(outcome, Ok(Ok(_))) {
-                    this.compute_workers.error = Some(
-                        locale::text(
-                            "The job could not be cancelled.",
-                            "无法取消该任务。",
-                            "無法取消該任務。",
-                        )
-                        .to_string(),
-                    );
+                if this.compute_workers.pairing_expires_at_ms == Some(expires_at_ms) {
+                    this.compute_workers.pairing = None;
+                    this.compute_workers.pairing_expires_at_ms = None;
+                    cx.notify();
                 }
-                this.refresh_compute_workers(cx);
-                cx.notify();
             });
         }));
-        cx.notify();
     }
 
     /// Mints a compute-worker pairing code (the Phase 1 dedicated action) and
@@ -289,14 +426,25 @@ impl FoundationSettings {
         let Some(runtime) = self.compute_local_runtime(cx) else {
             return;
         };
+        if self.compute_workers.pairing_task.is_some() {
+            return;
+        }
         let remote = runtime.remote();
         let connectivity = runtime.remote_connectivity();
-        self.compute_workers.busy_id = Some(PAIRING_BUSY_ID.to_string());
         self.compute_workers.error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let code = remote
-                .create_compute_worker_pairing_code(Some(COMPUTE_PAIRING_TTL_MS))?
-                .pairing_code;
+            let minted = tokio::task::spawn_blocking(move || {
+                remote.create_compute_worker_pairing_code(Some(COMPUTE_PAIRING_TTL_MS))
+            })
+            .await
+            .map_err(|_| {
+                vibex_core::VibexError::storage(
+                    "compute_pairing_interrupted",
+                    "minting the pairing code was interrupted",
+                )
+            })??;
+            let expires_at_ms = minted.pairing.expires_at_ms;
+            let code = minted.pairing_code;
             let snapshot = connectivity.snapshot().await;
             let origin = [
                 RemoteConnectivityMethod::TailscaleServe,
@@ -307,15 +455,21 @@ impl FoundationSettings {
             .find(|method| method.state == RemoteMethodState::Online)
             .and_then(|method| method.origin.clone());
             let command = worker_pair_command(origin.as_deref(), &code);
-            Ok::<_, vibex_core::VibexError>(ComputeWorkerPairingRow { code, command })
+            Ok::<_, vibex_core::VibexError>((
+                ComputeWorkerPairingRow { code, command },
+                expires_at_ms,
+            ))
         });
-        self.compute_workers.action_task = Some(cx.spawn(async move |entity, cx| {
+        self.compute_workers.pairing_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                this.compute_workers.action_task = None;
-                this.compute_workers.busy_id = None;
+                this.compute_workers.pairing_task = None;
                 match outcome {
-                    Ok(Ok(pairing)) => this.compute_workers.pairing = Some(pairing),
+                    Ok(Ok((pairing, expires_at_ms))) => {
+                        this.compute_workers.pairing = Some(pairing);
+                        this.compute_workers.pairing_expires_at_ms = Some(expires_at_ms);
+                        this.clear_compute_pairing_at(expires_at_ms, cx);
+                    }
                     _ => {
                         this.compute_workers.error = Some(
                             locale::text(
@@ -442,6 +596,22 @@ mod tests {
         assert_eq!(snapshot.workers.len(), 1);
         assert_eq!(snapshot.jobs.len(), 2);
         assert!(host.has_open_jobs());
+    }
+
+    #[test]
+    fn an_expired_pairing_code_is_not_shown() {
+        let mut host = ComputeWorkersHost {
+            available: Some(true),
+            pairing: Some(ComputeWorkerPairingRow {
+                code: "123-456-789".to_string(),
+                command: None,
+            }),
+            pairing_expires_at_ms: Some(unix_timestamp_ms() + 60_000),
+            ..ComputeWorkersHost::default()
+        };
+        assert!(host.snapshot().pairing.is_some());
+        host.pairing_expires_at_ms = Some(unix_timestamp_ms() - 1);
+        assert!(host.snapshot().pairing.is_none());
     }
 
     #[test]
@@ -602,7 +772,6 @@ mod tests {
             probe.update_in(cx, |probe, _, cx| {
                 probe.settings.update(cx, |settings, _cx| {
                     settings.compute_workers.available = Some(true);
-                    settings.compute_workers.busy_id = Some("stale".to_string());
                 });
             });
             probe.update_in(cx, |probe, window, cx| {
@@ -614,7 +783,9 @@ mod tests {
             probe.read_with(cx, |probe, cx| {
                 let host = &probe.settings.read(cx).compute_workers;
                 assert_eq!(host.available, Some(false), "{command:?}");
-                assert_eq!(host.busy_id, None, "{command:?}");
+                assert!(host.toggle_tasks.is_empty(), "{command:?}");
+                assert!(host.cancel_tasks.is_empty(), "{command:?}");
+                assert!(host.pairing_task.is_none(), "{command:?}");
             });
         }
         stop(&probe, cx);

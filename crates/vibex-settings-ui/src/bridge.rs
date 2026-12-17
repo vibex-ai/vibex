@@ -390,8 +390,9 @@ pub struct ComputeWorkersSnapshot {
     pub status: ComputeWorkersStatus,
     pub workers: Vec<ComputeWorkerRow>,
     pub jobs: Vec<ComputeJobRow>,
-    /// The worker or job id an action is in flight for.
-    pub busy_id: Option<String>,
+    /// Worker ids, job ids and `"pairing"` with an action in flight. Each
+    /// kind of action runs on its own, so a toggle never cancels a cancel.
+    pub busy_ids: Vec<String>,
     pub error: Option<String>,
     pub pairing: Option<ComputeWorkerPairingRow>,
 }
