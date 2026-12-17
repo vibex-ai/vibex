@@ -249,6 +249,35 @@ pub struct ForgeStewardRunRowView {
     pub linked_issue: Option<u64>,
 }
 
+/// One live end-to-end Steward workflow row rendered in the mobile Repo Steward console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeStewardWorkflowRowView {
+    pub id: String,
+    pub stage_label: String,
+    pub stage_tone: ForgeTone,
+    pub step: u8,
+    pub target_label: String,
+    pub branch_name: Option<String>,
+    pub retry_badge: Option<String>,
+    pub summary: Option<String>,
+    pub linked_pr: Option<u64>,
+    pub linked_issue: Option<u64>,
+}
+
+/// One pending Steward approval card rendered in the mobile Repo Steward console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeStewardOfferRowView {
+    pub bot_id: String,
+    pub offer_id: String,
+    pub kind_label: String,
+    pub kind_tone: ForgeTone,
+    pub title: String,
+    pub description: String,
+    pub action_label: String,
+    pub linked_pr: Option<u64>,
+    pub linked_issue: Option<u64>,
+}
+
 /// Projected Repo Steward state for the active repository on mobile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForgeStewardStateView {
@@ -261,11 +290,16 @@ pub struct ForgeStewardStateView {
     pub status_label: String,
     pub status_tone: ForgeTone,
     pub capsule_metric: String,
+    pub worker_occupancy_label: String,
+    pub pending_approval_count: usize,
+    pub health_alert: Option<String>,
     pub budget_label: String,
     pub budget_ratio_pct: Option<u8>,
     pub preset_index: Option<u8>,
     pub rules: Vec<ForgeStewardRuleRowView>,
     pub bots: Vec<ForgeStewardBotOptionView>,
+    pub workflows: Vec<ForgeStewardWorkflowRowView>,
+    pub pending_offers: Vec<ForgeStewardOfferRowView>,
     pub runs: Vec<ForgeStewardRunRowView>,
     pub saving: bool,
 }
@@ -441,6 +475,7 @@ pub struct ForgeHost {
     pub on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
     pub on_apply_steward_preset: Rc<dyn Fn(u8)>,
     pub on_cycle_steward_rule: Rc<dyn Fn(u8)>,
+    pub on_accept_steward_offer: Rc<dyn Fn(String, String)>,
 }
 
 impl ForgeHost {
@@ -521,6 +556,7 @@ impl ForgeHost {
             on_toggle_steward_enabled: Rc::new(|_| {}),
             on_apply_steward_preset: Rc::new(|_| {}),
             on_cycle_steward_rule: Rc::new(|_| {}),
+            on_accept_steward_offer: Rc::new(|_, _| {}),
         }
     }
 }
@@ -1120,6 +1156,7 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
     let on_toggle_steward_enabled = host.on_toggle_steward_enabled.clone();
     let on_apply_steward_preset = host.on_apply_steward_preset.clone();
     let on_cycle_steward_rule = host.on_cycle_steward_rule.clone();
+    let on_accept_steward_offer = host.on_accept_steward_offer.clone();
 
     view()
         .flex_1()
@@ -1539,6 +1576,7 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                             let on_toggle_steward_enabled = on_toggle_steward_enabled.clone();
                             let on_apply_steward_preset = on_apply_steward_preset.clone();
                             let on_cycle_steward_rule = on_cycle_steward_rule.clone();
+                            let on_accept_steward_offer = on_accept_steward_offer.clone();
                             let on_open_pr = on_open_pr.clone();
                             let on_open_issue = on_open_issue.clone();
                             move || {
@@ -1552,6 +1590,7 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                                     on_toggle_steward_enabled.clone(),
                                     on_apply_steward_preset.clone(),
                                     on_cycle_steward_rule.clone(),
+                                    on_accept_steward_offer.clone(),
                                     on_open_pr.clone(),
                                     on_open_issue.clone(),
                                 )
@@ -1712,6 +1751,7 @@ fn steward_console_mobile(
     on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
     on_apply_steward_preset: Rc<dyn Fn(u8)>,
     on_cycle_steward_rule: Rc<dyn Fn(u8)>,
+    on_accept_steward_offer: Rc<dyn Fn(String, String)>,
     on_open_pr: Rc<dyn Fn(u64)>,
     on_open_issue: Rc<dyn Fn(u64)>,
 ) -> impl IntoElement {
@@ -1729,6 +1769,7 @@ fn steward_console_mobile(
                 on_toggle_steward_enabled.clone(),
                 on_apply_steward_preset.clone(),
                 on_cycle_steward_rule.clone(),
+                on_accept_steward_offer.clone(),
                 on_open_pr.clone(),
                 on_open_issue.clone(),
             )
@@ -1747,6 +1788,7 @@ fn render_steward_console_snapshot(
     on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
     on_apply_steward_preset: Rc<dyn Fn(u8)>,
     on_cycle_steward_rule: Rc<dyn Fn(u8)>,
+    on_accept_steward_offer: Rc<dyn Fn(String, String)>,
     on_open_pr: Rc<dyn Fn(u64)>,
     on_open_issue: Rc<dyn Fn(u64)>,
 ) -> impl IntoElement {
@@ -1767,9 +1809,14 @@ fn render_steward_console_snapshot(
     };
     let budget_label = state.budget_label.clone();
     let budget_ratio_pct = state.budget_ratio_pct;
+    let worker_occupancy = state.worker_occupancy_label.clone();
+    let pending_approval_count = state.pending_approval_count;
+    let health_alert = state.health_alert.clone();
     let preset_index = state.preset_index;
     let rules = state.rules.clone();
     let bots = state.bots.clone();
+    let workflows = state.workflows.clone();
+    let pending_offers = state.pending_offers.clone();
     let runs = state.runs.clone();
 
     let on_toggle_for_card = on_toggle_steward_enabled.clone();
@@ -1779,7 +1826,7 @@ fn render_steward_console_snapshot(
         .flex_col()
         .gap(px(theme::SPACING_MD))
         .test_id("mobile-steward-console")
-        // 1. Status & Daily Budget Card
+        // 1. Status, Workers & Daily Budget Card
         .child(
             surface::card()
                 .p(px(theme::SPACING_MD))
@@ -1835,12 +1882,49 @@ fn render_steward_console_snapshot(
                             .text_color(theme::accent_yellow),
                         )
                 }))
+                .child(when(
+                    {
+                        let has_alert = health_alert.is_some();
+                        move || bound && has_alert
+                    },
+                    {
+                        let health_alert = health_alert.clone();
+                        move || {
+                            view()
+                                .px(px(theme::SPACING_SM))
+                                .py(px(theme::SPACING_XS))
+                                .rounded(px(theme::RADIUS_CHIP))
+                                .bg(move || theme::tint(status_tone.color()))
+                                .child(
+                                    text(health_alert.clone().unwrap_or_default())
+                                        .text_size(px(theme::font_hint()))
+                                        .text_color(move || status_tone.color()),
+                                )
+                        }
+                    },
+                ))
                 .child(when(move || bound, {
                     let budget_label = budget_label.clone();
                     let capsule_metric = state.capsule_metric.clone();
+                    let worker_occupancy = worker_occupancy.clone();
                     move || {
                         let ratio = budget_ratio_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
                         let over_warn = budget_ratio_pct.is_some_and(|p| p >= 80);
+                        let worker_summary = if pending_approval_count > 0 {
+                            format!(
+                                "{} {} · {} {}",
+                                copy::text("Workers", "并发", "併發"),
+                                worker_occupancy,
+                                pending_approval_count,
+                                copy::text("pending", "待审批", "待審批")
+                            )
+                        } else {
+                            format!(
+                                "{} {}",
+                                copy::text("Workers", "并发", "併發"),
+                                worker_occupancy
+                            )
+                        };
                         view()
                             .flex_col()
                             .gap(px(theme::SPACING_XS))
@@ -1859,6 +1943,15 @@ fn render_steward_console_snapshot(
                                             .text_size(px(theme::font_hint()))
                                             .text_color(theme::text_muted),
                                     ),
+                            )
+                            .child(
+                                text(worker_summary)
+                                    .text_size(px(theme::font_hint()))
+                                    .text_color(if pending_approval_count > 0 {
+                                        theme::accent_yellow
+                                    } else {
+                                        theme::text_muted
+                                    }),
                             )
                             .child(when(move || ratio.is_some(), move || {
                                 let fill_ratio = ratio.unwrap_or(0.0);
@@ -1946,6 +2039,266 @@ fn render_steward_console_snapshot(
                         )
                 })),
         )
+        // 1b. Pending Steward Approvals Card (only visible when offers are pending)
+        .child(when(
+            {
+                let has_offers = !pending_offers.is_empty();
+                move || has_offers
+            },
+            {
+                let pending_offers = pending_offers.clone();
+                let on_accept_steward_offer = on_accept_steward_offer.clone();
+                let on_open_pr = on_open_pr.clone();
+                let on_open_issue = on_open_issue.clone();
+                move || {
+                    let on_accept_steward_offer = on_accept_steward_offer.clone();
+                    let on_open_pr = on_open_pr.clone();
+                    let on_open_issue = on_open_issue.clone();
+                    surface::card()
+                        .p(px(theme::SPACING_MD))
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(copy::text(
+                                        "Pending Approvals",
+                                        "待审批队列",
+                                        "待審批佇列",
+                                    ))
+                                    .text_size(px(theme::font_caption()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::foreground),
+                                )
+                                .child(
+                                    text(pending_offers.len().to_string())
+                                        .text_size(px(theme::font_hint()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_yellow),
+                                ),
+                        )
+                        .children(pending_offers.clone().into_iter().take(5).map(move |offer| {
+                            let on_accept = on_accept_steward_offer.clone();
+                            let on_pr = on_open_pr.clone();
+                            let on_issue = on_open_issue.clone();
+                            let kind_tone = offer.kind_tone;
+                            let bot_id = offer.bot_id.clone();
+                            let offer_id = offer.offer_id.clone();
+                            let linked_pr = offer.linked_pr;
+                            let linked_issue = offer.linked_issue;
+                            let action_label = offer.action_label.clone();
+                            view()
+                                .flex_col()
+                                .gap(px(theme::SPACING_XS))
+                                .pt(px(theme::SPACING_XS))
+                                .border_t(px(1.0))
+                                .border_color(theme::border_subtle)
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(
+                                            text(offer.kind_label)
+                                                .text_size(px(theme::font_hint()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || kind_tone.color()),
+                                        )
+                                        .child(when(
+                                            move || linked_pr.is_some() || linked_issue.is_some(),
+                                            move || {
+                                                let on_pr = on_pr.clone();
+                                                let on_issue = on_issue.clone();
+                                                let label = if let Some(pr) = linked_pr {
+                                                    format!("PR #{pr}")
+                                                } else if let Some(issue) = linked_issue {
+                                                    format!("#{issue}")
+                                                } else {
+                                                    String::new()
+                                                };
+                                                button()
+                                                    .on_press(move || {
+                                                        if let Some(pr) = linked_pr {
+                                                            on_pr(pr);
+                                                        } else if let Some(issue) = linked_issue {
+                                                            on_issue(issue);
+                                                        }
+                                                    })
+                                                    .child(
+                                                        text(label)
+                                                            .text_size(px(theme::font_hint()))
+                                                            .text_color(theme::primary),
+                                                    )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    text(offer.title)
+                                        .text_size(px(theme::font_body()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(when(
+                                    {
+                                        let has_desc = !offer.description.trim().is_empty();
+                                        move || has_desc
+                                    },
+                                    {
+                                        let desc = offer.description.clone();
+                                        move || {
+                                            text(desc.clone())
+                                                .text_size(px(theme::font_hint()))
+                                                .text_color(theme::text_secondary)
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    action::tonal(action_label, move || {
+                                        on_accept(bot_id.clone(), offer_id.clone());
+                                    })
+                                    .h(px(theme::SEGMENT_HEIGHT))
+                                    .disabled(move || saving || stale.get()),
+                                )
+                        }))
+                }
+            },
+        ))
+        // 1c. Live Steward Workflows Card
+        .child(when(
+            {
+                let has_workflows = !workflows.is_empty();
+                move || has_workflows
+            },
+            {
+                let workflows = workflows.clone();
+                let on_open_pr = on_open_pr.clone();
+                let on_open_issue = on_open_issue.clone();
+                move || {
+                    let on_open_pr = on_open_pr.clone();
+                    let on_open_issue = on_open_issue.clone();
+                    surface::card()
+                        .p(px(theme::SPACING_MD))
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(copy::text(
+                                        "Live Workflows",
+                                        "实时托管工作流",
+                                        "即時託管工作流",
+                                    ))
+                                    .text_size(px(theme::font_caption()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::foreground),
+                                )
+                                .child(
+                                    text(workflows.len().to_string())
+                                        .text_size(px(theme::font_hint()))
+                                        .text_color(theme::text_muted),
+                                ),
+                        )
+                        .children(workflows.clone().into_iter().take(6).map(move |wf| {
+                            let on_pr = on_open_pr.clone();
+                            let on_issue = on_open_issue.clone();
+                            let tone = wf.stage_tone;
+                            let linked_pr = wf.linked_pr;
+                            let linked_issue = wf.linked_issue;
+                            let clickable = linked_pr.is_some() || linked_issue.is_some();
+                            let step = wf.step;
+                            let retry_badge = wf.retry_badge.clone();
+                            let summary = wf.summary.clone();
+                            button()
+                                .on_press(move || {
+                                    if let Some(pr) = linked_pr {
+                                        on_pr(pr);
+                                    } else if let Some(issue) = linked_issue {
+                                        on_issue(issue);
+                                    }
+                                })
+                                .disabled(move || !clickable)
+                                .w_full()
+                                .flex_col()
+                                .gap(px(theme::SPACING_XS))
+                                .pt(px(theme::SPACING_XS))
+                                .border_t(px(1.0))
+                                .border_color(theme::border_subtle)
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(
+                                            text(wf.target_label)
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme::font_body()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            view()
+                                                .px(px(theme::SPACING_SM))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(move || theme::tint(tone.color()))
+                                                .child(
+                                                    text(wf.stage_label)
+                                                        .text_size(px(theme::font_hint()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || tone.color()),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .gap(px(3.0))
+                                        .children((1..=6u8).map(move |idx| {
+                                            let filled = idx <= step;
+                                            view()
+                                                .flex_1()
+                                                .h(px(3.0))
+                                                .rounded_full()
+                                                .bg(move || {
+                                                    if filled {
+                                                        tone.color()
+                                                    } else {
+                                                        theme::fill()
+                                                    }
+                                                })
+                                        })),
+                                )
+                                .child(when(
+                                    {
+                                        let has_meta = retry_badge.is_some() || summary.is_some();
+                                        move || has_meta
+                                    },
+                                    move || {
+                                        let text_line = match (&retry_badge, &summary) {
+                                            (Some(r), Some(s)) => format!("{r} · {s}"),
+                                            (Some(r), None) => r.clone(),
+                                            (None, Some(s)) => s.clone(),
+                                            (None, None) => String::new(),
+                                        };
+                                        text(text_line)
+                                            .truncate()
+                                            .text_size(px(theme::font_hint()))
+                                            .text_color(theme::text_secondary)
+                                    },
+                                ))
+                        }))
+                }
+            },
+        ))
         // 2. Primary Steward Bot Selection Card
         .child(
             surface::card()

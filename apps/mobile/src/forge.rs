@@ -15,7 +15,7 @@ use vibex_core::{
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState, CheckRollupState,
     CiRunListQuery, CreateBotRequest, CreateChangeRequestInput, CreateIssueInput,
     DispatchIssueToBotInput, ForgeAutomationRun, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeRepoRef, IssueListQuery, MergeChangeRequestInput,
+    ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow, IssueListQuery, MergeChangeRequestInput,
     MergeCleanupDecisionInput, MergeCleanupStatus, MergeMethod, PostCommentInput, RedactedLogTail,
     RepoAutomationPolicy, RepoStewardBinding, RerunCiInput, ReviewEvent, SubmitReviewInput,
     WorkspaceId,
@@ -27,18 +27,21 @@ use vibex_mobile_ui::{
         ForgeDetailKind, ForgeDiffFileRowView, ForgeHost, ForgeIssueDetailView, ForgeIssueRowView,
         ForgeMergeMethodView, ForgePrDetailView, ForgePrRowView, ForgeReleaseRowView,
         ForgeReviewEventView, ForgeReviewThreadView, ForgeStateFilter, ForgeStewardBotOptionView,
-        ForgeStewardRuleRowView, ForgeStewardRunRowView, ForgeStewardStateView, ForgeTabView,
-        ForgeTone, ForgeWorkspaceOptionView,
+        ForgeStewardOfferRowView, ForgeStewardRuleRowView, ForgeStewardRunRowView,
+        ForgeStewardStateView, ForgeStewardWorkflowRowView, ForgeTabView, ForgeTone,
+        ForgeWorkspaceOptionView,
     },
 };
 use vibex_ui::{
-    BranchForgeCardAction, ForgeStatusTone, RepoHubCornerStatus, RepoHubTab, StewardPolicyPreset,
-    StewardPolicyRuleKey, StewardRuleGroup, automation_event_kind_label,
+    BranchForgeCardAction, ForgeStatusTone, RepoHubCornerStatus, RepoHubTab, StewardPendingOffer,
+    StewardPolicyPreset, StewardPolicyRuleKey, StewardRuleGroup, automation_event_kind_label,
     automation_policy_decision_label, automation_rule_mode_label, automation_run_status_label,
     automation_run_status_tone, build_fix_ci_prompt, build_work_on_issue_prompt,
-    compute_repo_hub_corner_status, format_micro_usd, next_automation_rule_mode,
-    parse_automation_entity_target, project_branch_forge_card, project_steward_status,
-    visible_repo_hub_tabs,
+    compute_repo_hub_corner_status, extract_repo_steward_pending_offers, format_micro_usd,
+    next_automation_rule_mode, parse_automation_entity_target, project_branch_forge_card,
+    project_steward_health, project_steward_status, steward_offer_kind_label,
+    steward_offer_kind_tone, steward_workflow_sort_rank, steward_workflow_stage_label,
+    steward_workflow_stage_step, steward_workflow_stage_tone, visible_repo_hub_tabs,
 };
 
 use crate::session::detach;
@@ -75,6 +78,10 @@ struct ForgeCache {
     ci_next_cursor: Option<String>,
     steward_binding: Option<RepoStewardBinding>,
     steward_runs: Vec<ForgeAutomationRun>,
+    steward_workflows: Vec<ForgeStewardWorkflow>,
+    steward_pending_offers: Vec<StewardPendingOffer>,
+    steward_active_worker_count: usize,
+    steward_quota_resume_at_ms: Option<i64>,
     steward_bots: Vec<BotRecord>,
     steward_saving: bool,
     steward_revision: u64,
@@ -188,6 +195,10 @@ impl ForgeController {
             cache.ci_next_cursor = None;
             cache.steward_binding = None;
             cache.steward_runs.clear();
+            cache.steward_workflows.clear();
+            cache.steward_pending_offers.clear();
+            cache.steward_active_worker_count = 0;
+            cache.steward_quota_resume_at_ms = None;
         }
         cache.workspace_id = Some(workspace_id);
     }
@@ -741,9 +752,42 @@ impl ForgeController {
                 .spawn(async move {
                     let bindings_fut = backend.list_repo_stewards();
                     let runs_fut = backend.list_automation_runs(Some(repo_key.clone()), 30);
+                    let workflows_fut =
+                        backend.list_steward_workflows(Some(repo_key.clone()), false, 20);
                     let bots_fut = bot_backend.list_bots(false);
-                    let (bindings, runs, bots) = tokio::join!(bindings_fut, runs_fut, bots_fut);
-                    (repo_key, bindings, runs, bots)
+                    let (bindings_res, runs_res, workflows_res, bots_res) =
+                        tokio::join!(bindings_fut, runs_fut, workflows_fut, bots_fut);
+                    let binding = bindings_res
+                        .as_ref()
+                        .ok()
+                        .and_then(|items| items.iter().find(|b| b.repo_key == repo_key).cloned());
+                    let (pending_offers, active_worker_count, quota_resume_at_ms) =
+                        if let Some(ref bound) = binding {
+                            match bot_backend.get_bot_status(bound.bot_id.clone()).await {
+                                Ok(status) => (
+                                    extract_repo_steward_pending_offers(
+                                        &bound.bot_id,
+                                        &repo_key,
+                                        &status.pending_offers,
+                                    ),
+                                    status.active_workers.len(),
+                                    status.quota_resume_at_ms,
+                                ),
+                                Err(_) => (Vec::new(), 0, None),
+                            }
+                        } else {
+                            (Vec::new(), 0, None)
+                        };
+                    (
+                        bindings_res,
+                        binding,
+                        runs_res,
+                        workflows_res,
+                        bots_res,
+                        pending_offers,
+                        active_worker_count,
+                        quota_resume_at_ms,
+                    )
                 })
                 .await;
             if !ctrl.alive.get() {
@@ -753,23 +797,36 @@ impl ForgeController {
                 ctrl.busy.set(false);
             }
             match res {
-                Ok((repo_key, bindings_res, runs_res, bots_res)) => {
+                Ok((
+                    bindings_res,
+                    binding,
+                    runs_res,
+                    workflows_res,
+                    bots_res,
+                    pending_offers,
+                    active_worker_count,
+                    quota_resume_at_ms,
+                )) => {
                     if let Err(err) = &bindings_res {
                         ctrl.error.set(Some(err.message.clone().into()));
                     } else if let Err(err) = &runs_res {
                         ctrl.error.set(Some(err.message.clone().into()));
+                    } else if let Err(err) = &workflows_res {
+                        ctrl.error.set(Some(err.message.clone().into()));
                     } else if let Err(err) = &bots_res {
                         ctrl.error.set(Some(err.message.clone().into()));
                     }
-                    let binding = bindings_res
-                        .ok()
-                        .and_then(|items| items.into_iter().find(|b| b.repo_key == repo_key));
                     let runs = runs_res.unwrap_or_default();
+                    let workflows = workflows_res.unwrap_or_default();
                     let bots = bots_res.unwrap_or_default();
                     {
                         let mut cache = ctrl.cache.borrow_mut();
                         cache.steward_binding = binding;
                         cache.steward_runs = runs;
+                        cache.steward_workflows = workflows;
+                        cache.steward_pending_offers = pending_offers;
+                        cache.steward_active_worker_count = active_worker_count;
+                        cache.steward_quota_resume_at_ms = quota_resume_at_ms;
                         cache.steward_bots = bots;
                     }
                     ctrl.project_steward_state();
@@ -798,6 +855,17 @@ impl ForgeController {
                 binding,
                 bot_name.as_deref(),
                 &cache.steward_runs,
+                now_ms,
+                locale,
+            );
+            let health = project_steward_health(
+                &summary,
+                binding,
+                &cache.steward_workflows,
+                &cache.steward_runs,
+                cache.steward_active_worker_count,
+                cache.steward_pending_offers.len(),
+                cache.steward_quota_resume_at_ms,
                 now_ms,
                 locale,
             );
@@ -863,6 +931,85 @@ impl ForgeController {
                     is_steward_template: bot.template_id == Some(BotTemplateId::RepoSteward),
                 })
                 .collect();
+            let mut sorted_workflows: Vec<&ForgeStewardWorkflow> =
+                cache.steward_workflows.iter().collect();
+            sorted_workflows.sort_by(|a, b| {
+                steward_workflow_sort_rank(a.stage)
+                    .cmp(&steward_workflow_sort_rank(b.stage))
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            });
+            let workflows = sorted_workflows
+                .into_iter()
+                .map(|wf| {
+                    let target_label = match (wf.issue_number, wf.pr_number) {
+                        (Some(issue), Some(pr)) => format!("Issue #{issue} · PR #{pr}"),
+                        (None, Some(pr)) => format!("PR #{pr}"),
+                        (Some(issue), None) => format!("Issue #{issue}"),
+                        (None, None) => wf.branch_name.clone().unwrap_or_else(|| wf.id.clone()),
+                    };
+                    let mut retry_parts = Vec::new();
+                    if wf.ci_retry_count > 0 {
+                        retry_parts.push(format!("CI ×{}", wf.ci_retry_count));
+                    }
+                    if wf.review_retry_count > 0 {
+                        retry_parts.push(format!("Review ×{}", wf.review_retry_count));
+                    }
+                    if wf.conflict_retry_count > 0 {
+                        retry_parts.push(format!("Conflict ×{}", wf.conflict_retry_count));
+                    }
+                    let retry_badge = if retry_parts.is_empty() {
+                        None
+                    } else {
+                        Some(retry_parts.join(" · "))
+                    };
+                    let summary_text = wf
+                        .last_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    ForgeStewardWorkflowRowView {
+                        id: wf.id.clone(),
+                        stage_label: steward_workflow_stage_label(wf.stage, locale).to_string(),
+                        stage_tone: map_tone(steward_workflow_stage_tone(wf.stage)),
+                        step: steward_workflow_stage_step(wf.stage),
+                        target_label,
+                        branch_name: wf.branch_name.clone(),
+                        retry_badge,
+                        summary: summary_text,
+                        linked_pr: wf.pr_number,
+                        linked_issue: wf.issue_number,
+                    }
+                })
+                .collect();
+            let pending_offers = cache
+                .steward_pending_offers
+                .iter()
+                .map(|offer| {
+                    let clean_action = offer
+                        .action_label
+                        .trim()
+                        .trim_end_matches('…')
+                        .trim_end_matches("...")
+                        .trim();
+                    let action_label = if clean_action.is_empty() {
+                        copy::text("Approve", "批准执行", "核准執行").to_string()
+                    } else {
+                        clean_action.to_string()
+                    };
+                    ForgeStewardOfferRowView {
+                        bot_id: offer.bot_id.as_str().to_string(),
+                        offer_id: offer.offer_id.clone(),
+                        kind_label: steward_offer_kind_label(&offer.kind, locale).to_string(),
+                        kind_tone: map_tone(steward_offer_kind_tone(&offer.kind)),
+                        title: offer.title.clone(),
+                        description: offer.description.clone(),
+                        action_label,
+                        linked_pr: offer.linked_pr,
+                        linked_issue: offer.linked_issue,
+                    }
+                })
+                .collect();
             let runs = cache
                 .steward_runs
                 .iter()
@@ -901,14 +1048,19 @@ impl ForgeController {
                 remote_only: summary.remote_only,
                 bot_id: binding.map(|b| b.bot_id.as_str().to_string()),
                 bot_name: summary.bot_name,
-                status_label: summary.status_label,
-                status_tone: map_tone(summary.status_tone),
+                status_label: health.effective_status_label,
+                status_tone: map_tone(health.effective_tone),
                 capsule_metric: summary.capsule_metric,
+                worker_occupancy_label: health.worker_occupancy_label,
+                pending_approval_count: health.pending_approval_count,
+                health_alert: health.alert_message,
                 budget_label,
                 budget_ratio_pct,
                 preset_index,
                 rules,
                 bots,
+                workflows,
+                pending_offers,
                 runs,
                 saving: cache.steward_saving,
             }
@@ -1123,7 +1275,13 @@ impl ForgeController {
             ctrl.cache.borrow_mut().steward_saving = false;
             match res {
                 Ok(Ok(_)) => {
-                    ctrl.cache.borrow_mut().steward_binding = None;
+                    {
+                        let mut cache = ctrl.cache.borrow_mut();
+                        cache.steward_binding = None;
+                        cache.steward_pending_offers.clear();
+                        cache.steward_active_worker_count = 0;
+                        cache.steward_quota_resume_at_ms = None;
+                    }
                     ctrl.notice.set(Some(
                         copy::text(
                             "Repo Steward unbound",
@@ -1241,6 +1399,49 @@ impl ForgeController {
                 "自動化規則已更新",
             ),
         );
+    }
+
+    fn accept_steward_offer(&self, bot_id_raw: String, offer_id: String) {
+        let Ok(bot_id) = vibex_core::BotId::parse(bot_id_raw) else {
+            return;
+        };
+        self.cache.borrow_mut().steward_saving = true;
+        self.error.set(None);
+        self.notice.set(None);
+        self.project_steward_state();
+
+        let ctrl = self.clone();
+        let bot_backend = self.bot_backend.clone();
+        detach(async move {
+            let res = crate::runtime::handle()
+                .spawn(async move { bot_backend.accept_offer(bot_id, offer_id, None).await })
+                .await;
+            if !ctrl.alive.get() {
+                return;
+            }
+            ctrl.cache.borrow_mut().steward_saving = false;
+            match res {
+                Ok(Ok(_)) => {
+                    ctrl.notice.set(Some(
+                        copy::text(
+                            "Steward action approved",
+                            "已批准管家执行",
+                            "已核准管家執行",
+                        )
+                        .into(),
+                    ));
+                    ctrl.refresh_steward_state(false);
+                }
+                Ok(Err(err)) => {
+                    ctrl.error.set(Some(err.message.into()));
+                    ctrl.project_steward_state();
+                }
+                Err(err) => {
+                    ctrl.error.set(Some(err.to_string().into()));
+                    ctrl.project_steward_state();
+                }
+            }
+        });
     }
 
     pub(crate) fn open_pr_detail(&self, number: u64) {
@@ -2297,6 +2498,10 @@ impl ForgeController {
             on_cycle_steward_rule: {
                 let ctrl = self.clone();
                 Rc::new(move |rule_idx| ctrl.cycle_steward_rule(rule_idx))
+            },
+            on_accept_steward_offer: {
+                let ctrl = self.clone();
+                Rc::new(move |bot_id, offer_id| ctrl.accept_steward_offer(bot_id, offer_id))
             },
         }
     }

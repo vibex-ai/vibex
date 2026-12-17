@@ -6,14 +6,18 @@ use std::sync::Arc;
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
-    AutomationRuleMode, BotId, ForgeAutomationRun, RepoAutomationPolicy, RepoStewardBinding,
-    ReviewStrictness,
+    AutomationRuleMode, BotId, ForgeAutomationRun, ForgeStewardWorkflow, RepoAutomationPolicy,
+    RepoStewardBinding, ReviewStrictness, StewardWorkflowStage,
 };
 use vibex_ui::{
+    ForgeStatusTone, StewardActivityFilter, StewardHealthSummary, StewardPendingOffer,
     StewardPolicyPreset, StewardPolicyRuleKey, StewardRuleGroup, automation_event_kind_label,
     automation_policy_decision_label, automation_rule_mode_label, automation_run_status_label,
-    automation_run_status_tone, format_micro_usd, parse_automation_entity_target,
-    project_steward_status, review_strictness_label,
+    automation_run_status_tone, format_compact_tokens, format_micro_usd,
+    parse_automation_entity_target, project_steward_health, project_steward_status,
+    review_strictness_label, steward_offer_kind_label, steward_offer_kind_tone,
+    steward_workflow_sort_rank, steward_workflow_stage_label, steward_workflow_stage_step,
+    steward_workflow_stage_tone,
 };
 
 use crate::{
@@ -41,6 +45,7 @@ pub struct StewardDraftSignals {
     pub daily_budget_micro_usd: Signal<Option<u64>>,
     pub max_concurrent_workers: Signal<u32>,
     pub confirm_unbind: Signal<bool>,
+    pub activity_filter: Signal<StewardActivityFilter>,
 }
 
 impl StewardDraftSignals {
@@ -53,6 +58,7 @@ impl StewardDraftSignals {
             daily_budget_micro_usd: signal(DEFAULT_BUDGET_MICRO_USD),
             max_concurrent_workers: signal(DEFAULT_MAX_WORKERS),
             confirm_unbind: signal(false),
+            activity_filter: signal(StewardActivityFilter::All),
         }
     }
 
@@ -110,8 +116,8 @@ impl Default for StewardDraftSignals {
     }
 }
 
-/// Renders the full-width Repo Steward Automation Console (config + policy on
-/// the left, live `forge_automation_runs` audit log on the right).
+/// Renders the full-width Repo Steward Automation Console (health, live workflows,
+/// and policy on the left; pending approvals + live audit stream on the right).
 pub fn render_steward_console(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
@@ -182,7 +188,7 @@ pub fn render_steward_console(
     }
 
     let left_pane = render_config_column(snap, theme, bridge.clone(), draft);
-    let right_pane = render_activity_column(snap, theme, bridge);
+    let right_pane = render_activity_column(snap, theme, bridge, draft);
 
     view()
         .flex_1()
@@ -199,7 +205,7 @@ pub fn render_steward_console(
         )
         .child(
             view()
-                .w(px(372.0))
+                .w(px(388.0))
                 .flex_shrink_0()
                 .min_h(px(0.0))
                 .h_full()
@@ -233,6 +239,17 @@ fn render_config_column(
         snap.now_ms,
         shared_locale,
     );
+    let health = project_steward_health(
+        &summary,
+        binding,
+        &snap.steward_workflows,
+        &snap.steward_runs,
+        snap.steward_active_worker_count,
+        snap.steward_pending_offers.len(),
+        snap.steward_quota_resume_at_ms,
+        snap.now_ms,
+        shared_locale,
+    );
     let repo_name = snap
         .repo
         .as_ref()
@@ -258,10 +275,11 @@ fn render_config_column(
         .flex_col()
         .gap(px(16.0));
 
-    // 1. Health & Budget Overview Card
+    // 1. Health, Worker Occupancy & Budget Overview Card
     content = content.child(render_health_card(
         &repo_name,
         &summary,
+        &health,
         binding,
         confirm_unbind,
         saving,
@@ -271,7 +289,19 @@ fn render_config_column(
         draft,
     ));
 
-    // 2. Primary Steward Bot Selection Card
+    // 2. Live Steward Workflows Pipeline (shown whenever workflows exist)
+    if !snap.steward_workflows.is_empty() {
+        content = content.child(render_workflows_card(
+            &snap.steward_workflows,
+            &health,
+            snap.now_ms,
+            theme,
+            locale,
+            bridge.clone(),
+        ));
+    }
+
+    // 3. Primary Steward Bot Selection Card
     content = content.child(render_bot_selector_card(
         snap,
         selected_bot.as_ref(),
@@ -286,7 +316,7 @@ fn render_config_column(
         draft,
     ));
 
-    // 3. Policy Presets & Rule Matrix Card
+    // 4. Policy Presets & Rule Matrix Card
     content = content.child(render_policy_card(
         &draft_policy,
         active_preset,
@@ -299,7 +329,7 @@ fn render_config_column(
         draft,
     ));
 
-    // 4. Save / Reset Action Bar
+    // 5. Save / Reset Action Bar
     let can_save = selected_bot.is_some() && !saving && (dirty || binding.is_none());
     let b_save = bridge;
     let snap_for_reset = snap.clone();
@@ -384,6 +414,7 @@ fn render_config_column(
 fn render_health_card(
     repo_name: &str,
     summary: &vibex_ui::StewardStatusSummary,
+    health: &StewardHealthSummary,
     binding: Option<&RepoStewardBinding>,
     confirm_unbind: bool,
     saving: bool,
@@ -392,7 +423,7 @@ fn render_health_card(
     bridge: Arc<ForgeHubBridge>,
     draft: StewardDraftSignals,
 ) -> impl IntoElement {
-    let tone_color = forge_tone_color(summary.status_tone, theme);
+    let tone_color = forge_tone_color(health.effective_tone, theme);
 
     let mut header_row = view()
         .w_full()
@@ -418,7 +449,7 @@ fn render_health_card(
                                 .text_color(theme.fg),
                         )
                         .child(status_pill(
-                            summary.status_label.clone(),
+                            health.effective_status_label.clone(),
                             tone_color,
                             theme.dark,
                         ))
@@ -517,29 +548,66 @@ fn render_health_card(
             theme.primary
         };
 
+        let worker_value_color = if health.worker_at_capacity {
+            theme.warning
+        } else if health.active_worker_count > 0 {
+            theme.info
+        } else {
+            theme.fg
+        };
+        let approval_value_color = if health.pending_approval_count > 0 {
+            theme.warning
+        } else {
+            theme.fg
+        };
+        let runs_value = if health.today_tokens_used > 0 {
+            format!(
+                "{} · {}",
+                summary.today_run_count,
+                format_compact_tokens(health.today_tokens_used)
+            )
+        } else {
+            summary.today_run_count.to_string()
+        };
+
         let metrics_row = view()
             .w_full()
             .flex_row()
             .items_center()
-            .gap(px(18.0))
-            .child(metric_cell(
-                locale.tr("Today's Runs", "今日运行", "今日執行"),
-                summary.today_run_count.to_string(),
+            .flex_wrap()
+            .gap(px(20.0))
+            .child(metric_cell_colored(
+                locale.tr("Active Workers", "并发工作进程", "併發工作進程"),
+                health.worker_occupancy_label.clone(),
+                worker_value_color,
                 theme,
             ))
-            .child(metric_cell(
+            .child(metric_cell_colored(
+                locale.tr("Pending Approvals", "待审批", "待審批"),
+                health.pending_approval_count.to_string(),
+                approval_value_color,
+                theme,
+            ))
+            .child(metric_cell_colored(
+                locale.tr("Today's Runs", "今日运行", "今日執行"),
+                runs_value,
+                theme.fg,
+                theme,
+            ))
+            .child(metric_cell_colored(
                 locale.tr("Daily Spend", "今日消耗", "今日消耗"),
                 summary.budget_label.clone(),
+                if bar_pct >= 95.0 {
+                    theme.danger
+                } else {
+                    theme.fg
+                },
                 theme,
             ))
-            .child(metric_cell(
-                locale.tr("Poll Interval", "轮询周期", "輪詢週期"),
+            .child(metric_cell_colored(
+                locale.tr("Poll", "轮询", "輪詢"),
                 format!("{}s", binding.poll_interval_secs),
-                theme,
-            ))
-            .child(metric_cell(
-                locale.tr("Workers", "并发数", "併發數"),
-                binding.max_concurrent_workers.to_string(),
+                theme.fg_secondary,
                 theme,
             ));
 
@@ -562,12 +630,48 @@ fn render_health_card(
                     ),
             );
         }
+
+        if let Some(alert) = health.alert_message.as_deref() {
+            let alert_color = forge_tone_color(health.effective_tone, theme);
+            card = card.child(
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(with_alpha(
+                        alert_color,
+                        if theme.dark { 0.14 } else { 0.09 },
+                    ))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        svg(icons::shield_alert())
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(alert_color),
+                    )
+                    .child(
+                        text(alert.to_string())
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(theme.fg)
+                            .flex_1(),
+                    ),
+            );
+        }
     }
 
     card
 }
 
-fn metric_cell(label: &'static str, value: String, theme: ForgeTheme) -> impl IntoElement {
+fn metric_cell_colored(
+    label: &'static str,
+    value: String,
+    value_color: Hsla,
+    theme: ForgeTheme,
+) -> impl IntoElement {
     view()
         .flex_col()
         .gap(px(2.0))
@@ -581,8 +685,264 @@ fn metric_cell(label: &'static str, value: String, theme: ForgeTheme) -> impl In
             text(value)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
+                .text_color(value_color),
+        )
+}
+
+fn render_workflows_card(
+    workflows: &[ForgeStewardWorkflow],
+    health: &StewardHealthSummary,
+    now_ms: i64,
+    theme: ForgeTheme,
+    locale: crate::bridge::ForgeHubLocale,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let mut sorted: Vec<&ForgeStewardWorkflow> = workflows.iter().collect();
+    sorted.sort_by(|a, b| {
+        steward_workflow_sort_rank(a.stage)
+            .cmp(&steward_workflow_sort_rank(b.stage))
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+    });
+
+    let mut header_left = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(locale.tr("Live Workflows", "实时托管工作流", "即時託管工作流"))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg),
         )
+        .child(muted_chip(
+            format!("{}", health.active_workflow_count),
+            theme,
+        ));
+
+    if health.escalated_workflow_count > 0 {
+        header_left = header_left.child(status_pill(
+            locale.tr_fmt(
+                "{n} escalated",
+                "{n} 需介入",
+                "{n} 需介入",
+                &[("n", health.escalated_workflow_count.to_string())],
+            ),
+            theme.danger,
+            theme.dark,
+        ));
+    } else if health.ready_to_merge_count > 0 {
+        header_left = header_left.child(status_pill(
+            locale.tr_fmt(
+                "{n} ready",
+                "{n} 待合并",
+                "{n} 待合併",
+                &[("n", health.ready_to_merge_count.to_string())],
+            ),
+            theme.success,
+            theme.dark,
+        ));
+    }
+
+    let mut card = view()
+        .w_full()
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(header_left)
+                .child(
+                    text(locale.tr(
+                        "Triage → Implement → PR/CI → Merge",
+                        "分诊 → 实现 → PR/CI → 合并",
+                        "分診 → 實作 → PR/CI → 合併",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+
+    let mut list = view().w_full().flex_col();
+    for (idx, wf) in sorted.into_iter().take(8).enumerate() {
+        list = list.child(render_workflow_row(
+            wf,
+            idx > 0,
+            now_ms,
+            theme,
+            locale,
+            bridge.clone(),
+        ));
+    }
+
+    card = card.child(list);
+    card
+}
+
+fn render_workflow_row(
+    wf: &ForgeStewardWorkflow,
+    top_divider: bool,
+    now_ms: i64,
+    theme: ForgeTheme,
+    locale: crate::bridge::ForgeHubLocale,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let shared_locale = locale.shared();
+    let stage_tone = steward_workflow_stage_tone(wf.stage);
+    let stage_color = forge_tone_color(stage_tone, theme);
+    let stage_label = steward_workflow_stage_label(wf.stage, shared_locale);
+    let step = steward_workflow_stage_step(wf.stage);
+    let rel_time = format_relative_time(wf.updated_at_ms, now_ms, locale);
+
+    let mut row = view().w_full().py(px(10.0)).flex_col().gap(px(6.0));
+    if top_divider {
+        row = row.border_t(px(1.0)).border_color(theme.border_subtle);
+    }
+
+    // Top line: stage pill + Issue/PR links + branch + session jump button
+    let mut left_meta = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .min_w(px(0.0))
+        .flex_1()
+        .child(status_pill(stage_label, stage_color, theme.dark));
+
+    if let Some(issue_num) = wf.issue_number {
+        let b_issue = bridge.clone();
+        left_meta = left_meta.child(ghost_btn(
+            format!("#{issue_num}"),
+            Some(icons::circle_dot()),
+            false,
+            false,
+            theme,
+            move || b_issue.send(ForgeHubCommand::OpenLinkedIssue(issue_num)),
+        ));
+    }
+    if let Some(pr_num) = wf.pr_number {
+        let b_pr = bridge.clone();
+        left_meta = left_meta.child(ghost_btn(
+            format!("PR #{pr_num}"),
+            Some(icons::git_pull_request()),
+            false,
+            false,
+            theme,
+            move || b_pr.send(ForgeHubCommand::OpenLinkedPr(pr_num)),
+        ));
+    }
+    if let Some(branch) = wf.branch_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        left_meta = left_meta.child(
+            text(branch.to_string())
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    let mut right_actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0();
+
+    if wf.ci_retry_count > 0 {
+        right_actions =
+            right_actions.child(muted_chip(format!("CI ×{}", wf.ci_retry_count), theme));
+    }
+    if wf.review_retry_count > 0 {
+        right_actions = right_actions.child(muted_chip(
+            format!(
+                "{} ×{}",
+                locale.tr("Review", "评审", "評審"),
+                wf.review_retry_count
+            ),
+            theme,
+        ));
+    }
+    if wf.conflict_retry_count > 0 {
+        right_actions = right_actions.child(muted_chip(
+            format!(
+                "{} ×{}",
+                locale.tr("Conflict", "冲突", "衝突"),
+                wf.conflict_retry_count
+            ),
+            theme,
+        ));
+    }
+    if let Some(sid) = wf.worker_session_id.clone() {
+        let b_sess = bridge;
+        right_actions = right_actions.child(ghost_btn(
+            locale.tr("Open Session", "打开会话", "開啟會話"),
+            Some(icons::terminal()),
+            false,
+            false,
+            theme,
+            move || b_sess.send(ForgeHubCommand::OpenLinkedSession(sid.clone())),
+        ));
+    }
+    if !rel_time.is_empty() {
+        right_actions = right_actions.child(
+            text(rel_time)
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+        );
+    }
+
+    row = row.child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(left_meta)
+            .child(right_actions),
+    );
+
+    // Compact 6-segment progress strip
+    let mut seg_bar = view().w_full().flex_row().items_center().gap(px(4.0));
+    for idx in 1..=6u8 {
+        let filled = idx <= step;
+        let seg_color = if !filled {
+            theme.surface_subtle
+        } else if wf.stage == StewardWorkflowStage::Escalated && idx == step {
+            theme.danger
+        } else if matches!(
+            stage_tone,
+            ForgeStatusTone::Success | ForgeStatusTone::Merged
+        ) {
+            stage_color
+        } else {
+            theme.primary
+        };
+        seg_bar = seg_bar.child(view().flex_1().h(px(3.0)).rounded_full().bg(seg_color));
+    }
+    row = row.child(seg_bar);
+
+    if let Some(summary) = wf.last_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        row = row.child(
+            text(summary.trim().to_string())
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(if wf.stage == StewardWorkflowStage::Escalated {
+                    theme.danger
+                } else {
+                    theme.fg_secondary
+                })
+                .truncate(),
+        );
+    }
+
+    row
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1305,16 +1665,102 @@ fn render_activity_column(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
+    draft: StewardDraftSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
+    let shared_locale = locale.shared();
+    let active_filter = draft.activity_filter.get();
     let b_refresh = bridge.clone();
+
+    let mut column = view().size_full().flex_col();
+
+    // 1. Pending Steward Approvals Queue (only shown when actionable approvals exist)
+    if !snap.steward_pending_offers.is_empty() {
+        column = column.child(render_pending_approvals_section(
+            &snap.steward_pending_offers,
+            snap.steward_saving,
+            locale,
+            theme,
+            bridge.clone(),
+        ));
+    }
+
+    // 2. Automation Activity Header + Filter Strip
+    let filtered_runs: Vec<&ForgeAutomationRun> = snap
+        .steward_runs
+        .iter()
+        .filter(|run| active_filter.matches(run))
+        .collect();
+
+    let mut filter_bar = view()
+        .w_full()
+        .px(px(14.0))
+        .pb(px(10.0))
+        .border_b(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .items_center()
+        .gap(px(4.0));
+
+    for filter in StewardActivityFilter::ALL {
+        let is_active = active_filter == filter;
+        let count = snap
+            .steward_runs
+            .iter()
+            .filter(|run| filter.matches(run))
+            .count();
+        let label = if filter == StewardActivityFilter::All || count == 0 {
+            filter.label(shared_locale).to_string()
+        } else {
+            format!("{} {count}", filter.label(shared_locale))
+        };
+        let bg = if is_active {
+            theme.surface_card
+        } else {
+            rgba(0x00000000).into()
+        };
+        let hover = if is_active {
+            theme.surface_card
+        } else {
+            theme.surface_hover
+        };
+        let fg = if is_active { theme.fg } else { theme.fg_muted };
+        let mut chip = button()
+            .on_press(move || draft.activity_filter.set(filter))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .bg(bg)
+            .transition_all()
+            .duration(110.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover))
+            .child(
+                text(label)
+                    .text_size(px(11.0))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg),
+            );
+        if is_active {
+            chip = chip
+                .border(px(1.0))
+                .border_color(theme.border_subtle)
+                .shadow_xs();
+        }
+        filter_bar = filter_bar.child(chip);
+    }
 
     let header = view()
         .w_full()
         .px(px(14.0))
-        .py(px(12.0))
-        .border_b(px(1.0))
-        .border_color(theme.border_subtle)
+        .pt(px(12.0))
+        .pb(px(8.0))
         .flex_row()
         .items_center()
         .justify_between()
@@ -1330,7 +1776,7 @@ fn render_activity_column(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.fg),
                 )
-                .child(muted_chip(snap.steward_runs.len().to_string(), theme)),
+                .child(muted_chip(filtered_runs.len().to_string(), theme)),
         )
         .child(spinning_icon_btn(
             icons::refresh(),
@@ -1343,22 +1789,39 @@ fn render_activity_column(
             move || b_refresh.send(ForgeHubCommand::RefreshSteward),
         ));
 
-    let body: AnyElement = if snap.steward_runs.is_empty() {
-        empty_state(
-            icons::clock(),
-            locale.tr("No Runs Recorded Yet", "暂无自动化运行记录", "尚無自動化執行紀錄"),
-            locale.tr(
-                "Observed issues, PR reviews, and CI remediation runs will appear here in real time.",
-                "仓库管家监听到的议题分诊、PR 评审与 CI 自动修复记录会实时展示在此处。",
-                "倉庫管家監聽到的議題分診、PR 評審與 CI 自動修復紀錄會即時顯示於此。",
-            ),
-            theme,
-        )
-        .into_element()
+    let body: AnyElement = if filtered_runs.is_empty() {
+        let (title, desc) = if snap.steward_runs.is_empty() {
+            (
+                locale.tr(
+                    "No Runs Recorded Yet",
+                    "暂无自动化运行记录",
+                    "尚無自動化執行紀錄",
+                ),
+                locale.tr(
+                    "Observed issues, PR reviews, and CI remediation runs will appear here in real time.",
+                    "仓库管家监听到的议题分诊、PR 评审与 CI 自动修复记录会实时展示在此处。",
+                    "倉庫管家監聽到的議題分診、PR 評審與 CI 自動修復紀錄會即時顯示於此。",
+                ),
+            )
+        } else {
+            (
+                locale.tr(
+                    "No Matching Runs",
+                    "没有符合筛选条件的记录",
+                    "沒有符合篩選條件的紀錄",
+                ),
+                locale.tr(
+                    "Switch the filter above to inspect all automation activity.",
+                    "切换上方筛选条件以查看全部自动化记录。",
+                    "切換上方篩選條件以檢視全部自動化紀錄。",
+                ),
+            )
+        };
+        empty_state(icons::clock(), title, desc, theme).into_element()
     } else {
         let mut list = view().w_full().p(px(10.0)).flex_col().gap(px(8.0));
 
-        for run in &snap.steward_runs {
+        for run in filtered_runs {
             list = list.child(render_run_row(
                 run,
                 snap.now_ms,
@@ -1376,7 +1839,187 @@ fn render_activity_column(
             .into_element()
     };
 
-    view().size_full().flex_col().child(header).child(body)
+    column.child(header).child(filter_bar).child(body)
+}
+
+fn render_pending_approvals_section(
+    offers: &[StewardPendingOffer],
+    busy: bool,
+    locale: crate::bridge::ForgeHubLocale,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let shared_locale = locale.shared();
+
+    let mut section = view()
+        .w_full()
+        .flex_shrink_0()
+        .border_b(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .child(
+            view()
+                .w_full()
+                .px(px(14.0))
+                .pt(px(12.0))
+                .pb(px(8.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            text(locale.tr("Pending Approvals", "待审批队列", "待審批佇列"))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(status_pill(
+                            offers.len().to_string(),
+                            theme.warning,
+                            theme.dark,
+                        )),
+                ),
+        );
+
+    let mut list = view()
+        .w_full()
+        .px(px(10.0))
+        .pb(px(10.0))
+        .flex_col()
+        .gap(px(8.0));
+
+    for offer in offers.iter().take(5) {
+        let kind_label = steward_offer_kind_label(&offer.kind, shared_locale);
+        let kind_tone = steward_offer_kind_tone(&offer.kind);
+        let kind_color = forge_tone_color(kind_tone, theme);
+        let raw_action = offer
+            .action_label
+            .trim()
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim();
+        let action_label = if raw_action.is_empty() {
+            locale.tr("Approve", "批准执行", "核准執行").to_string()
+        } else {
+            raw_action.to_string()
+        };
+
+        let mut top_tags = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_wrap()
+            .child(status_pill(kind_label, kind_color, theme.dark));
+
+        if let Some(sha) = offer.head_sha.as_deref() {
+            let short_sha: String = sha.chars().take(7).collect();
+            top_tags = top_tags.child(muted_chip(short_sha, theme));
+        }
+
+        let mut action_row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .pt(px(2.0));
+
+        let mut links = view().flex_row().items_center().gap(px(4.0));
+        if let Some(pr) = offer.linked_pr {
+            let b_pr = bridge.clone();
+            links = links.child(ghost_btn(
+                format!("PR #{pr}"),
+                Some(icons::git_pull_request()),
+                false,
+                false,
+                theme,
+                move || b_pr.send(ForgeHubCommand::OpenLinkedPr(pr)),
+            ));
+        } else if let Some(issue) = offer.linked_issue {
+            let b_issue = bridge.clone();
+            links = links.child(ghost_btn(
+                format!("#{issue}"),
+                Some(icons::circle_dot()),
+                false,
+                false,
+                theme,
+                move || b_issue.send(ForgeHubCommand::OpenLinkedIssue(issue)),
+            ));
+        }
+
+        let bot_id = offer.bot_id.clone();
+        let offer_id = offer.offer_id.clone();
+        let b_accept = bridge.clone();
+        let approve_btn: AnyElement = if offer.kind == "forge_ai_review_staged"
+            && let Some(pr) = offer.linked_pr
+        {
+            let b_open = bridge.clone();
+            secondary_btn(
+                locale.tr("Inspect Drafts", "查看草稿", "檢視草稿"),
+                Some(icons::eye()),
+                busy,
+                theme,
+                move || b_open.send(ForgeHubCommand::OpenLinkedPr(pr)),
+            )
+            .into_element()
+        } else {
+            primary_btn(action_label, Some(icons::check()), busy, theme, move || {
+                b_accept.send(ForgeHubCommand::AcceptStewardOffer {
+                    bot_id: bot_id.clone(),
+                    offer_id: offer_id.clone(),
+                });
+            })
+            .into_element()
+        };
+
+        action_row = action_row.child(links).child(approve_btn);
+
+        let desc = offer.description.trim();
+        let desc_preview = if desc.chars().count() > 140 {
+            let mut s: String = desc.chars().take(139).collect();
+            s.push('…');
+            s
+        } else {
+            desc.to_string()
+        };
+
+        let mut card = view()
+            .w_full()
+            .p(px(11.0))
+            .rounded(px(9.0))
+            .bg(theme.surface_card)
+            .border(px(1.0))
+            .border_color(with_alpha(kind_color, if theme.dark { 0.35 } else { 0.28 }))
+            .flex_col()
+            .gap(px(5.0))
+            .child(top_tags)
+            .child(
+                text(offer.title.clone())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+            );
+
+        if !desc_preview.is_empty() {
+            card = card.child(
+                text(desc_preview)
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(theme.fg_secondary),
+            );
+        }
+
+        card = card.child(action_row);
+        list = list.child(card);
+    }
+
+    section = section.child(list);
+    section
 }
 
 fn render_run_row(
@@ -1394,11 +2037,14 @@ fn render_run_row(
     let rel_time = format_relative_time(run.created_at_ms, now_ms, locale);
     let (linked_pr, linked_issue) =
         parse_automation_entity_target(&run.entity_kind, &run.entity_ref);
-    let clickable = linked_pr.is_some() || linked_issue.is_some();
+    let linked_session = run.linked_session_id.clone();
 
     let mut meta_parts = vec![decision_label.to_string()];
     if let Some(actor) = run.actor_login.as_deref().filter(|s| !s.is_empty()) {
         meta_parts.push(format!("@{actor}"));
+    }
+    if run.tokens_used > 0 {
+        meta_parts.push(format!("{} tok", format_compact_tokens(run.tokens_used)));
     }
     if run.estimated_cost_micro_usd > 0 {
         meta_parts.push(format_micro_usd(run.estimated_cost_micro_usd));
@@ -1407,22 +2053,9 @@ fn render_run_row(
         meta_parts.push(rel_time);
     }
 
-    let hover_bg = if clickable {
-        theme.surface_hover
-    } else {
-        theme.surface_card
-    };
     let status_bg = with_alpha(status_color, if theme.dark { 0.16 } else { 0.11 });
 
-    let mut card = button()
-        .disabled(!clickable)
-        .on_press(move || {
-            if let Some(pr) = linked_pr {
-                bridge.send(ForgeHubCommand::OpenLinkedPr(pr));
-            } else if let Some(issue) = linked_issue {
-                bridge.send(ForgeHubCommand::OpenLinkedIssue(issue));
-            }
-        })
+    let mut card = view()
         .w_full()
         .p(px(11.0))
         .rounded(px(9.0))
@@ -1431,10 +2064,6 @@ fn render_run_row(
         .border_color(theme.border_subtle)
         .flex_col()
         .gap(px(5.0))
-        .transition_all()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg))
         .child(
             view()
                 .w_full()
@@ -1505,6 +2134,51 @@ fn render_run_row(
                 .line_height(px(16.5))
                 .text_color(theme.fg_secondary),
         );
+    }
+
+    if linked_pr.is_some() || linked_issue.is_some() || linked_session.is_some() {
+        let mut links_row = view()
+            .w_full()
+            .pt(px(2.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
+
+        if let Some(pr) = linked_pr {
+            let b_pr = bridge.clone();
+            links_row = links_row.child(ghost_btn(
+                format!("PR #{pr}"),
+                Some(icons::git_pull_request()),
+                false,
+                false,
+                theme,
+                move || b_pr.send(ForgeHubCommand::OpenLinkedPr(pr)),
+            ));
+        } else if let Some(issue) = linked_issue {
+            let b_issue = bridge.clone();
+            links_row = links_row.child(ghost_btn(
+                format!("#{issue}"),
+                Some(icons::circle_dot()),
+                false,
+                false,
+                theme,
+                move || b_issue.send(ForgeHubCommand::OpenLinkedIssue(issue)),
+            ));
+        }
+
+        if let Some(sid) = linked_session {
+            let b_sess = bridge;
+            links_row = links_row.child(ghost_btn(
+                locale.tr("Open Session", "打开会话", "開啟會話"),
+                Some(icons::terminal()),
+                false,
+                false,
+                theme,
+                move || b_sess.send(ForgeHubCommand::OpenLinkedSession(sid.clone())),
+            ));
+        }
+
+        card = card.child(links_row);
     }
 
     card

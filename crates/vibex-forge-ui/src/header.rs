@@ -75,9 +75,16 @@ pub fn render_header(
             theme.surface_hover
         };
 
+        let steward_attention = snap.steward_pending_offers.len()
+            + snap
+                .steward_workflows
+                .iter()
+                .filter(|wf| wf.stage == vibex_core::StewardWorkflowStage::Escalated)
+                .count();
         let badge_count = match tab {
             vibex_ui::RepoHubTab::ChangeRequests => snap.open_pr_count,
             vibex_ui::RepoHubTab::Issues => snap.open_issue_count,
+            vibex_ui::RepoHubTab::Automation if steward_attention > 0 => Some(steward_attention),
             _ => None,
         };
 
@@ -332,12 +339,83 @@ fn render_steward_header_capsule(
             .into_element();
     }
 
-    let tone_color = forge_tone_color(summary.status_tone, theme);
+    let health = vibex_ui::project_steward_health(
+        &summary,
+        snap.steward_binding.as_ref(),
+        &snap.steward_workflows,
+        &snap.steward_runs,
+        snap.steward_active_worker_count,
+        snap.steward_pending_offers.len(),
+        snap.steward_quota_resume_at_ms,
+        snap.now_ms,
+        locale.shared(),
+    );
+
+    let tone_color = forge_tone_color(health.effective_tone, theme);
     let enabled = summary.enabled;
     let b_open = bridge.clone();
     let b_toggle = bridge;
     let hover = theme.surface_hover;
     let pause_bg = with_alpha(tone_color, if theme.dark { 0.16 } else { 0.11 });
+
+    let mut summary_btn = button()
+        .on_press(move || {
+            header_popover.set(HeaderPopover::None);
+            b_open.send(ForgeHubCommand::SelectTab(vibex_ui::RepoHubTab::Automation));
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h_full()
+        .px(px(9.0))
+        .max_w(px(268.0))
+        .transition_all()
+        .duration(120.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .child(
+            view()
+                .size(px(7.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(tone_color),
+        )
+        .child(
+            text(summary.bot_name.unwrap_or_default())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .child(
+            text(summary.capsule_metric)
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    if health.pending_approval_count > 0 {
+        summary_btn = summary_btn.child(
+            view()
+                .min_w(px(18.0))
+                .h(px(17.0))
+                .px(px(5.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .bg(with_alpha(
+                    theme.warning,
+                    if theme.dark { 0.22 } else { 0.14 },
+                ))
+                .child(
+                    text(health.pending_approval_count.to_string())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.warning),
+                ),
+        );
+    }
 
     view()
         .flex_row()
@@ -349,43 +427,7 @@ fn render_steward_header_capsule(
         .border(px(1.0))
         .border_color(theme.border)
         .overflow_hidden()
-        .child(
-            button()
-                .on_press(move || {
-                    header_popover.set(HeaderPopover::None);
-                    b_open.send(ForgeHubCommand::SelectTab(vibex_ui::RepoHubTab::Automation));
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .h_full()
-                .px(px(9.0))
-                .max_w(px(230.0))
-                .transition_all()
-                .duration(120.0)
-                .ease_out()
-                .hover(move |s| s.bg(hover))
-                .child(
-                    view()
-                        .size(px(7.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(tone_color),
-                )
-                .child(
-                    text(summary.bot_name.unwrap_or_default())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
-                .child(
-                    text(summary.capsule_metric)
-                        .text_size(px(11.0))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                ),
-        )
+        .child(summary_btn)
         .child(view().w(px(1.0)).h(px(16.0)).bg(theme.border_subtle))
         .child(
             button()

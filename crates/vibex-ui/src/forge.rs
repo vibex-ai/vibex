@@ -5,11 +5,12 @@
 //! share one authoritative projection layer.
 
 use vibex_core::{
-    AutomationRuleMode, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, ForgeAutomationPolicyDecision, ForgeAutomationRun,
-    ForgeAutomationRunStatus, ForgeCapabilities, ForgeEntityKind, ForgeIssueSummary,
-    ForgeReviewThread, ForgeUsageAttribution, RedactedLogTail, RepoAutomationPolicy,
-    RepoStewardBinding, ReviewStrictness,
+    AutomationRuleMode, BotId, BotOfferCard, BranchForgeLifecycle, BranchForgeStatus,
+    ChangeRequestState, ChangeRequestSummary, CheckRollupState, ForgeAutomationPolicyDecision,
+    ForgeAutomationRun, ForgeAutomationRunStatus, ForgeCapabilities, ForgeEntityKind,
+    ForgeIssueSummary, ForgeRepoRef, ForgeReviewThread, ForgeStewardWorkflow,
+    ForgeUsageAttribution, RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding,
+    ReviewStrictness, StewardWorkflowStage,
 };
 use vibex_locale::locale::Locale;
 
@@ -1123,6 +1124,15 @@ pub fn automation_event_kind_label(event_kind: &str, locale: Locale) -> &'static
         "pr_review_commented" => locale.text("PR review comment", "PR 评审意见", "PR 評審意見"),
         "pr_merge_conflict_detected" => locale.text("Merge conflict", "合并冲突", "合併衝突"),
         "ci_run_failed" => locale.text("CI failed", "CI 失败", "CI 失敗"),
+        "ci_flake_detected" => locale.text("Flaky CI", "CI 偶发失败", "CI 偶發失敗"),
+        "ci_default_branch_failed" => {
+            locale.text("Default-branch CI", "默认分支 CI 失败", "預設分支 CI 失敗")
+        }
+        "workflow_dispatched" => locale.text("Workflow dispatched", "触发工作流", "觸發工作流"),
+        "pr_ai_review_completed" => locale.text("AI review", "AI 评审完成", "AI 評審完成"),
+        "steward_workflow_escalated" => {
+            locale.text("Workflow escalated", "工作流升级", "工作流升級")
+        }
         "pr_ready_to_merge" => locale.text("PR ready to merge", "PR 可合并", "PR 可合併"),
         "pr_merged" => locale.text("PR merged", "PR 已合并", "PR 已合併"),
         _ => locale.text("Repo event", "仓库事件", "倉庫事件"),
@@ -1140,6 +1150,17 @@ pub fn parse_automation_entity_target(
         "pr" | "pull_request" | "change_request" => (number, None),
         "issue" => (None, number),
         _ => (None, None),
+    }
+}
+
+/// Formats a token count compactly (`12.4k`, `1.2M`, `850`).
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -1278,6 +1299,452 @@ pub fn project_steward_status(
         budget_ratio_pct,
         budget_label,
         capsule_metric,
+    }
+}
+
+/// Locale-aware display label for a [`StewardWorkflowStage`].
+pub fn steward_workflow_stage_label(stage: StewardWorkflowStage, locale: Locale) -> &'static str {
+    match stage {
+        StewardWorkflowStage::NewIssue => locale.text("New Issue", "新议题", "新議題"),
+        StewardWorkflowStage::Triage => locale.text("Triage", "分诊中", "分診中"),
+        StewardWorkflowStage::WaitingInfo => {
+            locale.text("Waiting Info", "待补充信息", "待補充資訊")
+        }
+        StewardWorkflowStage::Planned => locale.text("Planned", "已规划", "已規劃"),
+        StewardWorkflowStage::Implementing => locale.text("Implementing", "实现中", "實作中"),
+        StewardWorkflowStage::PrOpen => locale.text("PR Open", "PR 评审中", "PR 評審中"),
+        StewardWorkflowStage::CiTriage => locale.text("CI Triage", "修复 CI", "修復 CI"),
+        StewardWorkflowStage::ConflictFix => locale.text("Conflict Fix", "解冲突", "解衝突"),
+        StewardWorkflowStage::ReviewFix => locale.text("Review Fix", "修评审意见", "修評審意見"),
+        StewardWorkflowStage::ReadyToMerge => {
+            locale.text("Ready to Merge", "待合并确认", "待合併確認")
+        }
+        StewardWorkflowStage::Merged => locale.text("Merged", "已合并", "已合併"),
+        StewardWorkflowStage::Done => locale.text("Done", "已完成", "已完成"),
+        StewardWorkflowStage::Escalated => locale.text("Escalated", "需人工介入", "需人工介入"),
+    }
+}
+
+/// Semantic tone for a [`StewardWorkflowStage`] pill.
+pub const fn steward_workflow_stage_tone(stage: StewardWorkflowStage) -> ForgeStatusTone {
+    match stage {
+        StewardWorkflowStage::NewIssue
+        | StewardWorkflowStage::Triage
+        | StewardWorkflowStage::Planned => ForgeStatusTone::Neutral,
+        StewardWorkflowStage::WaitingInfo
+        | StewardWorkflowStage::CiTriage
+        | StewardWorkflowStage::ConflictFix
+        | StewardWorkflowStage::ReviewFix => ForgeStatusTone::Warning,
+        StewardWorkflowStage::Implementing | StewardWorkflowStage::PrOpen => ForgeStatusTone::Info,
+        StewardWorkflowStage::ReadyToMerge | StewardWorkflowStage::Done => ForgeStatusTone::Success,
+        StewardWorkflowStage::Merged => ForgeStatusTone::Merged,
+        StewardWorkflowStage::Escalated => ForgeStatusTone::Danger,
+    }
+}
+
+/// Pipeline progress step (`1..=6`) for the compact 6-stage Steward progress bar:
+/// 1=Triage, 2=Plan, 3=Implement, 4=PR/Checks/Review, 5=ReadyToMerge, 6=Merged/Done.
+pub const fn steward_workflow_stage_step(stage: StewardWorkflowStage) -> u8 {
+    match stage {
+        StewardWorkflowStage::NewIssue
+        | StewardWorkflowStage::Triage
+        | StewardWorkflowStage::WaitingInfo => 1,
+        StewardWorkflowStage::Planned => 2,
+        StewardWorkflowStage::Implementing => 3,
+        StewardWorkflowStage::PrOpen
+        | StewardWorkflowStage::CiTriage
+        | StewardWorkflowStage::ConflictFix
+        | StewardWorkflowStage::ReviewFix => 4,
+        StewardWorkflowStage::ReadyToMerge => 5,
+        StewardWorkflowStage::Merged | StewardWorkflowStage::Done => 6,
+        StewardWorkflowStage::Escalated => 4,
+    }
+}
+
+/// Priority sort rank for listing workflows (urgent/active items first, completed last).
+pub const fn steward_workflow_sort_rank(stage: StewardWorkflowStage) -> u8 {
+    match stage {
+        StewardWorkflowStage::Escalated => 0,
+        StewardWorkflowStage::ReadyToMerge => 1,
+        StewardWorkflowStage::Implementing
+        | StewardWorkflowStage::CiTriage
+        | StewardWorkflowStage::ConflictFix
+        | StewardWorkflowStage::ReviewFix => 2,
+        StewardWorkflowStage::PrOpen
+        | StewardWorkflowStage::WaitingInfo
+        | StewardWorkflowStage::Planned
+        | StewardWorkflowStage::Triage
+        | StewardWorkflowStage::NewIssue => 3,
+        StewardWorkflowStage::Merged => 4,
+        StewardWorkflowStage::Done => 5,
+    }
+}
+
+/// Activity stream filter options in the Repo Steward console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StewardActivityFilter {
+    #[default]
+    All,
+    WaitingApproval,
+    Failed,
+    Done,
+}
+
+impl StewardActivityFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::WaitingApproval, Self::Failed, Self::Done];
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::All => locale.text("All", "全部", "全部"),
+            Self::WaitingApproval => locale.text("Pending", "待审批", "待審批"),
+            Self::Failed => locale.text("Failed", "失败", "失敗"),
+            Self::Done => locale.text("Done", "已完成", "已完成"),
+        }
+    }
+
+    pub fn matches(self, run: &ForgeAutomationRun) -> bool {
+        match self {
+            Self::All => true,
+            Self::WaitingApproval => run.status == ForgeAutomationRunStatus::WaitingApproval,
+            Self::Failed => run.status == ForgeAutomationRunStatus::Failed,
+            Self::Done => run.status == ForgeAutomationRunStatus::Done,
+        }
+    }
+}
+
+/// Display label for a Forge Steward approval offer card kind.
+pub fn steward_offer_kind_label(kind: &str, locale: Locale) -> &'static str {
+    match kind {
+        "forge_approve_pr_merge" => locale.text("Merge PR", "合并 PR", "合併 PR"),
+        "forge_rerun_ci_flake" => locale.text("Rerun Flaky CI", "重跑偶发 CI", "重跑偶發 CI"),
+        "forge_dispatch_workflow" => locale.text("Dispatch Workflow", "触发工作流", "觸發工作流"),
+        "forge_default_branch_ci_fix" => {
+            locale.text("Default-Branch CI", "默认分支 CI 修复", "預設分支 CI 修復")
+        }
+        "forge_ai_review_staged" => locale.text("Review Drafts", "评审草稿", "評審草稿"),
+        "forge_approve_issue_comment" => locale.text("Issue Reply", "议题回复", "議題回覆"),
+        "forge_cleanup_worktree" => {
+            locale.text("Worktree Cleanup", "清理 Worktree", "清理 Worktree")
+        }
+        _ => locale.text("Steward Approval", "管家审批", "管家審批"),
+    }
+}
+
+/// Semantic tone for a Forge Steward approval offer card kind.
+pub fn steward_offer_kind_tone(kind: &str) -> ForgeStatusTone {
+    match kind {
+        "forge_approve_pr_merge" => ForgeStatusTone::Success,
+        "forge_default_branch_ci_fix" => ForgeStatusTone::Danger,
+        "forge_rerun_ci_flake" | "forge_dispatch_workflow" | "forge_approve_issue_comment" => {
+            ForgeStatusTone::Warning
+        }
+        "forge_ai_review_staged" | "forge_cleanup_worktree" => ForgeStatusTone::Info,
+        _ => ForgeStatusTone::Warning,
+    }
+}
+
+/// Lightweight projected pending Steward approval card scoped to a repository,
+/// shared by Desktop and Mobile Automation Consoles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StewardPendingOffer {
+    pub bot_id: BotId,
+    pub offer_id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    pub action_label: String,
+    pub linked_pr: Option<u64>,
+    pub linked_issue: Option<u64>,
+    pub head_sha: Option<String>,
+}
+
+/// Filters a Steward Bot's `pending_offers` down to unaccepted Forge offers
+/// belonging to `repo_key` and extracts linked PR/Issue/SHA metadata.
+pub fn extract_repo_steward_pending_offers(
+    bot_id: &BotId,
+    repo_key: &str,
+    offers: &[BotOfferCard],
+) -> Vec<StewardPendingOffer> {
+    let mut out = Vec::new();
+    for card in offers {
+        if card.accepted || !card.kind.starts_with("forge_") {
+            continue;
+        }
+        if !offer_matches_repo_key(card, repo_key) {
+            continue;
+        }
+        let linked_pr = card
+            .payload
+            .get("prNumber")
+            .or_else(|| card.payload.get("pr_number"))
+            .or_else(|| card.payload.get("changeRequestNumber"))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                let kind = card
+                    .payload
+                    .get("entityKind")
+                    .or_else(|| card.payload.get("entity_kind"))
+                    .and_then(serde_json::Value::as_str);
+                let num = card
+                    .payload
+                    .get("number")
+                    .and_then(serde_json::Value::as_u64);
+                if matches!(kind, Some("pr" | "pull_request" | "change_request")) {
+                    num
+                } else {
+                    None
+                }
+            });
+        let linked_issue = card
+            .payload
+            .get("issueNumber")
+            .or_else(|| card.payload.get("issue_number"))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                let kind = card
+                    .payload
+                    .get("entityKind")
+                    .or_else(|| card.payload.get("entity_kind"))
+                    .and_then(serde_json::Value::as_str);
+                let num = card
+                    .payload
+                    .get("number")
+                    .and_then(serde_json::Value::as_u64);
+                if matches!(kind, Some("issue")) {
+                    num
+                } else {
+                    None
+                }
+            });
+        let head_sha = card
+            .payload
+            .get("expectedHeadSha")
+            .or_else(|| card.payload.get("expected_head_sha"))
+            .or_else(|| card.payload.get("headSha"))
+            .or_else(|| card.payload.get("head_sha"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        out.push(StewardPendingOffer {
+            bot_id: bot_id.clone(),
+            offer_id: card.offer_id.clone(),
+            kind: card.kind.clone(),
+            title: card.title.clone(),
+            description: card.description.clone(),
+            action_label: card.action_label.clone(),
+            linked_pr,
+            linked_issue,
+            head_sha,
+        });
+    }
+    out
+}
+
+fn offer_matches_repo_key(card: &BotOfferCard, repo_key: &str) -> bool {
+    if card.offer_id.contains(repo_key) {
+        return true;
+    }
+    if card
+        .payload
+        .get("repoKey")
+        .or_else(|| card.payload.get("repo_key"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|rk| rk.eq_ignore_ascii_case(repo_key))
+    {
+        return true;
+    }
+    if let Some(repo_val) = card.payload.get("repo")
+        && let Ok(repo) = serde_json::from_value::<ForgeRepoRef>(repo_val.clone())
+        && repo.repo_key().eq_ignore_ascii_case(repo_key)
+    {
+        return true;
+    }
+    false
+}
+
+/// Live operational health, worker occupancy, workflow counts, and circuit-breaker
+/// telemetry shared by Desktop and Mobile Repo Steward consoles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StewardHealthSummary {
+    pub active_worker_count: usize,
+    pub max_concurrent_workers: u32,
+    pub worker_occupancy_label: String,
+    pub worker_at_capacity: bool,
+    pub active_workflow_count: usize,
+    pub escalated_workflow_count: usize,
+    pub ready_to_merge_count: usize,
+    pub pending_approval_count: usize,
+    pub consecutive_failures: usize,
+    pub circuit_breaker_tripped: bool,
+    pub rate_limited_until_ms: Option<i64>,
+    pub today_tokens_used: u64,
+    pub today_failed_count: usize,
+    pub today_waiting_approval_count: usize,
+    pub effective_tone: ForgeStatusTone,
+    pub effective_status_label: String,
+    pub alert_message: Option<String>,
+}
+
+/// Computes live Steward health telemetry (worker occupancy, workflow pressure,
+/// consecutive-failure circuit breaker, rate-limit cooldown, and approval queue depth).
+#[allow(clippy::too_many_arguments)]
+pub fn project_steward_health(
+    status: &StewardStatusSummary,
+    binding: Option<&RepoStewardBinding>,
+    workflows: &[ForgeStewardWorkflow],
+    runs: &[ForgeAutomationRun],
+    reported_active_workers: usize,
+    pending_approval_count: usize,
+    quota_resume_at_ms: Option<i64>,
+    now_ms: i64,
+    locale: Locale,
+) -> StewardHealthSummary {
+    let coding_workflows = workflows
+        .iter()
+        .filter(|wf| wf.stage.is_active_coding())
+        .count();
+    let active_workflow_count = workflows
+        .iter()
+        .filter(|wf| !wf.stage.is_terminal() && wf.stage != StewardWorkflowStage::Merged)
+        .count();
+    let escalated_workflow_count = workflows
+        .iter()
+        .filter(|wf| wf.stage == StewardWorkflowStage::Escalated)
+        .count();
+    let ready_to_merge_count = workflows
+        .iter()
+        .filter(|wf| wf.stage == StewardWorkflowStage::ReadyToMerge)
+        .count();
+
+    let active_worker_count = reported_active_workers.max(coding_workflows);
+    let max_concurrent_workers = binding
+        .map(|b| b.max_concurrent_workers.max(1))
+        .unwrap_or(2);
+    let worker_occupancy_label = format!("{active_worker_count} / {max_concurrent_workers}");
+    let worker_at_capacity = active_worker_count >= max_concurrent_workers as usize;
+
+    let consecutive_failures = runs
+        .iter()
+        .take_while(|run| run.status == ForgeAutomationRunStatus::Failed)
+        .count();
+    let circuit_breaker_tripped = consecutive_failures >= 3;
+    let rate_limited_until_ms = quota_resume_at_ms.filter(|&ts| ts > now_ms);
+
+    let cutoff_ms = if now_ms > DAY_MS { now_ms - DAY_MS } else { 0 };
+    let mut today_tokens_used = 0u64;
+    let mut today_failed_count = 0usize;
+    let mut today_waiting_approval_count = 0usize;
+    for run in runs {
+        if run.created_at_ms >= cutoff_ms {
+            today_tokens_used = today_tokens_used.saturating_add(run.tokens_used);
+            match run.status {
+                ForgeAutomationRunStatus::Failed => {
+                    today_failed_count = today_failed_count.saturating_add(1);
+                }
+                ForgeAutomationRunStatus::WaitingApproval => {
+                    today_waiting_approval_count = today_waiting_approval_count.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (effective_tone, effective_status_label, alert_message) = if !status.bound
+        || !status.enabled
+    {
+        (status.status_tone, status.status_label.clone(), None)
+    } else if status.status_tone == ForgeStatusTone::Danger {
+        (
+            ForgeStatusTone::Danger,
+            status.status_label.clone(),
+            Some(
+                locale
+                    .text(
+                        "Daily spend cap reached. Automated runs are paused until the next 24h window or cap increase.",
+                        "今日消费已触达预算上限，自动执行已暂停，可提高预算或等待下个周期恢复。",
+                        "今日消費已達預算上限，自動執行已暫停，可提高預算或等待下個週期恢復。",
+                    )
+                    .to_string(),
+            ),
+        )
+    } else if circuit_breaker_tripped {
+        let msg = match locale {
+            Locale::ZhCn => format!(
+                "连续失败 {consecutive_failures} 次，触发熔断提醒。请检查近期错误日志或暂停管家排查。"
+            ),
+            Locale::ZhTw => format!(
+                "連續失敗 {consecutive_failures} 次，觸發熔斷提醒。請檢查近期錯誤日誌或暫停管家排查。"
+            ),
+            _ => format!(
+                "{consecutive_failures} consecutive failures detected. Inspect recent error runs or pause the steward."
+            ),
+        };
+        (
+            ForgeStatusTone::Danger,
+            locale
+                .text("Circuit Alert", "连续失败", "連續失敗")
+                .to_string(),
+            Some(msg),
+        )
+    } else if let Some(until_ms) = rate_limited_until_ms {
+        let remain_mins = ((until_ms - now_ms).max(60_000) + 59_999) / 60_000;
+        let msg = match locale {
+            Locale::ZhCn => {
+                format!("模型或平台额度冷却中，预计约 {remain_mins} 分钟后自动恢复调度。")
+            }
+            Locale::ZhTw => {
+                format!("模型或平台額度冷卻中，預計約 {remain_mins} 分鐘後自動恢復排程。")
+            }
+            _ => format!(
+                "Quota or rate-limit cooldown active. Scheduling resumes in about {remain_mins}m."
+            ),
+        };
+        (
+            ForgeStatusTone::Warning,
+            locale.text("Rate Limited", "冷却中", "冷卻中").to_string(),
+            Some(msg),
+        )
+    } else if escalated_workflow_count > 0 {
+        let msg = match locale {
+            Locale::ZhCn => {
+                format!("{escalated_workflow_count} 条工作流达到重试上限，已升级为人工介入。")
+            }
+            Locale::ZhTw => {
+                format!("{escalated_workflow_count} 條工作流達到重試上限，已升級為人工介入。")
+            }
+            _ => format!(
+                "{escalated_workflow_count} workflow(s) hit retry limits and escalated for owner review."
+            ),
+        };
+        (
+            ForgeStatusTone::Warning,
+            locale.text("Escalated", "需介入", "需介入").to_string(),
+            Some(msg),
+        )
+    } else {
+        (status.status_tone, status.status_label.clone(), None)
+    };
+
+    StewardHealthSummary {
+        active_worker_count,
+        max_concurrent_workers,
+        worker_occupancy_label,
+        worker_at_capacity,
+        active_workflow_count,
+        escalated_workflow_count,
+        ready_to_merge_count,
+        pending_approval_count,
+        consecutive_failures,
+        circuit_breaker_tripped,
+        rate_limited_until_ms,
+        today_tokens_used,
+        today_failed_count,
+        today_waiting_approval_count,
+        effective_tone,
+        effective_status_label,
+        alert_message,
     }
 }
 
@@ -1628,5 +2095,189 @@ mod tests {
         let deep_prompt = build_deep_review_prompt(&pr);
         assert!(deep_prompt.contains("read-only"));
         assert!(deep_prompt.contains("NEVER submit a GitHub `APPROVE`"));
+    }
+
+    #[test]
+    fn steward_health_and_offer_projections_cover_occupancy_circuit_breaker_and_filtering() {
+        let now_ms = 1_700_000_000_000_i64;
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let repo_key = repo.repo_key();
+        let bot_id = BotId::parse("bot_steward").unwrap();
+        let binding = RepoStewardBinding {
+            repo_key: repo_key.clone(),
+            repo: repo.clone(),
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: Some("owner".to_string()),
+            bot_id: bot_id.clone(),
+            enabled: true,
+            policy: StewardPolicyPreset::Balanced.to_policy(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: Some(10_000_000),
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: now_ms - 10_000,
+            updated_at_ms: now_ms - 5_000,
+        };
+        let mk_run = |id: &str, status: ForgeAutomationRunStatus, tokens: u64| ForgeAutomationRun {
+            id: id.to_string(),
+            repo_key: repo_key.clone(),
+            bot_id: bot_id.clone(),
+            event_kind: "ci_flake_detected".to_string(),
+            entity_kind: "pr".to_string(),
+            entity_ref: "#88".to_string(),
+            dedup_digest: id.to_string(),
+            actor_login: Some("ci".to_string()),
+            actor_trust: RepoActorTrust::TrustedBot,
+            policy_decision: ForgeAutomationPolicyDecision::Auto,
+            status,
+            summary: Some("Flake retry".to_string()),
+            linked_bot_item_id: None,
+            linked_session_id: None,
+            linked_offer_id: None,
+            tokens_used: tokens,
+            estimated_cost_micro_usd: 250_000,
+            created_at_ms: now_ms - 60_000,
+            updated_at_ms: now_ms - 30_000,
+        };
+        let runs = vec![
+            mk_run("f1", ForgeAutomationRunStatus::Failed, 4_000),
+            mk_run("f2", ForgeAutomationRunStatus::Failed, 5_000),
+            mk_run("f3", ForgeAutomationRunStatus::Failed, 6_000),
+            mk_run("d1", ForgeAutomationRunStatus::Done, 3_000),
+        ];
+        let workflows = vec![
+            ForgeStewardWorkflow {
+                id: "wf-1".to_string(),
+                repo_key: repo_key.clone(),
+                bot_id: bot_id.clone(),
+                issue_number: Some(42),
+                pr_number: Some(88),
+                branch_name: Some("steward/issue-42".to_string()),
+                head_sha: Some("deadbeef".to_string()),
+                worker_session_id: None,
+                worktree_path: None,
+                bot_item_id: None,
+                stage: StewardWorkflowStage::CiTriage,
+                ci_retry_count: 1,
+                review_retry_count: 0,
+                conflict_retry_count: 0,
+                last_feedback_digest: None,
+                approval_offer_id: None,
+                last_summary: Some("Fixing lint failure".to_string()),
+                created_at_ms: now_ms - 10_000,
+                updated_at_ms: now_ms - 1_000,
+            },
+            ForgeStewardWorkflow {
+                id: "wf-2".to_string(),
+                repo_key: repo_key.clone(),
+                bot_id: bot_id.clone(),
+                issue_number: Some(43),
+                pr_number: Some(89),
+                branch_name: Some("steward/issue-43".to_string()),
+                head_sha: Some("cafebabe".to_string()),
+                worker_session_id: None,
+                worktree_path: None,
+                bot_item_id: None,
+                stage: StewardWorkflowStage::Escalated,
+                ci_retry_count: 2,
+                review_retry_count: 0,
+                conflict_retry_count: 0,
+                last_feedback_digest: None,
+                approval_offer_id: None,
+                last_summary: Some("Hit CI retry limit".to_string()),
+                created_at_ms: now_ms - 20_000,
+                updated_at_ms: now_ms - 2_000,
+            },
+        ];
+
+        let status =
+            project_steward_status(Some(&binding), Some("Steward"), &runs, now_ms, Locale::En);
+        let health = project_steward_health(
+            &status,
+            Some(&binding),
+            &workflows,
+            &runs,
+            2,
+            1,
+            None,
+            now_ms,
+            Locale::En,
+        );
+        assert_eq!(health.active_worker_count, 2);
+        assert_eq!(health.worker_occupancy_label, "2 / 2");
+        assert!(health.worker_at_capacity);
+        assert_eq!(health.active_workflow_count, 2);
+        assert_eq!(health.escalated_workflow_count, 1);
+        assert_eq!(health.consecutive_failures, 3);
+        assert!(health.circuit_breaker_tripped);
+        assert_eq!(health.effective_tone, ForgeStatusTone::Danger);
+        assert_eq!(health.today_tokens_used, 18_000);
+        assert_eq!(health.today_failed_count, 3);
+        assert!(
+            health
+                .alert_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("3 consecutive")
+        );
+
+        assert!(StewardActivityFilter::Failed.matches(&runs[0]));
+        assert!(!StewardActivityFilter::Done.matches(&runs[0]));
+        assert!(StewardActivityFilter::Done.matches(&runs[3]));
+
+        assert!(
+            steward_workflow_sort_rank(StewardWorkflowStage::Escalated)
+                < steward_workflow_sort_rank(StewardWorkflowStage::ReadyToMerge)
+        );
+        assert_eq!(
+            steward_workflow_stage_step(StewardWorkflowStage::ReadyToMerge),
+            5
+        );
+        assert_eq!(steward_workflow_stage_step(StewardWorkflowStage::Merged), 6);
+
+        let cards = vec![
+            BotOfferCard {
+                offer_id: format!("forge_approve_pr_merge:{repo_key}#88:deadbeef"),
+                kind: "forge_approve_pr_merge".to_string(),
+                title: "Approve merge for PR #88".to_string(),
+                description: "All checks green".to_string(),
+                action_label: "Approve & Merge".to_string(),
+                payload: serde_json::json!({
+                    "repoKey": repo_key,
+                    "prNumber": 88,
+                    "expectedHeadSha": "deadbeef"
+                }),
+                accepted: false,
+            },
+            BotOfferCard {
+                offer_id: "forge_approve_pr_merge:github.com/other/repo#1:abc".to_string(),
+                kind: "forge_approve_pr_merge".to_string(),
+                title: "Other repo".to_string(),
+                description: "Ignore".to_string(),
+                action_label: "Merge".to_string(),
+                payload: serde_json::json!({ "repoKey": "github.com/other/repo", "prNumber": 1 }),
+                accepted: false,
+            },
+            BotOfferCard {
+                offer_id: format!("forge_rerun_ci_flake:{repo_key}:run:999"),
+                kind: "forge_rerun_ci_flake".to_string(),
+                title: "Already accepted".to_string(),
+                description: "Done".to_string(),
+                action_label: "Rerun".to_string(),
+                payload: serde_json::json!({ "repoKey": repo_key }),
+                accepted: true,
+            },
+        ];
+        let extracted = extract_repo_steward_pending_offers(&bot_id, &repo_key, &cards);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].linked_pr, Some(88));
+        assert_eq!(extracted[0].head_sha.as_deref(), Some("deadbeef"));
     }
 }

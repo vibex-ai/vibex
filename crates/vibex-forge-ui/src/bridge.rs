@@ -11,11 +11,11 @@ use vibex_core::{
     BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome, ForgeAutomationRun,
     ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary,
     ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowDefinition,
-    ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail, RepoAutomationPolicy,
-    RepoStewardBinding, ReviewEvent, WorkspaceId,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
+    ForgeWorkflowDefinition, ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail,
+    RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, VibexSessionId, WorkspaceId,
 };
-use vibex_ui::RepoHubTab;
+use vibex_ui::{RepoHubTab, StewardPendingOffer};
 
 pub const DEFAULT_LIST_PANE_WIDTH: f32 = 324.0;
 pub const MIN_LIST_PANE_WIDTH: f32 = 260.0;
@@ -308,6 +308,10 @@ pub struct ForgeHubSnapshot {
 
     pub steward_binding: Option<RepoStewardBinding>,
     pub steward_runs: Vec<ForgeAutomationRun>,
+    pub steward_workflows: Vec<ForgeStewardWorkflow>,
+    pub steward_pending_offers: Vec<StewardPendingOffer>,
+    pub steward_active_worker_count: usize,
+    pub steward_quota_resume_at_ms: Option<i64>,
     pub steward_bots: Vec<ForgeStewardBotOption>,
     pub steward_loading: bool,
     pub steward_saving: bool,
@@ -380,6 +384,10 @@ impl Default for ForgeHubSnapshot {
             selected_board_id: None,
             steward_binding: None,
             steward_runs: Vec::new(),
+            steward_workflows: Vec::new(),
+            steward_pending_offers: Vec::new(),
+            steward_active_worker_count: 0,
+            steward_quota_resume_at_ms: None,
             steward_bots: Vec::new(),
             steward_loading: false,
             steward_saving: false,
@@ -547,6 +555,11 @@ pub enum ForgeHubCommand {
     UnbindRepoSteward,
     SetRepoStewardEnabled(bool),
     RefreshSteward,
+    AcceptStewardOffer {
+        bot_id: BotId,
+        offer_id: String,
+    },
+    OpenLinkedSession(VibexSessionId),
 
     OpenCreateModal(CreateComposerMode),
     CloseCreateModal,

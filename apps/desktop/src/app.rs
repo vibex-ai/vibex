@@ -16558,6 +16558,9 @@ impl VibexWorkbench {
                         cx,
                     );
                 }
+                crate::forge_hub::ForgeHubEvent::OpenSession { session_id } => {
+                    this.focus_session_from_notification(session_id.as_str(), cx);
+                }
                 crate::forge_hub::ForgeHubEvent::InsertComposerSnippet { text } => {
                     this.insert_composer_text_reference(text.clone(), true, window, cx);
                 }
