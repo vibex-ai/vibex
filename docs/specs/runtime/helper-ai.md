@@ -73,6 +73,12 @@ Provider is called directly:
    called without auth.
 5. The whole reply is read with `parse_reply`.
 
+**Agent Account (zero-config local CLI).** `HelperTarget::AgentAccount { agent_id, model }`
+executes a non-interactive, zero-session-persistence one-shot command through a
+signed-in local Agent CLI (`claude`, `codex`, `gemini`, `opencode`) without
+requiring Model Gateway or a saved Provider Profile. See
+[Zero-Config Agent Harness](zero-config-agent-harness.md#9-zero-config-helper-ai-helpertargetagentaccount).
+
 ## Errors
 
 Every failure is a `VibexError` with one of these codes. Messages never contain

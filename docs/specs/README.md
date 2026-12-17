@@ -22,6 +22,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 
 ### Agent & ACP Runtime
 - [Agent Session Protocol](runtime/agent-session-protocol.md) — logical sessions, timeline items, approvals, elicitation, turns
+- [Zero-Config Agent Harness](runtime/zero-config-agent-harness.md) — user-CLI-first resolution, Tier-0/1/2 discovery, config hot-watching, quota push, mode ceilings, anti-pollution probes, cache-aware reaping
 - [ACP Runtime Callbacks](runtime/acp-runtime-callbacks.md) — ACP host callbacks, streaming updates, lifecycle hooks
 - [ACP Auth & Terminal](runtime/acp-auth-and-terminal.md) — `auth.terminal`, permissioned terminal host, secret redaction
 - [ACP Options & Quirks](runtime/acp-options-and-quirks.md) — session config options, adapter compatibility quirks, fallback ladder
