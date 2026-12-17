@@ -69177,8 +69177,16 @@ impl VibexWorkbench {
             .update(cx, |right_rail, cx| right_rail.sync_locale(window, cx));
         self.management_view
             .update(cx, |management, cx| management.sync_locale(window, cx));
-        self.settings_view
-            .update(cx, |settings, cx| settings.notify_settings_changed(cx));
+        // `sync_locale_dependents` can run while `FoundationSettings` is on the
+        // stack (`SetLocale` and `UndoChanges` dispatch inside
+        // `FoundationSettings::update`), so updating it synchronously would
+        // double-lease `FoundationSettings` and panic.
+        let settings_view = self.settings_view.clone();
+        window.defer(cx, move |_window, cx| {
+            settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+        });
         self.usage_view.update(cx, |_, cx| cx.notify());
         self.forge_hub_view.update(cx, |_, cx| cx.notify());
     }
@@ -70847,13 +70855,6 @@ impl VibexWorkbench {
         locale::apply_locale(self.ui_state.appearance.locale);
         self.sync_locale_dependents(window, cx);
         crate::system_tray::update_locale(self.resolved_locale(), cx);
-
-        let settings_view = self.settings_view.clone();
-        window.defer(cx, move |_window, cx| {
-            settings_view.update(cx, |settings, cx| {
-                settings.notify_settings_changed(cx);
-            });
-        });
         self.rebuild_timeline_sizes();
         self.sync_update_panel(cx);
         self.queue_ui_state();
@@ -156888,6 +156889,90 @@ mod tests {
             workbench.settings_view.read(cx).connections_progress_open
         });
         assert!(open, "the dialog stays open across a repeat event");
+    }
+
+    /// Switching the UI language or undoing changes from Settings runs inside
+    /// `FoundationSettings::update` (dispatched by the NSH command task).
+    /// `VibexWorkbench::sync_locale_dependents` must defer its
+    /// `settings_view.update(...)` notification rather than updating
+    /// `FoundationSettings` synchronously, which otherwise double-leases it
+    /// and panics with "cannot update `vibex_desktop::app::FoundationSettings`
+    /// while it is already being updated".
+    #[gpui::test]
+    fn changing_locale_and_undoing_from_settings_does_not_reenter_settings_view(
+        cx: &mut TestAppContext,
+    ) {
+        struct LocaleRestore(LocaleMode);
+        impl Drop for LocaleRestore {
+            fn drop(&mut self) {
+                locale::apply_locale(self.0);
+            }
+        }
+        let _restore_locale = LocaleRestore(locale::current_locale_mode());
+
+        struct SettingsProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for SettingsProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.workbench.clone()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let workbench_slot: std::rc::Rc<RefCell<Option<Entity<VibexWorkbench>>>> =
+            std::rc::Rc::new(RefCell::new(None));
+        let slot = workbench_slot.clone();
+        let (_probe, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                let mut ui_state = DesktopUiStateV1::default();
+                ui_state.appearance.locale = LocaleMode::En;
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
+            });
+            *slot.borrow_mut() = Some(workbench.clone());
+            let probe = cx.new(|_| SettingsProbe {
+                workbench: workbench.clone(),
+            });
+            Root::new(probe, window, cx)
+        });
+        let workbench = workbench_slot
+            .borrow()
+            .clone()
+            .expect("the probe window should hold the workbench");
+        let settings = workbench.read_with(cx, |workbench, _| workbench.settings_view.clone());
+
+        workbench.update(cx, |workbench, _| {
+            workbench.settings_snapshot = Some(workbench.ui_state.clone());
+        });
+
+        cx.update(|window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.handle_nsh_command(
+                    SettingsCommand::SetLocale(LocaleMode::ZhCn),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workbench.read_with(cx, |wb, _| wb.ui_state.appearance.locale),
+            LocaleMode::ZhCn,
+            "switching locale from inside FoundationSettings should apply without panicking"
+        );
+
+        cx.update(|window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.handle_nsh_command(SettingsCommand::UndoChanges, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workbench.read_with(cx, |wb, _| wb.ui_state.appearance.locale),
+            LocaleMode::En,
+            "undoing settings changes from inside FoundationSettings should restore locale without panicking"
+        );
     }
 
     #[test]
