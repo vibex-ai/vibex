@@ -55,6 +55,13 @@ const REMOTE_V2_SUBPROTOCOL: &str = "vibex-v2";
 const REMOTE_V2_TICKET_PREFIX: &str = "vibex-ticket.";
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
+// A reconnect's whole replay lands before the client starts draining: it must
+// leave room for the handshake's resync notices and the live events after it.
+const _: () = assert!(
+    vibex_core::REMOTE_REPLAY_MAX_ITEMS as usize * 2 <= DEFAULT_EVENT_QUEUE_CAPACITY,
+    "the replay cap must stay well below the client's event queue"
+);
+
 /// How long one heartbeat may wait for its pong.
 ///
 /// A heartbeat shares the transport with RPC traffic, and an RPC that reaches
