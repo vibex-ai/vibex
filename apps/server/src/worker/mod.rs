@@ -197,7 +197,10 @@ pub async fn run(command: WorkerCommand) -> Result<(), VibexError> {
             serve(store, platform, allow_insecure_loopback).await
         }
         WorkerCommand::Status { json } => {
-            let status = worker_status(platform.as_ref(), None, "");
+            // What `worker run` would report: the operator's limits on a host
+            // that runs jobs, the refusal reason on one that does not.
+            let config = WorkerConfig::load(&resolve_worker_home(None)?, platform.cpus())?;
+            let status = standalone_worker_status(platform.as_ref(), &config);
             if json {
                 let payload = serde_json::json!({
                     "schemaVersion": WORKER_STATUS_SCHEMA_VERSION,
@@ -295,6 +298,23 @@ pub fn worker_status(
         limits,
         env_allowlist,
     }
+}
+
+/// The status `worker run` reports before any runtime has asked, for
+/// `worker status`: on a host that runs jobs it accepts them under `config`.
+pub fn standalone_worker_status(
+    platform: &dyn WorkerPlatform,
+    config: &WorkerConfig,
+) -> ComputeExecStatusResponse {
+    let mut status = worker_status(platform, None, "");
+    if platform.jobs_unsupported_reason().is_none() {
+        status.capacity.max_concurrent_jobs = config.max_concurrent_jobs;
+        status.capacity.accepting_jobs = true;
+        status.jobs_unavailable_reason = None;
+        status.limits = Some(config.limits);
+        status.env_allowlist = config.env_allowlist.clone();
+    }
+    status
 }
 
 fn rpc_failure(

@@ -508,6 +508,69 @@ async fn corrupt_chunks_are_refused_and_a_cancel_while_receiving_wipes_with_a_re
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// Receipts from jobs finishing at the same time never interleave, and a
+/// rotation racing with appends leaves only whole lines.
+#[test]
+fn concurrent_receipt_appends_and_rotation_keep_whole_lines() {
+    let home = scratch("receipts");
+    let path = home.join("receipts.jsonl");
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    let threads = (0..8)
+        .map(|thread| {
+            let path = path.clone();
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                for index in 0..40 {
+                    let line = ReceiptLine {
+                        client: format!("runtime-{thread}"),
+                        state: ComputeJobState::Succeeded,
+                        created_at_ms: index,
+                        exit_code: Some(0),
+                        signal: None,
+                        error_code: None,
+                        output_bytes: 0,
+                        receipt: ComputeWipeReceipt {
+                            job_id: format!("job-{thread}-{index}"),
+                            reason: ComputeWipeReason::Completed,
+                            removed_files: 1,
+                            removed_dirs: 1,
+                            removed_symlinks: 0,
+                            removed_bytes: 1,
+                            manifest_sha256: None,
+                            received_bytes: 0,
+                            verified_absent: true,
+                            wiped_at_ms: index,
+                            error_code: None,
+                        },
+                    };
+                    append_receipt_bounded(&path, &lock, &line, 8 * 1024, 20).unwrap();
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.ends_with('\n'));
+    for line in raw.lines() {
+        serde_json::from_str::<ReceiptLine>(line).unwrap_or_else(|_| panic!("torn line: {line}"));
+    }
+    let leftovers = std::fs::read_dir(&home)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+        .count();
+    assert_eq!(leftovers, 0, "no temporary file is left behind");
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// A worker that crashed leaves job directories behind. The next start wipes
 /// each one, reports it as a `lost` job (never re-run) with a
 /// `crash_recovery` receipt to the runtime that owned it, and remembers that
@@ -518,8 +581,9 @@ async fn startup_wipes_what_a_crash_left_and_reports_it_lost() {
     let job_dir = home.join("jobs").join("job-crashed");
     std::fs::create_dir_all(job_dir.join("ws/src")).unwrap();
     std::fs::write(job_dir.join("ws/src/main.rs"), b"fn main() {}").unwrap();
+    std::fs::create_dir_all(home.join("jobs-meta")).unwrap();
     std::fs::write(
-        job_dir.join("job.json"),
+        home.join("jobs-meta").join("job-crashed.json"),
         serde_json::to_vec(&serde_json::json!({
             "jobId": "job-crashed",
             "client": "runtime-a",
@@ -529,8 +593,10 @@ async fn startup_wipes_what_a_crash_left_and_reports_it_lost() {
         .unwrap(),
     )
     .unwrap();
-    // A stray directory without metadata is wiped too, attributed to nobody.
+    // A stray directory without metadata is wiped too, attributed to nobody,
+    // and metadata whose directory is already gone is dropped.
     std::fs::create_dir_all(home.join("jobs").join("stray")).unwrap();
+    std::fs::write(home.join("jobs-meta").join("orphan.json"), b"{}").unwrap();
 
     let engine = engine_with(&home, config());
     assert!(!job_dir.exists());
@@ -542,8 +608,13 @@ async fn startup_wipes_what_a_crash_left_and_reports_it_lost() {
     let receipt = lost.receipt.as_ref().unwrap();
     assert_eq!(receipt.reason, ComputeWipeReason::CrashRecovery);
     assert!(receipt.verified_absent);
-    assert_eq!(receipt.removed_files, 2);
-    assert!(receipt.removed_bytes > 12, "main.rs and the job metadata");
+    assert_eq!(receipt.removed_files, 1);
+    assert_eq!(receipt.removed_bytes, 12, "main.rs");
+    assert_eq!(
+        std::fs::read_dir(home.join("jobs-meta")).unwrap().count(),
+        0,
+        "no metadata survives the sweep"
+    );
     assert!(engine.list_jobs("runtime-b").jobs.is_empty());
     assert!(engine.unavailable_reason().is_none());
     engine.shutdown().await;
@@ -709,8 +780,15 @@ mod unix {
         let receipt = view.receipt.unwrap();
         assert!(receipt.verified_absent);
         assert_eq!(receipt.reason, ComputeWipeReason::Completed);
-        // a.txt, src/lib.rs, out/x, job.json
-        assert!(receipt.removed_files >= 4, "{receipt:?}");
+        // a.txt, src/lib.rs, out/x
+        assert!(receipt.removed_files >= 3, "{receipt:?}");
+        assert!(
+            !home
+                .join("jobs-meta")
+                .join(format!("{}.json", job.job_id))
+                .exists(),
+            "the job's metadata is gone with it"
+        );
         assert!(!job_dir.exists());
         assert_eq!(
             engine.list_jobs("runtime-a").jobs[0].state,

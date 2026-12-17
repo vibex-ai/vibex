@@ -39,7 +39,9 @@ use super::process::{self, ExitInfo, SpawnPlan};
 
 const JOBS_DIR: &str = "jobs";
 const RECEIPTS_FILE: &str = "receipts.jsonl";
-const JOB_META_FILE: &str = "job.json";
+/// Per-job metadata lives beside the job directories, never inside one: a
+/// job can rewrite anything in its own directory.
+const JOBS_META_DIR: &str = "jobs-meta";
 /// The receipt ledger is rewritten to its newest entries past this size.
 const RECEIPTS_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const RECEIPTS_KEEP: usize = 500;
@@ -180,7 +182,10 @@ impl State {
 
 struct Inner {
     jobs_dir: PathBuf,
+    meta_dir: PathBuf,
     receipts_path: PathBuf,
+    /// Serialises every append to (and rotation of) `receipts.jsonl`.
+    receipts_lock: Arc<Mutex<()>>,
     config: WorkerConfig,
     platform: Arc<dyn WorkerPlatform>,
     state: Mutex<State>,
@@ -251,8 +256,10 @@ impl JobEngine {
         platform: Arc<dyn WorkerPlatform>,
     ) -> VibexResult<Self> {
         let jobs_dir = home.join(JOBS_DIR);
+        let meta_dir = home.join(JOBS_META_DIR);
         jobfs::create_private_dir(home)
             .and_then(|()| jobfs::create_private_dir(&jobs_dir))
+            .and_then(|()| jobfs::create_private_dir(&meta_dir))
             .map_err(|_| {
                 VibexError::storage(
                     "worker_jobs_dir_failed",
@@ -263,7 +270,9 @@ impl JobEngine {
         let engine = Self {
             inner: Arc::new(Inner {
                 receipts_path: home.join(RECEIPTS_FILE),
+                receipts_lock: Arc::new(Mutex::new(())),
                 jobs_dir,
+                meta_dir,
                 config,
                 platform,
                 state: Mutex::new(State::default()),
@@ -416,7 +425,7 @@ impl JobEngine {
             pgid: None,
         };
         jobfs::create_private_dir(&job_dir.join("snapshot").join("parts"))
-            .and_then(|()| write_meta(&job_dir, &meta))
+            .and_then(|()| write_meta(&self.inner.meta_dir, &meta))
             .map_err(|_| {
                 let _ = std::fs::remove_dir_all(&job_dir);
                 VibexError::storage(
@@ -835,9 +844,9 @@ impl JobEngine {
                     .await;
             }
         };
-        if let Ok(mut meta) = read_meta(&job_dir) {
+        if let Ok(mut meta) = read_meta(&self.inner.meta_dir, &job_id) {
             meta.pgid = Some(spawned.pgid);
-            let _ = write_meta(&job_dir, &meta);
+            let _ = write_meta(&self.inner.meta_dir, &meta);
         }
         let output = Arc::new(Mutex::new(OutputLog::new(max_output)));
         {
@@ -1086,7 +1095,15 @@ impl JobEngine {
             }
         };
         let path = self.inner.receipts_path.clone();
-        let _ = tokio::task::spawn_blocking(move || append_receipt(&path, &line)).await;
+        let lock = self.inner.receipts_lock.clone();
+        let meta = meta_path(&self.inner.meta_dir, job_id);
+        let _ = tokio::task::spawn_blocking(move || {
+            let written = append_receipt(&path, &lock, &line);
+            // The receipt is on disk; the job's metadata has done its job.
+            let _ = std::fs::remove_file(meta);
+            written
+        })
+        .await;
         self.notify();
         self.schedule();
     }
@@ -1411,7 +1428,8 @@ impl JobEngine {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let meta = read_meta(&path).ok();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = read_meta(&self.inner.meta_dir, &name).ok();
             if let Some(pgid) = meta.as_ref().and_then(|meta| meta.pgid) {
                 process::kill_orphaned_group(pgid, &path);
             }
@@ -1479,7 +1497,19 @@ impl JobEngine {
                 },
             );
             drop(state);
-            let _ = append_receipt(&self.inner.receipts_path, &line);
+            let _ = append_receipt(&self.inner.receipts_path, &self.inner.receipts_lock, &line);
+            let _ = std::fs::remove_file(meta_path(&self.inner.meta_dir, &name));
+        }
+        // Metadata whose job directory is already gone: the receipt was
+        // written before the crash, so only the leftover file goes.
+        if let Ok(entries) = std::fs::read_dir(&self.inner.meta_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let job_dir = path.file_stem().map(|stem| self.inner.jobs_dir.join(stem));
+                if job_dir.is_none_or(|dir| !dir.exists()) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
     }
 }
@@ -1573,13 +1603,17 @@ fn write_chunk(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
     file.write_all(data)
 }
 
-fn write_meta(job_dir: &Path, meta: &JobMeta) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
-    jobfs::write_private(&job_dir.join(JOB_META_FILE), &bytes)
+fn meta_path(meta_dir: &Path, job_id: &str) -> PathBuf {
+    meta_dir.join(format!("{job_id}.json"))
 }
 
-fn read_meta(job_dir: &Path) -> std::io::Result<JobMeta> {
-    let path = job_dir.join(JOB_META_FILE);
+fn write_meta(meta_dir: &Path, meta: &JobMeta) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    jobfs::write_private(&meta_path(meta_dir, &meta.job_id), &bytes)
+}
+
+fn read_meta(meta_dir: &Path, job_id: &str) -> std::io::Result<JobMeta> {
+    let path = meta_path(meta_dir, job_id);
     let metadata = std::fs::symlink_metadata(&path)?;
     if !metadata.is_file() || metadata.len() > 4096 {
         return Err(std::io::Error::other(
@@ -1589,18 +1623,48 @@ fn read_meta(job_dir: &Path) -> std::io::Result<JobMeta> {
     serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)
 }
 
-fn append_receipt(path: &Path, line: &ReceiptLine) -> std::io::Result<()> {
+/// Appends one receipt line. Appends and rotations are serialised by `lock`;
+/// a rotation writes the kept lines to a fresh private temporary file, syncs
+/// it, and renames it over the ledger, so a crash leaves either the old or
+/// the new ledger, never a truncated one.
+fn append_receipt(path: &Path, lock: &Mutex<()>, line: &ReceiptLine) -> std::io::Result<()> {
+    append_receipt_bounded(path, lock, line, RECEIPTS_MAX_BYTES, RECEIPTS_KEEP)
+}
+
+fn append_receipt_bounded(
+    path: &Path,
+    lock: &Mutex<()>,
+    line: &ReceiptLine,
+    max_bytes: u64,
+    keep: usize,
+) -> std::io::Result<()> {
     use std::io::Write as _;
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut encoded = serde_json::to_vec(line).map_err(std::io::Error::other)?;
     encoded.push(b'\n');
-    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > RECEIPTS_MAX_BYTES) {
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > max_bytes) {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         let lines = existing.lines().collect::<Vec<_>>();
-        let keep = lines[lines.len().saturating_sub(RECEIPTS_KEEP)..].join("\n");
+        let keep = lines[lines.len().saturating_sub(keep)..].join("\n");
         let mut rewritten = keep.into_bytes();
         rewritten.push(b'\n');
         rewritten.extend_from_slice(&encoded);
-        return jobfs::write_private(path, &rewritten);
+        let temporary = path.with_extension(format!(
+            "jsonl.{}.tmp",
+            vibex_core::RequestId::new().as_str()
+        ));
+        if let Err(error) = jobfs::write_private_new(&temporary, &rewritten) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        jobfs::sync_parent(path);
+        return Ok(());
     }
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);

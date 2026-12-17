@@ -284,15 +284,49 @@ pub fn compute_env_name_is_valid(name: &str) -> bool {
 }
 
 /// Environment names no job may set, whatever a worker's allowlist says: they
-/// would redirect the loader, or point the job outside its private
-/// directories.
+/// would redirect the loader, point the job outside its private directories,
+/// or make a shell or interpreter run code the approved command never
+/// named (startup files and preload hooks).
 pub fn compute_env_name_is_reserved(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "PATH" | "HOME" | "TMPDIR" | "TMP" | "TEMP" | "SHELL" | "IFS"
+        "PATH"
+            | "HOME"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "SHELL"
+            | "IFS"
+            // Shell startup hooks.
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "PROMPT_COMMAND"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "PS4"
+            // Interpreter preload and startup hooks.
+            | "NODE_OPTIONS"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "PYTHONINSPECT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
     ) || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
         || upper.starts_with("VIBEX_")
 }
 
@@ -828,6 +862,22 @@ mod tests {
     #[test]
     fn spec_validation_refuses_unsafe_shapes_and_debug_never_prints_secrets() {
         assert!(spec().validate().is_ok());
+        for name in [
+            "ENV",
+            "BASH_ENV",
+            "ZDOTDIR",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_FUNC_x%%",
+            "JAVA_TOOL_OPTIONS",
+        ] {
+            assert!(compute_env_name_is_reserved(name), "{name}");
+        }
+        assert!(!compute_env_name_is_reserved("RUST_LOG"));
         let debug = format!("{:?}", spec());
         assert!(!debug.contains("cargo test") && !debug.contains("secret-value"));
         assert!(debug.contains("RUST_LOG"));

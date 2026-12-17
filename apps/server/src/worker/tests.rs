@@ -186,6 +186,44 @@ async fn a_worker_without_an_engine_answers_status_and_refuses_everything_else()
     );
 }
 
+/// `worker status` reports what `worker run` would: jobs accepted under the
+/// operator's limits on a host that runs them, refused with a reason on one
+/// that does not.
+#[test]
+fn standalone_status_reports_jobs_on_hosts_that_run_them() {
+    let config = WorkerConfig::defaults(Some(16));
+    let unix_like = standalone_worker_status(&JobsPlatform, &config);
+    assert!(unix_like.capacity.accepting_jobs);
+    assert_eq!(unix_like.jobs_unavailable_reason, None);
+    assert_eq!(unix_like.limits, Some(config.limits));
+    assert_eq!(unix_like.capacity.max_concurrent_jobs, 2);
+
+    struct WindowsLike;
+    impl WorkerPlatform for WindowsLike {
+        fn os(&self) -> String {
+            "windows".to_string()
+        }
+        fn arch(&self) -> String {
+            "x86_64".to_string()
+        }
+        fn shells(&self) -> Vec<String> {
+            vec!["cmd".to_string()]
+        }
+        fn cpus(&self) -> Option<u32> {
+            Some(8)
+        }
+        fn jobs_unsupported_reason(&self) -> Option<String> {
+            Some("compute_platform_unsupported".to_string())
+        }
+    }
+    let windows = standalone_worker_status(&WindowsLike, &config);
+    assert!(!windows.capacity.accepting_jobs);
+    assert_eq!(
+        windows.jobs_unavailable_reason.as_deref(),
+        Some("compute_platform_unsupported")
+    );
+}
+
 /// The real host platform refuses jobs on Windows and runs them elsewhere.
 #[test]
 fn only_unix_hosts_run_jobs() {

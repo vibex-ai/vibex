@@ -50,6 +50,40 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Writes `bytes` to a new private file at `path` and syncs it; fails if
+/// anything already exists there.
+pub fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Makes a rename in `path`'s directory durable (best effort; a no-op where
+/// directories cannot be synced).
+pub fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Bytes held by regular files under `root`, stopping early once the total
 /// passes `stop_after` or the walk passes `max_entries` (an inode bomb counts
 /// as over quota). Returns `None` when it stopped early, and also when a
@@ -143,10 +177,20 @@ fn count_entry(metadata: &std::fs::Metadata, stats: &mut WipeStats) {
     }
 }
 
+/// Counts what is under `root` and makes every directory in it fully
+/// accessible to the owner, top-down, so `remove_dir_all` can delete it.
+#[cfg(not(unix))]
 fn count_and_unlock(root: &Path, stats: &mut WipeStats) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        unlock_dir(&dir);
+        if let Ok(metadata) = std::fs::symlink_metadata(&dir)
+            && metadata.is_dir()
+        {
+            let mut permissions = metadata.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&dir, permissions);
+        }
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -163,31 +207,150 @@ fn count_and_unlock(root: &Path, stats: &mut WipeStats) {
     }
 }
 
-/// Gives the owner full access to `dir` without following a link at `dir`.
-fn unlock_dir(dir: &Path) {
-    #[cfg(unix)]
+/// Counts what is under `root` and makes every directory in it fully
+/// accessible to the owner, top-down, so `remove_dir_all` can delete it.
+///
+/// Each directory is unlocked through its *parent's* descriptor before it is
+/// opened: `fstatat(AT_SYMLINK_NOFOLLOW)` confirms the entry is a directory,
+/// `fchmodat` adds `u+rwx`, and only then is it opened with `O_NOFOLLOW` and
+/// its device/inode compared with what `fstatat` saw. So a `chmod 000`
+/// directory never has to be readable to be unlocked, a link is never
+/// followed into, and an entry swapped between the checks is not descended.
+#[cfg(unix)]
+fn count_and_unlock(root: &Path, stats: &mut WipeStats) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        return;
+    };
+    let Ok(parent) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else {
+        return;
+    };
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return;
+    };
+    // SAFETY: a plain open of a NUL-terminated path; the descriptor is closed below.
+    let parent_fd = unsafe {
+        libc::open(
+            parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if parent_fd < 0 {
+        return;
+    }
+    unlock_child(parent_fd, &name, stats, 0, false);
+    // SAFETY: `parent_fd` is a descriptor this function opened.
+    unsafe {
+        libc::close(parent_fd);
+    }
+}
+
+/// Deeper trees are left to `remove_dir_all`; if it cannot delete them the
+/// wipe fails its verification and the worker turns unhealthy.
+#[cfg(unix)]
+const MAX_UNLOCK_DEPTH: usize = 512;
+
+/// Unlocks, counts and descends into `name` inside the directory `parent_fd`.
+/// `count` is false for the job root itself, which the caller counts.
+#[cfg(unix)]
+fn unlock_child(
+    parent_fd: libc::c_int,
+    name: &std::ffi::CStr,
+    stats: &mut WipeStats,
+    depth: usize,
+    count: bool,
+) {
+    // SAFETY: `stat` is plain data that `fstatat` fills in.
+    let mut seen: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor, NUL-terminated name, out-pointer to `seen`.
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            &mut seen,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if let Ok(handle) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(dir)
-            && let Ok(metadata) = handle.metadata()
-        {
-            let mode = metadata.permissions().mode() | 0o700;
-            let _ = handle.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
+        return;
+    }
+    let kind = seen.st_mode & libc::S_IFMT;
+    if count {
+        match kind {
+            libc::S_IFLNK => stats.symlinks += 1,
+            libc::S_IFDIR => stats.dirs += 1,
+            libc::S_IFREG => {
+                stats.files += 1;
+                stats.bytes = stats
+                    .bytes
+                    .saturating_add(u64::try_from(seen.st_size).unwrap_or(0));
+            }
+            _ => stats.files += 1,
         }
     }
-    #[cfg(not(unix))]
-    {
-        if let Ok(metadata) = std::fs::symlink_metadata(dir)
-            && metadata.is_dir()
-        {
-            let mut permissions = metadata.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(dir, permissions);
+    if kind != libc::S_IFDIR || depth > MAX_UNLOCK_DEPTH {
+        return;
+    }
+    let mode = (seen.st_mode | 0o700) & 0o7777;
+    // SAFETY: valid descriptor and NUL-terminated name; no pointers retained.
+    unsafe {
+        libc::fchmodat(parent_fd, name.as_ptr(), mode, 0);
+    }
+    // SAFETY: valid descriptor and NUL-terminated name.
+    let dir_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return;
+    }
+    // SAFETY: as above.
+    let mut opened: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is open; out-pointer to `opened`.
+    let same = unsafe { libc::fstat(dir_fd, &mut opened) } == 0
+        && opened.st_dev == seen.st_dev
+        && opened.st_ino == seen.st_ino;
+    if !same {
+        // SAFETY: `dir_fd` is a descriptor this function opened.
+        unsafe {
+            libc::close(dir_fd);
         }
+        return;
+    }
+    // SAFETY: `dir_fd` is open; on success `fdopendir` owns it and
+    // `closedir` below closes it.
+    let dir = unsafe { libc::fdopendir(dir_fd) };
+    if dir.is_null() {
+        // SAFETY: `fdopendir` failed, so the descriptor is still ours.
+        unsafe {
+            libc::close(dir_fd);
+        }
+        return;
+    }
+    let mut children = Vec::new();
+    loop {
+        // SAFETY: `dir` is a valid stream until `closedir`.
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `readdir` returned a valid entry whose name is NUL-terminated.
+        let child = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = child.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            children.push(child.to_owned());
+        }
+    }
+    for child in &children {
+        // SAFETY: `dirfd` of a valid stream is a valid descriptor.
+        unlock_child(unsafe { libc::dirfd(dir) }, child, stats, depth + 1, true);
+    }
+    // SAFETY: `dir` came from `fdopendir` and is closed exactly once.
+    unsafe {
+        libc::closedir(dir);
     }
 }
 
@@ -233,6 +396,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Runs as an ordinary user: the locked directories cannot be listed or
+    /// opened for reading, so the wipe has to unlock them through their
+    /// parent. (As root the same test passes trivially; the guard below
+    /// proves the lock is real when it is not.)
     #[cfg(unix)]
     #[test]
     fn wipe_never_follows_a_planted_link_and_unlocks_locked_dirs() {
@@ -242,24 +409,43 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
         let job = root.join("job");
-        std::fs::create_dir_all(job.join("ws/locked")).unwrap();
+        std::fs::create_dir_all(job.join("ws/locked/inner")).unwrap();
         std::fs::write(job.join("ws/locked/f"), b"x").unwrap();
+        std::fs::write(job.join("ws/locked/inner/g"), b"yy").unwrap();
         std::os::unix::fs::symlink(&outside, job.join("ws/escape")).unwrap();
-        std::fs::set_permissions(
-            job.join("ws/locked"),
-            std::fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
+        // Lock bottom-up, the way a job would: a mode-000 directory inside
+        // another mode-000 directory.
+        for dir in ["ws/locked/inner", "ws/locked"] {
+            std::fs::set_permissions(job.join(dir), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                std::fs::read_dir(job.join("ws/locked")).is_err(),
+                "the directory must really be unreadable for this user"
+            );
+        }
         // An unreadable directory counts as over quota.
         assert_eq!(disk_usage(&job, u64::MAX, 100), None);
 
         let stats = wipe_dir(&job);
-        assert!(stats.verified_absent);
+        assert!(stats.verified_absent, "{stats:?}");
         assert_eq!(stats.symlinks, 1);
-        assert_eq!(stats.files, 1);
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.bytes, 3);
+        // job, ws, locked, inner
+        assert_eq!(stats.dirs, 4);
+        assert!(!job.exists());
         assert!(
             outside.join("keep.txt").exists(),
             "the link target survives"
+        );
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            "the link target's mode is untouched"
         );
         let _ = std::fs::remove_dir_all(root);
     }
