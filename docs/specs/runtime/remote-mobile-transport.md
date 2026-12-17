@@ -229,14 +229,18 @@ CredentialStore / ClientIdentityStore
     uncommitted leaves the previous file.
   - `timeline/`: the newest transcript window of up to 30 sessions, at most
     20 MB together, evicted least recently used first (opening a window counts
-    as a use). The single `vibex.mobile.timeline.v1` storage entry it replaces
-    is removed on start.
+    as a use), indexed by `timeline-index.json` beside the directory. The
+    single `vibex.mobile.timeline.v1` storage entry it replaces is removed on
+    start. The open window's live growth is written back at most every 5 s.
+  - A catalogue pass drops the windows of sessions its listing no longer has
+    (deleted while the phone was away). Removing a paired runtime, or the
+    runtime revoking the phone, deletes its whole directory.
   - A cold start renders the list, the workspace list, the sidebar and the
     first session's window from this cache before the runtime answers, and
     seeds the backend's mirror with the kept revision. The connection loop
     then treats it like a reconnect: one `ListSessionsSince` delta and one
     transcript delta (or replay) for the open session. The open session's
-    desktop draft is read once connected, as an open would.
+    desktop draft and token usage are read once connected, as an open would.
 - Resume, screen-on, and user-present wakes dedup the socket probe and the
   foreground catalog read in separate 5 s windows: a background screen-on
   `ProbeOnly` wake does not suppress an unlock 1–4 s later (`RefreshOnly` when

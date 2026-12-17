@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -34,16 +34,17 @@ pub(crate) const TIMELINE_CACHE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 const CATALOG_FILE: &str = "catalog.json";
 const TIMELINE_DIR: &str = "timeline";
-const TIMELINE_INDEX_FILE: &str = "index.json";
+/// Beside the `timeline/` directory rather than in it, so no session's file
+/// name can ever collide with it.
+const TIMELINE_INDEX_FILE: &str = "timeline-index.json";
 /// Bumped when the persisted shape changes; an older file is ignored.
 const CATALOG_VERSION: u32 = 1;
 
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
-
-/// Where every runtime's cache directory lives. Set once by the app; until
-/// then (tests, a host without app data) nothing is kept.
-pub(crate) fn set_root(root: PathBuf) {
-    let _ = ROOT.set(root);
+/// Where every runtime's cache directory lives: under the running engine's
+/// own data directory, so two engines (two windows, parallel tests) never
+/// share one. A host without app data (the web, headless tests) keeps none.
+fn root() -> Option<PathBuf> {
+    nsh_core::data_dir().map(|data| data.join("remote-cache"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,8 +91,7 @@ pub(crate) struct RemoteCache {
 impl RemoteCache {
     /// The cache of one paired runtime, when the app keeps one.
     pub(crate) fn for_host(host_id: &str) -> Option<Self> {
-        ROOT.get()
-            .map(|root| Self::at(root.join(file_name(host_id))))
+        root().map(|root| Self::at(root.join(file_name(host_id))))
     }
 
     pub(crate) fn at(root: PathBuf) -> Self {
@@ -173,6 +173,44 @@ impl RemoteCache {
         Ok(evicted)
     }
 
+    /// Forgets everything kept for one paired runtime: on unpair, and when
+    /// the runtime revoked this phone. The cache is plaintext.
+    pub(crate) fn remove_host(host_id: &str) {
+        if let Some(cache) = Self::for_host(host_id) {
+            cache.remove_all();
+        }
+    }
+
+    pub(crate) fn remove_all(&self) {
+        let Ok(_guard) = self.index.lock() else {
+            return;
+        };
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+
+    /// Drops the windows of every session `keep` rejects: a catalogue that no
+    /// longer lists a session (deleted while this phone was away) keeps no
+    /// transcript of it.
+    pub(crate) fn retain_timelines(&self, keep: impl Fn(&str) -> bool) {
+        let Ok(_guard) = self.index.lock() else {
+            return;
+        };
+        let mut index = self.read_index();
+        let dropped = index
+            .keys()
+            .filter(|session_id| !keep(session_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if dropped.is_empty() {
+            return;
+        }
+        for session_id in &dropped {
+            index.remove(session_id);
+            let _ = std::fs::remove_file(self.timeline_path(session_id));
+        }
+        let _ = self.write_index(&index);
+    }
+
     pub(crate) fn remove_timeline(&self, session_id: &str) {
         let Ok(_guard) = self.index.lock() else {
             return;
@@ -191,7 +229,7 @@ impl RemoteCache {
     }
 
     fn read_index(&self) -> BTreeMap<String, TimelineIndexEntry> {
-        let path = self.root.join(TIMELINE_DIR).join(TIMELINE_INDEX_FILE);
+        let path = self.root.join(TIMELINE_INDEX_FILE);
         match read_json(&path) {
             Some(index) => index,
             None => {
@@ -206,10 +244,7 @@ impl RemoteCache {
     }
 
     fn write_index(&self, index: &BTreeMap<String, TimelineIndexEntry>) -> io::Result<()> {
-        write_json(
-            &self.root.join(TIMELINE_DIR).join(TIMELINE_INDEX_FILE),
-            index,
-        )
+        write_json(&self.root.join(TIMELINE_INDEX_FILE), index)
     }
 }
 
@@ -319,6 +354,33 @@ mod tests {
         assert_eq!(evicted, vec!["session_a".to_owned()]);
         cache.remove_timeline("session_b");
         assert_eq!(cache.load_timeline::<String>("session_b"), None);
+    }
+
+    #[test]
+    fn stale_windows_and_whole_hosts_are_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache(&directory, 30, u64::MAX);
+        for session in ["session_a", "session_b", "session_c"] {
+            cache.save_timeline(session, &window(10)).unwrap();
+        }
+        cache.retain_timelines(|session| session != "session_b");
+        assert_eq!(cache.load_timeline::<String>("session_b"), None);
+        assert!(
+            !directory
+                .path()
+                .join("host")
+                .join(TIMELINE_DIR)
+                .join("session_b.json")
+                .exists()
+        );
+        assert!(cache.load_timeline::<String>("session_a").is_some());
+        // A session named like the index cannot collide with it.
+        cache.save_timeline("timeline-index", &window(10)).unwrap();
+        assert!(cache.load_timeline::<String>("session_c").is_some());
+
+        cache.remove_all();
+        assert!(!directory.path().join("host").exists());
+        assert_eq!(cache.load_timeline::<String>("session_a"), None);
     }
 
     #[test]

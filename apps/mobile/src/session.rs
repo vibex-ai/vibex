@@ -163,6 +163,9 @@ const DRAFTS_KEY: &str = "vibex.mobile.drafts.v1";
 const LEGACY_TIMELINE_CACHE_KEY: &str = "vibex.mobile.timeline.v1";
 /// Where the sessions the reader pinned are kept.
 const PINS_KEY: &str = "vibex.mobile.pins.v1";
+/// How long the open transcript's live growth waits before it is kept on disk.
+const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
+
 /// Maximum sessions kept warm in memory across session switches.
 const SESSION_MEMORY_CACHE_LIMIT: usize = 24;
 
@@ -829,6 +832,8 @@ pub struct SessionService {
     /// The open session came from the kept catalogue on a cold start and has
     /// not read its per-open metadata (the desktop draft) yet.
     opened_from_cache: Rc<Cell<bool>>,
+    /// A save of the open transcript's live growth is waiting.
+    live_timeline_save_scheduled: Rc<Cell<bool>>,
     /// The composer draft of each session this phone has seen.
     drafts: Rc<RefCell<BTreeMap<String, String>>>,
     attachment_drafts: Rc<RefCell<BTreeMap<String, Vec<AttachmentItem>>>>,
@@ -1235,6 +1240,7 @@ impl SessionService {
             bots_overview_requested: Rc::new(Cell::new(false)),
             connect_replayed_timeline: Rc::new(Cell::new(false)),
             opened_from_cache: Rc::new(Cell::new(false)),
+            live_timeline_save_scheduled: Rc::new(Cell::new(false)),
             drafts: Rc::new(RefCell::new(load_drafts())),
             attachment_drafts: Rc::new(RefCell::new(BTreeMap::new())),
             drafts_snapshot: Rc::new(RefCell::new(String::new())),
@@ -2685,6 +2691,7 @@ impl SessionService {
             let connect_failure = match &connected {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => {
+                    self.forget_kept_runtime_if_revoked();
                     self.connection.set(ConnectionState::Offline);
                     self.connection_error.set(Some(error_text(error)));
                     Some(crate::refresh_policy::reconnect_directive(
@@ -2861,6 +2868,9 @@ impl SessionService {
                 {
                     self.mark_read(&active);
                     self.refresh_composer_draft(&session_id);
+                    if !self.is_bot_session(&active) {
+                        self.refresh_token_usage(&session_id);
+                    }
                 }
                 // On reconnect, incrementally catch up the open session if it
                 // remained active across the disconnect and was not already
@@ -3296,6 +3306,38 @@ impl SessionService {
         }
     }
 
+    /// Keeps the open transcript's live growth on disk, at most every few
+    /// seconds, so a force-quit does not replay (or re-read) it all again.
+    /// A window with a gap is not kept: its reload will write it whole.
+    fn schedule_live_timeline_save(&self) {
+        if self.remote_cache.is_none() || self.live_timeline_save_scheduled.replace(true) {
+            return;
+        }
+        let service = self.clone();
+        spawn(async move {
+            timer(LIVE_TIMELINE_SAVE_DELAY).await;
+            service.live_timeline_save_scheduled.set(false);
+            if !service.alive.get() || service.model.borrow().needs_authoritative_refetch {
+                return;
+            }
+            if let Some(active) = service.active.get_untracked()
+                && let Ok(session_id) = VibexSessionId::parse(active)
+            {
+                service.save_cached_timeline(&session_id, service.has_older.get_untracked());
+            }
+        });
+    }
+
+    /// A runtime that revoked this phone will not take it back: what the
+    /// phone kept of its sessions (plaintext) goes.
+    fn forget_kept_runtime_if_revoked(&self) {
+        if self.web.transport().state().state == vibex_remote_client::RemoteConnectionState::Revoked
+            && let Some(cache) = self.remote_cache.as_ref()
+        {
+            cache.remove_all();
+        }
+    }
+
     /// Keeps the committed catalogue for the next cold start, with the
     /// workspace list and sidebar organisation installed beside it. Called
     /// only after a commit: the revision on disk never runs ahead of what this
@@ -3708,12 +3750,16 @@ impl SessionService {
                     } else {
                         let was_flagged = model.needs_authoritative_refetch;
                         let changed = model.apply_live(live);
+                        let gapless = !model.needs_authoritative_refetch;
                         if !was_flagged && model.needs_authoritative_refetch {
                             self.active_has_live_gap.set(true);
                         }
                         drop(model);
                         if changed {
                             self.publish();
+                            if gapless {
+                                self.schedule_live_timeline_save();
+                            }
                         }
                     }
                 } else {
@@ -7316,6 +7362,12 @@ impl SessionService {
             .map(|session| session.id.as_str())
             .collect::<BTreeSet<_>>();
         cache.retain(|id, _| live_ids.contains(id.as_str()));
+        // The kept windows follow the same listing: a session deleted while
+        // this phone was away leaves no transcript on disk.
+        if let Some(disk) = self.remote_cache.as_ref() {
+            let active = self.active.get_untracked();
+            disk.retain_timelines(|id| live_ids.contains(id) || active.as_deref() == Some(id));
+        }
         for session in sessions {
             if let Some(entry) = cache.get_mut(session.id.as_str()) {
                 let is_live = matches!(

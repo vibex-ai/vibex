@@ -141,7 +141,6 @@ pub fn App() -> impl IntoElement {
     // imports below look there too, and skip themselves once the new store
     // has a value.
     migration::migrate_drafts(&data);
-    remote_cache::set_root(data.join("remote-cache"));
     let pairing = PairingService::new(data.clone());
     host::start(pairing.clone());
     let settings = SettingsState::new(&data);
