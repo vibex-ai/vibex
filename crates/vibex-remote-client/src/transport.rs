@@ -4752,6 +4752,35 @@ impl<R> Drop for RelayReader<R> {
     }
 }
 
+/// Milliseconds on a clock that never goes backwards, for the
+/// acknowledgement timer: a deadline measured on the wall clock would hold
+/// acknowledgements (and the desktop's flow window with them) for as long as
+/// a backwards step (NTP, a laptop waking) lasted.
+#[cfg(not(target_family = "wasm"))]
+fn monotonic_ms() -> i64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    i64::try_from(origin.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+/// `Instant` is unavailable on wasm: the wall clock's forward steps are
+/// accumulated and its backward steps ignored, which keeps the clock from
+/// ever going back (a forward jump only acknowledges early).
+#[cfg(target_family = "wasm")]
+fn monotonic_ms() -> i64 {
+    static CLOCK: Mutex<(i64, i64)> = Mutex::new((0, 0));
+    let wall = unix_timestamp_ms();
+    let Ok(mut clock) = CLOCK.lock() else {
+        return wall;
+    };
+    let (last_wall, elapsed) = &mut *clock;
+    if *last_wall != 0 && wall > *last_wall {
+        *elapsed = elapsed.saturating_add(wall - *last_wall);
+    }
+    *last_wall = wall;
+    *elapsed
+}
+
 /// The receiver side of `flow_ack_v1` on one Relay session.
 ///
 /// Every frame opened on the session is counted from the first one, but
@@ -4799,7 +4828,7 @@ impl RelayFlowAck {
             Ok(mut state) => {
                 state.enabled = true;
                 // The handshake's frames may already be owed one.
-                let ack = state.tracker.due(unix_timestamp_ms());
+                let ack = state.tracker.due(monotonic_ms());
                 let arm = state.tracker.deadline_ms().is_some()
                     && !std::mem::replace(&mut state.timer_armed, true);
                 (ack, arm)
@@ -4822,7 +4851,7 @@ impl RelayFlowAck {
 
     /// Records one opened frame and sends whatever acknowledgement is due.
     fn on_frame(self: &Shared<Self>, counter: u64, bytes: usize) {
-        let now_ms = unix_timestamp_ms();
+        let now_ms = monotonic_ms();
         let (ack, arm) = match self.state.lock() {
             Ok(mut state) => {
                 state
@@ -4862,7 +4891,7 @@ impl RelayFlowAck {
                         state.timer_armed = false;
                         return;
                     };
-                    deadline.saturating_sub(unix_timestamp_ms())
+                    deadline.saturating_sub(monotonic_ms())
                 };
                 if wait_ms > 0 {
                     sleep_for(Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))).await;
@@ -4872,7 +4901,7 @@ impl RelayFlowAck {
                     .state
                     .lock()
                     .ok()
-                    .and_then(|mut state| state.tracker.due(unix_timestamp_ms()));
+                    .and_then(|mut state| state.tracker.due(monotonic_ms()));
                 if let Some(ack) = ack {
                     flow.send(ack).await;
                 }
