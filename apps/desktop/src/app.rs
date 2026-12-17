@@ -153816,7 +153816,7 @@ mod tests {
         let modals_ui = include_str!("../../../crates/vibex-settings-ui/src/modals.rs");
         let dialog = modals_ui
             .split_once("fn render_wsl_progress_modal(")
-            .and_then(|(_, tail)| tail.split_once("fn render_archived_preview_modal("))
+            .and_then(|(_, tail)| tail.split_once("pub fn render_archived_preview_modal_live("))
             .map(|(body, _)| body)
             .expect("the NSH WSL progress modal should remain inspectable");
         assert!(
@@ -154784,7 +154784,7 @@ mod tests {
             .expect("the NSH pairing modal should remain inspectable");
         assert!(dialog.contains("signals.conn_pair_entry"));
         assert!(dialog.contains("signals.conn_pair_server"));
-        assert!(dialog.contains("conn.pairing_error"));
+        assert!(dialog.contains("snap.connections.pairing_error"));
         assert!(dialog.contains("SettingsCommand::ConnectionsSubmitPairing"));
 
         let source = include_str!("app.rs");
@@ -156361,7 +156361,7 @@ mod tests {
                 .iter()
                 .any(|candidate| {
                     candidate.section == SettingsSection::General
-                        && candidate.title == english.close_behavior
+                        && candidate.title == "When closing the window"
                 })
         );
         assert_eq!(
