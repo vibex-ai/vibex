@@ -85,13 +85,19 @@ apps/mobile/scripts/check-upgrade.mjs
 - A gpui-kit bump is not complete until the kit surfaces Vibex bridges are
   re-verified: `crates/vibex-ui`'s `component_palette` test fails when the kit
   adds or removes a color token the bridge does not map.
-- A `gpui-fast` bump is not complete until the hand-written platform adapter
-  compiles against the new snapshot, because nothing on the default host target
-  reaches it:
-  - `apps/desktop/src/platform/bounded_text.rs` implements `Platform` by
-    delegation, so every method the snapshot adds must be forwarded there
-    (`on_displays_changed`, `platform_info`, `power_mode`, `on_power_mode_change`,
-    and any newly added `Platform` or `PlatformWindow` trait methods).
+- A `gpui-fast` bump is not complete until the hand-written platform adapters
+  compile against the new snapshot, because nothing on the default host target
+  reaches all of them:
+  - `apps/desktop/src/platform/bounded_text.rs` implements `Platform` and
+    `PlatformWindow` by delegation on Linux, so every method the snapshot adds
+    must be forwarded there (`on_displays_changed`, `platform_info`, `power_mode`,
+    `on_power_mode_change`, and any newly added `Platform` or `PlatformWindow`
+    trait methods).
+  - `apps/desktop/src/platform/windows_frame_schedule.rs` implements `Platform`
+    and `PlatformWindow` by delegation on Windows to work around
+    `gpui-fast-windows 0.1.23`'s lost VSync wakeup bug (upstream
+    `longbridge/gpui-fast#268`). Remove it once `gpui-fast >= 0.1.24` is
+    published and adopted.
 - An `nsh` bump is not complete until the mobile host still matches the
   framework: `cargo check -p vibex-mobile --target aarch64-linux-android`
   compiles the JNI module the desktop gates skip, and
