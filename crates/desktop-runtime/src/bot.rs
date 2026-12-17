@@ -3017,9 +3017,7 @@ impl BotService {
             let workspace = workspaces_by_id.get(&session.workspace_id);
             let branch_name = workspace.and_then(|ws| {
                 if ws.mode == WorkspaceMode::VibexWorktree {
-                    vibex_git::status(ws.id.clone(), &ws.root_path)
-                        .ok()
-                        .and_then(|s| s.branch)
+                    vibex_git::current_branch_fast(&ws.root_path)
                 } else {
                     None
                 }
@@ -11639,5 +11637,153 @@ mod tests {
             .switch_home_session(&bot_a.id, &VibexSessionId::new())
             .expect_err("unknown session must fail");
         assert_eq!(missing_err.code, "bot_session_not_owned");
+    }
+
+    #[tokio::test]
+    async fn collect_managed_sessions_reads_linked_worktree_branch_without_git_status() {
+        use vibex_core::{
+            BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
+        };
+        use vibex_db::BotManagedSessionRepository;
+
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let agent_id = AgentId::parse("claude").expect("agent id");
+        let profile = vibex_config_switch::ProviderConfigService::new(&bots.service.db_path)
+            .create_agent_model_provider_profile(
+                vibex_core::AgentModelProviderProfileCreateRequest {
+                    agent_id: agent_id.clone(),
+                    display_name: "Offline Test Provider".to_string(),
+                    account_alias: None,
+                    base_url: None,
+                    default_model: Some("test-model".to_string()),
+                    small_model: None,
+                    large_model: None,
+                    configured_models: vec![vibex_core::ProviderConfiguredModel {
+                        id: "test-model".to_string(),
+                        display_name: Some("Test Model".to_string()),
+                        enabled: true,
+                        wire_api: None,
+                        capabilities: Default::default(),
+                    }],
+                    reasoning_effort: None,
+                    sandbox_defaults: None,
+                    network_defaults: None,
+                    permission_defaults: None,
+                    provider_options: None,
+                    secret_references: Vec::new(),
+                },
+            )
+            .expect("create offline test provider profile");
+        let test_runtime_selection =
+            SessionRuntimeSelection::provider(agent_id, profile.id, "test-model");
+
+        // Build a synthetic linked worktree containing only `.git` -> `gitdir` -> `HEAD`.
+        // Full `vibex_git::status()` fails on this directory (no git objects/config),
+        // proving `collect_managed_sessions` resolves the branch with zero `git` subprocesses.
+        let fake_gitdir = home
+            .path()
+            .join("fake-repo")
+            .join(".git")
+            .join("worktrees")
+            .join("wt-fast");
+        std::fs::create_dir_all(&fake_gitdir).expect("create fake gitdir");
+        std::fs::write(
+            fake_gitdir.join("HEAD"),
+            "ref: refs/heads/bot/nova/fast-branch\n",
+        )
+        .expect("write HEAD");
+
+        let worktree_dir = home.path().join("worktrees").join("wt-fast");
+        std::fs::create_dir_all(&worktree_dir).expect("create worktree dir");
+        std::fs::write(
+            worktree_dir.join(".git"),
+            "gitdir: ../../fake-repo/.git/worktrees/wt-fast\n",
+        )
+        .expect("write .git file");
+        assert!(
+            vibex_git::status(vibex_core::WorkspaceId::new(), &worktree_dir).is_err(),
+            "synthetic linked worktree must not satisfy full git status"
+        );
+
+        let wt_session = bots
+            .service
+            .manager
+            .create_session(CreateAgentSessionRequest {
+                runtime: test_runtime_selection.clone(),
+                workspace_root: worktree_dir.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::VibexWorktree,
+                title: Some("Fast Worktree Branch Session".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: SessionToolSettings::default(),
+            })
+            .await
+            .expect("create worktree session");
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Fast Branch Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(test_runtime_selection),
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: vec![wt_session.project_id.clone()],
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        {
+            let conn = bots.service.open().expect("open db");
+            let now = unix_timestamp_ms();
+            BotManagedSessionRepository::upsert(
+                &conn,
+                &BotManagedSessionRecord {
+                    bot_id: bot.id.clone(),
+                    session_id: wt_session.id.clone(),
+                    project_id: wt_session.project_id.clone(),
+                    workspace_id: wt_session.workspace_id.clone(),
+                    origin: BotManagedSessionOrigin::Created,
+                    state: BotManagedSessionState::Controlled,
+                    keep_open: false,
+                    item_id: None,
+                    note: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )
+            .expect("upsert managed session");
+        }
+
+        let managed = bots
+            .list_managed_sessions(Some(&bot.id), false)
+            .expect("list managed sessions");
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].session_id, wt_session.id);
+        assert_eq!(
+            managed[0].branch_name.as_deref(),
+            Some("bot/nova/fast-branch")
+        );
+
+        let status = bots.get_bot_status(&bot.id).expect("get bot status");
+        assert_eq!(status.managed_sessions.len(), 1);
+        assert_eq!(
+            status.managed_sessions[0].branch_name.as_deref(),
+            Some("bot/nova/fast-branch")
+        );
+
+        let _ = runtime.shutdown().await;
     }
 }

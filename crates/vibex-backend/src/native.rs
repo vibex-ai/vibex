@@ -6502,7 +6502,16 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().get_bot_status(&bot_id).map_err(Into::into)
+            let bots = runtime.bots();
+            tokio::task::spawn_blocking(move || bots.get_bot_status(&bot_id))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "bot_status_task_failed",
+                        "the Bot status query task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
         })
     }
 
@@ -6510,7 +6519,16 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().list_bot_statuses().map_err(Into::into)
+            let bots = runtime.bots();
+            tokio::task::spawn_blocking(move || bots.list_bot_statuses())
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "bot_statuses_task_failed",
+                        "the Bot statuses query task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
         })
     }
 
@@ -6521,9 +6539,15 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .list_needs_you(bot_id.as_ref())
+            let bots = runtime.bots();
+            tokio::task::spawn_blocking(move || bots.list_needs_you(bot_id.as_ref()))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "bot_needs_you_task_failed",
+                        "the Bot needs-you query task did not complete",
+                    )
+                })?
                 .map_err(Into::into)
         })
     }
