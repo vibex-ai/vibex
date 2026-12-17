@@ -26936,6 +26936,7 @@ impl VibexWorkbench {
         self.agent_quota_loading.clear();
         self.sidebar_projection_cache = None;
         self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
+        self.bot_shell.reset_for_backend_switch();
     }
 
     /// The single entry point for changing the authoritative runtime. Every
