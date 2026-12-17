@@ -10,6 +10,7 @@ repository.workspace = true
 # Every dependency below already resolves in the workspace graph: `globset`
 # through `ignore`, `icu_normalizer` through `url`/`idna`, `sha1` and `zstd`
 # through existing crates, so the snapshot crate adds no new package.
+base64.workspace = true
 globset = "0.4"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 serde.workspace = true

@@ -11448,6 +11448,7 @@ dependencies = [
 name = "vibex-workspace-snapshot"
 version = "0.1.17"
 dependencies = [
+ "base64 0.22.1",
  "globset",
  "icu_normalizer",
  "serde",

@@ -20,19 +20,28 @@
 //! rebuilds the repository in a staging directory next to the target, renames
 //! it into place, recreates worktrees, and post-verifies the overlay hashes.
 //!
-//! Phase 1 is local → local: a snapshot is a directory (`manifest.json` +
-//! `parts/<partId>`). Chunked transfer between runtimes builds on the same
-//! layout later. See `docs/specs/runtime/workspace-snapshot-compute-port.md`.
+//! A snapshot is a directory (`manifest.json` + `parts/<partId>`). Between
+//! runtimes it travels in hashed chunks: [`SnapshotExports`] packs and serves
+//! it on the source, [`ImportStaging`] validates the untrusted manifest and
+//! reassembles verified parts on the receiver, resumably. See
+//! `docs/specs/runtime/workspace-snapshot-compute-port.md`.
 
 mod blob_pack;
+mod export;
 mod fsutil;
 mod git;
+mod import;
 mod pack;
 mod paths;
 mod restore;
 mod secrets;
 mod staging;
 
+pub use export::{EXPORTS_DIR_NAME, GIT_STAGING_DIR_NAME, SnapshotExports, TransferOwner};
+pub use import::{
+    IMPORTS_DIR_NAME, ImportStaging, MAX_INCOMING_ROOTS, MAX_INCOMING_STASHES, PartProgress,
+    validate_incoming_manifest,
+};
 pub use pack::{ManagedWorktreeHint, PackOptions, PackedSnapshot, pack_workspace_snapshot};
 pub use paths::{
     TargetOs, nfc_normalize, validate_manifest_paths, validate_relative_path,

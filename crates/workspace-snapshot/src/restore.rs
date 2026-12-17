@@ -119,7 +119,7 @@ fn manifest_invalid(message: &'static str, key: &'static str, value: &str) -> Vi
         .with_diagnostic(key, value.to_string())
 }
 
-fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
+pub(crate) fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
     if uuid::Uuid::parse_str(&manifest.snapshot_id).is_err() {
         return Err(manifest_invalid(
             "workspace snapshot id must be a UUID",
