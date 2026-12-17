@@ -296,6 +296,20 @@ const ANTIGRAVITY_CONTINUATION_POLL_INTERVAL: Duration = Duration::from_millis(2
 const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_millis(160);
+/// Maximum time a detected background continuation may remain at the same
+/// non-terminal step with zero active steps in SQLite before being treated as
+/// stalled instead of waiting until `ANTIGRAVITY_CONTINUATION_MAX_WAIT`.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Grace window to wait for `transcript_full.jsonl` to flush a truncated
+/// terminal `PLANNER_RESPONSE` step before falling back to the compact
+/// `transcript.jsonl` content.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE: Duration = Duration::from_millis(100);
 #[cfg(not(test))]
 const ANTIGRAVITY_CONTINUATION_MAX_WAIT: Duration = Duration::from_secs(15 * 60);
 #[cfg(test)]
@@ -2464,7 +2478,9 @@ async fn wait_for_antigravity_orphaned_task_completion(
 enum AntigravityContinuationWaitOutcome {
     NotContinuing,
     Recovered(AntigravityBackgroundContinuationResult),
-    Cancelled,
+    Cancelled {
+        continuation_detected: bool,
+    },
     Stalled {
         error_step_idx: i64,
         latest_step_idx: i64,
@@ -2483,13 +2499,18 @@ async fn wait_for_antigravity_background_continuation(
 ) -> AntigravityContinuationWaitOutcome {
     let started_at = Instant::now();
     let mut continuation_detected = false;
+    let mut initial_observed_step_idx: Option<i64> = None;
     let mut last_error_step_idx = baseline.turn_max_step_idx;
     let mut last_step_idx = baseline.turn_max_step_idx;
     let mut error_stall_since: Option<Instant> = None;
+    let mut idle_stall_since: Option<Instant> = None;
+    let mut full_transcript_wait_since: Option<(i64, Instant)> = None;
 
     loop {
         if payload.turn_cancel_requested() {
-            return AntigravityContinuationWaitOutcome::Cancelled;
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected,
+            };
         }
 
         let status = tokio::task::spawn_blocking({
@@ -2507,23 +2528,32 @@ async fn wait_for_antigravity_background_continuation(
         .unwrap_or(AntigravityBackgroundContinuationStatus::NoTrajectory);
 
         if payload.turn_cancel_requested() {
-            return AntigravityContinuationWaitOutcome::Cancelled;
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected,
+            };
         }
 
         match status {
             AntigravityBackgroundContinuationStatus::NoTrajectory => {
+                idle_stall_since = None;
+                full_transcript_wait_since = None;
                 if !continuation_detected {
-                    return AntigravityContinuationWaitOutcome::NotContinuing;
-                }
-                let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                    return AntigravityContinuationWaitOutcome::Stalled {
-                        error_step_idx: last_error_step_idx,
-                        latest_step_idx: last_step_idx,
-                    };
+                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
+                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                    }
+                } else {
+                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
+                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
+                        return AntigravityContinuationWaitOutcome::Stalled {
+                            error_step_idx: last_error_step_idx,
+                            latest_step_idx: last_step_idx,
+                        };
+                    }
                 }
             }
             AntigravityBackgroundContinuationStatus::NoContinuation => {
+                idle_stall_since = None;
+                full_transcript_wait_since = None;
                 if !continuation_detected {
                     if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
                         return AntigravityContinuationWaitOutcome::NotContinuing;
@@ -2541,25 +2571,54 @@ async fn wait_for_antigravity_background_continuation(
             AntigravityBackgroundContinuationStatus::InProgress {
                 error_step_idx,
                 latest_step_idx,
-                ..
+                active_step_count,
             } => {
+                let advanced_from_initial =
+                    initial_observed_step_idx.is_some_and(|initial| latest_step_idx > initial);
+                initial_observed_step_idx.get_or_insert(latest_step_idx);
+                let prev_step_idx = last_step_idx;
                 last_error_step_idx = error_step_idx;
                 last_step_idx = latest_step_idx;
-                error_stall_since = None;
+                full_transcript_wait_since = None;
                 if !continuation_detected {
-                    continuation_detected = true;
-                    payload.emit_turn_event(AcpEvent::SystemNotice {
-                        level: SystemNoticeLevel::Info,
-                        message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
-                    });
+                    if active_step_count > 0 || advanced_from_initial {
+                        continuation_detected = true;
+                        error_stall_since = None;
+                        idle_stall_since = None;
+                        payload.emit_turn_event(AcpEvent::SystemNotice {
+                            level: SystemNoticeLevel::Info,
+                            message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
+                        });
+                    } else if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
+                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                    }
+                } else {
+                    error_stall_since = None;
+                    if active_step_count > 0 || latest_step_idx > prev_step_idx {
+                        idle_stall_since = None;
+                    } else {
+                        let idle_started = *idle_stall_since.get_or_insert_with(Instant::now);
+                        if idle_started.elapsed() >= ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT {
+                            return AntigravityContinuationWaitOutcome::Stalled {
+                                error_step_idx,
+                                latest_step_idx,
+                            };
+                        }
+                    }
                 }
             }
             AntigravityBackgroundContinuationStatus::StalledOnError {
                 error_step_idx,
                 latest_step_idx,
             } => {
+                let progressed = latest_step_idx > last_step_idx;
                 last_error_step_idx = error_step_idx;
                 last_step_idx = latest_step_idx;
+                idle_stall_since = None;
+                full_transcript_wait_since = None;
+                if progressed {
+                    error_stall_since = None;
+                }
                 if !continuation_detected {
                     continuation_detected = true;
                 }
@@ -2569,6 +2628,26 @@ async fn wait_for_antigravity_background_continuation(
                         error_step_idx,
                         latest_step_idx,
                     };
+                }
+            }
+            AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(fallback) => {
+                last_error_step_idx = fallback.error_step_idx;
+                last_step_idx = fallback.final_step_idx;
+                error_stall_since = None;
+                idle_stall_since = None;
+                if !continuation_detected {
+                    continuation_detected = true;
+                }
+                let wait_started = match full_transcript_wait_since {
+                    Some((step_idx, started)) if step_idx == fallback.final_step_idx => started,
+                    _ => {
+                        let now = Instant::now();
+                        full_transcript_wait_since = Some((fallback.final_step_idx, now));
+                        now
+                    }
+                };
+                if wait_started.elapsed() >= ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE {
+                    return AntigravityContinuationWaitOutcome::Recovered(fallback);
                 }
             }
             AntigravityBackgroundContinuationStatus::Completed(result) => {
@@ -2592,12 +2671,16 @@ async fn wait_for_antigravity_background_continuation(
             tokio::pin!(notified);
             notified.as_mut().enable();
             if payload.turn_cancel_requested() {
-                return AntigravityContinuationWaitOutcome::Cancelled;
+                return AntigravityContinuationWaitOutcome::Cancelled {
+                    continuation_detected,
+                };
             }
             tokio::select! {
                 _ = &mut notified => {
                     if payload.turn_cancel_requested() {
-                        return AntigravityContinuationWaitOutcome::Cancelled;
+                        return AntigravityContinuationWaitOutcome::Cancelled {
+                            continuation_detected,
+                        };
                     }
                 }
                 _ = sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL) => {}
@@ -2780,6 +2863,42 @@ fn antigravity_terminal_error(text: &str) -> Option<VibexError> {
         )
         .with_recovery_hint("Continue the session to retry from the failed turn"),
     )
+}
+
+/// Returns `true` when an Antigravity staged early-error envelope represents a
+/// stream/API/execution error after which `localharness_external` may
+/// auto-continue in the background.
+///
+/// Deterministic terminal failures (evicted connection, invalid/expired API
+/// key, quota/usage limits, Google account verification/appeal prompts,
+/// browser/MCP initialization failures, or payload/token hard limits) fail
+/// immediately without incurring the background continuation probe window.
+fn antigravity_error_eligible_for_background_continuation(error: &VibexError) -> bool {
+    if error.code != ANTIGRAVITY_EXECUTION_ERROR_CODE || acp_prompt_error_evicted_session(error) {
+        return false;
+    }
+    let trimmed = error.message.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(
+            "Usage Limit Reached\n\nYou have reached your current quota for this period.",
+        )
+        || trimmed.starts_with("Browser automation could not start (")
+        || (trimmed.starts_with("The MCP server '") && trimmed.contains("' failed to initialize"))
+        || antigravity_has_google_account_action_link(trimmed)
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    ![
+        "api key not valid",
+        "api key expired",
+        "you exceeded your current quota",
+        "quota exceeded for quota metric",
+        "request payload size exceeds the limit",
+        "the input token count exceeds the maximum number of tokens",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Returns true when a `session/prompt` failure means the adapter has already
@@ -4921,6 +5040,13 @@ impl AcpSessionAttachment {
                 }
             } else {
                 let phase = Some(AgentMessagePhase::FinalAnswer);
+                if !turn.assistant_text.is_empty() && !turn.assistant_text.ends_with('\n') {
+                    append_bounded_assistant_text(
+                        &mut turn.assistant_text,
+                        &mut turn.assistant_text_truncated,
+                        "\n\n",
+                    );
+                }
                 append_bounded_assistant_text(
                     &mut turn.assistant_text,
                     &mut turn.assistant_text_truncated,
@@ -22236,15 +22362,20 @@ impl AcpClient for AcpRuntimeClient {
             "cancelled" | "canceled" | "interrupted"
         ) || payload.turn_cancel_requested();
         let mut antigravity_continuation_error_override: Option<VibexError> = None;
-        let mut detach_stalled_antigravity_continuation = false;
+        let mut detach_antigravity_continuation = false;
         if stop_reason == "end_turn"
             && !has_pending_permissions
             && !user_initiated_stop
             && antigravity_orphan_settlement.is_none()
             && let Some(staged_error) = payload.pending_antigravity_terminal_error()
-            && !acp_prompt_error_evicted_session(&staged_error)
+            && antigravity_error_eligible_for_background_continuation(&staged_error)
             && let Some((gemini_home, native_session_id, baseline)) = antigravity_continuation_guard
         {
+            // Clear the staged error chunk before waiting so any late
+            // `session/update` arriving from `agy_acp_server` during background
+            // continuation cannot flush the suppressed 400 error text into the
+            // user-facing assistant timeline.
+            payload.clear_pending_antigravity_terminal_error();
             match wait_for_antigravity_background_continuation(
                 Arc::clone(&payload),
                 gemini_home,
@@ -22253,7 +22384,10 @@ impl AcpClient for AcpRuntimeClient {
             )
             .await
             {
-                AntigravityContinuationWaitOutcome::NotContinuing => {}
+                AntigravityContinuationWaitOutcome::NotContinuing => {
+                    antigravity_continuation_error_override =
+                        Some(payload.terminal_turn_error().unwrap_or(staged_error));
+                }
                 AntigravityContinuationWaitOutcome::Recovered(recovered) => {
                     payload.deliver_antigravity_recovered_reply(&recovered.final_text);
                     process
@@ -22277,16 +22411,21 @@ impl AcpClient for AcpRuntimeClient {
                         "Recovered Antigravity final reply from background continuation after early error end_turn"
                     );
                 }
-                AntigravityContinuationWaitOutcome::Cancelled => {
+                AntigravityContinuationWaitOutcome::Cancelled {
+                    continuation_detected,
+                } => {
                     payload.clear_pending_antigravity_terminal_error();
                     stop_reason = "cancelled".to_string();
                     user_initiated_stop = true;
+                    if continuation_detected {
+                        detach_antigravity_continuation = true;
+                    }
                 }
                 AntigravityContinuationWaitOutcome::Stalled {
                     error_step_idx,
                     latest_step_idx,
                 } => {
-                    detach_stalled_antigravity_continuation = true;
+                    detach_antigravity_continuation = true;
                     tracing::warn!(
                         error_step_idx,
                         latest_step_idx,
@@ -22310,7 +22449,7 @@ impl AcpClient for AcpRuntimeClient {
                     error_step_idx,
                     latest_step_idx,
                 } => {
-                    detach_stalled_antigravity_continuation = true;
+                    detach_antigravity_continuation = true;
                     tracing::warn!(
                         error_step_idx,
                         latest_step_idx,
@@ -22364,7 +22503,7 @@ impl AcpClient for AcpRuntimeClient {
                 antigravity_continuation_error_override.or_else(|| payload.terminal_turn_error())
         {
             turn_guard.abort(false, AgentUsageExecutionStatus::Failed);
-            if detach_stalled_antigravity_continuation || acp_prompt_error_evicted_session(&error) {
+            if detach_antigravity_continuation || acp_prompt_error_evicted_session(&error) {
                 self.detach_wedged_attachment(attachment.fence()).await;
             }
             return Err(error);
@@ -22430,12 +22569,12 @@ impl AcpClient for AcpRuntimeClient {
         let emit_final_message = !has_pending_permissions && !user_initiated_stop;
         let buffered_events = turn_guard.complete(emit_final_message, usage_status)?;
         let binding_update = Some(payload.acp_session());
-        if antigravity_orphan_settlement.is_some() {
-            // The adapter's in-flight `session/prompt` RPC never returned because
-            // `localharness_external` remained in `STATE_WAITING_FOR_TASKS` over
-            // orphaned pre-turn rows. Retire the wedged process/attachment now
-            // so the next turn starts cleanly instead of colliding with the
-            // adapter's stuck prompt loop.
+        if antigravity_orphan_settlement.is_some() || detach_antigravity_continuation {
+            // Either the adapter's in-flight `session/prompt` RPC never returned
+            // (`antigravity_orphan_settlement`), or the user cancelled while
+            // `localharness_external` was still running a background
+            // continuation. Retire the attachment now so the next turn resumes
+            // cleanly instead of colliding with stale background harness work.
             self.detach_wedged_attachment(attachment.fence()).await;
         }
         let mut events = buffered_events;
@@ -31784,6 +31923,55 @@ for line in sys.stdin:
                         "content": {
                             "type": "text",
                             "text": "Request contains an invalid argument.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_invalid_argument_error_with_late_update":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Request contains an invalid argument.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            time.sleep(0.04)
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "late background thought after end_turn",
+                        },
+                    },
+                },
+            })
+            continue
+        if prompt_mode == "antigravity_api_key_invalid_error":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "API key not valid. Please pass a valid API key.",
                         },
                     },
                 },
@@ -42276,6 +42464,10 @@ for line in sys.stdin:
             "cancellation should wake continuation wait immediately, took {:?}",
             started.elapsed()
         );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "cancelling an active background continuation should detach the live attachment"
+        );
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
@@ -42394,6 +42586,369 @@ for line in sys.stdin:
             Some("stalled")
         );
 
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn antigravity_error_eligibility_distinguishes_continuable_from_deterministic_errors() {
+        for continuable in [
+            "Request contains an invalid argument.",
+            "Invalid JSON payload received. Unknown name \"foo\"",
+            "The model is overloaded. Please try again later.",
+            "Internal error encountered.",
+            "Agent execution error: stream interrupted",
+        ] {
+            let err = antigravity_terminal_error(continuable).unwrap();
+            assert!(
+                antigravity_error_eligible_for_background_continuation(&err),
+                "expected `{continuable}` to be eligible for background continuation"
+            );
+        }
+
+        for non_continuable in [
+            "API key not valid. Please pass a valid API key.",
+            "API key expired. Please renew the API key.",
+            "Usage Limit Reached\n\nYou have reached your current quota for this period.",
+            "You exceeded your current quota, please check your plan and billing details.",
+            "Browser automation could not start (the chrome-devtools-mcp tool provider failed to launch), so this request could not be completed.",
+            "The MCP server 'github' failed to initialize. Fix the MCP server, or remove it from your configuration and start a new session, to continue.",
+            "Account verification required.\n\nVerify your account: https://accounts.google.com/verify",
+            "Request payload size exceeds the limit: 10485760 bytes.",
+            "The input token count exceeds the maximum number of tokens allowed.",
+            "Agent connection was lost and could not be re-established: eof",
+        ] {
+            let err = antigravity_terminal_error(non_continuable).unwrap();
+            assert!(
+                !antigravity_error_eligible_for_background_continuation(&err),
+                "expected `{non_continuable}` to skip background continuation probing"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_late_update_never_leaks_error_and_unflushed_full_transcript_falls_back()
+     {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-late-update-fallback",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error_with_late_update");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, transcript_full_path) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"earlier answer"}"#,
+            ],
+        );
+        // `transcript_full.jsonl` exists on disk but never receives step 5,
+        // exercising bounded grace fallback to `transcript.jsonl`.
+        std::fs::write(
+            &transcript_full_path,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"earlier answer\"}\n",
+        )
+        .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            {
+                let conn = rusqlite::Connection::open(&writer_db).unwrap();
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 15, 2)",
+                    [],
+                )
+                .unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"run"}}"#
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}}"#
+                )
+                .unwrap();
+            }
+            // Wait long enough for the mock ACP late `session/update` (40ms) to arrive
+            // while continuation is actively waiting.
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Compact fallback reply from transcript.jsonl.","truncated_fields":["content"]}}"#
+                )
+                .unwrap();
+            }
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute("UPDATE steps SET status = 3 WHERE idx = 4", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (5, 15, 3)",
+                [],
+            )
+            .unwrap();
+        });
+
+        let started = Instant::now();
+        let turn = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger late update and unflushed full transcript".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect(
+            "unflushed transcript_full.jsonl should fall back gracefully to compact transcript",
+        );
+        writer.await.unwrap();
+
+        assert!(turn.completed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "should fall back after full-transcript grace instead of hitting max wait, took {:?}",
+            started.elapsed()
+        );
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantMessage { text, .. }
+                if text == "Compact fallback reply from transcript.jsonl."
+        )));
+        assert!(
+            !events.iter().any(|event| match event {
+                AcpEvent::AssistantDelta { text_delta, .. } => {
+                    text_delta.contains("Request contains an invalid argument.")
+                }
+                AcpEvent::AssistantMessage { text, .. } => {
+                    text.contains("Request contains an invalid argument.")
+                }
+                _ => false,
+            }),
+            "late session/update during continuation wait must never flush the suppressed 400 error text"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_idle_stall_fails_promptly_and_non_continuable_error_skips_probe() {
+        // 1. Continuation starts running then halts on a non-PLANNER_RESPONSE DONE step
+        //    with zero active steps: must converge via idle stall timeout instead of MAX_WAIT.
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-idle-stall",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, _) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}"#,
+            ],
+        );
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            {
+                let conn = rusqlite::Connection::open(&writer_db).unwrap();
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 21, 2)",
+                    [],
+                )
+                .unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}}"#
+                )
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            // Mark RUN_COMMAND done with no follow-up PLANNER_RESPONSE -> idle stall.
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute("UPDATE steps SET status = 3 WHERE idx = 4", [])
+                .unwrap();
+        });
+
+        let started = Instant::now();
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger idle stall".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        writer.await.unwrap();
+
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            error
+                .diagnostics
+                .iter()
+                .find(|entry| entry.key == "antigravityContinuationOutcome")
+                .map(|entry| entry.value.as_str()),
+            Some("stalled")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle stall should settle quickly instead of waiting until MAX_WAIT, took {:?}",
+            started.elapsed()
+        );
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+
+        // 2. Deterministic non-continuable error (`API key not valid.`) skips the
+        //    background continuation probe window entirely.
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-api-key-no-probe",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_api_key_invalid_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let started = Instant::now();
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger invalid api key".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert!(error.message.contains("API key not valid"));
+        assert!(
+            started.elapsed() < ANTIGRAVITY_CONTINUATION_PROBE_WINDOW,
+            "deterministic API key error should fail before probe window, took {:?}",
+            started.elapsed()
+        );
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
     }

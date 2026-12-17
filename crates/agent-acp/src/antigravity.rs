@@ -196,6 +196,12 @@ pub(crate) enum AntigravityBackgroundContinuationStatus {
         error_step_idx: i64,
         latest_step_idx: i64,
     },
+    /// Background continuation reached a terminal `PLANNER_RESPONSE` in
+    /// `transcript.jsonl` whose `content` is marked truncated, and
+    /// `transcript_full.jsonl` exists on disk but has not flushed
+    /// `final_step_idx` yet. Carries the compact `transcript.jsonl` text as a
+    /// graceful fallback if `transcript_full.jsonl` never receives the line.
+    AwaitingFullTranscriptFlush(AntigravityBackgroundContinuationResult),
     /// Background continuation after `error_step_idx` finished cleanly at a
     /// terminal `PLANNER_RESPONSE` with no tool calls and no live steps
     /// remaining.
@@ -451,22 +457,13 @@ pub(crate) fn inspect_antigravity_background_continuation(
         return AntigravityBackgroundContinuationStatus::NoContinuation;
     }
 
-    let (mut min_error_idx, mut max_error_idx): (Option<i64>, Option<i64>) = conn
-        .query_row(
-            "SELECT MIN(idx), MAX(idx) FROM steps WHERE idx > ?1 AND step_type = ?2",
-            rusqlite::params![
-                baseline.turn_max_step_idx,
-                ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .ok()
-        .unwrap_or((None, None));
-
     let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
     let tail_lines = transcript_path
         .as_deref()
         .and_then(read_transcript_tail_lines);
+    let mut ignored_tool_error_indices = HashSet::new();
+    let mut min_error_idx: Option<i64> = None;
+    let mut max_error_idx: Option<i64> = None;
     if let Some(lines) = tail_lines.as_deref() {
         for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
             let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -479,9 +476,32 @@ pub(crate) fn inspect_antigravity_background_continuation(
                 continue;
             }
             if entry.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE") {
-                min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
-                max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
+                if is_tool_execution_error_transcript_entry(&entry) {
+                    ignored_tool_error_indices.insert(step_idx);
+                } else {
+                    min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
+                    max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
+                }
             }
+        }
+    }
+
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT idx FROM steps WHERE idx > ?1 AND step_type = ?2 ORDER BY idx ASC")
+        && let Ok(rows) = stmt.query_map(
+            rusqlite::params![
+                baseline.turn_max_step_idx,
+                ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+    {
+        for step_idx in rows.flatten() {
+            if ignored_tool_error_indices.contains(&step_idx) {
+                continue;
+            }
+            min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
+            max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
         }
     }
 
@@ -491,7 +511,19 @@ pub(crate) fn inspect_antigravity_background_continuation(
     let first_error_step_idx = min_error_idx.unwrap_or(error_step_idx);
 
     if latest_idx <= error_step_idx {
-        return if error_step_idx > first_error_step_idx {
+        let has_progress_between_errors = error_step_idx > first_error_step_idx
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM steps WHERE idx > ?1 AND idx < ?2 AND step_type != ?3)",
+                    rusqlite::params![
+                        first_error_step_idx,
+                        error_step_idx,
+                        ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        return if has_progress_between_errors {
             AntigravityBackgroundContinuationStatus::StalledOnError {
                 error_step_idx,
                 latest_step_idx: latest_idx,
@@ -563,6 +595,12 @@ pub(crate) fn inspect_antigravity_background_continuation(
         };
     };
 
+    let compact_content = entry
+        .get("content")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .filter(|text| !text.trim().is_empty());
+
     let (final_text, read_from_full_transcript) = if entry_has_truncated_field(&entry, "content") {
         let full_path = transcript_full_jsonl_path(gemini_home, native_session_id);
         if let Some(full_content) = full_path
@@ -581,33 +619,34 @@ pub(crate) fn inspect_antigravity_background_continuation(
             (Some(full_content), true)
         } else if full_path.as_deref().is_some_and(Path::exists) {
             // `transcript_full.jsonl` exists on disk but has not flushed
-            // `latest_idx` yet; keep polling briefly instead of returning a
-            // truncated excerpt.
-            return AntigravityBackgroundContinuationStatus::InProgress {
-                error_step_idx,
-                latest_step_idx: latest_idx,
-                active_step_count: 0,
+            // `latest_idx` yet; keep polling briefly, with the compact text
+            // available as a bounded-grace fallback if the full file never
+            // receives this step.
+            return match compact_content {
+                Some(fallback_text) => {
+                    AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(
+                        AntigravityBackgroundContinuationResult {
+                            error_step_idx,
+                            final_step_idx: latest_idx,
+                            final_text: fallback_text,
+                            read_from_full_transcript: false,
+                        },
+                    )
+                }
+                None => AntigravityBackgroundContinuationStatus::InProgress {
+                    error_step_idx,
+                    latest_step_idx: latest_idx,
+                    active_step_count: 0,
+                },
             };
         } else {
-            (
-                entry
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                false,
-            )
+            (compact_content, false)
         }
     } else {
-        (
-            entry
-                .get("content")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            false,
-        )
+        (compact_content, false)
     };
 
-    let Some(final_text) = final_text.filter(|text| !text.trim().is_empty()) else {
+    let Some(final_text) = final_text else {
         return AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
@@ -1622,7 +1661,25 @@ fn open_trajectory_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let _ = conn.pragma_update(None, "query_only", "ON");
     Ok(conn)
+}
+
+/// Returns `true` when a transcript `ERROR_MESSAGE` entry represents an
+/// ordinary in-turn tool/hook execution failure rather than an API/stream error
+/// that triggers early `agy_acp_server` settlement.
+fn is_tool_execution_error_transcript_entry(entry: &Value) -> bool {
+    let has_error_code = !matches!(entry.get("error_code"), None | Some(Value::Null));
+    if has_error_code {
+        return false;
+    }
+    entry
+        .get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|content| {
+            content.contains("Encountered error in step execution:")
+                || content.contains("Error invalid tool call:")
+        })
 }
 
 /// Confirms from the compact JSONL transcript tail that `expected_step_idx` is
@@ -1686,6 +1743,11 @@ fn entry_has_truncated_field(entry: &Value, field_name: &str) -> bool {
 /// tail of a transcript file (such as `transcript_full.jsonl`), expanding the
 /// tail window up to `max_bytes` so very large single-line entries are never
 /// missed.
+///
+/// Antigravity appends transcript lines in completion order rather than strict
+/// ascending `step_index` order (for example, an earlier parallel tool step may
+/// flush after a higher-indexed `PLANNER_RESPONSE`), so scanning must not stop
+/// early upon encountering a lower `step_index`.
 fn read_transcript_step_entry(
     path: &Path,
     expected_step_idx: i64,
@@ -1712,6 +1774,7 @@ fn read_transcript_step_entry(
         } else {
             trimmed.split_once('\n').map(|(_, tail)| tail)
         };
+        let mut scanned_lines = 0usize;
         if let Some(slice) = complete_slice {
             for line in slice
                 .lines()
@@ -1720,6 +1783,7 @@ fn read_transcript_step_entry(
                 .filter(|line| !line.is_empty())
                 .take(TRANSCRIPT_TAIL_SCAN_LINES)
             {
+                scanned_lines += 1;
                 let Ok(entry) = serde_json::from_str::<Value>(line) else {
                     continue;
                 };
@@ -1729,12 +1793,13 @@ fn read_transcript_step_entry(
                 if step_index == expected_step_idx {
                     return Some(entry);
                 }
-                if step_index < expected_step_idx {
-                    return None;
-                }
             }
         }
-        if offset == 0 || window >= file_len || window >= max_bytes {
+        if offset == 0
+            || window >= file_len
+            || window >= max_bytes
+            || scanned_lines >= TRANSCRIPT_TAIL_SCAN_LINES
+        {
             return None;
         }
         window = (window.saturating_mul(4)).min(file_len).min(max_bytes);
@@ -2943,14 +3008,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
-            AntigravityBackgroundContinuationStatus::InProgress {
-                error_step_idx: 1323,
-                latest_step_idx: 1363,
-                active_step_count: 0,
-            }
+            AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(
+                AntigravityBackgroundContinuationResult {
+                    error_step_idx: 1323,
+                    final_step_idx: 1363,
+                    final_text: "Complete recovered answer... [truncated]".to_string(),
+                    read_from_full_transcript: false,
+                }
+            )
         );
 
-        // Once transcript_full.jsonl flushes step 1363 (even > 64 KiB line), recover exact full text.
+        // Once transcript_full.jsonl flushes step 1363 (even > 64 KiB line, and even
+        // when a lower-indexed parallel tool step flushes after it at EOF), recover
+        // the exact full text.
         {
             let mut full_file = std::fs::OpenOptions::new()
                 .append(true)
@@ -2963,6 +3033,13 @@ mod tests {
                 "content": full_reply,
             });
             writeln!(full_file, "{full_line}").unwrap();
+            let trailing_lower_step = serde_json::json!({
+                "step_index": 1360,
+                "type": "VIEW_FILE",
+                "status": "DONE",
+                "content": "late parallel step flushed after 1363",
+            });
+            writeln!(full_file, "{trailing_lower_step}").unwrap();
         }
         assert_eq!(
             inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
@@ -3141,5 +3218,108 @@ mod tests {
                 latest_step_idx: 105,
             }
         );
+    }
+
+    #[test]
+    fn background_continuation_ignores_in_turn_tool_error_and_consecutive_error_bursts() {
+        // 1. An earlier in-turn tool/hook ERROR_MESSAGE followed by a later API 400
+        //    must classify as NoContinuation (not StalledOnError).
+        let dir = TempDir::new().unwrap();
+        let session_id = "tool-error-before-400";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    200,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    201,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    202,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+                (
+                    203,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+                (
+                    204,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":202,"type":"ERROR_MESSAGE","status":"ERROR","content":"Encountered error in step execution: pre-tool hook rejected path"}"#,
+                r#"{"step_index":204,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline_at(200)),
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+
+        // 2. Consecutive transient 502 ERROR_MESSAGE rows with no intervening
+        //    non-error step must classify as NoContinuation (not StalledOnError).
+        let burst_session_id = "consecutive-502-burst";
+        create_test_trajectory(
+            dir.path(),
+            burst_session_id,
+            &[
+                (
+                    300,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    301,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    302,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+                (
+                    303,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+                (
+                    304,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":302,"type":"ERROR_MESSAGE","status":"ERROR","error_code":502,"content":"Bad Gateway"}"#,
+                r#"{"step_index":303,"type":"ERROR_MESSAGE","status":"ERROR","error_code":502,"content":"Bad Gateway"}"#,
+                r#"{"step_index":304,"type":"ERROR_MESSAGE","status":"ERROR","error_code":502,"content":"Bad Gateway"}"#,
+            ],
+        );
+        assert_eq!(
+            inspect_antigravity_background_continuation(
+                dir.path(),
+                burst_session_id,
+                baseline_at(300)
+            ),
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+
+        // 3. Verify open_trajectory_readonly enforces PRAGMA query_only = ON.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = open_trajectory_readonly(&db_path).unwrap();
+        let query_only: i64 = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
     }
 }
