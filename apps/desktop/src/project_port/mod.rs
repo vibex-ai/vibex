@@ -1313,7 +1313,7 @@ impl VibexWorkbench {
                 self.backend.clone().map(|backend| {
                     (
                         active_id.clone(),
-                        self.active_instance_display_label(),
+                        self.runtime_display_label(&active_id),
                         backend,
                     )
                 })
