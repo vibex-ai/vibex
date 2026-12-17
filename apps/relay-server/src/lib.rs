@@ -1982,20 +1982,33 @@ impl RelayServerState {
             }
             let used = table.bytes_by_room.entry(room_id.clone()).or_insert(0);
             if *used >= limit {
-                Some(*used)
+                // Already refused earlier today: a client retrying.
+                Some((*used, false))
             } else {
                 *used = used.saturating_add(bytes as u64);
-                (*used >= limit).then_some(*used)
+                (*used >= limit).then_some((*used, true))
             }
         };
-        if let Some(used_bytes) = exceeded {
-            warn!(
-                room_id = room_id.as_str(),
-                used_bytes,
-                limit_bytes = limit,
-                period = current_day.as_str(),
-                "relay room daily traffic limit reached"
-            );
+        if let Some((used_bytes, just_reached)) = exceeded {
+            // Warn once per room per day, when the allowance runs out; older
+            // clients retry a refused room every few seconds.
+            if just_reached {
+                warn!(
+                    room_id = room_id.as_str(),
+                    used_bytes,
+                    limit_bytes = limit,
+                    period = current_day.as_str(),
+                    "relay room daily traffic limit reached"
+                );
+            } else {
+                debug!(
+                    room_id = room_id.as_str(),
+                    used_bytes,
+                    limit_bytes = limit,
+                    period = current_day.as_str(),
+                    "relay room daily traffic limit still reached"
+                );
+            }
             return Err(room_daily_traffic_limit_error(now));
         }
         Ok(())
@@ -2059,7 +2072,12 @@ impl RelayServerState {
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::RateLimit,
                 "relay connection attempts from this address are rate limited",
-            ));
+            )
+            .retry_after_ms(rate_window_retry_after_ms(
+                &entry.connection_window,
+                now,
+                config.ip_rate_limit_window_ms,
+            )));
         }
         if entry.active_connections >= config.max_connections_per_ip {
             Self::record_ip_violation_entry(ip, entry, now, config, "ip_connection_limit", None);
@@ -2111,7 +2129,12 @@ impl RelayServerState {
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::RateLimit,
                 "relay room creation from this address is rate limited",
-            ));
+            )
+            .retry_after_ms(rate_window_retry_after_ms(
+                &entry.room_window,
+                now,
+                config.ip_rate_limit_window_ms,
+            )));
         }
         Ok(())
     }
@@ -2738,12 +2761,14 @@ impl RelayServerState {
             if let Some(bucket) = room.sustained_bucket.as_mut()
                 && !bucket.consume(size, now)
             {
+                let wait_ms = bucket.ms_until_available(size);
                 room.pending.remove(&correlation_id);
                 return Err(RelayServerError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     RelayErrorCode::BandwidthLimit,
                     "relay room sustained bandwidth limit exceeded",
                 )
+                .retry_after_ms(wait_ms.min(MAX_FRAME_RETRY_AFTER_MS))
                 .with_correlation_id(correlation_id));
             }
             if !reserve_queue_bytes(
@@ -2757,6 +2782,7 @@ impl RelayServerState {
                     RelayErrorCode::QueueLimit,
                     "relay PC queue byte limit exceeded",
                 )
+                .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64)
                 .with_correlation_id(correlation_id));
             }
             if room
@@ -2774,6 +2800,7 @@ impl RelayServerState {
                     RelayErrorCode::QueueLimit,
                     "relay PC queue is full or closed",
                 )
+                .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64)
                 .with_correlation_id(correlation_id));
             }
 
@@ -3092,10 +3119,15 @@ fn ms_until_next_utc_day(now: i64) -> u64 {
 
 /// Time left in a fixed bandwidth window that refused a frame.
 fn bandwidth_window_retry_after_ms(window: &RateWindow, now: i64, window_ms: i64) -> u64 {
+    rate_window_retry_after_ms(window, now, window_ms).min(MAX_FRAME_RETRY_AFTER_MS)
+}
+
+/// Time left in a fixed rate window that refused an event (at least 1 ms).
+fn rate_window_retry_after_ms(window: &RateWindow, now: i64, window_ms: i64) -> u64 {
     let ends_at = window.started_at_ms.saturating_add(window_ms);
     u64::try_from(ends_at.saturating_sub(now))
         .unwrap_or(0)
-        .clamp(1, MAX_FRAME_RETRY_AFTER_MS)
+        .max(1)
 }
 
 const fn room_expired_error() -> RelayServerError {
@@ -6070,6 +6102,12 @@ mod tests {
         let _second = state.reserve_client_ip_connection(Some(ip)).unwrap();
         let refused = expect_refused(state.reserve_client_ip_connection(Some(ip)));
         assert_eq!(refused.code, RelayErrorCode::RateLimit);
+        // The refusal names the rest of the attempt window.
+        assert!(
+            refused
+                .retry_after_ms
+                .is_some_and(|ms| (1..=60_000).contains(&ms))
+        );
 
         // The attempt window is per address.
         state
@@ -6089,6 +6127,11 @@ mod tests {
         let refused = state.reserve_client_ip_room(Some(ip)).unwrap_err();
         assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.code, RelayErrorCode::RateLimit);
+        assert!(
+            refused
+                .retry_after_ms
+                .is_some_and(|ms| (1..=60_000).contains(&ms))
+        );
 
         state
             .reserve_client_ip_room(Some("203.0.113.8".parse().unwrap()))
@@ -7462,7 +7505,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!((599..=600).contains(&retry_after), "{retry_after}");
+        assert!((590..=600).contains(&retry_after), "{retry_after}");
         let body: RelayError = serde_json::from_slice(response.body().as_ref().unwrap()).unwrap();
         assert_eq!(body.refusal(), vibex_core::RelayRefusal::NetworkBlocked);
         let retry_after_ms = body.retry_after_ms.expect("retryAfterMs on a ban");

@@ -470,16 +470,22 @@ impl RelayError {
         self
     }
 
-    /// The wait this error asks for: `retry_after_ms` when sent (relative, so
-    /// immune to clock skew), otherwise the time left until `banned_until_ms`
-    /// by `now_ms`. `None` when the Relay gave no hint.
+    /// The wait this error asks for: a non-zero `retry_after_ms` when sent
+    /// (relative, so immune to clock skew), otherwise the time left until
+    /// `banned_until_ms` by `now_ms`. `None` when the Relay gave no usable
+    /// hint: none at all, `retry_after_ms: 0`, or a `banned_until_ms` that is
+    /// not in the future by this clock (the two clocks may disagree), so a
+    /// caller falls back to `Retry-After` or its own default instead of
+    /// retrying at once.
     pub fn retry_after(&self, now_ms: i64) -> Option<std::time::Duration> {
-        if let Some(ms) = self.retry_after_ms {
+        if let Some(ms) = self.retry_after_ms.filter(|ms| *ms > 0) {
             return Some(std::time::Duration::from_millis(ms));
         }
-        let until = self.banned_until_ms?;
-        let left = u64::try_from(until.saturating_sub(now_ms)).unwrap_or(0);
-        Some(std::time::Duration::from_millis(left))
+        let left = self.banned_until_ms?.checked_sub(now_ms)?;
+        u64::try_from(left)
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
     }
 
     pub fn with_correlation_id(mut self, correlation_id: CorrelationId) -> Self {
@@ -720,7 +726,19 @@ mod tests {
         );
         assert_eq!(
             only_until.retry_after(20_000),
-            Some(std::time::Duration::ZERO)
+            None,
+            "a ban that already lifted by this clock is no hint"
+        );
+        assert_eq!(only_until.retry_after(10_000), None);
+
+        // A zero relative hint is no hint: fall back to the ban time, or to
+        // nothing at all.
+        let zero = RelayError::new(RelayErrorCode::RateLimit, RELAY_ADDRESS_BANNED_MESSAGE)
+            .with_retry_after_ms(Some(0));
+        assert_eq!(zero.retry_after(1_000), None);
+        assert_eq!(
+            zero.with_banned_until_ms(Some(4_000)).retry_after(1_000),
+            Some(std::time::Duration::from_secs(3))
         );
     }
 

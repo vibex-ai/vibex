@@ -308,6 +308,14 @@ RelayBridgeMessage {
   hello, after the 101) carries the same body fields. Daily allowances reset
   at 00:00 UTC, so `retryAfterMs` there is the time to the next UTC day. Both
   fields are optional: older Relays omit them and older clients ignore them.
+  HTTP bridge bandwidth/queue 429s and per-address connection-attempt and
+  room-creation 429s also carry `retryAfterMs` + `Retry-After` (bucket
+  refill, 1 s, or the rest of the rate window). A room's daily-allowance
+  refusal is logged at `warn` once, when the allowance runs out, and at
+  `debug` for each retry after that.
+- Clients treat a zero wait (`retryAfterMs: 0`, or a `bannedUntilMs` that is
+  not in the future by their own clock) as no hint and fall back to
+  `Retry-After`, then their own defaults.
 
 ### 4. Validation & Error Matrix
 
@@ -612,7 +620,8 @@ RelayClientStatus {
   `relay_limit_errors_name_the_relay_and_recognise_bans` (client).
 - Refusal hint tests: `relay_error_retry_hints_round_trip_and_stay_optional`
   (core), `refusal_body_hints_are_read_and_bounded`,
-  `relay_ban_body_hint_sets_the_wait`, and
+  `relay_ban_body_hint_sets_the_wait`,
+  `relay_ban_past_body_hint_falls_back_to_retry_after`, and
   `relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback`.
 
 ### 7. Wrong vs Correct

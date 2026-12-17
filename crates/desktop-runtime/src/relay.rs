@@ -1843,10 +1843,13 @@ fn parse_ws_handshake_relay_error(
 }
 
 /// The wait a refusal's body asks for (`retryAfterMs`, else `bannedUntilMs`),
-/// when the Relay sent one. Relays before these fields send neither.
+/// when the Relay sent one. Relays before these fields send neither. A zero
+/// wait (a `bannedUntilMs` already past by this clock, or `retryAfterMs: 0`)
+/// is no hint, so the caller still falls back to `Retry-After`.
 fn relay_error_retry_after(error: &RelayError) -> Option<Duration> {
     error
         .retry_after(unix_timestamp_ms())
+        .filter(|wait| !wait.is_zero())
         .map(|wait| wait.min(RELAY_MAX_RETRY_AFTER))
 }
 
@@ -3190,10 +3193,64 @@ mod tests {
             .with_banned_until_ms(Some(unix_timestamp_ms() + 120_000));
         let wait = relay_error_retry_after(&until_only).unwrap();
         assert!(wait > Duration::from_secs(110) && wait <= Duration::from_secs(120));
-        let absurd = legacy.with_retry_after_ms(Some(u64::MAX));
+        let absurd = legacy.clone().with_retry_after_ms(Some(u64::MAX));
         assert_eq!(
             relay_error_retry_after(&absurd),
             Some(RELAY_MAX_RETRY_AFTER)
+        );
+        // Zero waits are no hint, so the `Retry-After` fallback still runs.
+        let zero = legacy.clone().with_retry_after_ms(Some(0));
+        assert_eq!(relay_error_retry_after(&zero), None);
+        let skewed = legacy.with_banned_until_ms(Some(unix_timestamp_ms() - 5_000));
+        assert_eq!(relay_error_retry_after(&skewed), None);
+    }
+
+    /// Regression: with this desktop's clock ahead of the Relay's, the body's
+    /// `bannedUntilMs` is already past here. That must not count as "retry
+    /// now" and hide the clock-free `Retry-After` header.
+    #[tokio::test]
+    async fn relay_ban_past_body_hint_falls_back_to_retry_after() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::to_string(
+                &RelayError::new(
+                    RelayErrorCode::RateLimit,
+                    vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+                )
+                .with_retry_after_ms(Some(0))
+                .with_banned_until_ms(Some(unix_timestamp_ms() - 5_000)),
+            )
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            drop(stream);
+            let refused_at = std::time::Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let waited = tokio::time::timeout(Duration::from_secs(6), server)
+            .await
+            .expect("the client must reconnect after the Retry-After wait")
+            .unwrap();
+        let _ = runtime.stop().await;
+        // A zero hint would have retried after the ~400 ms test floor.
+        assert!(
+            waited >= Duration::from_millis(1_900),
+            "the reconnect came after {waited:?}, before Retry-After"
         );
     }
 
