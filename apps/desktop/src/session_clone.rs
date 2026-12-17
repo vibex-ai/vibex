@@ -3820,11 +3820,15 @@ impl VibexWorkbench {
     /// paired remotes).
     pub(super) fn has_clone_target_instances(&self) -> bool {
         let active_id = self.runtime_registry.active_runtime_id();
+        self.has_clone_target_instances_for_runtime(active_id)
+    }
+
+    pub(super) fn has_clone_target_instances_for_runtime(&self, source_runtime_id: &str) -> bool {
         self.runtime_registry
             .runtimes
             .iter()
-            .any(|runtime| runtime.id != active_id)
-            || (active_id != LOCAL_RUNTIME_ID && self.runtime.is_some())
+            .any(|runtime| runtime.id != source_runtime_id)
+            || (source_runtime_id != LOCAL_RUNTIME_ID && self.runtime.is_some())
     }
 
     pub(super) fn apply_cloned_organization_to_sidebar(&mut self, params: ClonedSidebarApply<'_>) {
@@ -3903,24 +3907,15 @@ impl VibexWorkbench {
         }
     }
 
-    pub(super) fn active_instance_display_label(&self) -> String {
-        if self.runtime_registry.is_local_active() {
-            self.local_runtime_label()
-        } else {
-            self.runtime_registry
-                .active_remote()
-                .map(RegisteredRuntime::display_label)
-                .unwrap_or_else(|| self.local_runtime_label())
-        }
-    }
-
-    pub(super) fn available_clone_target_instances(&mut self) -> Vec<CloneTargetInstance> {
-        let active_id = self.runtime_registry.active_runtime_id().to_string();
+    pub(super) fn available_clone_target_instances_excluding(
+        &mut self,
+        source_runtime_id: &str,
+    ) -> Vec<CloneTargetInstance> {
         let remotes: Vec<RegisteredRuntime> = self.runtime_registry.runtimes.clone();
         let mut targets = Vec::new();
 
         for remote in remotes {
-            if remote.id == active_id {
+            if remote.id == source_runtime_id {
                 continue;
             }
             let ssh_profile = self.ssh_profile_for_runtime(&remote.id);
@@ -3939,7 +3934,7 @@ impl VibexWorkbench {
             });
         }
 
-        if active_id != LOCAL_RUNTIME_ID
+        if source_runtime_id != LOCAL_RUNTIME_ID
             && let Some(local_runtime) = self.runtime.clone()
         {
             targets.push(CloneTargetInstance {
@@ -3956,10 +3951,31 @@ impl VibexWorkbench {
     }
 
     pub(super) fn batch_selection_is_single_project(&self, ids: &[String]) -> bool {
+        let active_id = self.active_sidebar_runtime_id();
+        self.batch_selection_is_single_project_for_runtime(&active_id, ids)
+    }
+
+    pub(super) fn batch_selection_is_single_project_for_runtime(
+        &self,
+        runtime_id: &str,
+        ids: &[String],
+    ) -> bool {
+        let use_focal_live = self.is_focal_sidebar_runtime(runtime_id)
+            && (self.sessions_loaded || self.sidebar_mirrors.get(runtime_id).is_none());
+        let mirror_sessions;
+        let sessions: &[AgentSession] = if use_focal_live {
+            &self.sessions
+        } else {
+            let Some(mirror) = self.sidebar_mirrors.get(runtime_id) else {
+                return false;
+            };
+            mirror_sessions = mirror.to_projection_inputs().1;
+            &mirror_sessions
+        };
         let mut project_id: Option<&ProjectId> = None;
         let mut count = 0usize;
         for id in ids {
-            let Some(session) = self.sessions.iter().find(|s| {
+            let Some(session) = sessions.iter().find(|s| {
                 s.id.as_str() == id.as_str() && s.deleted_at_ms.is_none() && !s.is_terminal()
             }) else {
                 continue;
@@ -3980,19 +3996,54 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.has_active_dialog(cx) || !self.has_clone_target_instances() {
+        let active_id = self.active_sidebar_runtime_id();
+        self.open_session_clone_dialog_for_runtime(active_id, request, window, cx);
+    }
+
+    pub(super) fn open_session_clone_dialog_for_runtime(
+        &mut self,
+        source_runtime_id: String,
+        request: CloneSourceRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx)
+            || !self.has_clone_target_instances_for_runtime(&source_runtime_id)
+        {
             return;
         }
-        let Some(source_backend) = self.backend.clone() else {
+        let use_focal_live = self.is_focal_sidebar_runtime(&source_runtime_id)
+            && (self.sessions_loaded || self.sidebar_mirrors.get(&source_runtime_id).is_none());
+        let Some(source_backend) = (if use_focal_live {
+            self.backend.clone()
+        } else {
+            self.sidebar_mutation_backend_for_runtime(&source_runtime_id)
+        }) else {
             return;
         };
-        let scope = match collect_clone_scope(
-            &request,
-            &self.sessions,
-            &self.workspaces,
-            &self.ui_state.sidebar.organization,
-            &self.sidebar_state.pinned_ids,
-        ) {
+        let scope = if use_focal_live {
+            collect_clone_scope(
+                &request,
+                &self.sessions,
+                &self.workspaces,
+                &self.ui_state.sidebar.organization,
+                &self.sidebar_state.pinned_ids,
+            )
+        } else {
+            let Some(mirror) = self.sidebar_mirrors.get(&source_runtime_id) else {
+                return;
+            };
+            let (workspaces, sessions, _) = mirror.to_projection_inputs();
+            let org_view = self.sidebar_organization_view_for_runtime(&source_runtime_id);
+            collect_clone_scope(
+                &request,
+                &sessions,
+                &workspaces,
+                &org_view.organization,
+                &org_view.pinned_session_ids,
+            )
+        };
+        let scope = match scope {
             Ok(scope) => scope,
             Err(message) => {
                 self.agent_error = Some(message);
@@ -4000,12 +4051,12 @@ impl VibexWorkbench {
                 return;
             }
         };
-        let targets = self.available_clone_target_instances();
+        let targets = self.available_clone_target_instances_excluding(&source_runtime_id);
         if targets.is_empty() {
             return;
         }
-        let source_is_local = self.runtime_registry.is_local_active();
-        let source_label = self.active_instance_display_label();
+        let source_is_local = source_runtime_id == LOCAL_RUNTIME_ID;
+        let source_label = self.sidebar_runtime_display_label(&source_runtime_id);
         let locale_mode = self.ui_state.appearance.locale;
         let workbench = cx.weak_entity();
         let dialog_view: Entity<SessionCloneDialog> = cx.new(|cx| {
