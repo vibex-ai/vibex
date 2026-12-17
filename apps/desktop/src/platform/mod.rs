@@ -432,6 +432,18 @@ struct LoadedSystemFontPaths(BTreeSet<PathBuf>);
 impl gpui::Global for LoadedSystemFontPaths {}
 
 #[cfg(target_os = "linux")]
+fn system_font_match_patterns(family: &str) -> [String; 6] {
+    [
+        family.to_string(),
+        format!("{family}:weight=medium"),
+        format!("{family}:weight=semibold"),
+        format!("{family}:weight=bold"),
+        format!("{family}:slant=italic"),
+        format!("{family}:weight=bold:slant=italic"),
+    ]
+}
+
+#[cfg(target_os = "linux")]
 fn system_font_paths(family: &str) -> Vec<PathBuf> {
     let family = family.trim();
     if family.is_empty()
@@ -444,12 +456,7 @@ fn system_font_paths(family: &str) -> Vec<PathBuf> {
     }
 
     let mut paths = BTreeSet::new();
-    for pattern in [
-        family.to_string(),
-        format!("{family}:weight=bold"),
-        format!("{family}:slant=italic"),
-        format!("{family}:weight=bold:slant=italic"),
-    ] {
+    for pattern in system_font_match_patterns(family) {
         if let Some(path) = fc_match_path(&pattern, family) {
             paths.insert(path);
         }
@@ -1173,8 +1180,13 @@ mod tests {
         assert!(system_font_paths("monospace").is_empty());
         assert!(system_font_paths("sans-serif").is_empty());
 
+        let patterns = system_font_match_patterns("Example Sans");
+        assert!(patterns.iter().any(|p| p == "Example Sans:weight=medium"));
+        assert!(patterns.iter().any(|p| p == "Example Sans:weight=semibold"));
+        assert!(patterns.iter().any(|p| p == "Example Sans:weight=bold"));
+
         let selected = system_font_paths("JetBrains Mono");
-        assert!(selected.len() <= 4);
+        assert!(selected.len() <= patterns.len());
         assert!(selected.iter().all(|path| path.is_file()));
     }
 

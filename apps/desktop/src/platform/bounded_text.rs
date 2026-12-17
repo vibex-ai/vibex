@@ -22,7 +22,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,28 +64,73 @@ const BUNDLED_CODE_FAMILY: &str = crate::assets::BUNDLED_CODE_FAMILY;
 /// System families the UI relies on that are not bundled: emoji and the
 /// symbol/fallback coverage DejaVu provides.
 const REQUIRED_SYSTEM_FONT_FAMILIES: &[&str] = &["Noto Color Emoji", "DejaVu Sans"];
+/// Maximum fontconfig weight value accepted as a regular system CJK face
+/// (`FC_WEIGHT_BOOK = 75`, `FC_WEIGHT_REGULAR = 80`, `FC_WEIGHT_MEDIUM = 100`).
+const MAX_FONTCONFIG_REGULAR_WEIGHT: f32 = 120.0;
 /// Minimum fontconfig weight value accepted as a bold/semibold system CJK face
-/// (`FC_WEIGHT_DEMIBOLD = 180`, `FC_WEIGHT_BOLD = 200`; regular is `80`).
-///
-/// We intentionally load only bold system CJK faces so regular CJK text stays
-/// on the bundled `WenQuanYi Micro Hei` fallback instead of changing the entire
-/// UI's normal font appearance (or pulling in Japanese glyph variants when the
-/// user's chosen Latin font has weight 500 like `SF Pro Display Medium`).
+/// (`FC_WEIGHT_DEMIBOLD = 180`, `FC_WEIGHT_BOLD = 200`).
 const MIN_FONTCONFIG_BOLD_WEIGHT: f32 = 180.0;
-/// `(fontconfig lang query, required lang prefix)` pairs covering Simplified /
-/// Traditional Chinese, Japanese, and Korean. Most Linux installs ship Noto
-/// Sans CJK TTCs that cover all three in one file, so once a match reports
-/// coverage for `ja` / `ko` we skip redundant `fc-match` calls.
-const SYSTEM_CJK_LANG_TARGETS: &[(&str, &str)] = &[("zh-cn", "zh"), ("ja", "ja"), ("ko", "ko")];
-/// Bit tag on `FontId` (within the lower 32 bits so `gpui-fast`'s
-/// `(font_id.0 as u64) << 32` glyph cache key never truncates it) marking a
-/// bold/semibold request whose missing glyphs should route to the system bold
-/// CJK face in [`BoundedTextSystem::layout_line`].
-const BOLD_CJK_FALLBACK_BIT: usize = 1 << 30;
-/// Companion italic tag for [`BOLD_CJK_FALLBACK_BIT`] so bold-italic CJK runs
-/// keep slanted synthesis.
-const BOLD_CJK_ITALIC_BIT: usize = 1 << 29;
-const FONT_ID_TAG_MASK: usize = BOLD_CJK_FALLBACK_BIT | BOLD_CJK_ITALIC_BIT;
+/// Weight ladder queried for the system's locale-matched CJK family so regular,
+/// medium, semibold, and bold CJK fallback all share one family's metrics.
+const SYSTEM_CJK_WEIGHT_PATTERNS: &[&str] = &["regular", "medium", "semibold", "bold"];
+/// Regional suffixes commonly used by multi-script CJK collections (e.g. TTCs
+/// that bundle SC/TC/HK/JP/KR faces in one file). Matched generically without
+/// hardcoding any vendor or family name.
+const KNOWN_CJK_REGIONAL_SUFFIXES: &[&str] =
+    &["SC", "CN", "TC", "TW", "HK", "JP", "KR", "Hans", "Hant"];
+/// Bit tags on `FontId` (all within the lower 31 bits so `gpui-fast`'s
+/// `(font_id.0 as u64) << 32` glyph cache key never truncates them) marking a
+/// font whose missing glyphs should route to the paired multi-weight system CJK
+/// family at the caller's requested weight bucket and style.
+const CJK_FALLBACK_TAG_BIT: usize = 1 << 30;
+const CJK_ITALIC_TAG_BIT: usize = 1 << 29;
+const CJK_WEIGHT_BUCKET_SHIFT: usize = 27;
+const CJK_WEIGHT_BUCKET_MASK: usize = 0b11 << CJK_WEIGHT_BUCKET_SHIFT;
+const FONT_ID_TAG_MASK: usize = CJK_FALLBACK_TAG_BIT | CJK_ITALIC_TAG_BIT | CJK_WEIGHT_BUCKET_MASK;
+
+/// Discrete weight ladder routed to the paired system CJK fallback family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum CjkWeightBucket {
+    Normal = 0,
+    Medium = 1,
+    SemiBold = 2,
+    Bold = 3,
+}
+
+impl CjkWeightBucket {
+    const COUNT: usize = 4;
+
+    const fn from_font_weight(weight: FontWeight) -> Self {
+        if weight.0 < 450.0 {
+            Self::Normal
+        } else if weight.0 < 550.0 {
+            Self::Medium
+        } else if weight.0 < 650.0 {
+            Self::SemiBold
+        } else {
+            Self::Bold
+        }
+    }
+
+    const fn from_bits(bits: usize) -> Self {
+        match bits & 0b11 {
+            0 => Self::Normal,
+            1 => Self::Medium,
+            2 => Self::SemiBold,
+            _ => Self::Bold,
+        }
+    }
+
+    const fn to_font_weight(self) -> FontWeight {
+        match self {
+            Self::Normal => FontWeight::NORMAL,
+            Self::Medium => FontWeight::MEDIUM,
+            Self::SemiBold => FontWeight::SEMIBOLD,
+            Self::Bold => FontWeight::BOLD,
+        }
+    }
+}
 
 /// The bundled monospace family, for callers outside this module that have to
 /// agree with the `monospace` alias this wrapper resolves.
@@ -94,17 +139,23 @@ pub fn bundled_code_family() -> &'static str {
 }
 
 /// Wraps the platform's text system so the font database stays bounded, the
-/// generic family names resolve to bundled families, and bold/semibold CJK runs
-/// stay bold even when the user's primary Latin font only ships a single weight
-/// (such as `SF Pro Display Medium`).
+/// generic family names resolve to bundled families, and CJK fallback across
+/// every weight bucket (`Normal`, `Medium`, `SemiBold`, `Bold`) routes to one
+/// paired system CJK family when available (keeping glyphs covered by the
+/// user's primary font on that primary font and falling back uniformly to
+/// bundled `WenQuanYi Micro Hei` when no multi-weight system CJK family exists).
 struct BoundedTextSystem {
     inner: CosmicTextSystem,
-    /// Locale-matched bold system CJK family (e.g. `"Noto Sans CJK SC"`), if
-    /// installed on the host.
-    bold_cjk_family: Option<String>,
-    /// Cached `(normal_style, italic_style)` bold CJK `FontId`s in `inner`,
-    /// cleared whenever `add_fonts` invalidates `CosmicTextSystem`'s caches.
-    bold_cjk_font_ids: RwLock<Option<(FontId, FontId)>>,
+    /// Locale-matched system CJK family that provides both regular and
+    /// semibold/bold faces in the same family, if installed on the host.
+    cjk_fallback_family: Option<String>,
+    /// Cached `(normal_style, italic_style)` CJK `FontId`s indexed by
+    /// [`CjkWeightBucket`], cleared whenever `add_fonts` invalidates
+    /// `CosmicTextSystem`'s caches.
+    cjk_font_ids: RwLock<Option<[(FontId, FontId); CjkWeightBucket::COUNT]>>,
+    /// Cached printable-ASCII (`0x20..=0x7E`) coverage per untagged `FontId`
+    /// so ASCII runs avoid per-character lock acquisitions in `layout_line`.
+    ascii_coverage: RwLock<HashMap<FontId, bool>>,
 }
 
 impl BoundedTextSystem {
@@ -137,18 +188,34 @@ impl BoundedTextSystem {
     }
 
     #[inline]
+    fn tag_font_id(inner_id: FontId, bucket: CjkWeightBucket, italic: bool) -> FontId {
+        let italic_bit = if italic { CJK_ITALIC_TAG_BIT } else { 0 };
+        FontId(
+            inner_id.0
+                | CJK_FALLBACK_TAG_BIT
+                | ((bucket as usize) << CJK_WEIGHT_BUCKET_SHIFT)
+                | italic_bit,
+        )
+    }
+
+    #[inline]
     fn untag_font_id(font_id: FontId) -> FontId {
         FontId(font_id.0 & !FONT_ID_TAG_MASK)
     }
 
     #[inline]
-    fn is_bold_cjk_tagged(font_id: FontId) -> bool {
-        font_id.0 & BOLD_CJK_FALLBACK_BIT != 0
+    fn is_cjk_tagged(font_id: FontId) -> bool {
+        font_id.0 & CJK_FALLBACK_TAG_BIT != 0
+    }
+
+    #[inline]
+    fn cjk_weight_bucket(font_id: FontId) -> CjkWeightBucket {
+        CjkWeightBucket::from_bits(font_id.0 >> CJK_WEIGHT_BUCKET_SHIFT)
     }
 
     #[inline]
     fn is_italic_tagged(font_id: FontId) -> bool {
-        font_id.0 & BOLD_CJK_ITALIC_BIT != 0
+        font_id.0 & CJK_ITALIC_TAG_BIT != 0
     }
 
     fn untag_render_params(params: &RenderGlyphParams) -> RenderGlyphParams {
@@ -157,27 +224,65 @@ impl BoundedTextSystem {
         untagged
     }
 
-    fn bold_cjk_font_id(&self, italic: bool) -> Option<FontId> {
-        let family = self.bold_cjk_family.as_deref()?;
-        if let Some((normal_id, italic_id)) = *self
-            .bold_cjk_font_ids
+    fn resolve_cjk_font_ids(
+        inner: &CosmicTextSystem,
+        family: &str,
+    ) -> Option<[(FontId, FontId); CjkWeightBucket::COUNT]> {
+        let resolve = |bucket: CjkWeightBucket| -> Option<(FontId, FontId)> {
+            let mut font = gpui::font(family);
+            font.weight = bucket.to_font_weight();
+            let normal_id = inner.font_id(&font).ok()?;
+            let mut italic_font = font;
+            italic_font.style = FontStyle::Italic;
+            let italic_id = inner.font_id(&italic_font).unwrap_or(normal_id);
+            Some((normal_id, italic_id))
+        };
+
+        Some([
+            resolve(CjkWeightBucket::Normal)?,
+            resolve(CjkWeightBucket::Medium)?,
+            resolve(CjkWeightBucket::SemiBold)?,
+            resolve(CjkWeightBucket::Bold)?,
+        ])
+    }
+
+    fn cjk_font_id(&self, bucket: CjkWeightBucket, italic: bool) -> Option<FontId> {
+        let family = self.cjk_fallback_family.as_deref()?;
+        if let Some(table) = *self
+            .cjk_font_ids
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
         {
+            let (normal_id, italic_id) = table[bucket as usize];
             return Some(if italic { italic_id } else { normal_id });
         }
 
-        let mut bold_font = gpui::font(family);
-        bold_font.weight = FontWeight::BOLD;
-        let normal_id = self.inner.font_id(&bold_font).ok()?;
-        let mut bold_italic_font = bold_font;
-        bold_italic_font.style = FontStyle::Italic;
-        let italic_id = self.inner.font_id(&bold_italic_font).unwrap_or(normal_id);
+        let table = Self::resolve_cjk_font_ids(&self.inner, family)?;
         *self
-            .bold_cjk_font_ids
+            .cjk_font_ids
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((normal_id, italic_id));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(table);
+        let (normal_id, italic_id) = table[bucket as usize];
         Some(if italic { italic_id } else { normal_id })
+    }
+
+    fn covers_printable_ascii(&self, font_id: FontId) -> bool {
+        if let Some(&covered) = self
+            .ascii_coverage
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&font_id)
+        {
+            return covered;
+        }
+
+        let covered = (0x20u8..=0x7Eu8)
+            .all(|byte| self.inner.glyph_for_char(font_id, byte as char).is_some());
+        self.ascii_coverage
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(font_id, covered);
+        covered
     }
 }
 
@@ -185,9 +290,13 @@ impl PlatformTextSystem for BoundedTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let result = self.inner.add_fonts(fonts);
         *self
-            .bold_cjk_font_ids
+            .cjk_font_ids
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.ascii_coverage
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         result
     }
 
@@ -200,23 +309,21 @@ impl PlatformTextSystem for BoundedTextSystem {
     }
 
     fn font_id(&self, descriptor: &Font) -> Result<FontId> {
-        let inner_id = self.inner.font_id(&Self::mapped_font(descriptor))?;
-        if self.bold_cjk_family.is_some()
-            && descriptor.weight >= FontWeight::SEMIBOLD
+        let mapped = Self::mapped_font(descriptor);
+        let inner_id = self.inner.font_id(&mapped)?;
+        if let Some(cjk_family) = self.cjk_fallback_family.as_deref()
+            && !mapped.family.eq_ignore_ascii_case(cjk_family)
             && inner_id.0 & FONT_ID_TAG_MASK == 0
         {
-            let italic_bit = if matches!(descriptor.style, FontStyle::Italic | FontStyle::Oblique) {
-                BOLD_CJK_ITALIC_BIT
-            } else {
-                0
-            };
-            return Ok(FontId(inner_id.0 | BOLD_CJK_FALLBACK_BIT | italic_bit));
+            let bucket = CjkWeightBucket::from_font_weight(descriptor.weight);
+            let italic = matches!(descriptor.style, FontStyle::Italic | FontStyle::Oblique);
+            return Ok(Self::tag_font_id(inner_id, bucket, italic));
         }
         Ok(inner_id)
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
-        if font_ids.iter().any(|&id| Self::is_bold_cjk_tagged(id)) {
+        if font_ids.iter().any(|&id| Self::is_cjk_tagged(id)) {
             let untagged: SmallVec<[FontId; 8]> =
                 font_ids.iter().map(|&id| Self::untag_font_id(id)).collect();
             self.inner.prewarm_fonts(&untagged);
@@ -243,7 +350,7 @@ impl PlatformTextSystem for BoundedTextSystem {
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        if Self::is_bold_cjk_tagged(params.font_id) {
+        if Self::is_cjk_tagged(params.font_id) {
             self.inner
                 .glyph_raster_bounds(&Self::untag_render_params(params))
         } else {
@@ -256,7 +363,7 @@ impl PlatformTextSystem for BoundedTextSystem {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if Self::is_bold_cjk_tagged(params.font_id) {
+        if Self::is_cjk_tagged(params.font_id) {
             self.inner
                 .rasterize_glyph(&Self::untag_render_params(params), raster_bounds)
         } else {
@@ -265,7 +372,7 @@ impl PlatformTextSystem for BoundedTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        if !runs.iter().any(|run| Self::is_bold_cjk_tagged(run.font_id)) {
+        if !runs.iter().any(|run| Self::is_cjk_tagged(run.font_id)) {
             return self.inner.layout_line(text, font_size, runs);
         }
 
@@ -273,15 +380,15 @@ impl PlatformTextSystem for BoundedTextSystem {
         let mut offset = 0usize;
         for run in runs {
             let run_end = (offset + run.len).min(text.len());
-            if !Self::is_bold_cjk_tagged(run.font_id) {
+            if !Self::is_cjk_tagged(run.font_id) {
                 expanded.push(*run);
                 offset = run_end;
                 continue;
             }
 
             let inner_id = Self::untag_font_id(run.font_id);
-            let Some(bold_cjk_id) = self.bold_cjk_font_id(Self::is_italic_tagged(run.font_id))
-            else {
+            let bucket = Self::cjk_weight_bucket(run.font_id);
+            let Some(cjk_id) = self.cjk_font_id(bucket, Self::is_italic_tagged(run.font_id)) else {
                 expanded.push(FontRun {
                     len: run.len,
                     font_id: inner_id,
@@ -299,13 +406,25 @@ impl PlatformTextSystem for BoundedTextSystem {
                 continue;
             };
 
+            let ascii_covered = self.covers_printable_ascii(inner_id);
+            if ascii_covered && segment.is_ascii() {
+                expanded.push(FontRun {
+                    len: run.len,
+                    font_id: inner_id,
+                });
+                offset = run_end;
+                continue;
+            }
+
             let mut current_font_id: Option<FontId> = None;
             let mut current_len = 0usize;
             for ch in segment.chars() {
-                let target_id = if self.inner.glyph_for_char(inner_id, ch).is_some() {
+                let target_id = if (ch.is_ascii() && (ascii_covered || ch.is_ascii_control()))
+                    || self.inner.glyph_for_char(inner_id, ch).is_some()
+                {
                     inner_id
-                } else if self.inner.glyph_for_char(bold_cjk_id, ch).is_some() {
-                    bold_cjk_id
+                } else if self.inner.glyph_for_char(cjk_id, ch).is_some() {
+                    cjk_id
                 } else {
                     inner_id
                 };
@@ -1212,19 +1331,102 @@ fn fontconfig_lang_covers(langs: &str, prefix: &str) -> bool {
     })
 }
 
-struct ResolvedSystemBoldCjkFont {
-    path: PathBuf,
-    families: String,
-    langs: String,
+/// Parses fontconfig's `%{weight}` field, supporting both static numeric
+/// weights (e.g. `"80"`, `"200"`) and variable-font ranges (e.g. `"[40 200]"`).
+fn parse_fontconfig_weight_range(raw: &str) -> Option<(f32, f32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let mut parts = inner.split_whitespace();
+        let min: f32 = parts.next()?.parse().ok()?;
+        let max: f32 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        return Some((min.min(max), min.max(max)));
+    }
+    let weight: f32 = trimmed.parse().ok()?;
+    weight.is_finite().then_some((weight, weight))
 }
 
-/// Resolves a bold system CJK font file via fontconfig, rejecting fallback
-/// matches whose weight is below [`MIN_FONTCONFIG_BOLD_WEIGHT`] or whose
-/// declared `%{lang}` set does not cover `required_lang_prefix`.
-fn resolved_system_bold_cjk_font(
-    pattern: &str,
-    required_lang_prefix: &str,
-) -> Option<ResolvedSystemBoldCjkFont> {
+fn parse_fontconfig_families(raw: &str) -> Vec<String> {
+    let mut families = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty()
+            && !families
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            families.push(trimmed.to_string());
+        }
+    }
+    families
+}
+
+/// Returns the case-insensitive intersection of two fontconfig family alias
+/// lists, preserving the order from `a`.
+fn shared_family_names(a: &[String], b: &[String]) -> Vec<String> {
+    let mut shared = Vec::new();
+    for candidate in a {
+        if b.iter().any(|other| other.eq_ignore_ascii_case(candidate))
+            && !shared
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(candidate))
+        {
+            shared.push(candidate.clone());
+        }
+    }
+    shared
+}
+
+fn preferred_query_family(families: &[String]) -> Option<&str> {
+    families
+        .iter()
+        .find(|name| name.is_ascii())
+        .or_else(|| families.first())
+        .map(String::as_str)
+}
+
+fn escape_fontconfig_family(family: &str) -> String {
+    let mut escaped = String::with_capacity(family.len());
+    for ch in family.chars() {
+        if matches!(ch, '\\' | ':' | ',') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+struct ResolvedSystemCjkFace {
+    path: PathBuf,
+    families: Vec<String>,
+    weight_min: f32,
+    weight_max: f32,
+}
+
+impl ResolvedSystemCjkFace {
+    fn is_regular(&self) -> bool {
+        self.weight_min <= MAX_FONTCONFIG_REGULAR_WEIGHT
+    }
+
+    fn is_bold(&self) -> bool {
+        self.weight_max >= MIN_FONTCONFIG_BOLD_WEIGHT
+    }
+}
+
+struct ResolvedSystemCjkFamily {
+    fonts: Vec<Vec<u8>>,
+    shared_families: Vec<String>,
+}
+
+/// Resolves a single system CJK face via fontconfig, rejecting entries whose
+/// declared `%{lang}` set does not cover `required_lang_prefix` or whose file
+/// is unreadable.
+fn fc_match_cjk_face(pattern: &str, required_lang_prefix: &str) -> Option<ResolvedSystemCjkFace> {
     let output = Command::new("fc-match")
         .args([
             "--format=%{family}\t%{weight}\t%{lang}\t%{file}\n",
@@ -1239,73 +1441,178 @@ fn resolved_system_bold_cjk_font(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut fields = stdout.lines().next()?.split('\t');
-    let families = fields.next()?.trim();
-    let weight: f32 = fields.next()?.trim().parse().ok()?;
+    let families = parse_fontconfig_families(fields.next()?);
+    let (weight_min, weight_max) = parse_fontconfig_weight_range(fields.next()?)?;
     let langs = fields.next()?;
     let path = fields.next()?.trim();
-    if weight < MIN_FONTCONFIG_BOLD_WEIGHT
+    if families.is_empty()
         || path.is_empty()
         || !fontconfig_lang_covers(langs, required_lang_prefix)
     {
         return None;
     }
 
-    Some(ResolvedSystemBoldCjkFont {
-        path: PathBuf::from(path),
-        families: families.to_string(),
-        langs: langs.to_string(),
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return None;
+    }
+
+    Some(ResolvedSystemCjkFace {
+        path,
+        families,
+        weight_min,
+        weight_max,
     })
 }
 
-/// Loads matched bold system CJK font files while deduplicating paths so a
-/// multi-script TTC is only loaded once, returning `(font_bytes, matched_families)`.
-fn resolved_system_bold_cjk_fonts() -> (Vec<Vec<u8>>, Vec<String>) {
-    let mut seen_paths = HashSet::new();
-    let mut covered_prefixes: Vec<&str> = Vec::new();
-    let mut fonts = Vec::new();
-    let mut matched_families = Vec::new();
+/// Probes the full weight ladder (`regular`, `medium`, `semibold`, `bold`) of a
+/// single candidate CJK family. Succeeds only when that exact family provides
+/// both a regular face (`<= 120`) and a semibold/bold face (`>= 180`), ensuring
+/// normal and bold CJK fallback never mix across different families.
+fn resolve_same_family_cjk_ladder(
+    seed: ResolvedSystemCjkFace,
+    seed_weight_pattern: &str,
+    lang_tag: &str,
+    required_lang_prefix: &str,
+) -> Option<ResolvedSystemCjkFamily> {
+    let query_family = escape_fontconfig_family(preferred_query_family(&seed.families)?);
+    let seed_families = seed.families.clone();
 
-    for &(lang_tag, prefix) in SYSTEM_CJK_LANG_TARGETS {
-        if covered_prefixes.contains(&prefix) {
+    let mut faces = vec![seed];
+    for &weight in SYSTEM_CJK_WEIGHT_PATTERNS {
+        if weight == seed_weight_pattern {
             continue;
         }
-        let pattern = format!("sans-serif:lang={lang_tag}:weight=bold");
-        let Some(resolved) = resolved_system_bold_cjk_font(&pattern, prefix) else {
-            tracing::debug!("fontconfig could not resolve bold CJK font for pattern {pattern:?}");
+        let pattern = format!("{query_family}:lang={lang_tag}:weight={weight}");
+        let Some(face) = fc_match_cjk_face(&pattern, required_lang_prefix) else {
             continue;
         };
-        for &(_, candidate_prefix) in SYSTEM_CJK_LANG_TARGETS {
-            if fontconfig_lang_covers(&resolved.langs, candidate_prefix)
-                && !covered_prefixes.contains(&candidate_prefix)
-            {
-                covered_prefixes.push(candidate_prefix);
-            }
-        }
-        for family in resolved.families.split(',') {
-            let family = family.trim();
-            if !family.is_empty()
-                && !matched_families
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(family))
-            {
-                matched_families.push(family.to_string());
-            }
-        }
-        if !seen_paths.insert(resolved.path.clone()) {
-            continue;
-        }
-        match std::fs::read(&resolved.path) {
-            Ok(data) => fonts.push(data),
-            Err(error) => {
-                tracing::debug!(
-                    "failed to read bold system CJK font {:?}: {error}",
-                    resolved.path
-                );
-            }
+        if !shared_family_names(&seed_families, &face.families).is_empty() {
+            faces.push(face);
         }
     }
 
-    (fonts, matched_families)
+    let regular_face = faces.iter().find(|face| face.is_regular())?;
+    let bold_face = faces.iter().find(|face| face.is_bold())?;
+
+    let mut shared_families = shared_family_names(&regular_face.families, &bold_face.families);
+    if shared_families.is_empty() {
+        shared_families = seed_families;
+    }
+
+    let mut fonts = Vec::new();
+    let mut loaded_regular = false;
+    let mut loaded_bold = false;
+    let mut path_loaded: HashMap<PathBuf, bool> = HashMap::new();
+
+    for face in &faces {
+        let ok = if let Some(&cached) = path_loaded.get(&face.path) {
+            cached
+        } else {
+            match std::fs::read(&face.path) {
+                Ok(data) => {
+                    fonts.push(data);
+                    path_loaded.insert(face.path.clone(), true);
+                    true
+                }
+                Err(error) => {
+                    tracing::debug!("failed to read system CJK font {:?}: {error}", face.path);
+                    path_loaded.insert(face.path.clone(), false);
+                    false
+                }
+            }
+        };
+        if ok {
+            loaded_regular |= face.is_regular();
+            loaded_bold |= face.is_bold();
+        }
+    }
+
+    if !loaded_regular || !loaded_bold || fonts.is_empty() {
+        return None;
+    }
+
+    Some(ResolvedSystemCjkFamily {
+        fonts,
+        shared_families,
+    })
+}
+
+fn normalized_locale(locale: &str) -> String {
+    locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-")
+}
+
+fn preferred_cjk_lang_targets(locale: &str) -> &'static [(&'static str, &'static str)] {
+    let normalized = normalized_locale(locale);
+    if normalized.starts_with("zh-hk") || normalized.starts_with("zh-mo") {
+        &[
+            ("zh-hk", "zh"),
+            ("zh-tw", "zh"),
+            ("zh-cn", "zh"),
+            ("ja", "ja"),
+            ("ko", "ko"),
+        ]
+    } else if normalized.starts_with("zh-tw") || normalized.starts_with("zh-hant") {
+        &[
+            ("zh-tw", "zh"),
+            ("zh-cn", "zh"),
+            ("zh-hk", "zh"),
+            ("ja", "ja"),
+            ("ko", "ko"),
+        ]
+    } else if normalized.starts_with("ja") {
+        &[("ja", "ja"), ("zh-cn", "zh"), ("ko", "ko")]
+    } else if normalized.starts_with("ko") {
+        &[("ko", "ko"), ("zh-cn", "zh"), ("ja", "ja")]
+    } else {
+        &[("zh-cn", "zh"), ("ja", "ja"), ("ko", "ko")]
+    }
+}
+
+/// Resolves the host's locale-preferred multi-weight sans-serif CJK family via
+/// fontconfig. Returns `None` if no single system CJK family offers both
+/// regular and semibold/bold faces so the text system cleanly falls back to
+/// bundled `WenQuanYi Micro Hei` for every weight.
+fn resolved_system_cjk_family_fonts(locale: &str) -> Option<ResolvedSystemCjkFamily> {
+    for &(lang_tag, prefix) in preferred_cjk_lang_targets(locale) {
+        let regular_pattern = format!("sans-serif:lang={lang_tag}:weight=regular");
+        let regular_seed = fc_match_cjk_face(&regular_pattern, prefix);
+        let regular_families = regular_seed
+            .as_ref()
+            .map(|seed| seed.families.clone())
+            .unwrap_or_default();
+
+        if let Some(seed) = regular_seed
+            && let Some(family) = resolve_same_family_cjk_ladder(seed, "regular", lang_tag, prefix)
+        {
+            return Some(family);
+        }
+
+        // If the default regular match is a single-weight CJK font (e.g.
+        // WenQuanYi Micro Hei), check whether the bold match belongs to a
+        // separate multi-weight CJK family that also ships a regular face.
+        let bold_pattern = format!("sans-serif:lang={lang_tag}:weight=bold");
+        if let Some(bold_seed) = fc_match_cjk_face(&bold_pattern, prefix)
+            && bold_seed.is_bold()
+            && shared_family_names(&regular_families, &bold_seed.families).is_empty()
+            && let Some(family) =
+                resolve_same_family_cjk_ladder(bold_seed, "bold", lang_tag, prefix)
+        {
+            return Some(family);
+        }
+
+        tracing::debug!(
+            "fontconfig found no multi-weight same-family CJK font for lang={lang_tag:?}"
+        );
+    }
+
+    None
 }
 
 fn system_locale() -> String {
@@ -1320,69 +1627,57 @@ fn system_locale() -> String {
     String::new()
 }
 
-fn preferred_noto_cjk_families_for_locale(locale: &str) -> &'static [&'static str] {
-    let normalized = locale
-        .split(['.', '@'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .replace('_', "-");
-
+fn preferred_cjk_regional_suffixes(locale: &str) -> &'static [&'static str] {
+    let normalized = normalized_locale(locale);
     if normalized.starts_with("zh-hk") || normalized.starts_with("zh-mo") {
-        &[
-            "Noto Sans CJK HK",
-            "Noto Sans CJK TC",
-            "Noto Sans CJK SC",
-            "Noto Sans CJK JP",
-            "Noto Sans CJK KR",
-        ]
+        &["HK", "TC", "TW", "Hant", "SC", "CN", "Hans", "JP", "KR"]
     } else if normalized.starts_with("zh-tw") || normalized.starts_with("zh-hant") {
-        &[
-            "Noto Sans CJK TC",
-            "Noto Sans CJK SC",
-            "Noto Sans CJK HK",
-            "Noto Sans CJK JP",
-            "Noto Sans CJK KR",
-        ]
+        &["TC", "TW", "Hant", "SC", "CN", "Hans", "HK", "JP", "KR"]
     } else if normalized.starts_with("ja") {
-        &[
-            "Noto Sans CJK JP",
-            "Noto Sans CJK SC",
-            "Noto Sans CJK TC",
-            "Noto Sans CJK KR",
-            "Noto Sans CJK HK",
-        ]
+        &["JP", "SC", "CN", "Hans", "TC", "TW", "Hant", "KR", "HK"]
     } else if normalized.starts_with("ko") {
-        &[
-            "Noto Sans CJK KR",
-            "Noto Sans CJK SC",
-            "Noto Sans CJK JP",
-            "Noto Sans CJK TC",
-            "Noto Sans CJK HK",
-        ]
+        &["KR", "SC", "CN", "Hans", "JP", "TC", "TW", "Hant", "HK"]
     } else {
-        &[
-            "Noto Sans CJK SC",
-            "Noto Sans CJK TC",
-            "Noto Sans CJK HK",
-            "Noto Sans CJK JP",
-            "Noto Sans CJK KR",
-        ]
+        &["SC", "CN", "Hans", "TC", "TW", "Hant", "HK", "JP", "KR"]
     }
 }
 
-fn select_bold_cjk_family(
+fn strip_cjk_regional_suffix(family: &str) -> Option<&str> {
+    let trimmed = family.trim();
+    for suffix in KNOWN_CJK_REGIONAL_SUFFIXES {
+        if trimmed.len() > suffix.len() + 1 {
+            let split_at = trimmed.len() - suffix.len();
+            if trimmed.as_bytes()[split_at - 1] == b' '
+                && trimmed[split_at..].eq_ignore_ascii_case(suffix)
+            {
+                return Some(trimmed[..split_at - 1].trim_end());
+            }
+        }
+    }
+    None
+}
+
+/// Selects the loaded family name matching `matched_families` for `locale`.
+/// When a multi-script collection (TTC) exposes regional siblings sharing a
+/// base prefix (e.g. `<Base> JP`, `<Base> SC`, `<Base> TC`), prefers the
+/// sibling matching `locale` without hardcoding any vendor or family name.
+fn select_cjk_fallback_family(
     loaded_families: &[String],
     matched_families: &[String],
     locale: &str,
 ) -> Option<String> {
-    for &preferred in preferred_noto_cjk_families_for_locale(locale) {
-        if let Some(found) = loaded_families
-            .iter()
-            .find(|family| family.eq_ignore_ascii_case(preferred))
-        {
-            return Some(found.clone());
+    let suffixes = preferred_cjk_regional_suffixes(locale);
+    for matched in matched_families {
+        if let Some(base) = strip_cjk_regional_suffix(matched) {
+            for &suffix in suffixes {
+                let candidate = format!("{base} {suffix}");
+                if let Some(found) = loaded_families
+                    .iter()
+                    .find(|family| family.eq_ignore_ascii_case(&candidate))
+                {
+                    return Some(found.clone());
+                }
+            }
         }
     }
 
@@ -1424,31 +1719,44 @@ fn bounded_text_system() -> BoundedTextSystem {
         tracing::warn!("failed to load the bounded Linux font set: {error:#}");
     }
 
+    let locale = system_locale();
     let base_families: HashSet<String> = text_system.all_font_names().into_iter().collect();
-    let (bold_cjk_fonts, matched_families) = resolved_system_bold_cjk_fonts();
-    let bold_cjk_family = if bold_cjk_fonts.is_empty() {
-        None
-    } else {
-        match text_system.add_fonts(bold_cjk_fonts.into_iter().map(Cow::Owned).collect()) {
-            Ok(()) => {
-                let added_families: Vec<String> = text_system
-                    .all_font_names()
-                    .into_iter()
-                    .filter(|family| !base_families.contains(family))
-                    .collect();
-                select_bold_cjk_family(&added_families, &matched_families, &system_locale())
-            }
-            Err(error) => {
-                tracing::warn!("failed to load system bold CJK fonts: {error:#}");
-                None
+    let (cjk_fallback_family, initial_cjk_ids) = match resolved_system_cjk_family_fonts(&locale) {
+        Some(cjk_family) => {
+            match text_system.add_fonts(cjk_family.fonts.into_iter().map(Cow::Owned).collect()) {
+                Ok(()) => {
+                    let added_families: Vec<String> = text_system
+                        .all_font_names()
+                        .into_iter()
+                        .filter(|family| !base_families.contains(family))
+                        .collect();
+                    let selected = select_cjk_fallback_family(
+                        &added_families,
+                        &cjk_family.shared_families,
+                        &locale,
+                    );
+                    match selected.and_then(|family| {
+                        BoundedTextSystem::resolve_cjk_font_ids(&text_system, &family)
+                            .map(|ids| (family, ids))
+                    }) {
+                        Some((family, ids)) => (Some(family), Some(ids)),
+                        None => (None, None),
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("failed to load system CJK font family: {error:#}");
+                    (None, None)
+                }
             }
         }
+        None => (None, None),
     };
 
     BoundedTextSystem {
         inner: text_system,
-        bold_cjk_family,
-        bold_cjk_font_ids: RwLock::new(None),
+        cjk_fallback_family,
+        cjk_font_ids: RwLock::new(initial_cjk_ids),
+        ascii_coverage: RwLock::new(HashMap::new()),
     }
 }
 
@@ -2135,13 +2443,84 @@ mod tests {
     }
 
     #[test]
-    fn locale_selects_expected_bold_cjk_family() {
+    fn fontconfig_weight_range_and_shared_family_parsing() {
+        assert_eq!(parse_fontconfig_weight_range("80"), Some((80.0, 80.0)));
+        assert_eq!(parse_fontconfig_weight_range("200"), Some((200.0, 200.0)));
+        assert_eq!(
+            parse_fontconfig_weight_range("[40 200]"),
+            Some((40.0, 200.0))
+        );
+        assert_eq!(parse_fontconfig_weight_range(""), None);
+        assert_eq!(parse_fontconfig_weight_range("[40 100 200]"), None);
+        assert_eq!(parse_fontconfig_weight_range("NaN"), None);
+
+        let regular = parse_fontconfig_families("苹方-简,PingFang SC,蘋方-簡");
+        let semibold = parse_fontconfig_families(
+            "苹方-简,PingFang SC,蘋方-簡,PingFang SC Semibold,苹方-简 中粗体",
+        );
+        let shared = shared_family_names(&regular, &semibold);
+        assert_eq!(shared, vec!["苹方-简", "PingFang SC", "蘋方-簡"]);
+        assert_eq!(preferred_query_family(&shared), Some("PingFang SC"));
+    }
+
+    #[test]
+    fn font_id_tagging_preserves_weight_bucket_and_italic_style() {
+        assert_eq!(
+            CjkWeightBucket::from_font_weight(FontWeight::LIGHT),
+            CjkWeightBucket::Normal
+        );
+        assert_eq!(
+            CjkWeightBucket::from_font_weight(FontWeight::NORMAL),
+            CjkWeightBucket::Normal
+        );
+        assert_eq!(
+            CjkWeightBucket::from_font_weight(FontWeight::MEDIUM),
+            CjkWeightBucket::Medium
+        );
+        assert_eq!(
+            CjkWeightBucket::from_font_weight(FontWeight::SEMIBOLD),
+            CjkWeightBucket::SemiBold
+        );
+        assert_eq!(
+            CjkWeightBucket::from_font_weight(FontWeight::BOLD),
+            CjkWeightBucket::Bold
+        );
+        assert_eq!(
+            CjkWeightBucket::from_font_weight(FontWeight::BLACK),
+            CjkWeightBucket::Bold
+        );
+
+        let base = FontId(42);
+        for bucket in [
+            CjkWeightBucket::Normal,
+            CjkWeightBucket::Medium,
+            CjkWeightBucket::SemiBold,
+            CjkWeightBucket::Bold,
+        ] {
+            for italic in [false, true] {
+                let tagged = BoundedTextSystem::tag_font_id(base, bucket, italic);
+                assert!(BoundedTextSystem::is_cjk_tagged(tagged));
+                assert_eq!(BoundedTextSystem::untag_font_id(tagged), base);
+                assert_eq!(BoundedTextSystem::cjk_weight_bucket(tagged), bucket);
+                assert_eq!(BoundedTextSystem::is_italic_tagged(tagged), italic);
+                assert_eq!(
+                    tagged.0 >> 31,
+                    0,
+                    "tag bits must remain inside the lower 31 bits"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locale_selects_expected_cjk_fallback_family() {
         let noto_ttc: Vec<String> = [
             "Noto Sans CJK JP",
             "Noto Sans CJK KR",
             "Noto Sans CJK SC",
             "Noto Sans CJK TC",
             "Noto Sans CJK HK",
+            "Noto Sans Mono CJK SC",
         ]
         .into_iter()
         .map(String::from)
@@ -2149,51 +2528,73 @@ mod tests {
         let matched = vec!["Noto Sans CJK KR".to_string()];
 
         assert_eq!(
-            select_bold_cjk_family(&noto_ttc, &matched, "zh_CN.UTF-8").as_deref(),
+            select_cjk_fallback_family(&noto_ttc, &matched, "zh_CN.UTF-8").as_deref(),
             Some("Noto Sans CJK SC")
         );
         assert_eq!(
-            select_bold_cjk_family(&noto_ttc, &matched, "zh_TW.UTF-8").as_deref(),
+            select_cjk_fallback_family(&noto_ttc, &matched, "zh_TW.UTF-8").as_deref(),
             Some("Noto Sans CJK TC")
         );
         assert_eq!(
-            select_bold_cjk_family(&noto_ttc, &matched, "zh_HK.UTF-8").as_deref(),
+            select_cjk_fallback_family(&noto_ttc, &matched, "zh_HK.UTF-8").as_deref(),
             Some("Noto Sans CJK HK")
         );
         assert_eq!(
-            select_bold_cjk_family(&noto_ttc, &matched, "ja_JP.UTF-8").as_deref(),
+            select_cjk_fallback_family(&noto_ttc, &matched, "ja_JP.UTF-8").as_deref(),
             Some("Noto Sans CJK JP")
         );
         assert_eq!(
-            select_bold_cjk_family(&noto_ttc, &matched, "ko_KR.UTF-8").as_deref(),
+            select_cjk_fallback_family(&noto_ttc, &matched, "ko_KR.UTF-8").as_deref(),
             Some("Noto Sans CJK KR")
         );
         assert_eq!(
-            select_bold_cjk_family(&noto_ttc, &matched, "").as_deref(),
+            select_cjk_fallback_family(&noto_ttc, &matched, "").as_deref(),
             Some("Noto Sans CJK SC")
         );
 
-        let custom_loaded = vec![
+        // Multi-region collection with different vendor naming (no hardcoded names).
+        let source_han_loaded = vec![
             "Source Han Sans JP".to_string(),
             "Source Han Sans CN".to_string(),
+            "Source Han Sans TW".to_string(),
         ];
-        let custom_matched = vec!["Source Han Sans CN".to_string()];
+        let source_han_matched = vec!["Source Han Sans JP".to_string()];
         assert_eq!(
-            select_bold_cjk_family(&custom_loaded, &custom_matched, "zh_CN.UTF-8").as_deref(),
+            select_cjk_fallback_family(&source_han_loaded, &source_han_matched, "zh_CN.UTF-8")
+                .as_deref(),
             Some("Source Han Sans CN")
+        );
+        assert_eq!(
+            select_cjk_fallback_family(&source_han_loaded, &source_han_matched, "zh_TW.UTF-8")
+                .as_deref(),
+            Some("Source Han Sans TW")
+        );
+
+        // Single-region families without sibling collections resolve directly.
+        let single_region_loaded = vec!["MiSans".to_string()];
+        let single_region_matched = vec!["MiSans".to_string()];
+        assert_eq!(
+            select_cjk_fallback_family(
+                &single_region_loaded,
+                &single_region_matched,
+                "zh_CN.UTF-8"
+            )
+            .as_deref(),
+            Some("MiSans")
         );
     }
 
     #[test]
-    fn bold_cjk_uses_distinct_bold_face_when_system_cjk_bold_exists() {
-        if resolved_system_bold_cjk_font("sans-serif:lang=zh-cn:weight=bold", "zh").is_none() {
+    fn cjk_fallback_pairs_all_weights_in_one_family_when_multi_weight_system_cjk_exists() {
+        let locale = system_locale();
+        if resolved_system_cjk_family_fonts(&locale).is_none() {
             return;
         }
 
         let text_system = bounded_text_system();
         // Mirror `assets::load_fonts`: adding the single-weight bundled WQY
-        // fallback keeps normal CJK on WQY while bold/semibold routes to the
-        // system bold CJK face.
+        // fallback must NOT split normal CJK away from the paired multi-weight
+        // system CJK family.
         text_system
             .add_fonts(vec![Cow::Borrowed(crate::assets::WQY_MICROHEI)])
             .expect("add WQY fallback");
@@ -2203,7 +2604,6 @@ mod tests {
             "sans-serif",
             crate::assets::BUNDLED_CODE_FAMILY,
         ];
-        // Single-weight Latin font in the bounded stack, when installed on the host.
         if text_system
             .all_font_names()
             .iter()
@@ -2211,8 +2611,6 @@ mod tests {
         {
             families.push("DejaVu Sans");
         }
-        // Also exercise single-weight medium Latin fonts (e.g. SF Pro Display
-        // Medium, OS/2 weight 500) when installed on the host.
         if let Some(sf_pro) = resolved_system_font_data("SF Pro Display") {
             text_system
                 .add_fonts(vec![Cow::Owned(sf_pro)])
@@ -2224,112 +2622,156 @@ mod tests {
             .inner
             .font_id(&gpui::font("WenQuanYi Micro Hei"))
             .expect("WQY font id");
+        let normal_cjk_id = text_system
+            .cjk_font_id(CjkWeightBucket::Normal, false)
+            .expect("system normal CJK font id");
+        let medium_cjk_id = text_system
+            .cjk_font_id(CjkWeightBucket::Medium, false)
+            .expect("system medium CJK font id");
+        let semibold_cjk_id = text_system
+            .cjk_font_id(CjkWeightBucket::SemiBold, false)
+            .expect("system semibold CJK font id");
         let bold_cjk_id = text_system
-            .bold_cjk_font_id(false)
+            .cjk_font_id(CjkWeightBucket::Bold, false)
             .expect("system bold CJK font id");
+
         assert_ne!(
-            wqy_id, bold_cjk_id,
-            "system bold CJK face should be distinct from bundled WQY"
+            normal_cjk_id, wqy_id,
+            "when a multi-weight system CJK family is installed, normal CJK must pair with it instead of WQY"
         );
+        assert_ne!(
+            normal_cjk_id, semibold_cjk_id,
+            "semibold CJK face should be heavier than normal in the paired system family"
+        );
+        assert_ne!(
+            normal_cjk_id, bold_cjk_id,
+            "bold CJK face should be heavier than normal in the paired system family"
+        );
+
+        // Pairing all weights within the same system CJK family keeps line box
+        // metrics identical across unselected (Normal) and selected (SemiBold)
+        // states so CJK titles do not jump or grow vertically.
+        let normal_metrics = text_system.font_metrics(normal_cjk_id);
+        for (label, id) in [
+            ("medium", medium_cjk_id),
+            ("semibold", semibold_cjk_id),
+            ("bold", bold_cjk_id),
+        ] {
+            let metrics = text_system.font_metrics(id);
+            assert_eq!(
+                metrics.units_per_em, normal_metrics.units_per_em,
+                "{label} CJK face must share units_per_em with normal"
+            );
+            assert!(
+                (metrics.ascent - normal_metrics.ascent).abs() < 1e-3,
+                "{label} CJK ascent ({}) diverged from normal ({})",
+                metrics.ascent,
+                normal_metrics.ascent
+            );
+            assert!(
+                (metrics.descent - normal_metrics.descent).abs() < 1e-3,
+                "{label} CJK descent ({}) diverged from normal ({})",
+                metrics.descent,
+                normal_metrics.descent
+            );
+        }
 
         let sample = "默认分支";
         let mixed = "SF Pro 默认分支";
+        let weight_cases = [
+            ("normal", FontWeight::NORMAL, normal_cjk_id),
+            ("medium", FontWeight::MEDIUM, medium_cjk_id),
+            ("semibold", FontWeight::SEMIBOLD, semibold_cjk_id),
+            ("bold", FontWeight::BOLD, bold_cjk_id),
+        ];
+
         for family in families {
-            let mut normal_font = gpui::font(family);
-            normal_font.weight = gpui::FontWeight::NORMAL;
-            let mut semibold_font = gpui::font(family);
-            semibold_font.weight = gpui::FontWeight::SEMIBOLD;
-            let mut bold_font = gpui::font(family);
-            bold_font.weight = gpui::FontWeight::BOLD;
+            for (label, weight, expected_cjk_id) in weight_cases {
+                let mut font = gpui::font(family);
+                font.weight = weight;
+                let font_id = text_system
+                    .font_id(&font)
+                    .unwrap_or_else(|err| panic!("{label} font id for {family:?}: {err:#}"));
 
-            let normal_id = text_system
-                .font_id(&normal_font)
-                .unwrap_or_else(|err| panic!("normal font id for {family:?}: {err:#}"));
-            let semibold_id = text_system
-                .font_id(&semibold_font)
-                .unwrap_or_else(|err| panic!("semibold font id for {family:?}: {err:#}"));
-            let bold_id = text_system
-                .font_id(&bold_font)
-                .unwrap_or_else(|err| panic!("bold font id for {family:?}: {err:#}"));
+                let cjk_layout = text_system.layout_line(
+                    sample,
+                    gpui::px(14.0),
+                    &[FontRun {
+                        len: sample.len(),
+                        font_id,
+                    }],
+                );
+                assert_eq!(
+                    cjk_layout.runs[0].font_id, expected_cjk_id,
+                    "family {family:?} ({label}): CJK run should route to the paired system CJK weight bucket"
+                );
 
-            let normal_layout = text_system.layout_line(
+                let mixed_layout = text_system.layout_line(
+                    mixed,
+                    gpui::px(14.0),
+                    &[FontRun {
+                        len: mixed.len(),
+                        font_id,
+                    }],
+                );
+                assert_eq!(
+                    mixed_layout.runs[0].font_id,
+                    BoundedTextSystem::untag_font_id(font_id),
+                    "family {family:?} ({label}): Latin prefix must stay on the user's selected family"
+                );
+                assert_eq!(
+                    mixed_layout.runs.last().expect("cjk run").font_id,
+                    expected_cjk_id,
+                    "family {family:?} ({label}): CJK suffix must route to the paired system CJK weight bucket"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_multi_weight_system_cjk_all_weights_fall_back_uniformly_to_bundled_wqy() {
+        let inner = CosmicTextSystem::new_without_system_fonts(SYSTEM_FONT_FALLBACK);
+        inner
+            .add_fonts(vec![
+                Cow::Borrowed(crate::assets::IBM_PLEX_SANS_REGULAR),
+                Cow::Borrowed(crate::assets::IBM_PLEX_SANS_SEMIBOLD),
+                Cow::Borrowed(crate::assets::WQY_MICROHEI),
+            ])
+            .expect("add bundled fonts");
+
+        let text_system = BoundedTextSystem {
+            inner,
+            cjk_fallback_family: None,
+            cjk_font_ids: RwLock::new(None),
+            ascii_coverage: RwLock::new(HashMap::new()),
+        };
+
+        let wqy_id = text_system
+            .inner
+            .font_id(&gpui::font("WenQuanYi Micro Hei"))
+            .expect("WQY font id");
+
+        let sample = "默认分支";
+        for weight in [
+            FontWeight::NORMAL,
+            FontWeight::MEDIUM,
+            FontWeight::SEMIBOLD,
+            FontWeight::BOLD,
+        ] {
+            let mut font = gpui::font("sans-serif");
+            font.weight = weight;
+            let font_id = text_system.font_id(&font).expect("font id");
+            let layout = text_system.layout_line(
                 sample,
                 gpui::px(14.0),
                 &[FontRun {
                     len: sample.len(),
-                    font_id: normal_id,
-                }],
-            );
-            let semibold_layout = text_system.layout_line(
-                sample,
-                gpui::px(14.0),
-                &[FontRun {
-                    len: sample.len(),
-                    font_id: semibold_id,
-                }],
-            );
-            let bold_layout = text_system.layout_line(
-                sample,
-                gpui::px(14.0),
-                &[FontRun {
-                    len: sample.len(),
-                    font_id: bold_id,
-                }],
-            );
-
-            let normal_cjk_font = normal_layout.runs[0].font_id;
-            let semibold_cjk_font = semibold_layout.runs[0].font_id;
-            let bold_cjk_font = bold_layout.runs[0].font_id;
-
-            assert_eq!(
-                normal_cjk_font, wqy_id,
-                "family {family:?}: normal CJK run must stay on bundled WenQuanYi Micro Hei"
-            );
-            assert_eq!(
-                semibold_cjk_font, bold_cjk_id,
-                "family {family:?}: semibold CJK run should resolve to the system bold CJK face"
-            );
-            assert_eq!(
-                bold_cjk_font, bold_cjk_id,
-                "family {family:?}: bold CJK run should resolve to the system bold CJK face"
-            );
-
-            let mixed_normal = text_system.layout_line(
-                mixed,
-                gpui::px(14.0),
-                &[FontRun {
-                    len: mixed.len(),
-                    font_id: normal_id,
+                    font_id,
                 }],
             );
             assert_eq!(
-                mixed_normal.runs[0].font_id,
-                BoundedTextSystem::untag_font_id(normal_id),
-                "family {family:?}: normal Latin prefix must stay on the user's selected family"
-            );
-            assert_eq!(
-                mixed_normal.runs.last().expect("cjk run").font_id,
-                wqy_id,
-                "family {family:?}: normal CJK suffix must stay on bundled WQY"
-            );
-
-            let mixed_bold = text_system.layout_line(
-                mixed,
-                gpui::px(14.0),
-                &[FontRun {
-                    len: mixed.len(),
-                    font_id: bold_id,
-                }],
-            );
-            assert_eq!(
-                mixed_bold.runs[0].font_id,
-                BoundedTextSystem::untag_font_id(bold_id),
-                "family {family:?}: bold Latin prefix must stay on the user's selected family"
-            );
-            assert_eq!(
-                mixed_bold.runs.last().expect("bold cjk run").font_id,
-                bold_cjk_id,
-                "family {family:?}: bold CJK suffix must use the system bold CJK face"
+                layout.runs[0].font_id, wqy_id,
+                "without a multi-weight system CJK family, weight {weight:?} must stay uniformly on bundled WQY"
             );
         }
     }
