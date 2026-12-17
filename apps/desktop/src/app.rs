@@ -481,7 +481,11 @@ use crate::sidebar_aggregate::{
 };
 use crate::sidebar_mirror::{
     CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
-    SidebarSessionMirror, SidebarWorkspaceMirror, fetch_runtime_sidebar_mirror, write_cache_atomic,
+    SidebarSessionMirror, SidebarWorkspaceMirror, fetch_runtime_sidebar_mirror,
+    parse_mirrored_session_state, write_cache_atomic,
+};
+use crate::sidebar_store::{
+    PendingRemoteSidebarMutation, RuntimeSidebarStore, SidebarRuntimeRenderContext,
 };
 
 /// Which stage of the runtime manager panel is showing. The panel keeps one
@@ -7001,14 +7005,6 @@ fn sidebar_mutation_error(rejection: SidebarMutationRejection) -> vibex_core::Vi
     vibex_core::VibexError::validation(rejection.stable_code(), rejection.message())
 }
 
-#[derive(Clone)]
-struct PendingRemoteSidebarMutation {
-    mutation: vibex_core::RemoteSidebarOrganizationMutation,
-    local_created_folder_id: Option<String>,
-    local_created_group_id: Option<String>,
-    local_enqueued_message_id: Option<u64>,
-}
-
 fn remote_sidebar_item_ref(item: &SidebarOrganizationItem) -> vibex_core::RemoteSidebarItemRef {
     match item {
         SidebarOrganizationItem::Folder(id) => vibex_core::RemoteSidebarItemRef {
@@ -9334,11 +9330,6 @@ fn timeline_group_body_rows<'a>(
         .iter()
         .find(|group| group.id == group_id)?;
     turn.process_rows.get(group.start_row..group.end_row)
-}
-
-struct SidebarProjectionCache {
-    revision: u64,
-    groups: Rc<Vec<SidebarProjectProjection>>,
 }
 
 /// Where one sidebar session row belongs, for the move-selection comparisons.
@@ -12286,6 +12277,7 @@ fn auto_continue_countdown_label(locale: locale::ResolvedLocale, remaining_secon
 
 #[derive(Clone)]
 struct SidebarSessionDrag {
+    source_runtime_id: String,
     session_id: VibexSessionId,
     session_ids: Vec<String>,
     workspace_id: String,
@@ -12340,12 +12332,14 @@ impl Render for SidebarSessionDrag {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarSessionDropTarget {
+    runtime_id: String,
     session_id: VibexSessionId,
     after: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarSessionDragState {
+    runtime_id: String,
     workspace_id: String,
     project_id: String,
     session_id: VibexSessionId,
@@ -12360,6 +12354,7 @@ struct SidebarSessionDragState {
 
 #[derive(Clone)]
 struct SidebarWorkspaceDrag {
+    source_runtime_id: String,
     workspace_id: String,
     project_id: String,
     label: SharedString,
@@ -12395,12 +12390,14 @@ impl Render for SidebarWorkspaceDrag {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarWorkspaceDropTarget {
+    runtime_id: String,
     workspace_id: String,
     after: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarWorkspaceDragState {
+    runtime_id: String,
     workspace_id: String,
     project_id: String,
     original_ids: Vec<String>,
@@ -12409,6 +12406,7 @@ struct SidebarWorkspaceDragState {
 
 #[derive(Clone)]
 struct SidebarProjectDrag {
+    source_runtime_id: String,
     project_id: String,
     project_ids: Vec<String>,
     label: SharedString,
@@ -12563,12 +12561,14 @@ fn clamp_sidebar_scroll_offset_y(saved_y: Pixels, max_offset_y: Pixels) -> Pixel
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarProjectDropTarget {
+    runtime_id: String,
     project_id: String,
     after: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarProjectDragState {
+    runtime_id: String,
     project_id: String,
     project_ids: Vec<String>,
     original_ids: Vec<String>,
@@ -12578,6 +12578,7 @@ struct SidebarProjectDragState {
 
 #[derive(Clone)]
 struct SidebarFolderDrag {
+    source_runtime_id: String,
     folder_id: String,
     scope: SidebarOrganizationScope,
     label: SharedString,
@@ -12613,12 +12614,14 @@ impl Render for SidebarFolderDrag {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarFolderDragState {
+    runtime_id: String,
     folder_id: String,
     scope: SidebarOrganizationScope,
 }
 
 #[derive(Clone)]
 struct SidebarGroupDrag {
+    source_runtime_id: String,
     group_id: String,
     label: SharedString,
     member_count: usize,
@@ -12685,6 +12688,8 @@ struct SidebarSessionStatusColumn {
     /// The row's key: scopes the column's element ids and the one mark that
     /// moves.
     prefix: &'static str,
+    runtime_id: Option<String>,
+    is_focal: bool,
     session_id: String,
     /// The state the column reports, after the row's own projection.
     display_state: AgentSessionState,
@@ -13073,16 +13078,14 @@ impl Render for TimelineSurfaceView {
         };
         let owner = cx.entity_id();
         let session_id = self.session_id.clone();
-        let containment_id: ElementId = match session_id.as_ref() {
-            Some(id) => {
-                SharedString::from(format!("timeline-selection-scope-{}", id.as_str())).into()
-            }
-            None => "timeline-selection-scope-primary".into(),
-        };
         // The element is wrapped so the view's own root is a sized container:
         // `cached` applies its style to the view, and a surface that sizes
         // itself through `flex_1` inside the pane needs the wrapper to take the
         // pane's height first.
+        // Note: `contain_text_selection` in `gpui-base 1.0.0` mutates the
+        // `TextSelectionScopeStacks` global via `cx.global_mut` during every
+        // layout/prepaint/paint pass, which invalidates gpui-fast view
+        // retention across the entire window.
         div()
             .size_full()
             .min_h_0()
@@ -13096,7 +13099,6 @@ impl Render for TimelineSurfaceView {
                     })
                 })
             }))
-            .contain_text_selection(containment_id)
             .into_any_element()
     }
 }
@@ -13234,6 +13236,7 @@ fn session_group_pane_drop_region(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarGroupDragState {
+    runtime_id: String,
     group_id: String,
     scope: SidebarOrganizationScope,
 }
@@ -13247,6 +13250,7 @@ enum SidebarOrganizationDropPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarOrganizationDropTarget {
+    runtime_id: String,
     moving: Vec<SidebarOrganizationItem>,
     target: SidebarOrganizationItem,
     position: SidebarOrganizationDropPosition,
@@ -13254,6 +13258,9 @@ struct SidebarOrganizationDropTarget {
 
 #[derive(Clone)]
 struct SidebarProjectMenuTarget {
+    runtime_id: String,
+    is_focal: bool,
+    editable: bool,
     project_id: ProjectId,
     /// The name the menu shows, which is the reader's language for the
     /// temporary session project.
@@ -13266,6 +13273,9 @@ struct SidebarProjectMenuTarget {
 }
 
 struct SidebarFolderMenuTarget {
+    runtime_id: String,
+    is_focal: bool,
+    editable: bool,
     folder_id: String,
     folder_name: String,
     project_id: Option<String>,
@@ -13273,13 +13283,16 @@ struct SidebarFolderMenuTarget {
     auto_archive_after_days: Option<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SidebarToolbarMoreMenuState {
     strings: &'static Strings,
     hierarchy_mode: SidebarHierarchyMode,
     batch_mode: bool,
     sessions_empty: bool,
     import_disabled: bool,
+    target_runtime_id: Option<String>,
+    target_editable: bool,
+    is_grouped_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14080,8 +14093,10 @@ pub struct VibexWorkbench {
     /// preview does not auto-close while the pointer is over the menu.
     sidebar_menu_hover_latch: bool,
     sidebar_context_menu_target: Option<SidebarContextMenuTarget>,
+    sidebar_context_menu_runtime_id: Option<String>,
     sidebar_context_menu_id: Option<EntityId>,
     sidebar_project_appearance_popover: Option<String>,
+    sidebar_project_appearance_popover_runtime_id: Option<String>,
     sidebar_project_logo_upload_task: Option<Task<()>>,
     /// The in-flight background-image picker, if any. Holding it keeps a second
     /// import from starting while the first is still reading its file.
@@ -14163,12 +14178,9 @@ pub struct VibexWorkbench {
     /// detail read failed, keyed by `(session_id, row_id)` so failed reads do
     /// not spin on every render.
     timeline_inline_attachment_detail_failed: BTreeSet<(String, String)>,
-    remote_sidebar_organization_revision: Option<u64>,
-    remote_sidebar_queue_sync_disabled: bool,
-    pending_remote_sidebar_mutations: VecDeque<PendingRemoteSidebarMutation>,
-    remote_sidebar_mutation_task: Option<Task<()>>,
-    remote_sidebar_sync_generation: u64,
-    remote_sidebar_mutation_epoch: u64,
+    /// Per-runtime sidebar sync state, independent remote mutation queues, and
+    /// isolated projection caches keyed by `runtime_id`.
+    sidebar_store: RuntimeSidebarStore,
     /// Monotonic counter incremented on every authority switch so detached
     /// background submission callbacks from a previous authority never mutate
     /// the newly installed authority's workbench state.
@@ -14276,6 +14288,8 @@ pub struct VibexWorkbench {
     pending_scoped_new_session_runtime: Option<String>,
     /// Optional project target paired with `pending_scoped_new_session_runtime`.
     pending_scoped_new_session_project: Option<ProjectId>,
+    /// Whether `pending_scoped_new_session_runtime` should also open the project picker menu on arrival.
+    pending_scoped_new_project_menu: bool,
     /// Background L1 mirror pump keeping `"local"` live while a remote is focal.
     local_sidebar_pump_task: Option<Task<()>>,
     /// Active drop target (runtime id + before/after) while dragging an instance tab or grouped section.
@@ -14617,7 +14631,6 @@ pub struct VibexWorkbench {
     optimistic_session_deletion_reconciliation_pending: bool,
     optimistic_project_deletion_reconciliation_pending: bool,
     sidebar_state: SidebarState,
-    sidebar_projection_revision: u64,
     /// The inputs the legacy sidebar-folder migration last ran against.
     ///
     /// The migration is a whole-sidebar index build, and a folder that is
@@ -14627,10 +14640,10 @@ pub struct VibexWorkbench {
     /// folders)`: every sidebar mutation bumps the projection revision, and
     /// the counts catch a list that changed without one.
     legacy_folder_reconcile_inputs: Option<(u64, usize, usize, usize)>,
-    sidebar_projection_cache: Option<SidebarProjectionCache>,
     sidebar_scroll: gpui::ScrollHandle,
     selected_session_scroll_anchor: gpui::ScrollAnchor,
     sidebar_batch_mode: bool,
+    sidebar_batch_runtime_id: Option<String>,
     /// Which sessions the column paints, chosen from the toolbar's filter.
     ///
     /// Presentation state, so it lives on the shell rather than in the
@@ -14650,7 +14663,11 @@ pub struct VibexWorkbench {
     /// cost scale with the tree times the number of folders. The map is empty
     /// outside batch mode, where no checkbox asks for it.
     sidebar_folder_batch_ids: BTreeMap<String, Vec<String>>,
+    /// Per-runtime folder batch session map for non-focal runtimes when batch
+    /// mode is active, preventing folder id collisions across instances.
+    sidebar_folder_batch_ids_by_runtime: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     sidebar_rename_target: Option<SidebarRenameTarget>,
+    sidebar_rename_runtime_id: Option<String>,
     sidebar_rename_error: Option<String>,
     project_rename_pending: bool,
     project_rename_task: Option<Task<()>>,
@@ -14707,14 +14724,18 @@ pub struct VibexWorkbench {
     /// map is cleared with the pane views it is mounted beside.
     composer_views: BTreeMap<String, Entity<ComposerView>>,
     sidebar_organization_drop_target: Option<SidebarOrganizationDropTarget>,
-    sidebar_organization_root_drop_target:
-        Option<(Vec<SidebarOrganizationItem>, SidebarOrganizationScope)>,
+    sidebar_organization_root_drop_target: Option<(
+        String,
+        Vec<SidebarOrganizationItem>,
+        SidebarOrganizationScope,
+    )>,
     sidebar_auto_archive_task: Option<Task<()>>,
     sidebar_organization_task: Option<Task<()>>,
     session_group_presentation_task: Option<Task<()>>,
     session_group_presentation_recovery_pending: bool,
     new_session_agent_drop_target: Option<NewSessionAgentDropTarget>,
     collapsed_project_restore: Option<BTreeSet<String>>,
+    collapsed_project_restore_by_runtime: BTreeMap<String, BTreeSet<String>>,
     selected_session_id: Option<VibexSessionId>,
     pending_new_session: Option<PendingNewSession>,
     pending_new_session_titles: HashMap<String, String>,
@@ -14795,6 +14816,7 @@ pub struct VibexWorkbench {
     new_session_workspace: NewSessionWorkspaceState,
     new_session_instance_menu_open: bool,
     pending_new_session_workspace_setup: Option<NewSessionOpenTarget>,
+    pending_new_session_open_project_menu: bool,
     new_session_workspace_mode_menu_open: bool,
     new_session_worktree_input_syncing: bool,
     new_session_eligibility_error: Option<String>,
@@ -16705,8 +16727,10 @@ impl VibexWorkbench {
             sidebar_hover_preview_close_task: None,
             sidebar_menu_hover_latch: false,
             sidebar_context_menu_target: None,
+            sidebar_context_menu_runtime_id: None,
             sidebar_context_menu_id: None,
             sidebar_project_appearance_popover: None,
+            sidebar_project_appearance_popover_runtime_id: None,
             sidebar_project_logo_upload_task: None,
             background_image_upload_task: None,
             sidebar_resize_drag: None,
@@ -16746,12 +16770,7 @@ impl VibexWorkbench {
             remote_client: None,
             remote_ui_browser_service: None,
             timeline_inline_attachment_detail_failed: BTreeSet::new(),
-            remote_sidebar_organization_revision: None,
-            remote_sidebar_queue_sync_disabled: false,
-            pending_remote_sidebar_mutations: VecDeque::new(),
-            remote_sidebar_mutation_task: None,
-            remote_sidebar_sync_generation: 0,
-            remote_sidebar_mutation_epoch: 0,
+            sidebar_store: RuntimeSidebarStore::default(),
             authority_generation: 0,
             ssh_provisioning: None,
             ssh_provisioning_start_task: None,
@@ -16798,6 +16817,7 @@ impl VibexWorkbench {
             pending_scoped_session_locate: false,
             pending_scoped_new_session_runtime: None,
             pending_scoped_new_session_project: None,
+            pending_scoped_new_project_menu: false,
             local_sidebar_pump_task: None,
             sidebar_runtime_drop_target: None,
             sidebar_runtime_dragging_id: None,
@@ -16951,18 +16971,19 @@ impl VibexWorkbench {
             optimistic_session_deletion_reconciliation_pending: false,
             optimistic_project_deletion_reconciliation_pending: false,
             sidebar_state,
-            sidebar_projection_revision: 0,
             legacy_folder_reconcile_inputs: None,
-            sidebar_projection_cache: None,
             sidebar_scroll,
             selected_session_scroll_anchor,
             sidebar_batch_mode: false,
+            sidebar_batch_runtime_id: None,
             sidebar_session_filter: SidebarSessionFilters::default(),
             sidebar_move_selected_items: BTreeSet::new(),
             sidebar_move_selection_anchor: None,
             sidebar_selection_index: SidebarSelectionIndex::default(),
             sidebar_folder_batch_ids: BTreeMap::new(),
+            sidebar_folder_batch_ids_by_runtime: BTreeMap::new(),
             sidebar_rename_target: None,
+            sidebar_rename_runtime_id: None,
             sidebar_rename_error: None,
             project_rename_pending: false,
             project_rename_task: None,
@@ -16994,6 +17015,7 @@ impl VibexWorkbench {
             session_group_presentation_recovery_pending: false,
             new_session_agent_drop_target: None,
             collapsed_project_restore: None,
+            collapsed_project_restore_by_runtime: BTreeMap::new(),
             selected_session_id: selected_session_id.clone(),
             pending_new_session: None,
             pending_new_session_titles: HashMap::new(),
@@ -17025,6 +17047,7 @@ impl VibexWorkbench {
             new_session_workspace,
             new_session_instance_menu_open: false,
             pending_new_session_workspace_setup: None,
+            pending_new_session_open_project_menu: false,
             new_session_workspace_mode_menu_open: false,
             new_session_worktree_input_syncing: false,
             new_session_eligibility_error: None,
@@ -19058,8 +19081,10 @@ impl VibexWorkbench {
     /// Legacy or unknown remote runtimes that do not advertise either kind
     /// still rely on the Desktop client to dispatch queued messages locally.
     pub(super) fn remote_authority_dispatches_composer_queue(&self) -> bool {
-        self.remote_client.is_some()
-            && !self.remote_sidebar_queue_sync_disabled
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return false;
+        };
+        !self.sidebar_store.queue_sync_disabled(&runtime_id)
             && matches!(
                 self.remote_server_kind(),
                 Some(
@@ -19124,7 +19149,6 @@ impl VibexWorkbench {
         self.composer_queue_interrupted_session_ids = parked.interrupted_session_ids;
         self.composer_queue_steering_dispatches = parked.steering_dispatches;
         self.composer_queue_dispatch_fences = parked.dispatch_fences;
-        self.remote_sidebar_queue_sync_disabled = false;
     }
 
     fn park_active_optimistic_submissions(&mut self, authority: &str) {
@@ -19316,16 +19340,22 @@ impl VibexWorkbench {
             self.in_flight_native_steer_message_ids
                 .insert(to, session_id);
         }
-        for queued in &mut self.pending_remote_sidebar_mutations {
-            if queued.local_enqueued_message_id == Some(from) {
-                queued.local_enqueued_message_id = Some(to);
-            }
-            remap_remote_sidebar_queued_message_id(&mut queued.mutation, from, to);
+        if let Some(runtime_id) = self.active_remote_runtime_id() {
+            self.sidebar_store
+                .for_each_pending_mutation_mut(&runtime_id, |queued| {
+                    if queued.local_enqueued_message_id == Some(from) {
+                        queued.local_enqueued_message_id = Some(to);
+                    }
+                    remap_remote_sidebar_queued_message_id(&mut queued.mutation, from, to);
+                });
         }
     }
 
     fn apply_remote_composer_queue_snapshot(&mut self, view: &SidebarOrganizationView) {
-        if self.remote_sidebar_queue_sync_disabled {
+        if self
+            .active_remote_runtime_id()
+            .is_some_and(|runtime_id| self.sidebar_store.queue_sync_disabled(&runtime_id))
+        {
             return;
         }
         let mut remaining_old = std::mem::take(&mut self.composer_queue);
@@ -19484,7 +19514,10 @@ impl VibexWorkbench {
         mutation: vibex_core::RemoteSidebarOrganizationMutation,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return;
+        };
+        if self.sidebar_store.queue_sync_disabled(&runtime_id) {
             return;
         }
         self.enqueue_remote_sidebar_mutation(mutation, cx);
@@ -19495,9 +19528,13 @@ impl VibexWorkbench {
         message: &ComposerQueueMessage,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return;
+        };
+        if self.sidebar_store.queue_sync_disabled(&runtime_id) {
             return;
         }
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
         let mutation = if let Some(scheduled_at_ms) = message.scheduled_at_ms {
             vibex_core::RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
                 session_id: message.session_id.as_str().to_string(),
@@ -19516,30 +19553,31 @@ impl VibexWorkbench {
                 desired_runtime: Some(message.desired_runtime.clone()),
             }
         };
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: None,
                 local_created_group_id: None,
                 local_enqueued_message_id: Some(message.id),
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn sync_unsynced_remote_composer_queue_messages(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return;
+        };
+        if self.sidebar_store.queue_sync_disabled(&runtime_id) {
             return;
         }
         let pending_new_session_id = self
             .pending_new_session
             .as_ref()
             .map(|pending| &pending.session_id);
-        let already_pending: BTreeSet<u64> = self
-            .pending_remote_sidebar_mutations
-            .iter()
-            .filter_map(|pending| pending.local_enqueued_message_id)
-            .collect();
+        let already_pending = self.sidebar_store.pending_enqueued_message_ids(&runtime_id);
         let unsynced: Vec<ComposerQueueMessage> = self
             .composer_queue
             .iter()
@@ -19566,7 +19604,9 @@ impl VibexWorkbench {
         // custom folders or ordering yet, so switching away and back always
         // restores queued messages from the remote authority.
         self.apply_remote_composer_queue_snapshot(&view);
-        self.remote_sidebar_organization_revision = Some(snapshot.revision);
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.sidebar_store
+            .set_organization_revision(&runtime_id, Some(snapshot.revision));
         self.ui_state.sidebar.organization = merge_remote_sidebar_organization_state(
             &self.ui_state.sidebar.organization,
             &view.organization,
@@ -19586,8 +19626,1955 @@ impl VibexWorkbench {
         self.ui_state.sidebar.project_location_preferences = view.project_location_preferences;
         // `hierarchy_mode` and `session_sort` are global shell preferences and
         // stay controlled by this Desktop shell.
+        self.sidebar_mirrors
+            .update_organization(&runtime_id, snapshot.clone());
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
+    }
+
+    fn apply_parked_remote_sidebar_organization_snapshot(
+        &mut self,
+        runtime_id: &str,
+        authority: &str,
+        snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
+    ) {
+        let view = SidebarOrganizationView::from_remote(snapshot);
+        self.sidebar_store
+            .set_organization_revision(runtime_id, Some(snapshot.revision));
+        self.ui_state
+            .sidebar
+            .mutate_arrangement_for(authority, |arrangement| {
+                arrangement.organization = merge_remote_sidebar_organization_state(
+                    &arrangement.organization,
+                    &view.organization,
+                );
+                arrangement.project_order = view.project_order.clone();
+                arrangement.workspace_order = view.workspace_order.clone();
+                arrangement.collapsed_project_ids = view.collapsed_project_ids.clone();
+                arrangement.collapsed_workspace_ids = view.collapsed_workspace_ids.clone();
+                arrangement.pinned_session_ids = view.pinned_session_ids.clone();
+                arrangement.session_order = view.session_order.clone();
+                arrangement.session_order_anchored_at_ms = view.session_order_anchored_at_ms;
+                arrangement.project_appearances = view.project_appearances.clone();
+                arrangement.worktree_titles = view.worktree_titles.clone();
+                arrangement.project_location_preferences =
+                    view.project_location_preferences.clone();
+            });
+        self.sidebar_mirrors
+            .update_organization(runtime_id, snapshot.clone());
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.queue_agent_ui_state();
+    }
+
+    fn active_remote_runtime_id(&self) -> Option<String> {
+        self.remote_client
+            .as_ref()
+            .map(|client| client.runtime_id.clone())
+    }
+
+    fn active_sidebar_runtime_id(&self) -> String {
+        self.active_remote_runtime_id()
+            .unwrap_or_else(|| self.runtime_registry.active_runtime_id().to_string())
+    }
+
+    fn sidebar_authority_for_runtime(&self, runtime_id: &str) -> String {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            return SidebarUiState::LOCAL_AUTHORITY.to_string();
+        }
+        if let Some(client) = self.runtime_pool.online_client(runtime_id) {
+            return remote_authority_key(&client.credential);
+        }
+        if let Some(client) = self
+            .remote_client
+            .as_ref()
+            .filter(|client| client.runtime_id == runtime_id)
+        {
+            return remote_authority_key(&client.credential);
+        }
+        if let Some(runtime) = self.runtime_registry.remote(runtime_id) {
+            return remote_authority_key(&runtime.credential);
+        }
+        format!("server:{runtime_id}")
+    }
+
+    fn sidebar_mutation_backend_for_runtime(&self, runtime_id: &str) -> Option<BackendFacade> {
+        self.backend_facade_for_runtime(runtime_id).or_else(|| {
+            self.remote_client
+                .as_ref()
+                .filter(|client| client.runtime_id == runtime_id)
+                .and_then(|_| self.backend.clone())
+        })
+    }
+
+    fn sidebar_organization_view_for_runtime(&self, runtime_id: &str) -> SidebarOrganizationView {
+        let authority = self.sidebar_authority_for_runtime(runtime_id);
+        if self.ui_state.sidebar.active_authority() == authority {
+            return self.sidebar_organization_view();
+        }
+        let mut view = self
+            .sidebar_mirrors
+            .get(runtime_id)
+            .and_then(|mirror| mirror.organization.as_ref())
+            .map(SidebarOrganizationView::from_remote)
+            .unwrap_or_default();
+        if let Some(parked) = self.ui_state.sidebar.authority_arrangements.get(&authority) {
+            view.organization = parked.organization.clone();
+            view.collapsed_project_ids = parked.collapsed_project_ids.clone();
+            view.collapsed_workspace_ids = parked.collapsed_workspace_ids.clone();
+            view.pinned_session_ids = parked.pinned_session_ids.clone();
+            view.session_order = parked.session_order.clone();
+            view.session_order_anchored_at_ms = parked.session_order_anchored_at_ms;
+            view.project_order = parked.project_order.clone();
+            view.workspace_order = parked.workspace_order.clone();
+            view.project_appearances = parked.project_appearances.clone();
+            view.worktree_titles = parked.worktree_titles.clone();
+            view.project_location_preferences = parked.project_location_preferences.clone();
+        }
+        view.hierarchy_mode = self.ui_state.sidebar.hierarchy_mode;
+        view
+    }
+
+    fn sidebar_runtime_render_context(
+        &self,
+        runtime_id: &str,
+        is_focal: bool,
+        editable: bool,
+    ) -> Rc<SidebarRuntimeRenderContext> {
+        let authority_key = self.sidebar_authority_for_runtime(runtime_id);
+        let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
+        Rc::new(SidebarRuntimeRenderContext {
+            runtime_id: runtime_id.to_string(),
+            authority_key,
+            is_focal,
+            editable,
+            org_view,
+        })
+    }
+
+    fn sidebar_rename_runtime_id(&self) -> String {
+        self.sidebar_rename_runtime_id
+            .clone()
+            .unwrap_or_else(|| self.active_sidebar_runtime_id())
+    }
+
+    fn sidebar_rename_runtime_matches(&self, runtime_id: &str) -> bool {
+        match self.sidebar_rename_runtime_id.as_deref() {
+            Some(target_rt) => target_rt == runtime_id,
+            None => self.active_sidebar_runtime_id() == runtime_id,
+        }
+    }
+
+    fn sidebar_context_menu_runtime_matches(&self, runtime_id: &str) -> bool {
+        match self.sidebar_context_menu_runtime_id.as_deref() {
+            Some(target_rt) => target_rt == runtime_id,
+            None => self.active_sidebar_runtime_id() == runtime_id,
+        }
+    }
+
+    fn sidebar_project_appearance_popover_matches(
+        &self,
+        runtime_id: &str,
+        project_id: &str,
+    ) -> bool {
+        self.sidebar_project_appearance_popover.as_deref() == Some(project_id)
+            && match self
+                .sidebar_project_appearance_popover_runtime_id
+                .as_deref()
+            {
+                Some(target_rt) => target_rt == runtime_id,
+                None => self.active_sidebar_runtime_id() == runtime_id,
+            }
+    }
+
+    fn is_focal_sidebar_runtime(&self, runtime_id: &str) -> bool {
+        runtime_id == self.active_sidebar_runtime_id()
+            && self.ui_state.sidebar.active_authority()
+                == self.sidebar_authority_for_runtime(runtime_id)
+    }
+
+    fn sidebar_session_projects_for_runtime(&self, runtime_id: &str) -> BTreeMap<String, String> {
+        if self.is_focal_sidebar_runtime(runtime_id) {
+            return self.sidebar_session_projects();
+        }
+        self.sidebar_mirrors
+            .get(runtime_id)
+            .map(|mirror| {
+                mirror
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        (
+                            session.id.as_str().to_string(),
+                            session.project_id.as_str().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn sidebar_session_workspaces_for_runtime(&self, runtime_id: &str) -> BTreeMap<String, String> {
+        if self.is_focal_sidebar_runtime(runtime_id) {
+            return self.sidebar_session_workspaces();
+        }
+        self.sidebar_mirrors
+            .get(runtime_id)
+            .map(|mirror| {
+                mirror
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        (
+                            session.id.as_str().to_string(),
+                            session.workspace_id.as_str().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn apply_local_collapse_mutation_if_offline(
+        &mut self,
+        runtime_id: &str,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .enqueue_sidebar_mutation_for_runtime(runtime_id, mutation.clone(), cx)
+            .is_err()
+        {
+            let authority = self.sidebar_authority_for_runtime(runtime_id);
+            let _ = self.apply_sidebar_organization_mutation_to_authority(
+                runtime_id, &authority, &mutation, "", "", cx,
+            );
+            cx.notify();
+        }
+    }
+
+    fn sidebar_selected_tab_runtime_id(&self) -> Option<String> {
+        let visible_ids = self.visible_aggregated_runtime_ids();
+        if visible_ids.is_empty() {
+            return None;
+        }
+        let active_id = self.active_sidebar_runtime_id();
+        self.sidebar_multi_instance_selected_tab_id
+            .as_ref()
+            .filter(|id| visible_ids.iter().any(|candidate| candidate == *id))
+            .cloned()
+            .or_else(|| {
+                visible_ids
+                    .iter()
+                    .find(|candidate| **candidate == active_id)
+                    .cloned()
+            })
+            .or_else(|| visible_ids.first().cloned())
+    }
+
+    fn sidebar_toolbar_target_runtime_id(&self) -> Option<String> {
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            Some(self.active_sidebar_runtime_id())
+        } else if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            self.sidebar_selected_tab_runtime_id()
+        } else {
+            None
+        }
+    }
+
+    fn sidebar_runtime_uses_focal_live(&self, runtime_id: &str) -> bool {
+        self.is_focal_sidebar_runtime(runtime_id)
+            && (self.sessions_loaded || self.sidebar_mirrors.get(runtime_id).is_none())
+    }
+
+    fn sidebar_runtime_is_editable(&self, runtime_id: &str) -> bool {
+        runtime_id == LOCAL_RUNTIME_ID
+            || self.sidebar_runtime_uses_focal_live(runtime_id)
+            || self.is_runtime_online(runtime_id)
+    }
+
+    pub(super) fn sidebar_runtime_display_label(&self, runtime_id: &str) -> String {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            self.local_runtime_label()
+        } else {
+            self.runtime_registry
+                .remote(runtime_id)
+                .map(RegisteredRuntime::display_label)
+                .unwrap_or_else(|| runtime_id.to_string())
+        }
+    }
+
+    fn sidebar_runtime_project_ids(&self, runtime_id: &str) -> BTreeSet<String> {
+        if self.sidebar_runtime_uses_focal_live(runtime_id) {
+            self.workspaces
+                .iter()
+                .filter(|(_, ws)| !self.is_bot_home_workspace_record(ws))
+                .map(|(project, _)| project.id.as_str().to_string())
+                .collect()
+        } else {
+            self.sidebar_mirrors
+                .get(runtime_id)
+                .map(|mirror| {
+                    mirror
+                        .projects
+                        .iter()
+                        .map(|project| project.id.as_str().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    fn sidebar_runtime_has_projects(&self, runtime_id: &str) -> bool {
+        !self.sidebar_runtime_project_ids(runtime_id).is_empty()
+    }
+
+    fn sidebar_runtime_has_sessions(&self, runtime_id: &str) -> bool {
+        if self.sidebar_runtime_uses_focal_live(runtime_id) {
+            !self.sessions.is_empty()
+        } else {
+            self.sidebar_mirrors
+                .get(runtime_id)
+                .is_some_and(|mirror| !mirror.sessions.is_empty())
+        }
+    }
+
+    fn sidebar_collapse_restore_active_for_runtime(&self, runtime_id: &str) -> bool {
+        if self.is_focal_sidebar_runtime(runtime_id) {
+            self.collapsed_project_restore.is_some()
+        } else {
+            self.collapsed_project_restore_by_runtime
+                .contains_key(runtime_id)
+        }
+    }
+
+    fn sidebar_toolbar_collapse_is_restore(&self) -> bool {
+        match self.sidebar_toolbar_target_runtime_id() {
+            Some(runtime_id) => self.sidebar_collapse_restore_active_for_runtime(&runtime_id),
+            None => self
+                .visible_aggregated_runtime_ids()
+                .iter()
+                .any(|runtime_id| self.sidebar_collapse_restore_active_for_runtime(runtime_id)),
+        }
+    }
+
+    fn sidebar_toolbar_has_collapsible_projects(&self) -> bool {
+        match self.sidebar_toolbar_target_runtime_id() {
+            Some(runtime_id) => self.sidebar_runtime_has_projects(&runtime_id),
+            None => self
+                .visible_aggregated_runtime_ids()
+                .iter()
+                .any(|runtime_id| self.sidebar_runtime_has_projects(runtime_id)),
+        }
+    }
+
+    fn sidebar_batch_runtime_id(&self) -> String {
+        self.sidebar_batch_runtime_id
+            .clone()
+            .or_else(|| self.sidebar_toolbar_target_runtime_id())
+            .unwrap_or_else(|| self.active_sidebar_runtime_id())
+    }
+
+    fn sidebar_batch_runtime_matches(&self, runtime_id: &str) -> bool {
+        self.sidebar_batch_mode
+            && self
+                .sidebar_batch_runtime_id
+                .as_deref()
+                .is_some_and(|batch_rt| batch_rt == runtime_id)
+    }
+
+    fn sidebar_row_shows_batch_checkbox(&self, runtime_id: &str, editable: bool) -> bool {
+        if !self.sidebar_batch_mode || !editable {
+            return false;
+        }
+        if self.ui_state.sidebar.runtime_scope.is_aggregated()
+            && !self.ui_state.sidebar.multi_instance_layout.is_tabs()
+        {
+            true
+        } else {
+            self.sidebar_toolbar_target_runtime_id().as_deref() == Some(runtime_id)
+        }
+    }
+
+    fn exit_sidebar_batch_mode(&mut self) {
+        self.sidebar_batch_mode = false;
+        self.sidebar_batch_runtime_id = None;
+        self.sidebar_state.clear_selection();
+    }
+
+    fn sync_sidebar_batch_mode_on_tab_change(&mut self, target_runtime_id: &str) {
+        if !self.sidebar_batch_mode {
+            return;
+        }
+        if self.sidebar_batch_runtime_id.as_deref() == Some(target_runtime_id) {
+            return;
+        }
+        self.sidebar_state.clear_selection();
+        if self.sidebar_runtime_is_editable(target_runtime_id) {
+            self.sidebar_batch_runtime_id = Some(target_runtime_id.to_string());
+        } else {
+            self.sidebar_batch_mode = false;
+            self.sidebar_batch_runtime_id = None;
+        }
+    }
+
+    fn toggle_sidebar_project_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.toggle_sidebar_project(project_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let collapsed = !view.collapsed_project_ids.contains(project_id);
+        self.collapsed_project_restore_by_runtime.remove(runtime_id);
+        self.apply_local_collapse_mutation_if_offline(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed {
+                project_id: project_id.to_string(),
+                collapsed,
+            },
+            cx,
+        );
+    }
+
+    fn activate_and_toggle_sidebar_workspace_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        workspace: WorkspaceRecord,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.activate_and_toggle_sidebar_workspace(workspace, cx);
+            return;
+        }
+        let workspace_id = workspace.id.as_str().to_string();
+        let project_id = workspace.project_id.as_str().to_string();
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let was_collapsed = view.collapsed_workspace_ids.contains(&workspace_id);
+        if was_collapsed {
+            let sibling_ids = self
+                .sidebar_mirrors
+                .get(runtime_id)
+                .map(|mirror| {
+                    mirror
+                        .workspaces
+                        .iter()
+                        .filter(|ws| {
+                            ws.project_id.as_str() == project_id && ws.id.as_str() != workspace_id
+                        })
+                        .map(|ws| ws.id.as_str().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for sibling_id in sibling_ids {
+                if !view.collapsed_workspace_ids.contains(&sibling_id) {
+                    self.apply_local_collapse_mutation_if_offline(
+                        runtime_id,
+                        vibex_core::RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed {
+                            workspace_id: sibling_id,
+                            collapsed: true,
+                        },
+                        cx,
+                    );
+                }
+            }
+            self.apply_local_collapse_mutation_if_offline(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed {
+                    workspace_id,
+                    collapsed: false,
+                },
+                cx,
+            );
+        } else {
+            self.apply_local_collapse_mutation_if_offline(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed {
+                    workspace_id,
+                    collapsed: true,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn toggle_sidebar_folder_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        folder_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.toggle_sidebar_folder(folder_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let collapsed = !view.organization.collapsed_folder_ids.contains(folder_id);
+        self.apply_local_collapse_mutation_if_offline(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
+                folder_id: folder_id.to_string(),
+                collapsed,
+            },
+            cx,
+        );
+    }
+
+    fn toggle_sidebar_group_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.toggle_sidebar_group(group_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let collapsed = !view.organization.group_is_collapsed(group_id);
+        self.apply_local_collapse_mutation_if_offline(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupCollapsed {
+                group_id: group_id.to_string(),
+                collapsed,
+            },
+            cx,
+        );
+    }
+
+    fn begin_sidebar_rename_for_runtime(
+        &mut self,
+        runtime_id: String,
+        session_id: VibexSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.begin_sidebar_rename(session_id, window, cx);
+            return;
+        }
+        let Some(title) = self.sidebar_mirrors.get(&runtime_id).and_then(|mirror| {
+            mirror
+                .sessions
+                .iter()
+                .find(|session| session.id == session_id)
+                .map(|session| session.title.clone())
+        }) else {
+            return;
+        };
+        self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(runtime_id);
+        self.sidebar_rename_target = Some(SidebarRenameTarget::Session(session_id));
+        self.sidebar_rename_error = None;
+        self.sidebar_rename_input.update(cx, |input, cx| {
+            input.set_value(title.clone(), window, cx);
+            input.set_selected_range(0..title.len(), cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn begin_sidebar_folder_rename_for_runtime(
+        &mut self,
+        runtime_id: String,
+        folder_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.begin_sidebar_folder_rename(folder_id, window, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(&runtime_id);
+        let Some(name) = view
+            .organization
+            .folder(&folder_id)
+            .map(|folder| folder.name.clone())
+        else {
+            return;
+        };
+        self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(runtime_id);
+        self.sidebar_rename_target = Some(SidebarRenameTarget::Folder(folder_id));
+        self.sidebar_rename_error = None;
+        self.sidebar_rename_input.update(cx, |input, cx| {
+            input.set_value(name.clone(), window, cx);
+            input.set_selected_range(0..name.len(), cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn begin_sidebar_project_rename_for_runtime(
+        &mut self,
+        runtime_id: String,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.begin_sidebar_project_rename(project_id, window, cx);
+            return;
+        }
+        let Some(name) = self.sidebar_mirrors.get(&runtime_id).and_then(|mirror| {
+            mirror
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .map(|project| project.name.clone())
+        }) else {
+            return;
+        };
+        self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(runtime_id);
+        self.sidebar_rename_target = Some(SidebarRenameTarget::Project(project_id));
+        self.sidebar_rename_error = None;
+        self.sidebar_rename_input.update(cx, |input, cx| {
+            input.set_value(name.clone(), window, cx);
+            input.set_selected_range(0..name.len(), cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn begin_sidebar_group_rename_for_runtime(
+        &mut self,
+        runtime_id: String,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.begin_sidebar_group_rename(group_id, window, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(&runtime_id);
+        let Some(name) = view
+            .organization
+            .group(&group_id)
+            .map(|group| group.name.clone())
+        else {
+            return;
+        };
+        self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(runtime_id);
+        self.sidebar_rename_target = Some(SidebarRenameTarget::Group(group_id));
+        self.sidebar_rename_error = None;
+        self.sidebar_rename_input.update(cx, |input, cx| {
+            input.set_value(name.clone(), window, cx);
+            input.set_selected_range(0..name.len(), cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn create_sidebar_folder_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: Option<String>,
+        workspace_id: Option<String>,
+        parent_folder_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.create_sidebar_folder(project_id, workspace_id, parent_folder_id, window, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let preferred_name = locale::text("New Folder", "新建文件夹", "新建資料夾");
+        let Some(default_name) = view.organization.next_available_folder_name_for_workspace(
+            preferred_name,
+            project_id.as_deref(),
+            workspace_id.as_deref(),
+            parent_folder_id.as_deref(),
+        ) else {
+            return;
+        };
+        let reveal_parent_id = parent_folder_id
+            .as_ref()
+            .filter(|id| view.organization.collapsed_folder_ids.contains(id.as_str()))
+            .cloned();
+        let reveal_project_id = project_id
+            .as_ref()
+            .filter(|id| view.collapsed_project_ids.contains(*id))
+            .cloned();
+        let Ok((created_folder_id, _)) = self.enqueue_sidebar_mutation_for_runtime_with_ids(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateFolder {
+                name: default_name,
+                project_id,
+                workspace_id,
+                parent_folder_id,
+            },
+            cx,
+        ) else {
+            return;
+        };
+        if let Some(parent_id) = reveal_parent_id {
+            let _ = self.enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
+                    folder_id: parent_id,
+                    collapsed: false,
+                },
+                cx,
+            );
+        }
+        if let Some(project_id) = reveal_project_id {
+            let _ = self.enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed {
+                    project_id,
+                    collapsed: false,
+                },
+                cx,
+            );
+        }
+        self.begin_sidebar_folder_rename_for_runtime(
+            runtime_id.to_string(),
+            created_folder_id,
+            window,
+            cx,
+        );
+    }
+
+    fn delete_sidebar_folder_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        folder_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.delete_sidebar_folder(folder_id, cx);
+            return;
+        }
+        if self
+            .enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::DeleteFolder {
+                    folder_id: folder_id.to_string(),
+                },
+                cx,
+            )
+            .is_err()
+        {
+            return;
+        }
+        if self.sidebar_rename_runtime_matches(runtime_id)
+            && matches!(
+                &self.sidebar_rename_target,
+                Some(SidebarRenameTarget::Folder(target_id)) if target_id == folder_id
+            )
+        {
+            self.sidebar_rename_target = None;
+            self.sidebar_rename_runtime_id = None;
+            self.sidebar_rename_error = None;
+        }
+        self.clear_sidebar_context_menu_target(cx);
+        cx.notify();
+    }
+
+    fn confirm_delete_sidebar_folder_for_runtime(
+        &mut self,
+        runtime_id: String,
+        folder_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.confirm_delete_sidebar_folder(folder_id, window, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(&runtime_id);
+        if !view.organization.folder_contains_items(&folder_id) {
+            self.delete_sidebar_folder_for_runtime(&runtime_id, &folder_id, cx);
+            return;
+        }
+        let Some(folder_name) = view
+            .organization
+            .folder(&folder_id)
+            .map(|folder| folder.name.clone())
+        else {
+            return;
+        };
+        let title = match self.resolved_locale() {
+            locale::ResolvedLocale::En => format!("Delete '{folder_name}'?"),
+            locale::ResolvedLocale::ZhCn => format!("删除“{folder_name}”？"),
+            locale::ResolvedLocale::ZhTw => format!("刪除「{folder_name}」？"),
+            _ => format!("Delete '{folder_name}'?"),
+        };
+        let description = locale::text(
+            "Projects and sessions inside will return to their default locations. Nested folders will also be deleted.",
+            "其中的项目和会话将回到默认位置，嵌套文件夹也会一并删除。",
+            "其中的專案和工作階段將回到預設位置，巢狀資料夾也會一併刪除。",
+        );
+        let strings = self.strings();
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let runtime_id = runtime_id.clone();
+            let folder_id = folder_id.clone();
+            dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                .title(title.clone())
+                .child(description)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-delete-sidebar-folder")
+                                    .secondary()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-delete-sidebar-folder")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.delete_sidebar_folder_for_runtime(&runtime_id, &folder_id, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn set_sidebar_folder_auto_archive_after_days_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        folder_id: &str,
+        days: Option<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.set_sidebar_folder_auto_archive_after_days(folder_id, days, cx);
+            return;
+        }
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetFolderAutoArchive {
+                folder_id: folder_id.to_string(),
+                days,
+            },
+            cx,
+        );
+    }
+
+    fn archive_sidebar_folder_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        folder_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.archive_sidebar_folder(folder_id, cx);
+            return;
+        }
+        let mut view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let Some(archived) = view
+            .organization
+            .archive_folder(folder_id, unix_timestamp_ms())
+        else {
+            return;
+        };
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::DeleteFolder {
+                folder_id: folder_id.to_string(),
+            },
+            cx,
+        );
+        self.clear_sidebar_context_menu_target(cx);
+        if !archived.session_ids.is_empty() {
+            self.archive_sessions_for_runtime(runtime_id, archived.session_ids, cx);
+        }
+    }
+
+    fn toggle_session_pin_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.toggle_session_pin(session_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let pinned = !view.pinned_session_ids.contains(session_id.as_str());
+        self.set_sessions_pinned_for_runtime(
+            runtime_id,
+            std::slice::from_ref(&session_id.as_str().to_string()),
+            pinned,
+            cx,
+        );
+    }
+
+    fn set_sessions_pinned_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_ids: &[String],
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.set_sessions_pinned(session_ids, pinned, cx);
+            return;
+        }
+        for session_id in session_ids {
+            let _ = self.enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetSessionPinned {
+                    session_id: session_id.clone(),
+                    pinned,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn set_auto_continue_enabled_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_id: VibexSessionId,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.set_auto_continue_enabled(session_id, enabled, cx);
+            return;
+        }
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetSessionAutoContinue {
+                session_id: session_id.as_str().to_string(),
+                enabled,
+            },
+            cx,
+        );
+    }
+
+    fn set_auto_continue_enabled_for_sessions_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_ids: &[String],
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.set_auto_continue_enabled_for_sessions(session_ids, enabled, cx);
+            return;
+        }
+        for session_id in session_ids {
+            let _ = self.enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetSessionAutoContinue {
+                    session_id: session_id.clone(),
+                    enabled,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn set_project_auto_continue_enabled_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: ProjectId,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.set_project_auto_continue_enabled(project_id, enabled, cx);
+            return;
+        }
+        let session_ids = self
+            .sidebar_mirrors
+            .get(runtime_id)
+            .map(|mirror| {
+                mirror
+                    .sessions
+                    .iter()
+                    .filter(|session| session.project_id == project_id)
+                    .map(|session| session.id.as_str().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.set_auto_continue_enabled_for_sessions_for_runtime(
+            runtime_id,
+            &session_ids,
+            enabled,
+            cx,
+        );
+    }
+
+    fn toggle_session_group_pin_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.toggle_session_group_pin(group_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let pinned = !view.organization.group_is_pinned(group_id);
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupPinned {
+                group_id: group_id.to_string(),
+                pinned,
+            },
+            cx,
+        );
+    }
+
+    fn set_session_group_auto_continue_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.set_session_group_auto_continue(group_id, enabled, cx);
+            return;
+        }
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupAutoContinue {
+                group_id: group_id.to_string(),
+                enabled,
+            },
+            cx,
+        );
+    }
+
+    fn dissolve_session_group_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.dissolve_session_group(group_id, cx);
+            return;
+        }
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup {
+                group_id: group_id.to_string(),
+            },
+            cx,
+        );
+        self.clear_sidebar_context_menu_target(cx);
+    }
+
+    fn confirm_delete_session_group_for_runtime(
+        &mut self,
+        runtime_id: String,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.confirm_delete_session_group(group_id, window, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(&runtime_id);
+        let Some(members) = view
+            .organization
+            .group(&group_id)
+            .map(|group| group.member_session_ids.clone())
+        else {
+            return;
+        };
+        if members.is_empty() {
+            self.dissolve_session_group_for_runtime(&runtime_id, &group_id, cx);
+            return;
+        }
+        let locale = self.resolved_locale();
+        let strings = self.strings();
+        let entity = cx.weak_entity();
+        let count = members.len();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let runtime_id = runtime_id.clone();
+            let group_id = group_id.clone();
+            dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                .title(sidebar_delete_sessions_title(locale, count))
+                .child(sidebar_delete_group_description(locale, count))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-group-delete")
+                                    .secondary()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-group-delete")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.delete_session_group_for_runtime(&runtime_id, &group_id, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_session_group_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.delete_session_group(group_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let Some(members) = view
+            .organization
+            .group(group_id)
+            .map(|group| group.member_session_ids.clone())
+        else {
+            return;
+        };
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup {
+                group_id: group_id.to_string(),
+            },
+            cx,
+        );
+        self.clear_sidebar_context_menu_target(cx);
+        for session_id in members {
+            if let Ok(session_id) = VibexSessionId::parse(&session_id) {
+                self.delete_session_for_runtime(runtime_id, session_id, cx);
+            }
+        }
+    }
+
+    fn archive_session_group_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.archive_session_group(group_id, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let Some(members) = view
+            .organization
+            .group(group_id)
+            .map(|group| group.member_session_ids.clone())
+        else {
+            return;
+        };
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup {
+                group_id: group_id.to_string(),
+            },
+            cx,
+        );
+        self.clear_sidebar_context_menu_target(cx);
+        if !members.is_empty() {
+            self.archive_sessions_for_runtime(runtime_id, members, cx);
+        }
+    }
+
+    fn add_sessions_to_group_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        session_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.add_sessions_to_group_from_menu(group_id, session_ids, cx);
+            return;
+        }
+        let mut view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let session_workspaces = self.sidebar_session_workspaces_for_runtime(runtime_id);
+        if !view
+            .organization
+            .add_sessions_to_group(group_id, session_ids, &session_workspaces)
+        {
+            return;
+        }
+        let next_members = view
+            .organization
+            .group(group_id)
+            .map(|group| group.member_session_ids.clone())
+            .unwrap_or_default();
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupMembers {
+                group_id: group_id.to_string(),
+                session_ids: next_members,
+            },
+            cx,
+        );
+    }
+
+    fn remove_sessions_from_groups_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.remove_sessions_from_groups_from_menu(session_ids, cx);
+            return;
+        }
+        let mut view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let memberships = session_ids
+            .iter()
+            .filter_map(|session_id| {
+                view.organization
+                    .group_of_session(session_id)
+                    .map(|group_id| (group_id.to_string(), session_id.clone()))
+            })
+            .collect::<Vec<_>>();
+        let mut changed_groups = BTreeSet::new();
+        for (group_id, session_id) in memberships {
+            if view
+                .organization
+                .remove_sessions_from_group(&group_id, std::slice::from_ref(&session_id))
+            {
+                changed_groups.insert(group_id);
+            }
+        }
+        for group_id in changed_groups {
+            let next_members = view
+                .organization
+                .group(&group_id)
+                .map(|group| group.member_session_ids.clone())
+                .unwrap_or_default();
+            let _ = self.enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetGroupMembers {
+                    group_id,
+                    session_ids: next_members,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn reorder_group_members_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        group_id: &str,
+        moving_ids: &[String],
+        target_id: &str,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.reorder_group_members(group_id, moving_ids, target_id, after, cx);
+            return;
+        }
+        let mut view = self.sidebar_organization_view_for_runtime(runtime_id);
+        if !view
+            .organization
+            .reorder_group_members(group_id, moving_ids, target_id, after)
+        {
+            cx.notify();
+            return;
+        }
+        let next_members = view
+            .organization
+            .group(group_id)
+            .map(|group| group.member_session_ids.clone())
+            .unwrap_or_default();
+        let _ = self.enqueue_sidebar_mutation_for_runtime(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupMembers {
+                group_id: group_id.to_string(),
+                session_ids: next_members,
+            },
+            cx,
+        );
+    }
+
+    fn rename_session_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_id: VibexSessionId,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.rename_session(session_id, title, cx);
+            return;
+        }
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(runtime_id) else {
+            self.cancel_sidebar_rename(cx);
+            return;
+        };
+        self.sidebar_mirrors
+            .rename_session(runtime_id, &session_id, &title);
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.sidebar_rename_target = None;
+        self.sidebar_rename_runtime_id = None;
+        self.sidebar_rename_error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .rename_session(MutationRequest::new(RenameAgentSessionRequest {
+                    session_id,
+                    title,
+                }))
+                .await
+        });
+        cx.spawn(
+            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+                let _ = runner.await;
+            },
+        )
+        .detach();
+    }
+
+    fn rename_project_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: ProjectId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.rename_project(project_id, name, cx);
+            return;
+        }
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(runtime_id) else {
+            self.cancel_sidebar_rename(cx);
+            return;
+        };
+        self.sidebar_mirrors
+            .rename_project(runtime_id, &project_id, &name);
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.sidebar_rename_target = None;
+        self.sidebar_rename_runtime_id = None;
+        self.sidebar_rename_error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .workspace()
+                .rename_project(MutationRequest::new(RenameProjectRequest {
+                    project_id,
+                    name,
+                }))
+                .await
+        });
+        cx.spawn(
+            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+                let _ = runner.await;
+            },
+        )
+        .detach();
+    }
+
+    fn archive_session_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.archive_session(session_id, cx);
+            return;
+        }
+        self.archive_sessions_for_runtime(runtime_id, vec![session_id.as_str().to_string()], cx);
+    }
+
+    fn archive_sessions_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.archive_sessions(session_ids, cx);
+            return;
+        }
+        if self.sidebar_batch_runtime_matches(runtime_id) {
+            self.exit_sidebar_batch_mode();
+        }
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(runtime_id) else {
+            cx.notify();
+            return;
+        };
+        let parsed = session_ids
+            .iter()
+            .filter_map(|id| VibexSessionId::parse(id).ok())
+            .collect::<Vec<_>>();
+        if parsed.is_empty() {
+            cx.notify();
+            return;
+        }
+        for id in &parsed {
+            self.sidebar_mirrors.remove_session(runtime_id, id);
+        }
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.clear_sidebar_context_menu_target(cx);
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            for session_id in parsed {
+                let _ = backend
+                    .agent()
+                    .archive_session(MutationRequest::new(session_id))
+                    .await;
+            }
+        });
+        cx.spawn(
+            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+                let _ = runner.await;
+            },
+        )
+        .detach();
+    }
+
+    fn confirm_delete_sessions_for_runtime(
+        &mut self,
+        runtime_id: String,
+        session_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.confirm_delete_sessions(session_ids, window, cx);
+            return;
+        }
+        let count = session_ids.len();
+        if count == 0 {
+            return;
+        }
+        let strings = self.strings();
+        let locale = self.resolved_locale();
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let runtime_id = runtime_id.clone();
+            let session_ids = session_ids.clone();
+            dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                .title(sidebar_delete_sessions_title(locale, count))
+                .child(sidebar_delete_sessions_description(locale, count))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-batch-delete")
+                                    .secondary()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-batch-delete")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let session_ids = session_ids.clone();
+                    let _ = entity.update(cx, |this, cx| {
+                        this.delete_sessions_for_runtime(&runtime_id, session_ids, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_sessions_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.delete_sessions(session_ids, cx);
+            return;
+        }
+        if self.sidebar_batch_runtime_matches(runtime_id) {
+            self.exit_sidebar_batch_mode();
+        }
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(runtime_id) else {
+            cx.notify();
+            return;
+        };
+        let parsed = session_ids
+            .iter()
+            .filter_map(|id| VibexSessionId::parse(id).ok())
+            .collect::<Vec<_>>();
+        if parsed.is_empty() {
+            cx.notify();
+            return;
+        }
+        for id in &parsed {
+            self.sidebar_mirrors.remove_session(runtime_id, id);
+        }
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.clear_sidebar_context_menu_target(cx);
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            for session_id in parsed {
+                let _ = backend
+                    .agent()
+                    .delete_session(MutationRequest::new(session_id))
+                    .await;
+            }
+        });
+        cx.spawn(
+            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+                let _ = runner.await;
+            },
+        )
+        .detach();
+    }
+
+    fn confirm_delete_session_for_runtime(
+        &mut self,
+        runtime_id: String,
+        session_id: VibexSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.confirm_delete_session(session_id, window, cx);
+            return;
+        }
+        let title = self
+            .sidebar_mirrors
+            .get(&runtime_id)
+            .and_then(|mirror| {
+                mirror
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == session_id)
+                    .map(|session| session.title.clone())
+            })
+            .unwrap_or_else(|| session_id.as_str().to_string());
+        let strings = self.strings();
+        let locale = self.resolved_locale();
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let runtime_id = runtime_id.clone();
+            let session_id = session_id.clone();
+            dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                .title(strings.sidebar_confirm_delete_session)
+                .child(sidebar_delete_session_description(locale, &title))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-delete-session")
+                                    .secondary()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-delete-session")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.delete_session_for_runtime(&runtime_id, session_id.clone(), cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_session_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.delete_session(session_id, cx);
+            return;
+        }
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(runtime_id) else {
+            return;
+        };
+        self.sidebar_mirrors.remove_session(runtime_id, &session_id);
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.clear_sidebar_context_menu_target(cx);
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let _ = backend
+                .agent()
+                .delete_session(MutationRequest::new(session_id))
+                .await;
+        });
+        cx.spawn(
+            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+                let _ = runner.await;
+            },
+        )
+        .detach();
+    }
+
+    fn confirm_delete_project_for_runtime(
+        &mut self,
+        runtime_id: String,
+        project_id: ProjectId,
+        project_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.confirm_delete_project(project_id, project_label, window, cx);
+            return;
+        }
+        let name = if !project_label.is_empty() {
+            project_label
+        } else {
+            self.sidebar_mirrors
+                .get(&runtime_id)
+                .and_then(|mirror| {
+                    mirror
+                        .projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .map(|project| project.name.clone())
+                })
+                .unwrap_or_else(|| project_id.as_str().to_string())
+        };
+        let strings = self.strings();
+        let locale = self.resolved_locale();
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let runtime_id = runtime_id.clone();
+            let project_id = project_id.clone();
+            dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                .title(strings.sidebar_confirm_delete_project)
+                .child(sidebar_delete_project_description(locale, &name))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-delete-project")
+                                    .secondary()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-delete-project")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.delete_project_for_runtime(&runtime_id, project_id.clone(), cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_project_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.delete_project(project_id, cx);
+            return;
+        }
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(runtime_id) else {
+            return;
+        };
+        self.sidebar_mirrors.remove_project(runtime_id, &project_id);
+        self.sidebar_store.invalidate_projection(runtime_id);
+        self.clear_sidebar_context_menu_target(cx);
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let _ = backend
+                .workspace()
+                .delete_project(MutationRequest::new(project_id))
+                .await;
+        });
+        cx.spawn(
+            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+                let _ = runner.await;
+            },
+        )
+        .detach();
+    }
+
+    fn apply_sidebar_organization_mutation_to_authority(
+        &mut self,
+        runtime_id: &str,
+        authority: &str,
+        mutation: &vibex_core::RemoteSidebarOrganizationMutation,
+        folder_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        (
+            SidebarMutationOutcome,
+            vibex_core::RemoteSidebarOrganizationSnapshot,
+        ),
+        SidebarMutationRejection,
+    > {
+        let showing_that_authority = self.ui_state.sidebar.active_authority() == authority;
+        let mut view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let (session_projects, session_workspaces) = if showing_that_authority {
+            (
+                self.sidebar_session_projects(),
+                self.sidebar_session_workspaces(),
+            )
+        } else if let Some(mirror) = self.sidebar_mirrors.get(runtime_id) {
+            if matches!(
+                mutation,
+                vibex_core::RemoteSidebarOrganizationMutation::MoveItems { .. }
+            ) {
+                let ordered_project_ids = mirror
+                    .projects
+                    .iter()
+                    .map(|project| project.id.as_str().to_string())
+                    .collect::<Vec<_>>();
+                let ordered_session_ids = mirror
+                    .sessions
+                    .iter()
+                    .filter(|session| session.deleted_at_ms.is_none())
+                    .map(|session| session.id.as_str().to_string())
+                    .collect::<Vec<_>>();
+                view.seed_missing_placements(&ordered_project_ids, &ordered_session_ids);
+            }
+            let session_projects = mirror
+                .sessions
+                .iter()
+                .filter(|session| session.deleted_at_ms.is_none())
+                .map(|session| {
+                    (
+                        session.id.as_str().to_string(),
+                        session.project_id.as_str().to_string(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let session_workspaces = mirror
+                .sessions
+                .iter()
+                .filter(|session| session.deleted_at_ms.is_none())
+                .map(|session| {
+                    (
+                        session.id.as_str().to_string(),
+                        session.workspace_id.as_str().to_string(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            (session_projects, session_workspaces)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+
+        let outcome = view.apply_remote(
+            mutation,
+            &session_projects,
+            &session_workspaces,
+            folder_id,
+            group_id,
+        )?;
+        if let SidebarMutationOutcome::Applied(effect) = &outcome {
+            let seeded_missing_parked = !showing_that_authority
+                && !self
+                    .ui_state
+                    .sidebar
+                    .authority_arrangements
+                    .contains_key(authority);
+            self.ui_state
+                .sidebar
+                .mutate_arrangement_for(authority, |arrangement| {
+                    if seeded_missing_parked || effect.organization {
+                        arrangement.organization = view.organization.clone();
+                        arrangement.project_order = view.project_order.clone();
+                        arrangement.session_order = view.session_order.clone();
+                        arrangement.session_order_anchored_at_ms =
+                            view.session_order_anchored_at_ms;
+                    }
+                    if seeded_missing_parked || effect.navigation {
+                        arrangement.collapsed_project_ids = view.collapsed_project_ids.clone();
+                        arrangement.collapsed_workspace_ids = view.collapsed_workspace_ids.clone();
+                        arrangement.pinned_session_ids = view.pinned_session_ids.clone();
+                        arrangement.workspace_order = view.workspace_order.clone();
+                        arrangement.worktree_titles = view.worktree_titles.clone();
+                        arrangement.project_location_preferences =
+                            view.project_location_preferences.clone();
+                        arrangement.project_appearances = view.project_appearances.clone();
+                    }
+                });
+            if showing_that_authority {
+                if effect.organization {
+                    self.sidebar_state.row_order = self.ui_state.sidebar.session_order.clone();
+                }
+                if effect.navigation {
+                    self.sidebar_state.collapsed_ids =
+                        self.ui_state.sidebar.collapsed_project_ids.clone();
+                    self.sidebar_state.pinned_ids =
+                        self.ui_state.sidebar.pinned_session_ids.clone();
+                    self.ui_state.session.auto_continue_session_overrides =
+                        view.auto_continue_session_overrides.clone();
+                    self.auto_continue_enabled_by_default = view.auto_continue_enabled_by_default;
+                    self.ui_state.session.auto_continue_enabled_by_default =
+                        view.auto_continue_enabled_by_default;
+                    self.auto_continue_disabled_project_ids =
+                        view.auto_continue_disabled_project_ids.clone();
+                    self.ui_state.session.auto_continue_disabled_project_ids =
+                        view.auto_continue_disabled_project_ids.clone();
+                    self.auto_continue_session_ids = view.auto_continue_session_ids.clone();
+                    self.auto_continue_paused_session_ids =
+                        view.auto_continue_paused_session_ids.clone();
+                    self.ui_state.session.auto_continue_paused_session_ids =
+                        view.auto_continue_paused_session_ids.clone();
+                }
+            }
+            if matches!(
+                mutation,
+                vibex_core::RemoteSidebarOrganizationMutation::SetHierarchyMode { .. }
+            ) {
+                self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
+            }
+            self.sidebar_store.invalidate_projection(runtime_id);
+            self.queue_agent_ui_state();
+        }
+        let mut snapshot = if showing_that_authority {
+            self.sidebar_organization_view_for(authority).to_remote()
+        } else {
+            view.to_remote()
+        };
+        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+        snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
+        if matches!(outcome, SidebarMutationOutcome::Applied(_))
+            && self
+                .sidebar_mirrors
+                .update_organization(runtime_id, snapshot.clone())
+        {
+            self.schedule_sidebar_mirror_flush(cx);
+        }
+        Ok((outcome, snapshot))
+    }
+
+    /// Unified runtime-targeted sidebar mutation entrypoint.
+    ///
+    /// Routes `LOCAL_RUNTIME_ID` directly to `LOCAL_AUTHORITY` persistence and
+    /// embedded invalidation, while remote runtimes apply optimistically to
+    /// their own arrangement + mirror and drain serially through their own
+    /// `RuntimeSidebarStore` queue via `backend_facade_for_runtime(runtime_id)`
+    /// without disturbing the focal center workbench.
+    fn enqueue_sidebar_mutation_for_runtime_with_ids(
+        &mut self,
+        runtime_id: &str,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, String), SidebarMutationRejection> {
+        if runtime_id != LOCAL_RUNTIME_ID
+            && self
+                .sidebar_mutation_backend_for_runtime(runtime_id)
+                .is_none()
+        {
+            return Err(SidebarMutationRejection::Rejected);
+        }
+        let authority_key = self.sidebar_authority_for_runtime(runtime_id);
+        let local_folder_id = RequestId::new().to_string();
+        let local_group_id = RequestId::new().to_string();
+        let (outcome, _snapshot) = self.apply_sidebar_organization_mutation_to_authority(
+            runtime_id,
+            &authority_key,
+            &mutation,
+            &local_folder_id,
+            &local_group_id,
+            cx,
+        )?;
+        if runtime_id == LOCAL_RUNTIME_ID {
+            if matches!(outcome, SidebarMutationOutcome::Applied(_)) {
+                self.publish_embedded_sidebar_invalidation();
+                cx.notify();
+            }
+            return Ok((local_folder_id, local_group_id));
+        }
+        if !matches!(outcome, SidebarMutationOutcome::Applied(_)) {
+            return Ok((local_folder_id, local_group_id));
+        }
+        let local_created_folder_id = matches!(
+            mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateFolder { .. }
+        )
+        .then(|| local_folder_id.clone());
+        let local_created_group_id = matches!(
+            mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateGroup { .. }
+        )
+        .then(|| local_group_id.clone());
+        self.sidebar_store.enqueue_mutation(
+            runtime_id,
+            PendingRemoteSidebarMutation {
+                mutation,
+                authority_key,
+                local_created_folder_id,
+                local_created_group_id,
+                local_enqueued_message_id: None,
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id.to_string(), cx);
+        cx.notify();
+        Ok((local_folder_id, local_group_id))
+    }
+
+    fn enqueue_sidebar_mutation_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SidebarMutationRejection> {
+        self.enqueue_sidebar_mutation_for_runtime_with_ids(runtime_id, mutation, cx)
+            .map(|_| ())
+    }
+
+    fn sync_focal_optimistic_organization_to_mirror(&mut self, runtime_id: &str) {
+        let optimistic_snapshot = self.sidebar_organization_view().to_remote();
+        self.sidebar_mirrors
+            .update_organization(runtime_id, optimistic_snapshot);
     }
 
     fn enqueue_remote_sidebar_mutation(
@@ -19595,18 +21582,22 @@ impl VibexWorkbench {
         mutation: vibex_core::RemoteSidebarOrganizationMutation,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        };
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: None,
                 local_created_group_id: None,
                 local_enqueued_message_id: None,
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn enqueue_remote_sidebar_mutation_with_created_folder(
@@ -19615,18 +21606,22 @@ impl VibexWorkbench {
         local_folder_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        };
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: Some(local_folder_id),
                 local_created_group_id: None,
                 local_enqueued_message_id: None,
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn enqueue_remote_sidebar_mutation_with_created_group(
@@ -19635,18 +21630,22 @@ impl VibexWorkbench {
         local_group_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.pending_remote_sidebar_mutations
-            .push_back(PendingRemoteSidebarMutation {
+        };
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+        self.sidebar_store.enqueue_mutation(
+            &runtime_id,
+            PendingRemoteSidebarMutation {
                 mutation,
+                authority_key,
                 local_created_folder_id: None,
                 local_created_group_id: Some(local_group_id),
                 local_enqueued_message_id: None,
-            });
-        self.drain_remote_sidebar_mutations(cx);
+            },
+        );
+        self.drain_runtime_sidebar_mutations(runtime_id, cx);
     }
 
     fn sync_remote_group_membership(&mut self, group_id: &str, cx: &mut Context<Self>) {
@@ -19678,29 +21677,36 @@ impl VibexWorkbench {
     }
 
     fn drain_remote_sidebar_mutations(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() {
-            self.pending_remote_sidebar_mutations.clear();
-            self.remote_sidebar_mutation_task = None;
+        if let Some(runtime_id) = self.active_remote_runtime_id() {
+            self.drain_runtime_sidebar_mutations(runtime_id, cx);
+        }
+    }
+
+    fn drain_runtime_sidebar_mutations(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        if runtime_id == LOCAL_RUNTIME_ID {
+            self.sidebar_store.clear_pending_mutations(&runtime_id);
+            self.sidebar_store.set_mutation_task(&runtime_id, None);
             return;
         }
-        if self.remote_sidebar_mutation_task.is_some() {
+        if self.sidebar_store.mutation_task_active(&runtime_id) {
             return;
         }
-        let Some(pending) = self.pending_remote_sidebar_mutations.pop_front() else {
+        let Some(pending) = self.sidebar_store.pop_next_mutation(&runtime_id) else {
             return;
         };
-        let Some(backend) = self.backend.clone() else {
-            self.pending_remote_sidebar_mutations.clear();
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(&runtime_id) else {
+            self.sidebar_store.clear_pending_mutations(&runtime_id);
             return;
         };
-        let generation = self.remote_sidebar_sync_generation;
-        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let generation = self.sidebar_store.sync_generation(&runtime_id);
+        let authority = pending.authority_key.clone();
         let known_folder_ids = pending
             .local_created_folder_id
             .as_deref()
             .map(|local_id| {
                 self.ui_state
                     .sidebar
+                    .arrangement_for(&authority)
                     .organization
                     .folders
                     .keys()
@@ -19715,6 +21721,7 @@ impl VibexWorkbench {
             .map(|local_id| {
                 self.ui_state
                     .sidebar
+                    .arrangement_for(&authority)
                     .organization
                     .groups
                     .keys()
@@ -19724,7 +21731,16 @@ impl VibexWorkbench {
             })
             .unwrap_or_default();
         let known_queued_message_ids = if pending.local_enqueued_message_id.is_some() {
-            self.composer_queue_synced_remote_message_ids.clone()
+            if self.active_remote_runtime_id().as_deref() == Some(runtime_id.as_str())
+                && self.ui_state.sidebar.active_authority() == authority
+            {
+                self.composer_queue_synced_remote_message_ids.clone()
+            } else {
+                self.parked_composer_queues
+                    .get(&authority)
+                    .map(|parked| parked.synced_remote_message_ids.clone())
+                    .unwrap_or_default()
+            }
         } else {
             BTreeSet::new()
         };
@@ -19753,17 +21769,18 @@ impl VibexWorkbench {
                 .mutate_sidebar_organization(mutation, None)
                 .await
         });
-        self.remote_sidebar_mutation_task = Some(cx.spawn(
+        let task_runtime_id = runtime_id.clone();
+        let task = cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.remote_sidebar_sync_generation != generation
-                        || this.ui_state.sidebar.active_authority() != authority
-                        || this.remote_client.is_none()
-                    {
+                    if this.sidebar_store.sync_generation(&task_runtime_id) != generation {
                         return;
                     }
-                    this.remote_sidebar_mutation_task = None;
+                    this.sidebar_store.set_mutation_task(&task_runtime_id, None);
+                    let is_focal = this.active_remote_runtime_id().as_deref()
+                        == Some(task_runtime_id.as_str())
+                        && this.ui_state.sidebar.active_authority() == authority;
                     match outcome {
                         Ok(Ok(snapshot)) => {
                             if let Some(local_id) = local_created_folder_id.as_deref()
@@ -19774,42 +21791,59 @@ impl VibexWorkbench {
                                     .map(|folder| folder.id.clone())
                                 && server_id != local_id
                             {
-                                if this
-                                    .ui_state
-                                    .sidebar
-                                    .organization
-                                    .remap_folder_id(local_id, &server_id)
-                                {
-                                    this.invalidate_sidebar_projection_cache();
+                                let mut remapped = false;
+                                this.ui_state.sidebar.mutate_arrangement_for(
+                                    &authority,
+                                    |arrangement| {
+                                        remapped = arrangement
+                                            .organization
+                                            .remap_folder_id(local_id, &server_id);
+                                    },
+                                );
+                                if remapped {
+                                    this.sidebar_store.invalidate_projection(&task_runtime_id);
+                                    let updated_snapshot =
+                                        this.sidebar_organization_view_for(&authority).to_remote();
+                                    this.sidebar_mirrors
+                                        .update_organization(&task_runtime_id, updated_snapshot);
                                 }
-                                if matches!(
-                                    &this.sidebar_rename_target,
-                                    Some(SidebarRenameTarget::Folder(id)) if id == local_id
-                                ) {
+                                if this.sidebar_rename_runtime_matches(&task_runtime_id)
+                                    && matches!(
+                                        &this.sidebar_rename_target,
+                                        Some(SidebarRenameTarget::Folder(id)) if id == local_id
+                                    )
+                                {
                                     this.sidebar_rename_target =
                                         Some(SidebarRenameTarget::Folder(server_id.clone()));
                                 }
-                                if this.new_session_folder_id.as_deref() == Some(local_id) {
-                                    this.new_session_folder_id = Some(server_id.clone());
+                                if is_focal {
+                                    if this.new_session_folder_id.as_deref() == Some(local_id) {
+                                        this.new_session_folder_id = Some(server_id.clone());
+                                    }
+                                    let local_item =
+                                        SidebarOrganizationItem::Folder(local_id.to_string());
+                                    let server_item =
+                                        SidebarOrganizationItem::Folder(server_id.clone());
+                                    if this.sidebar_move_selected_items.remove(&local_item) {
+                                        this.sidebar_move_selected_items
+                                            .insert(server_item.clone());
+                                    }
+                                    if this.sidebar_move_selection_anchor.as_ref()
+                                        == Some(&local_item)
+                                    {
+                                        this.sidebar_move_selection_anchor = Some(server_item);
+                                    }
                                 }
-                                let local_item =
-                                    SidebarOrganizationItem::Folder(local_id.to_string());
-                                let server_item =
-                                    SidebarOrganizationItem::Folder(server_id.clone());
-                                if this.sidebar_move_selected_items.remove(&local_item) {
-                                    this.sidebar_move_selected_items.insert(server_item.clone());
-                                }
-                                if this.sidebar_move_selection_anchor.as_ref() == Some(&local_item)
-                                {
-                                    this.sidebar_move_selection_anchor = Some(server_item);
-                                }
-                                for queued in &mut this.pending_remote_sidebar_mutations {
-                                    remap_remote_sidebar_folder_id(
-                                        &mut queued.mutation,
-                                        local_id,
-                                        &server_id,
-                                    );
-                                }
+                                this.sidebar_store.for_each_pending_mutation_mut(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        remap_remote_sidebar_folder_id(
+                                            &mut queued.mutation,
+                                            local_id,
+                                            &server_id,
+                                        );
+                                    },
+                                );
                             }
                             if let Some(local_id) = local_created_group_id.as_deref()
                                 && let Some(server_id) = snapshot
@@ -19819,41 +21853,59 @@ impl VibexWorkbench {
                                     .map(|group| group.id.clone())
                                 && server_id != local_id
                             {
-                                if this
-                                    .ui_state
-                                    .sidebar
-                                    .organization
-                                    .remap_group_id(local_id, &server_id)
-                                {
-                                    this.invalidate_sidebar_projection_cache();
+                                let mut remapped = false;
+                                this.ui_state.sidebar.mutate_arrangement_for(
+                                    &authority,
+                                    |arrangement| {
+                                        remapped = arrangement
+                                            .organization
+                                            .remap_group_id(local_id, &server_id);
+                                    },
+                                );
+                                if remapped {
+                                    this.sidebar_store.invalidate_projection(&task_runtime_id);
+                                    let updated_snapshot =
+                                        this.sidebar_organization_view_for(&authority).to_remote();
+                                    this.sidebar_mirrors
+                                        .update_organization(&task_runtime_id, updated_snapshot);
                                 }
-                                if matches!(
-                                    &this.sidebar_rename_target,
-                                    Some(SidebarRenameTarget::Group(id)) if id == local_id
-                                ) {
+                                if this.sidebar_rename_runtime_matches(&task_runtime_id)
+                                    && matches!(
+                                        &this.sidebar_rename_target,
+                                        Some(SidebarRenameTarget::Group(id)) if id == local_id
+                                    )
+                                {
                                     this.sidebar_rename_target =
                                         Some(SidebarRenameTarget::Group(server_id.clone()));
                                 }
-                                if this.new_session_group_id.as_deref() == Some(local_id) {
-                                    this.new_session_group_id = Some(server_id.clone());
+                                if is_focal {
+                                    if this.new_session_group_id.as_deref() == Some(local_id) {
+                                        this.new_session_group_id = Some(server_id.clone());
+                                    }
+                                    let local_item =
+                                        SidebarOrganizationItem::Group(local_id.to_string());
+                                    let server_item =
+                                        SidebarOrganizationItem::Group(server_id.clone());
+                                    if this.sidebar_move_selected_items.remove(&local_item) {
+                                        this.sidebar_move_selected_items
+                                            .insert(server_item.clone());
+                                    }
+                                    if this.sidebar_move_selection_anchor.as_ref()
+                                        == Some(&local_item)
+                                    {
+                                        this.sidebar_move_selection_anchor = Some(server_item);
+                                    }
                                 }
-                                let local_item =
-                                    SidebarOrganizationItem::Group(local_id.to_string());
-                                let server_item = SidebarOrganizationItem::Group(server_id.clone());
-                                if this.sidebar_move_selected_items.remove(&local_item) {
-                                    this.sidebar_move_selected_items.insert(server_item.clone());
-                                }
-                                if this.sidebar_move_selection_anchor.as_ref() == Some(&local_item)
-                                {
-                                    this.sidebar_move_selection_anchor = Some(server_item);
-                                }
-                                for queued in &mut this.pending_remote_sidebar_mutations {
-                                    remap_remote_sidebar_group_id(
-                                        &mut queued.mutation,
-                                        local_id,
-                                        &server_id,
-                                    );
-                                }
+                                this.sidebar_store.for_each_pending_mutation_mut(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        remap_remote_sidebar_group_id(
+                                            &mut queued.mutation,
+                                            local_id,
+                                            &server_id,
+                                        );
+                                    },
+                                );
                             }
                             if let Some(local_id) = local_enqueued_message_id
                                 && let Some((target_session_id, target_text, target_schedule)) =
@@ -19877,39 +21929,87 @@ impl VibexWorkbench {
                                     })
                                     .map(|entry| entry.message_id);
                                 if let Some(server_id) = server_id {
-                                    if server_id != local_id {
-                                        this.remap_local_composer_queue_message_id(
-                                            local_id, server_id,
-                                        );
+                                    if is_focal {
+                                        if server_id != local_id {
+                                            this.remap_local_composer_queue_message_id(
+                                                local_id, server_id,
+                                            );
+                                        }
+                                        this.composer_queue_synced_remote_message_ids
+                                            .insert(server_id);
+                                    } else if let Some(parked) =
+                                        this.parked_composer_queues.get_mut(&authority)
+                                    {
+                                        if server_id != local_id {
+                                            for message in &mut parked.queue {
+                                                if message.id == local_id {
+                                                    message.id = server_id;
+                                                }
+                                            }
+                                            parked.serial = parked.serial.max(server_id);
+                                            this.sidebar_store.for_each_pending_mutation_mut(
+                                                &task_runtime_id,
+                                                |queued| {
+                                                    if queued.local_enqueued_message_id
+                                                        == Some(local_id)
+                                                    {
+                                                        queued.local_enqueued_message_id =
+                                                            Some(server_id);
+                                                    }
+                                                    remap_remote_sidebar_queued_message_id(
+                                                        &mut queued.mutation,
+                                                        local_id,
+                                                        server_id,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                        parked.synced_remote_message_ids.insert(server_id);
                                     }
-                                    this.composer_queue_synced_remote_message_ids
-                                        .insert(server_id);
                                 }
                             }
-                            if this.pending_remote_sidebar_mutations.is_empty() {
-                                this.apply_remote_sidebar_organization_snapshot(&snapshot);
-                                this.reconcile_sidebar_state();
-                                this.schedule_composer_queue_flush(cx);
+                            if !this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                if is_focal {
+                                    this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                                    this.reconcile_sidebar_state();
+                                    this.schedule_composer_queue_flush(cx);
+                                } else {
+                                    this.apply_parked_remote_sidebar_organization_snapshot(
+                                        &task_runtime_id,
+                                        &authority,
+                                        &snapshot,
+                                    );
+                                }
+                                this.schedule_sidebar_mirror_flush(cx);
                                 cx.notify();
                             } else {
-                                this.remote_sidebar_organization_revision = Some(snapshot.revision);
-                                this.drain_remote_sidebar_mutations(cx);
+                                this.sidebar_store.set_organization_revision(
+                                    &task_runtime_id,
+                                    Some(snapshot.revision),
+                                );
+                                this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                             }
                         }
                         Ok(Err(error)) => {
                             tracing::warn!(
                                 target: "vibex_desktop",
+                                runtime_id = %task_runtime_id,
                                 error_code = %error.code,
                                 error_message = %error.message,
                                 "Remote sidebar organization mutation failed"
                             );
                             if error.code == "remote_sidebar_organization_shell_unavailable" {
-                                this.remote_sidebar_queue_sync_disabled = true;
-                                this.pending_remote_sidebar_mutations.clear();
+                                this.sidebar_store
+                                    .set_queue_sync_disabled(&task_runtime_id, true);
+                                this.sidebar_store.clear_pending_mutations(&task_runtime_id);
                                 if !is_queue_mutation {
                                     this.agent_error =
                                         Some(format!("{}: {}", error.code, error.message));
-                                    this.refresh_remote_sidebar_organization_snapshot(cx);
+                                    this.refresh_runtime_sidebar_organization_snapshot(
+                                        task_runtime_id,
+                                        authority,
+                                        cx,
+                                    );
                                     cx.notify();
                                 }
                             } else if is_queue_mutation
@@ -19918,74 +22018,110 @@ impl VibexWorkbench {
                                     "unsupported_mutation" | "invalid_request" | "method_not_found"
                                 )
                             {
-                                this.remote_sidebar_queue_sync_disabled = true;
-                                this.pending_remote_sidebar_mutations.retain(|queued| {
-                                    !remote_sidebar_mutation_is_queue_mutation(&queued.mutation)
-                                });
-                                if !this.pending_remote_sidebar_mutations.is_empty() {
-                                    this.drain_remote_sidebar_mutations(cx);
+                                this.sidebar_store
+                                    .set_queue_sync_disabled(&task_runtime_id, true);
+                                this.sidebar_store.retain_pending_mutations(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        !remote_sidebar_mutation_is_queue_mutation(&queued.mutation)
+                                    },
+                                );
+                                if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                    this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                                 }
                             } else {
-                                this.pending_remote_sidebar_mutations.clear();
-                                this.agent_error =
-                                    Some(format!("{}: {}", error.code, error.message));
-                                this.refresh_remote_sidebar_organization_snapshot(cx);
+                                this.sidebar_store.clear_pending_mutations(&task_runtime_id);
+                                if is_focal || !is_queue_mutation {
+                                    this.agent_error =
+                                        Some(format!("{}: {}", error.code, error.message));
+                                }
+                                this.refresh_runtime_sidebar_organization_snapshot(
+                                    task_runtime_id,
+                                    authority,
+                                    cx,
+                                );
                                 cx.notify();
                             }
                         }
                         Err(error) => {
                             tracing::warn!(
                                 target: "vibex_desktop",
+                                runtime_id = %task_runtime_id,
                                 error = %error,
                                 "Remote sidebar organization mutation task failed"
                             );
-                            this.pending_remote_sidebar_mutations.clear();
-                            this.agent_error = Some(format!("Remote sidebar sync failed: {error}"));
-                            this.refresh_remote_sidebar_organization_snapshot(cx);
+                            this.sidebar_store.clear_pending_mutations(&task_runtime_id);
+                            if is_focal || !is_queue_mutation {
+                                this.agent_error =
+                                    Some(format!("Remote sidebar sync failed: {error}"));
+                            }
+                            this.refresh_runtime_sidebar_organization_snapshot(
+                                task_runtime_id,
+                                authority,
+                                cx,
+                            );
                             cx.notify();
                         }
                     }
                 });
             },
-        ));
+        );
+        self.sidebar_store
+            .set_mutation_task(&runtime_id, Some(task));
     }
 
-    fn refresh_remote_sidebar_organization_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() || self.remote_sidebar_mutation_task.is_some() {
+    fn refresh_runtime_sidebar_organization_snapshot(
+        &mut self,
+        runtime_id: String,
+        authority: String,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == LOCAL_RUNTIME_ID || self.sidebar_store.mutation_task_active(&runtime_id) {
             return;
         }
-        let Some(backend) = self.backend.clone() else {
+        let Some(backend) = self.sidebar_mutation_backend_for_runtime(&runtime_id) else {
             return;
         };
-        let generation = self.remote_sidebar_sync_generation;
-        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let generation = self.sidebar_store.sync_generation(&runtime_id);
         let runner =
             gpui_tokio::Tokio::spawn(
                 cx,
                 async move { backend.sidebar().sidebar_organization().await },
             );
-        self.remote_sidebar_mutation_task = Some(cx.spawn(
+        let task_runtime_id = runtime_id.clone();
+        let task = cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.remote_sidebar_sync_generation != generation
-                        || this.ui_state.sidebar.active_authority() != authority
-                        || this.remote_client.is_none()
-                    {
+                    if this.sidebar_store.sync_generation(&task_runtime_id) != generation {
                         return;
                     }
-                    this.remote_sidebar_mutation_task = None;
+                    this.sidebar_store.set_mutation_task(&task_runtime_id, None);
+                    let is_focal = this.active_remote_runtime_id().as_deref()
+                        == Some(task_runtime_id.as_str())
+                        && this.ui_state.sidebar.active_authority() == authority;
                     if let Ok(Ok(snapshot)) = outcome {
-                        this.apply_remote_sidebar_organization_snapshot(&snapshot);
-                        this.reconcile_sidebar_state();
+                        if is_focal {
+                            this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                            this.reconcile_sidebar_state();
+                        } else {
+                            this.apply_parked_remote_sidebar_organization_snapshot(
+                                &task_runtime_id,
+                                &authority,
+                                &snapshot,
+                            );
+                        }
+                        this.schedule_sidebar_mirror_flush(cx);
                         cx.notify();
                     }
-                    if !this.pending_remote_sidebar_mutations.is_empty() {
-                        this.drain_remote_sidebar_mutations(cx);
+                    if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                        this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                     }
                 });
             },
-        ));
+        );
+        self.sidebar_store
+            .set_mutation_task(&runtime_id, Some(task));
     }
 
     fn serve_sidebar_organization(
@@ -20130,6 +22266,7 @@ impl VibexWorkbench {
                         {
                             self.schedule_sidebar_mirror_flush(cx);
                         }
+                        self.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
                         self.publish_embedded_sidebar_invalidation();
                         cx.notify();
                         request.respond(Ok(snapshot));
@@ -26973,6 +29110,7 @@ impl VibexWorkbench {
         };
         self.remote_reads.route = None;
         if !self.runtime_pool.has_online_client(&client.runtime_id) {
+            self.sidebar_store.disconnect_runtime(&client.runtime_id);
             gpui_tokio::Tokio::handle(cx).spawn(async move {
                 let _ = client.backend.disconnect().await;
             });
@@ -27085,14 +29223,12 @@ impl VibexWorkbench {
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
-        self.remote_sidebar_sync_generation = self.remote_sidebar_sync_generation.wrapping_add(1);
-        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-        self.remote_sidebar_organization_revision = None;
-        self.remote_sidebar_queue_sync_disabled = false;
-        self.pending_remote_sidebar_mutations.clear();
-        self.remote_sidebar_mutation_task = None;
+        // Per-runtime sidebar mutation queues and tasks live in `sidebar_store`
+        // and survive focal workbench switches so edits on an online runtime
+        // finish draining even if the user immediately focuses another machine.
         self.new_session_instance_menu_open = false;
         self.pending_new_session_workspace_setup = None;
+        self.pending_new_session_open_project_menu = false;
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -27152,8 +29288,7 @@ impl VibexWorkbench {
         self.agent_quota_loading.clear();
         self.agent_auth_contexts.clear();
         self.agent_auth_contexts_loading = false;
-        self.sidebar_projection_cache = None;
-        self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
+        self.invalidate_sidebar_projection_cache();
         self.bot_shell.reset_for_backend_switch();
     }
 
@@ -27314,6 +29449,7 @@ impl VibexWorkbench {
                 let _ = pooled_client.backend.disconnect().await;
             });
         }
+        self.sidebar_store.remove_runtime(&id);
         if self.sidebar_mirrors.remove(&id) {
             self.schedule_sidebar_mirror_flush(cx);
         }
@@ -29980,10 +32116,29 @@ impl VibexWorkbench {
                         }
                         match signal {
                             MirrorSignal::Snapshot(mirror) => {
-                                if this.sidebar_mirrors.upsert(*mirror) {
+                                let preserve_org =
+                                    this.sidebar_store.has_in_flight_mutations(&drain_id);
+                                let mirror_org = (!preserve_org)
+                                    .then(|| mirror.organization.clone())
+                                    .flatten();
+                                let outcome = this
+                                    .sidebar_mirrors
+                                    .upsert_with_barrier(*mirror, preserve_org);
+                                if let Some(org) = mirror_org.as_ref() {
+                                    let authority = this.sidebar_authority_for_runtime(&drain_id);
+                                    if authority != this.ui_state.sidebar.active_authority() {
+                                        this.apply_parked_remote_sidebar_organization_snapshot(
+                                            &drain_id, &authority, org,
+                                        );
+                                    }
+                                }
+                                if outcome.cache_changed {
                                     this.schedule_sidebar_mirror_flush(cx);
                                 }
-                                cx.notify();
+                                if outcome.visual_changed {
+                                    this.sidebar_store.invalidate_projection(&drain_id);
+                                    cx.notify();
+                                }
                                 true
                             }
                             MirrorSignal::Renamed(new_name) => {
@@ -29997,6 +32152,7 @@ impl VibexWorkbench {
                             }
                             MirrorSignal::Disconnected => {
                                 this.sidebar_mirrors.mark_offline(&drain_id);
+                                this.sidebar_store.disconnect_runtime(&drain_id);
                                 let paused = this
                                     .runtime_pool
                                     .state(&drain_id)
@@ -30117,6 +32273,7 @@ impl VibexWorkbench {
             self.runtime_pool.mark_paused(&runtime_id, kind);
         }
         self.sidebar_mirrors.mark_offline(&runtime_id);
+        self.sidebar_store.disconnect_runtime(&runtime_id);
         let was_active = self.runtime_registry.active_runtime_id() == runtime_id
             && self
                 .remote_client
@@ -30148,6 +32305,7 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
         self.runtime_pool.release_loopback_port(&pending_id);
         self.runtime_note = None;
         self.runtime_status = RuntimeStatus::Ready;
@@ -30351,10 +32509,18 @@ impl VibexWorkbench {
                         if this.runtime_registry.active_runtime_id() == LOCAL_RUNTIME_ID {
                             return false;
                         }
-                        if this.sidebar_mirrors.upsert(mirror) {
+                        let preserve_org =
+                            this.sidebar_store.has_in_flight_mutations(LOCAL_RUNTIME_ID);
+                        let outcome = this
+                            .sidebar_mirrors
+                            .upsert_with_barrier(mirror, preserve_org);
+                        if outcome.cache_changed {
                             this.schedule_sidebar_mirror_flush(cx);
                         }
-                        cx.notify();
+                        if outcome.visual_changed {
+                            this.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
+                            cx.notify();
+                        }
                         true
                     });
                     if !matches!(keep_going, Ok(true)) {
@@ -30479,6 +32645,7 @@ impl VibexWorkbench {
             self.save_current_sidebar_instance_tab_scroll_offset();
         }
         self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
+        self.sync_sidebar_batch_mode_on_tab_change(target);
         if self.is_sidebar_instance_tabs_view_active() {
             self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
             if restore_scroll {
@@ -30512,6 +32679,7 @@ impl VibexWorkbench {
             }
             self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
             if in_tabs_view {
+                self.sync_sidebar_batch_mode_on_tab_change(target);
                 self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
                 self.pending_sidebar_tab_scroll = true;
                 if switching_tab && !self.pending_sidebar_locate_selected {
@@ -30613,6 +32781,7 @@ impl VibexWorkbench {
         }
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
         self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
         self.pending_scoped_session_record_history = record_history;
         self.pending_scoped_session_locate = locate_in_sidebar;
@@ -30636,6 +32805,7 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_project_menu = false;
             self.open_new_session(None, window, cx);
             return;
         }
@@ -30650,6 +32820,44 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
+        self.switch_to_runtime(runtime_id, cx);
+    }
+
+    /// Opens the new-project chooser flow targeting `runtime_id`. Swaps focal
+    /// authority on demand when the requested runtime is not currently focal,
+    /// then opens the new-session project picker menu upon arrival.
+    fn open_new_project_on_runtime(
+        &mut self,
+        runtime_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
+        {
+            self.pending_scoped_new_session_runtime = None;
+            self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_project_menu = false;
+            self.open_new_project_session(window, cx);
+            return;
+        }
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::Single {
+                runtime_id: runtime_id.clone(),
+            };
+            self.queue_ui_state();
+        }
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
+        self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = true;
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -30671,6 +32879,7 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_project_menu = false;
             self.open_new_session(Some(NewSessionOpenTarget::Project(project_id)), window, cx);
             return;
         }
@@ -30685,6 +32894,7 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = Some(project_id);
+        self.pending_scoped_new_project_menu = false;
         self.switch_to_runtime(runtime_id, cx);
     }
 
@@ -32186,8 +34396,29 @@ impl VibexWorkbench {
         can_move_top: bool,
         menu_available_ids: Vec<String>,
         _window: &mut Window,
-        _cx: &mut Context<PopupMenu>,
+        cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
+        let (editable, has_projects, has_sessions, collapse_restore, batch_for_this_rt, strings) =
+            menu_entity
+                .read_with(cx, |this, _| {
+                    (
+                        this.sidebar_runtime_is_editable(&menu_rt_id),
+                        this.sidebar_runtime_has_projects(&menu_rt_id),
+                        this.sidebar_runtime_has_sessions(&menu_rt_id),
+                        this.sidebar_collapse_restore_active_for_runtime(&menu_rt_id),
+                        this.sidebar_batch_runtime_matches(&menu_rt_id),
+                        this.strings(),
+                    )
+                })
+                .unwrap_or((
+                    is_online,
+                    false,
+                    false,
+                    false,
+                    false,
+                    locale::strings(locale::current_locale()),
+                ));
+
         let e1 = menu_entity.clone();
         let r1 = menu_rt_id.clone();
         menu = menu.item(
@@ -32197,12 +34428,87 @@ impl VibexWorkbench {
                 "在此執行個體新建會話",
             ))
             .icon(IconName::Plus)
+            .disabled(!editable)
             .on_click(move |_, window, cx| {
                 let _ = e1.update(cx, |this, cx| {
                     this.open_new_session_on_runtime(r1.clone(), window, cx);
                 });
             }),
         );
+        let project_entity = menu_entity.clone();
+        let project_rt_id = menu_rt_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text(
+                "New project on this instance",
+                "在此实例新建项目",
+                "在此執行個體新建專案",
+            ))
+            .icon(IconName::FolderOpen)
+            .disabled(!editable)
+            .on_click(move |_, window, cx| {
+                let _ = project_entity.update(cx, |this, cx| {
+                    this.open_new_project_on_runtime(project_rt_id.clone(), window, cx);
+                });
+            }),
+        );
+        let folder_entity = menu_entity.clone();
+        let folder_rt_id = menu_rt_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text("New Folder", "新建文件夹", "新建資料夾"))
+                .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
+                .disabled(!editable || batch_for_this_rt)
+                .on_click(move |_, window, cx| {
+                    let _ = folder_entity.update(cx, |this, cx| {
+                        this.create_sidebar_folder_for_runtime(
+                            &folder_rt_id,
+                            None,
+                            None,
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        );
+        let collapse_entity = menu_entity.clone();
+        let collapse_rt_id = menu_rt_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(if collapse_restore {
+                strings.sidebar_restore
+            } else {
+                strings.sidebar_collapse_all
+            })
+            .icon(if collapse_restore {
+                sidebar_icon("icons/vibex/chevrons-left-right.svg")
+            } else {
+                sidebar_icon("icons/vibex/chevrons-right-left.svg")
+            })
+            .disabled(!has_projects)
+            .on_click(move |_, _, cx| {
+                let _ = collapse_entity.update(cx, |this, cx| {
+                    this.toggle_collapse_all_projects_for_runtime(&collapse_rt_id, cx);
+                });
+            }),
+        );
+        let batch_entity = menu_entity.clone();
+        let batch_rt_id = menu_rt_id.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new(if batch_for_this_rt {
+                    strings.sidebar_exit_batch
+                } else {
+                    strings.sidebar_batch
+                })
+                .icon(sidebar_icon("icons/vibex/list-checks.svg"))
+                .checked(batch_for_this_rt)
+                .disabled(!batch_for_this_rt && (!editable || !has_sessions))
+                .on_click(move |_, _, cx| {
+                    let _ = batch_entity.update(cx, |this, cx| {
+                        this.toggle_sidebar_batch_mode_for_runtime(&batch_rt_id, cx);
+                    });
+                }),
+            )
+            .separator();
         let e2 = menu_entity.clone();
         let r2 = menu_rt_id.clone();
         menu = menu.item(
@@ -32660,19 +34966,23 @@ impl VibexWorkbench {
 
         let use_focal_live = is_focal
             && (self.sessions_loaded || self.sidebar_mirrors.get(&section.runtime_id).is_none());
-        let tree_items = if use_focal_live {
-            self.render_sidebar_root_children(
-                groups,
-                None,
-                selected_workspace_id,
-                reorder_enabled,
-                strings,
-                0,
-                cx,
-            )
+        let editable = use_focal_live || section.is_online;
+        let rt = self.sidebar_runtime_render_context(&section.runtime_id, use_focal_live, editable);
+        let runtime_groups = if use_focal_live {
+            groups.clone()
         } else {
-            self.render_mirrored_runtime_tree(section, strings, cx)
+            self.sidebar_filtered_groups_for_runtime(&section.runtime_id)
         };
+        let tree_items = self.render_sidebar_root_children(
+            &rt,
+            &runtime_groups,
+            None,
+            use_focal_live.then_some(selected_workspace_id).flatten(),
+            reorder_enabled && rt.editable,
+            strings,
+            0,
+            cx,
+        );
 
         if tree_items.is_empty() {
             if !section.needs_attention_home_conflict {
@@ -32695,1283 +35005,21 @@ impl VibexWorkbench {
                         .into_any_element(),
                 );
             }
+        } else if !editable {
+            body.push(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(SIDEBAR_PROJECT_GROUP_GAP))
+                    .opacity(0.55)
+                    .children(tree_items)
+                    .into_any_element(),
+            );
         } else {
             body.extend(tree_items);
         }
 
         body
-    }
-
-    fn toggle_mirrored_project_collapsed(
-        &mut self,
-        authority_key: &str,
-        project_id: &str,
-        initial_collapsed_projects: &BTreeSet<String>,
-        initial_collapsed_folders: &BTreeSet<String>,
-        initial_collapsed_groups: &BTreeSet<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let is_active = self.ui_state.sidebar.active_authority() == authority_key;
-        let seeded = !is_active
-            && !self
-                .ui_state
-                .sidebar
-                .authority_arrangements
-                .contains_key(authority_key);
-        self.ui_state
-            .sidebar
-            .mutate_arrangement_for(authority_key, |arr| {
-                if seeded {
-                    arr.collapsed_project_ids = initial_collapsed_projects.clone();
-                    arr.organization.collapsed_folder_ids = initial_collapsed_folders.clone();
-                    arr.organization.collapsed_group_ids = initial_collapsed_groups.clone();
-                }
-                if !arr.collapsed_project_ids.remove(project_id) {
-                    arr.collapsed_project_ids.insert(project_id.to_string());
-                }
-            });
-        if is_active {
-            self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
-        }
-        self.queue_ui_state();
-        cx.notify();
-    }
-
-    fn toggle_mirrored_folder_collapsed(
-        &mut self,
-        authority_key: &str,
-        folder_id: &str,
-        initial_collapsed_projects: &BTreeSet<String>,
-        initial_collapsed_folders: &BTreeSet<String>,
-        initial_collapsed_groups: &BTreeSet<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let seeded = self.ui_state.sidebar.active_authority() != authority_key
-            && !self
-                .ui_state
-                .sidebar
-                .authority_arrangements
-                .contains_key(authority_key);
-        self.ui_state
-            .sidebar
-            .mutate_arrangement_for(authority_key, |arr| {
-                if seeded {
-                    arr.collapsed_project_ids = initial_collapsed_projects.clone();
-                    arr.organization.collapsed_folder_ids = initial_collapsed_folders.clone();
-                    arr.organization.collapsed_group_ids = initial_collapsed_groups.clone();
-                }
-                if !arr.organization.collapsed_folder_ids.remove(folder_id) {
-                    arr.organization
-                        .collapsed_folder_ids
-                        .insert(folder_id.to_string());
-                }
-            });
-        self.queue_ui_state();
-        cx.notify();
-    }
-
-    fn toggle_mirrored_group_collapsed(
-        &mut self,
-        authority_key: &str,
-        group_id: &str,
-        initial_collapsed_projects: &BTreeSet<String>,
-        initial_collapsed_folders: &BTreeSet<String>,
-        initial_collapsed_groups: &BTreeSet<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let seeded = self.ui_state.sidebar.active_authority() != authority_key
-            && !self
-                .ui_state
-                .sidebar
-                .authority_arrangements
-                .contains_key(authority_key);
-        self.ui_state
-            .sidebar
-            .mutate_arrangement_for(authority_key, |arr| {
-                if seeded {
-                    arr.collapsed_project_ids = initial_collapsed_projects.clone();
-                    arr.organization.collapsed_folder_ids = initial_collapsed_folders.clone();
-                    arr.organization.collapsed_group_ids = initial_collapsed_groups.clone();
-                }
-                if !arr.organization.collapsed_group_ids.remove(group_id) {
-                    arr.organization
-                        .collapsed_group_ids
-                        .insert(group_id.to_string());
-                }
-            });
-        self.queue_ui_state();
-        cx.notify();
-    }
-
-    /// Renders a non-focal (mirrored) instance's project/folder/group/session
-    /// hierarchy with single-instance visual & functional parity.
-    fn render_mirrored_runtime_tree(
-        &mut self,
-        section: &crate::sidebar_aggregate::AggregatedRuntimeSection,
-        strings: &'static Strings,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        self.render_mirrored_runtime_tree_for(
-            &section.runtime_id,
-            &section.authority_key,
-            section.is_online,
-            strings,
-            cx,
-        )
-    }
-
-    /// Renders a mirrored runtime's project/folder/group/session hierarchy.
-    /// Shared by non-focal multi-instance sections and the zero-flash fallback
-    /// while a newly-selected authority is hydrating its live overview.
-    fn render_mirrored_runtime_tree_for(
-        &mut self,
-        runtime_id: &str,
-        authority_key: &str,
-        is_online: bool,
-        strings: &'static Strings,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(mirror) = self.sidebar_mirrors.get(runtime_id).cloned() else {
-            return Vec::new();
-        };
-
-        let org_view = mirror
-            .organization
-            .as_ref()
-            .map(SidebarOrganizationView::from_remote)
-            .unwrap_or_else(|| self.sidebar_organization_view_for(authority_key));
-
-        // Use active sidebar collapse state while hydrating the focal authority
-        // and parked arrangement overrides for non-focal authorities so collapse
-        // states stay consistent across live/mirrored handoffs without flicker.
-        let (collapsed_projects, collapsed_folders, collapsed_groups) =
-            if self.ui_state.sidebar.active_authority() == authority_key {
-                (
-                    self.sidebar_state.collapsed_ids.clone(),
-                    self.ui_state
-                        .sidebar
-                        .organization
-                        .collapsed_folder_ids
-                        .clone(),
-                    self.ui_state
-                        .sidebar
-                        .organization
-                        .collapsed_group_ids
-                        .clone(),
-                )
-            } else if let Some(local_arr) = self
-                .ui_state
-                .sidebar
-                .authority_arrangements
-                .get(authority_key)
-            {
-                (
-                    local_arr.collapsed_project_ids.clone(),
-                    local_arr.organization.collapsed_folder_ids.clone(),
-                    local_arr.organization.collapsed_group_ids.clone(),
-                )
-            } else {
-                (
-                    org_view.collapsed_project_ids.clone(),
-                    org_view.organization.collapsed_folder_ids.clone(),
-                    org_view.organization.collapsed_group_ids.clone(),
-                )
-            };
-
-        let filters = self.sidebar_session_filter;
-        let today = chrono::Local::now().date_naive();
-        let locale = self.resolved_locale();
-
-        // Build project lookup (excluding isolated Bot homes) and group visible
-        // sessions by project id without synthesizing phantom projects for
-        // hidden Bot sessions.
-        let mut projects_by_id: BTreeMap<String, SidebarProjectMirror> = BTreeMap::new();
-        for p in &mirror.projects {
-            if vibex_core::is_bot_home_root_path(&p.root_path, None) {
-                continue;
-            }
-            projects_by_id.insert(p.id.as_str().to_string(), p.clone());
-        }
-        let mut all_sessions_by_project: BTreeMap<String, Vec<SidebarSessionMirror>> =
-            BTreeMap::new();
-        let mut filtered_sessions_by_project: BTreeMap<String, Vec<SidebarSessionMirror>> =
-            BTreeMap::new();
-        let mut session_by_id: BTreeMap<String, SidebarSessionMirror> = BTreeMap::new();
-
-        for s in &mirror.sessions {
-            if !s.is_visible_on_sidebar() {
-                continue;
-            }
-            let pid = s.project_id.as_str().to_string();
-            if !projects_by_id.contains_key(pid.as_str()) {
-                continue;
-            }
-            all_sessions_by_project
-                .entry(pid.clone())
-                .or_default()
-                .push(s.clone());
-            if mirrored_session_matches_filter(
-                s,
-                filters,
-                &org_view.unread_session_ids,
-                &org_view.pinned_session_ids,
-                today,
-            ) {
-                session_by_id.insert(s.id.as_str().to_string(), s.clone());
-                filtered_sessions_by_project
-                    .entry(pid)
-                    .or_default()
-                    .push(s.clone());
-            }
-        }
-
-        // Order projects matching single-instance ordering (`org_view.project_order` + name).
-        let mut project_ids: Vec<String> = projects_by_id
-            .keys()
-            .filter(|pid| {
-                if filters.narrowed() {
-                    filtered_sessions_by_project
-                        .get(*pid)
-                        .is_some_and(|list| !list.is_empty())
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        let order_rank: BTreeMap<&str, usize> = org_view
-            .project_order
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.as_str(), i))
-            .collect();
-        project_ids.sort_by(|a, b| {
-            let ra = order_rank.get(a.as_str()).copied().unwrap_or(usize::MAX);
-            let rb = order_rank.get(b.as_str()).copied().unwrap_or(usize::MAX);
-            ra.cmp(&rb).then_with(|| {
-                let na = projects_by_id
-                    .get(a)
-                    .map(|p| p.name.to_lowercase())
-                    .unwrap_or_default();
-                let nb = projects_by_id
-                    .get(b)
-                    .map(|p| p.name.to_lowercase())
-                    .unwrap_or_default();
-                na.cmp(&nb).then_with(|| a.cmp(b))
-            })
-        });
-
-        let ctx = MirroredSidebarTreeContext {
-            runtime_id: runtime_id.to_string(),
-            authority_key: authority_key.to_string(),
-            is_online,
-            locale,
-            org_view,
-            collapsed_projects,
-            collapsed_folders,
-            collapsed_groups,
-            projects_by_id,
-            all_sessions_by_project,
-            filtered_sessions_by_project,
-            session_by_id,
-            ordered_project_ids: project_ids,
-        };
-
-        self.render_mirrored_root_children(&ctx, None, strings, 0, cx)
-    }
-
-    fn render_mirrored_root_children(
-        &mut self,
-        ctx: &MirroredSidebarTreeContext,
-        parent_folder_id: Option<&str>,
-        strings: &'static Strings,
-        depth: usize,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        if depth > 16 {
-            return Vec::new();
-        }
-        let items = sidebar_root_items(
-            &ctx.org_view.organization,
-            &ctx.ordered_project_ids,
-            parent_folder_id,
-        );
-        let mut elements = Vec::new();
-        for item in items {
-            match item {
-                SidebarOrganizationItem::Folder(folder_id) => {
-                    let children = self.render_mirrored_root_children(
-                        ctx,
-                        Some(&folder_id),
-                        strings,
-                        depth + 1,
-                        cx,
-                    );
-                    if self.sidebar_session_filter.narrowed() && children.is_empty() {
-                        continue;
-                    }
-                    if let Some(el) =
-                        self.render_mirrored_folder(ctx, &folder_id, true, children, cx)
-                    {
-                        elements.push(el);
-                    }
-                }
-                SidebarOrganizationItem::Project(project_id) => {
-                    if let Some(el) = self.render_mirrored_project(ctx, &project_id, strings, cx) {
-                        elements.push(el);
-                    }
-                }
-                SidebarOrganizationItem::Session(_) | SidebarOrganizationItem::Group(_) => {}
-            }
-        }
-        elements
-    }
-
-    fn render_mirrored_project(
-        &mut self,
-        ctx: &MirroredSidebarTreeContext,
-        project_id: &str,
-        strings: &'static Strings,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let project = ctx.projects_by_id.get(project_id)?;
-        let is_dark = cx.theme().is_dark();
-        let pid_str = project_id.to_string();
-        let rt_id = ctx.runtime_id.clone();
-        let authority_key = ctx.authority_key.clone();
-        let is_online = ctx.is_online;
-        let collapsed = ctx.collapsed_projects.contains(project_id);
-
-        let is_temporary = !project.root_path.is_empty()
-            && vibex_core::workspace::is_temporary_session_root(std::path::Path::new(
-                &project.root_path,
-            ));
-        let project_name = if is_temporary {
-            locale::text("Temporary", "临时会话", "暫時會話").to_string()
-        } else {
-            project.name.clone()
-        };
-
-        let appearance = ctx
-            .org_view
-            .project_appearances
-            .get(project_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                if is_temporary {
-                    SidebarProjectAppearance {
-                        logo: SidebarProjectLogo::Sparkles,
-                        color: SidebarProjectLogoColor::Green,
-                        custom_logo_file: None,
-                    }
-                } else {
-                    SidebarProjectAppearance::default()
-                }
-            });
-        let project_logo = sidebar_project_logo(
-            &appearance,
-            self.config.as_ref().map(|config| config.home_dir.as_path()),
-            px(SIDEBAR_PROJECT_LOGO_DISPLAY_SIZE),
-            cx,
-        );
-
-        let all_sessions = ctx
-            .all_sessions_by_project
-            .get(project_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let project_session_count = all_sessions.len();
-        let project_running_count = all_sessions.iter().filter(|s| s.is_running).count();
-
-        let hover_group = scoped_element_id("agg-proj-grp", &rt_id, &pid_str);
-
-        let toggle_auth = authority_key.clone();
-        let toggle_pid = pid_str.clone();
-        let init_proj = ctx.org_view.collapsed_project_ids.clone();
-        let init_fold = ctx.org_view.organization.collapsed_folder_ids.clone();
-        let init_grp = ctx.org_view.organization.collapsed_group_ids.clone();
-
-        let btn_toggle_auth = authority_key.clone();
-        let btn_toggle_pid = pid_str.clone();
-        let btn_init_proj = init_proj.clone();
-        let btn_init_fold = init_fold.clone();
-        let btn_init_grp = init_grp.clone();
-
-        let new_sess_rt = rt_id.clone();
-        let new_sess_pid = project.id.clone();
-        let new_session_label = sidebar_new_session_for_project_label(ctx.locale, &project_name);
-        let project_toggle_label = if collapsed {
-            locale::text("Expand project", "展开项目", "展開專案")
-        } else {
-            locale::text("Collapse project", "折叠项目", "摺疊專案")
-        };
-
-        let weak_self = cx.entity().downgrade();
-        let menu_rt = rt_id.clone();
-        let menu_pid = project.id.clone();
-        let menu_toggle_auth = authority_key.clone();
-        let menu_toggle_pid = pid_str.clone();
-        let menu_init_proj = init_proj.clone();
-        let menu_init_fold = init_fold.clone();
-        let menu_init_grp = init_grp.clone();
-        let menu_collapsed = collapsed;
-
-        let project_hover_key = motion::hover_key("agg-proj-row", format!("{rt_id}:{pid_str}"));
-        let project_rest_bg = cx.theme().transparent;
-        let project_hover_tone = theme::hover_wash(is_dark);
-        let project_active = self
-            .pending_scoped_session_focus
-            .as_ref()
-            .is_some_and(|(rt, sid)| rt == &rt_id && all_sessions.iter().any(|s| &s.id == sid))
-            || (rt_id == self.runtime_registry.active_runtime_id()
-                && self
-                    .selected_session_id
-                    .as_ref()
-                    .is_some_and(|sid| all_sessions.iter().any(|s| &s.id == sid)));
-
-        let project_row = div()
-            .id(scoped_element_id("agg-proj-row", &rt_id, &pid_str))
-            .group(hover_group.clone())
-            .relative()
-            .ml(px(SIDEBAR_ROW_ICON_SLOT_OVERHANG))
-            .h(px(32.0))
-            .min_h(px(32.0))
-            .min_w_0()
-            .cursor_pointer()
-            .rounded(px(8.0))
-            .bg(project_rest_bg)
-            .on_hover(hover_listener(cx.entity_id(), project_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&project_hover_key, project_rest_bg, project_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_mirrored_project_collapsed(
-                    &toggle_auth,
-                    &toggle_pid,
-                    &init_proj,
-                    &init_fold,
-                    &init_grp,
-                    cx,
-                );
-            }))
-            .child(
-                h_flex()
-                    .size_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(SIDEBAR_ICON_TITLE_GAP))
-                    .pr(px(92.0))
-                    .text_color(if project_active {
-                        cx.theme().sidebar_foreground
-                    } else if is_online {
-                        cx.theme().sidebar_foreground.opacity(0.78)
-                    } else {
-                        cx.theme().sidebar_foreground.opacity(0.52)
-                    })
-                    .child(
-                        h_flex()
-                            .size(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .opacity(if is_online { 1.0 } else { 0.60 })
-                            .child(project_logo),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_semibold()
-                                    .child(project_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .size(px(20.0))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_medium()
-                                    .font_features(tabular_numerals())
-                                    .bg(cx.theme().muted.opacity(0.55))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(project_session_count.to_string()),
-                            ),
-                    ),
-            )
-            .when(project_running_count > 0, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .right_2()
-                        .top_0()
-                        .h(px(32.0))
-                        .flex()
-                        .items_center()
-                        .text_xs()
-                        .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                        .group_hover(&hover_group, |style| style.invisible())
-                        .child(format!(
-                            "{} {}",
-                            project_running_count,
-                            locale::text("running", "运行中", "執行中")
-                        )),
-                )
-            })
-            .child(
-                h_flex()
-                    .id(scoped_element_id("agg-proj-act", &rt_id, &pid_str))
-                    .absolute()
-                    .right_1()
-                    .top_1()
-                    .h(px(24.0))
-                    .items_center()
-                    .gap(px(2.0))
-                    .invisible()
-                    .group_hover(&hover_group, |style| style.visible())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        Button::new(scoped_element_id("agg-proj-tog", &rt_id, &pid_str))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .icon(if collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .tooltip(project_toggle_label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_mirrored_project_collapsed(
-                                    &btn_toggle_auth,
-                                    &btn_toggle_pid,
-                                    &btn_init_proj,
-                                    &btn_init_fold,
-                                    &btn_init_grp,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new(scoped_element_id("agg-proj-menu", &rt_id, &pid_str))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .icon(IconName::Ellipsis)
-                            .tooltip(locale::text("More", "更多", "更多"))
-                            .dropdown_menu(move |menu, _window, _cx| {
-                                let e1 = weak_self.clone();
-                                let r1 = menu_rt.clone();
-                                let p1 = menu_pid.clone();
-                                let e2 = weak_self.clone();
-                                let r2 = menu_rt.clone();
-                                let e3 = weak_self.clone();
-                                let a3 = menu_toggle_auth.clone();
-                                let pid3 = menu_toggle_pid.clone();
-                                let ip3 = menu_init_proj.clone();
-                                let if3 = menu_init_fold.clone();
-                                let ig3 = menu_init_grp.clone();
-                                menu.item(
-                                    PopupMenuItem::new(locale::text(
-                                        "New session",
-                                        "新建会话",
-                                        "新建會話",
-                                    ))
-                                    .icon(IconName::Plus)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = e1.update(cx, |this, cx| {
-                                                this.open_new_session_on_runtime_project(
-                                                    r1.clone(),
-                                                    p1.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Focus this instance",
-                                        "仅看此实例",
-                                        "僅看此執行個體",
-                                    ))
-                                    .icon(IconName::Eye)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = e2.update(cx, |this, cx| {
-                                                this.select_single_runtime_scope(r2.clone(), cx);
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(if menu_collapsed {
-                                        locale::text("Expand project", "展开项目", "展開專案")
-                                    } else {
-                                        locale::text("Collapse project", "折叠项目", "摺疊專案")
-                                    })
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = e3.update(cx, |this, cx| {
-                                                this.toggle_mirrored_project_collapsed(
-                                                    &a3, &pid3, &ip3, &if3, &ig3, cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                            })
-                            .anchor(gpui::Anchor::TopRight),
-                    )
-                    .child(
-                        Button::new(scoped_element_id("agg-proj-new", &rt_id, &pid_str))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .icon(IconName::Plus)
-                            .tooltip(new_session_label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_new_session_on_runtime_project(
-                                    new_sess_rt.clone(),
-                                    new_sess_pid.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
-
-        let mut children_elements = Vec::new();
-        if !collapsed {
-            children_elements = self.render_mirrored_project_children(ctx, project_id, None, 0, cx);
-            if children_elements.is_empty() {
-                children_elements.push(sidebar_empty_sessions(strings, cx));
-            }
-        }
-
-        Some(
-            v_flex()
-                .id(scoped_element_id("agg-proj", &rt_id, &pid_str))
-                .w_full()
-                .min_w_0()
-                .gap(px(SIDEBAR_PROJECT_CONTENT_GAP))
-                .child(project_row)
-                .when(!collapsed, |this| {
-                    this.child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(SIDEBAR_SESSION_CONTENT_GAP))
-                            .pl(px(SIDEBAR_SESSION_VIEW_INDENT))
-                            .children(children_elements),
-                    )
-                })
-                .into_any_element(),
-        )
-    }
-
-    fn render_mirrored_project_children(
-        &mut self,
-        ctx: &MirroredSidebarTreeContext,
-        project_id: &str,
-        parent_folder_id: Option<&str>,
-        depth: usize,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        if depth > 16 {
-            return Vec::new();
-        }
-        let mut sessions = ctx
-            .filtered_sessions_by_project
-            .get(project_id)
-            .cloned()
-            .unwrap_or_default();
-        sort_mirrored_sessions(
-            &mut sessions,
-            self.ui_state.sidebar.session_sort,
-            &ctx.org_view.session_order,
-        );
-        let session_ids: Vec<String> = sessions.iter().map(|s| s.id.as_str().to_string()).collect();
-        let items = sidebar_project_items_with_sort(
-            &ctx.org_view.organization,
-            project_id,
-            &session_ids,
-            &ctx.org_view.pinned_session_ids,
-            parent_folder_id,
-            self.ui_state.sidebar.session_sort,
-        );
-        let mut elements = Vec::new();
-        for item in items {
-            match item {
-                SidebarOrganizationItem::Folder(folder_id) => {
-                    let children = self.render_mirrored_project_children(
-                        ctx,
-                        project_id,
-                        Some(&folder_id),
-                        depth + 1,
-                        cx,
-                    );
-                    if self.sidebar_session_filter.narrowed() && children.is_empty() {
-                        continue;
-                    }
-                    if let Some(el) =
-                        self.render_mirrored_folder(ctx, &folder_id, false, children, cx)
-                    {
-                        elements.push(el);
-                    }
-                }
-                SidebarOrganizationItem::Group(group_id) => {
-                    if let Some(el) = self.render_mirrored_group(ctx, &group_id, cx) {
-                        elements.push(el);
-                    }
-                }
-                SidebarOrganizationItem::Session(session_id) => {
-                    if let Some(session) = ctx.session_by_id.get(&session_id) {
-                        elements.push(self.render_mirrored_session(ctx, session, cx));
-                    }
-                }
-                SidebarOrganizationItem::Project(_) => {}
-            }
-        }
-        elements
-    }
-
-    fn render_mirrored_folder(
-        &mut self,
-        ctx: &MirroredSidebarTreeContext,
-        folder_id: &str,
-        root_level_folder: bool,
-        children: Vec<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let folder = ctx.org_view.organization.folder(folder_id)?;
-        let is_dark = cx.theme().is_dark();
-        let collapsed = ctx.collapsed_folders.contains(folder_id);
-        let folder_name = folder.name.clone();
-        let auto_archive = folder.auto_archive_after_days.is_some();
-
-        let toggle_auth = ctx.authority_key.clone();
-        let toggle_fid = folder_id.to_string();
-        let init_proj = ctx.org_view.collapsed_project_ids.clone();
-        let init_fold = ctx.org_view.organization.collapsed_folder_ids.clone();
-        let init_grp = ctx.org_view.organization.collapsed_group_ids.clone();
-        let folder_hover_key =
-            motion::hover_key("agg-folder-row", format!("{}:{folder_id}", ctx.runtime_id));
-        let folder_rest_bg = cx.theme().transparent;
-        let folder_hover_tone = theme::hover_wash(is_dark);
-
-        let row = div()
-            .id(scoped_element_id(
-                "agg-folder-row",
-                &ctx.runtime_id,
-                folder_id,
-            ))
-            .relative()
-            .when(root_level_folder, |this| {
-                this.left(px(SIDEBAR_ROW_ICON_SLOT_OVERHANG))
-            })
-            .h(px(32.0))
-            .min_h(px(32.0))
-            .w_full()
-            .min_w_0()
-            .cursor_pointer()
-            .rounded(px(8.0))
-            .bg(folder_rest_bg)
-            .on_hover(hover_listener(cx.entity_id(), folder_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&folder_hover_key, folder_rest_bg, folder_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_mirrored_folder_collapsed(
-                    &toggle_auth,
-                    &toggle_fid,
-                    &init_proj,
-                    &init_fold,
-                    &init_grp,
-                    cx,
-                );
-            }))
-            .child(
-                h_flex()
-                    .size_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(if root_level_folder {
-                        SIDEBAR_ICON_TITLE_GAP
-                    } else {
-                        0.0
-                    }))
-                    .pr_1()
-                    .text_color(cx.theme().sidebar_foreground.opacity(if ctx.is_online {
-                        0.78
-                    } else {
-                        0.52
-                    }))
-                    .child(
-                        h_flex()
-                            .size(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(if collapsed {
-                                    IconName::Folder
-                                } else {
-                                    IconName::FolderOpen
-                                })
-                                .size(px(SIDEBAR_LOGO_DISPLAY_SIZE))
-                                .text_color(if auto_archive {
-                                    cx.theme().success
-                                } else {
-                                    cx.theme().sidebar_foreground.opacity(0.72)
-                                }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(folder_name),
-                            )
-                            .child(
-                                div()
-                                    .size(px(SIDEBAR_LOGO_DISPLAY_SIZE))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(if collapsed {
-                                            IconName::ChevronRight
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .size(px(12.0)),
-                                    ),
-                            ),
-                    ),
-            );
-
-        Some(
-            v_flex()
-                .id(scoped_element_id("agg-folder", &ctx.runtime_id, folder_id))
-                .w_full()
-                .min_w_0()
-                .gap(px(2.0))
-                .child(row)
-                .when(!collapsed && !children.is_empty(), |this| {
-                    this.child(
-                        v_flex()
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(SIDEBAR_SESSION_CONTENT_GAP))
-                            .pl(px(SIDEBAR_FOLDER_CHILD_INDENT))
-                            .children(children)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(SIDEBAR_FOLDER_TREE_GUIDE_OFFSET))
-                                    .w(px(1.0))
-                                    .bg(cx.theme().border.opacity(0.70)),
-                            ),
-                    )
-                })
-                .into_any_element(),
-        )
-    }
-
-    fn render_mirrored_group(
-        &mut self,
-        ctx: &MirroredSidebarTreeContext,
-        group_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let group = ctx.org_view.organization.groups.get(group_id)?;
-        let members: Vec<&SidebarSessionMirror> = group
-            .member_session_ids
-            .iter()
-            .filter_map(|sid| ctx.session_by_id.get(sid))
-            .collect();
-        if self.sidebar_session_filter.narrowed() && members.is_empty() {
-            return None;
-        }
-        let is_dark = cx.theme().is_dark();
-        let collapsed = ctx.collapsed_groups.contains(group_id);
-        let identities: Vec<String> = members.iter().map(|s| s.agent_id.clone()).collect();
-        let avatars = Self::render_agent_avatar_stack(&identities, cx);
-
-        let toggle_auth = ctx.authority_key.clone();
-        let toggle_gid = group_id.to_string();
-        let init_proj = ctx.org_view.collapsed_project_ids.clone();
-        let init_fold = ctx.org_view.organization.collapsed_folder_ids.clone();
-        let init_grp = ctx.org_view.organization.collapsed_group_ids.clone();
-        let group_hover_key =
-            motion::hover_key("agg-group-row", format!("{}:{group_id}", ctx.runtime_id));
-        let group_rest_bg = cx.theme().transparent;
-        let group_hover_tone = theme::hover_wash(is_dark);
-
-        let row = div()
-            .id(scoped_element_id(
-                "agg-group-row",
-                &ctx.runtime_id,
-                group_id,
-            ))
-            .relative()
-            .h(px(SIDEBAR_REORDER_ROW_HEIGHT))
-            .min_h(px(SIDEBAR_REORDER_ROW_HEIGHT))
-            .w_full()
-            .min_w_0()
-            .cursor_pointer()
-            .rounded(px(8.0))
-            .bg(group_rest_bg)
-            .on_hover(hover_listener(cx.entity_id(), group_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&group_hover_key, group_rest_bg, group_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_mirrored_group_collapsed(
-                    &toggle_auth,
-                    &toggle_gid,
-                    &init_proj,
-                    &init_fold,
-                    &init_grp,
-                    cx,
-                );
-            }))
-            .child(
-                h_flex()
-                    .size_full()
-                    .min_w_0()
-                    .items_center()
-                    .pr_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .pl(px(SIDEBAR_WORKSPACE_SESSION_CARD_OVERHANG))
-                            .child(
-                                sidebar_icon(if collapsed {
-                                    "icons/vibex/chevrons-right.svg"
-                                } else {
-                                    "icons/vibex/chevrons-down-up.svg"
-                                })
-                                .flex_none()
-                                .size(px(SIDEBAR_GROUP_CHEVRON_SIZE))
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.60)),
-                            )
-                            .child(div().flex_none().child(avatars))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(if ctx.is_online {
-                                        cx.theme().sidebar_foreground
-                                    } else {
-                                        cx.theme().sidebar_foreground.opacity(0.55)
-                                    })
-                                    .child(group.name.clone()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w(px(SIDEBAR_STATUS_COLUMN_WIDTH))
-                            .flex_none()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .when(group.pinned, |this| {
-                                this.child(
-                                    sidebar_icon("icons/vibex/pin.svg")
-                                        .size(px(12.0))
-                                        .text_color(cx.theme().warning),
-                                )
-                            }),
-                    ),
-            );
-
-        let mut container = v_flex().w_full().min_w_0().child(row);
-        if !collapsed && !members.is_empty() {
-            let children: Vec<AnyElement> = members
-                .into_iter()
-                .map(|member| self.render_mirrored_session(ctx, member, cx))
-                .collect();
-            container = container.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(SIDEBAR_SESSION_CONTENT_GAP))
-                    .pl(px(SIDEBAR_FOLDER_CHILD_INDENT))
-                    .children(children),
-            );
-        }
-        Some(container.into_any_element())
-    }
-
-    fn render_mirrored_session(
-        &mut self,
-        ctx: &MirroredSidebarTreeContext,
-        session: &SidebarSessionMirror,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-        let rt_id = ctx.runtime_id.clone();
-        let sid = session.id.clone();
-        let sid_str = sid.as_str().to_string();
-        let display_state = parse_mirrored_session_state(
-            &session.state,
-            session.is_running,
-            session.needs_attention,
-        );
-        let pinned = ctx.org_view.pinned_session_ids.contains(&sid_str);
-        let last_message_at_ms = session.last_message_at_ms.unwrap_or(session.updated_at_ms);
-
-        let selected = self
-            .pending_scoped_session_focus
-            .as_ref()
-            .is_some_and(|(rt, target_sid)| rt == &rt_id && target_sid == &sid)
-            || (rt_id == self.runtime_registry.active_runtime_id()
-                && self.selected_session_id.as_ref() == Some(&sid));
-        let unread = !selected
-            && !matches!(
-                display_state,
-                AgentSessionState::Running
-                    | AgentSessionState::Initializing
-                    | AgentSessionState::NeedsInput
-                    | AgentSessionState::Error
-            )
-            && ctx.org_view.unread_session_ids.contains(&sid_str);
-        let auto_continue_enabled = ctx
-            .org_view
-            .auto_continue_session_enabled(&sid_str, session.project_id.as_str());
-        let auto_continue_paused = ctx
-            .org_view
-            .auto_continue_paused_session_ids
-            .contains(&sid_str);
-        let scheduled_at_ms = matches!(
-            display_state,
-            AgentSessionState::Initializing | AgentSessionState::Idle | AgentSessionState::Error
-        )
-        .then(|| {
-            ctx.org_view
-                .scheduled_send_for(&sid_str)
-                .map(|send| send.scheduled_at_ms)
-        })
-        .flatten();
-
-        let row_background = if selected {
-            sidebar_selected_session_background(cx.theme().sidebar_accent, is_dark)
-        } else {
-            cx.theme().transparent
-        };
-        let row_foreground = if selected {
-            cx.theme().sidebar_foreground
-        } else if ctx.is_online {
-            sidebar_unselected_session_foreground(cx.theme().sidebar_foreground, is_dark)
-        } else {
-            sidebar_unselected_session_foreground(cx.theme().sidebar_foreground, is_dark)
-                .opacity(0.65)
-        };
-        let hover_group = scoped_element_id("agg-sess-grp", &rt_id, &sid_str);
-        let session_hover_key = motion::hover_key("agg-sess", format!("{rt_id}:{sid_str}"));
-        let row_hover_tone = if selected {
-            row_background
-        } else {
-            theme::hover_wash(is_dark)
-        };
-
-        let row_title: AnyElement = if display_state == AgentSessionState::Running
-            && self.live_label_frame_gate.animating()
-        {
-            ShimmerText::new(session.title.clone())
-                .id(scoped_element_id("agg-sess-title", &rt_id, &sid_str))
-                .duration(TIMELINE_SHIMMER_SWEEP)
-                .spread(TIMELINE_SHIMMER_SPREAD)
-                .into_any_element()
-        } else {
-            session.title.clone().into_any_element()
-        };
-
-        let status_column = self.render_sidebar_status_column(
-            SidebarSessionStatusColumn {
-                prefix: "agg-sess",
-                session_id: format!("{rt_id}-{sid_str}"),
-                display_state,
-                auto_continue_enabled,
-                auto_continue_paused,
-                last_message_at_ms,
-                scheduled_at_ms,
-                has_unread_completion: unread,
-                pinned,
-                hover_group: None,
-            },
-            cx,
-        );
-
-        let click_rt_id = rt_id.clone();
-        let click_sid = sid.clone();
-        let ctx_entity = cx.entity().downgrade();
-        let ctx_rt_id = rt_id.clone();
-        let ctx_sid = sid.clone();
-        let ctx_pid = session.project_id.clone();
-
-        div()
-            .id(scoped_element_id("agg-sess", &rt_id, &sid_str))
-            .anchor_scroll(selected.then(|| self.selected_session_scroll_anchor.clone()))
-            .group(hover_group.clone())
-            .relative()
-            .w_full()
-            .h(px(SIDEBAR_SESSION_ROW_HEIGHT))
-            .min_h(px(SIDEBAR_SESSION_ROW_HEIGHT))
-            .min_w_0()
-            .rounded(px(8.0))
-            .cursor_pointer()
-            .bg(row_background)
-            .on_hover(hover_listener(cx.entity_id(), session_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&session_hover_key, row_background, row_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_scoped_session(click_rt_id.clone(), click_sid.clone(), cx);
-            }))
-            .child(
-                h_flex()
-                    .id(scoped_element_id("agg-sess-content", &rt_id, &sid_str))
-                    .size_full()
-                    .min_w_0()
-                    .items_center()
-                    .pr_2()
-                    .text_color(row_foreground)
-                    .context_menu(move |menu, _window, _cx| {
-                        let e1 = ctx_entity.clone();
-                        let r1 = ctx_rt_id.clone();
-                        let s1 = ctx_sid.clone();
-                        let e2 = ctx_entity.clone();
-                        let r2 = ctx_rt_id.clone();
-                        let e3 = ctx_entity.clone();
-                        let r3 = ctx_rt_id.clone();
-                        let p3 = ctx_pid.clone();
-                        menu.item(
-                            PopupMenuItem::new(locale::text(
-                                "Open session",
-                                "打开会话",
-                                "開啟會話",
-                            ))
-                            .on_click(move |_, _, cx| {
-                                let _ = e1.update(cx, |this, cx| {
-                                    this.select_scoped_session(r1.clone(), s1.clone(), cx);
-                                });
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(locale::text(
-                                "New session in this project",
-                                "在此项目新建会话",
-                                "在此專案新建會話",
-                            ))
-                            .icon(IconName::Plus)
-                            .on_click(move |_, window, cx| {
-                                let _ = e3.update(cx, |this, cx| {
-                                    this.open_new_session_on_runtime_project(
-                                        r3.clone(),
-                                        p3.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(locale::text(
-                                "Focus this instance",
-                                "仅看此实例",
-                                "僅看此執行個體",
-                            ))
-                            .icon(IconName::Eye)
-                            .on_click(move |_, _, cx| {
-                                let _ = e2.update(cx, |this, cx| {
-                                    this.select_single_runtime_scope(r2.clone(), cx);
-                                });
-                            }),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .pl(px(SIDEBAR_WORKSPACE_SESSION_CARD_OVERHANG))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .opacity(if selected {
-                                        1.0
-                                    } else if ctx.is_online {
-                                        0.90
-                                    } else {
-                                        0.55
-                                    })
-                                    .group_hover(&hover_group, |style| style.opacity(1.0))
-                                    .child(sidebar_agent_logo(&session.agent_id, true, cx)),
-                            )
-                            .child(
-                                v_flex().flex_1().min_w_0().child(
-                                    h_flex().min_w_0().items_center().gap_1p5().child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .when(selected, |this| this.font_semibold())
-                                            .group_hover(&hover_group, |style| {
-                                                style.text_color(cx.theme().sidebar_foreground)
-                                            })
-                                            .child(row_title),
-                                    ),
-                                ),
-                            ),
-                    )
-                    .child(status_column),
-            )
-            .into_any_element()
     }
 
     /// Remote twin of [`Self::attach_event_stream`]: pumps backend events
@@ -34529,7 +35577,8 @@ impl VibexWorkbench {
             self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
         }
         let catalog_generation = self.agent_catalog_generation;
-        let sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch;
+        let overview_runtime_id = self.active_sidebar_runtime_id();
+        let sidebar_mutation_epoch = self.sidebar_store.mutation_epoch(&overview_runtime_id);
         let shared_agent = self
             .shared_workflow
             .as_ref()
@@ -34782,6 +35831,7 @@ impl VibexWorkbench {
                                 }
                             }
                             let mut scoped_new_session_target: Option<Option<ProjectId>> = None;
+                            let mut scoped_open_project_menu = false;
                             if let Some(target_rt) =
                                 this.pending_scoped_new_session_runtime.as_ref()
                                 && this.runtime_registry.active_runtime_id() == target_rt.as_str()
@@ -34789,6 +35839,8 @@ impl VibexWorkbench {
                                 this.pending_scoped_new_session_runtime = None;
                                 scoped_new_session_target =
                                     Some(this.pending_scoped_new_session_project.take());
+                                scoped_open_project_menu =
+                                    std::mem::take(&mut this.pending_scoped_new_project_menu);
                                 this.new_session_open = true;
                                 this.new_session_folder_id = None;
                                 this.new_session_group_id = None;
@@ -34970,9 +36022,11 @@ impl VibexWorkbench {
                             let mut sidebar_installed = remote_sidebar_organization.is_none();
                             if let Some(snapshot) = remote_sidebar_organization.as_ref()
                                 && this.remote_client.is_some()
-                                && this.remote_sidebar_mutation_epoch == sidebar_mutation_epoch
-                                && this.remote_sidebar_mutation_task.is_none()
-                                && this.pending_remote_sidebar_mutations.is_empty()
+                                && this.sidebar_store.mutation_epoch(&overview_runtime_id)
+                                    == sidebar_mutation_epoch
+                                && !this
+                                    .sidebar_store
+                                    .has_in_flight_mutations(&overview_runtime_id)
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
@@ -35000,9 +36054,16 @@ impl VibexWorkbench {
                                     }
                                     this.pending_new_session_workspace_setup = Some(target);
                                 }
+                                if scoped_open_project_menu {
+                                    this.pending_new_session_open_project_menu = true;
+                                }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
-                            this.sidebar_mirrors.upsert(focal_snapshot);
+                            let preserve_org = this
+                                .sidebar_store
+                                .has_in_flight_mutations(&focal_snapshot.runtime_id);
+                            this.sidebar_mirrors
+                                .upsert_with_barrier(focal_snapshot, preserve_org);
                             this.schedule_composer_queue_flush(cx);
                             this.recover_session_group_presentations(cx);
                             this.publish_sidebar_invalidation();
@@ -37403,8 +38464,8 @@ impl VibexWorkbench {
     }
 
     fn invalidate_sidebar_projection_cache(&mut self) {
-        self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
-        self.sidebar_projection_cache = None;
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.sidebar_store.invalidate_projection(&runtime_id);
     }
 
     /// Parks the sidebar arrangement of the runtime authority the workbench is
@@ -37454,6 +38515,7 @@ impl VibexWorkbench {
         self.sidebar_state.clear_selection();
         self.sidebar_move_selected_items.clear();
         self.sidebar_move_selection_anchor = None;
+        self.legacy_folder_reconcile_inputs = None;
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
         cx.notify();
@@ -37578,11 +38640,11 @@ impl VibexWorkbench {
             self.invalidate_sidebar_projection_cache();
             self.queue_ui_state();
         }
+        let runtime_id = self.active_sidebar_runtime_id();
         if normalized_query.is_empty()
-            && let Some(cache) = self.sidebar_projection_cache.as_ref()
-            && cache.revision == self.sidebar_projection_revision
+            && let Some(cached) = self.sidebar_store.cached_projection(&runtime_id)
         {
-            return cache.groups.clone();
+            return cached;
         }
 
         let (workspaces, sessions) = self.sidebar_visible_workspaces_and_sessions();
@@ -37599,12 +38661,110 @@ impl VibexWorkbench {
             &normalized_query,
         ));
         if normalized_query.is_empty() {
-            self.sidebar_projection_cache = Some(SidebarProjectionCache {
-                revision: self.sidebar_projection_revision,
-                groups: groups.clone(),
-            });
+            self.sidebar_store
+                .store_projection(&runtime_id, groups.clone());
         }
         groups
+    }
+
+    fn sidebar_workspace_groups_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        query: &str,
+    ) -> Rc<Vec<SidebarProjectProjection>> {
+        let is_focal_live = runtime_id == self.active_sidebar_runtime_id()
+            && (self.sessions_loaded || self.sidebar_mirrors.get(runtime_id).is_none());
+        if is_focal_live {
+            return self.sidebar_workspace_groups(query);
+        }
+
+        let normalized_query = query.trim().to_lowercase();
+        if normalized_query.is_empty()
+            && let Some(cached) = self.sidebar_store.cached_projection(runtime_id)
+        {
+            return cached;
+        }
+
+        let Some(mirror) = self.sidebar_mirrors.get(runtime_id) else {
+            return Rc::new(Vec::new());
+        };
+        let (workspaces, sessions, workspace_contexts) = mirror.to_projection_inputs();
+        let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let groups = Rc::new(sidebar_project_projections_with_workspace_order_and_sort(
+            &workspaces,
+            &sessions,
+            &workspace_contexts,
+            &org_view.project_order,
+            &org_view.session_order,
+            org_view.session_order_anchored_at_ms,
+            &org_view.workspace_order,
+            &org_view.pinned_session_ids,
+            self.ui_state.sidebar.session_sort,
+            &normalized_query,
+        ));
+        if normalized_query.is_empty() {
+            self.sidebar_store
+                .store_projection(runtime_id, groups.clone());
+        }
+        groups
+    }
+
+    fn sidebar_filtered_groups_for_runtime(
+        &mut self,
+        runtime_id: &str,
+    ) -> Rc<Vec<SidebarProjectProjection>> {
+        let is_focal_live = runtime_id == self.active_sidebar_runtime_id()
+            && (self.sessions_loaded || self.sidebar_mirrors.get(runtime_id).is_none());
+        if is_focal_live {
+            return self.sidebar_filtered_groups();
+        }
+
+        let groups = self.sidebar_workspace_groups_for_runtime(runtime_id, "");
+        let filter = self.sidebar_session_filter;
+        if !filter.narrowed() {
+            return groups;
+        }
+        let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let unread = &org_view.unread_session_ids;
+        let pinned = &org_view.pinned_session_ids;
+        let today = chrono::Local::now().date_naive();
+        let filtered = groups
+            .iter()
+            .filter_map(|group| {
+                let keep = |session: &AgentSession| {
+                    sidebar_session_matches_filter_on_date(
+                        session,
+                        filter,
+                        session.display_state(),
+                        unread,
+                        pinned,
+                        today,
+                    )
+                };
+                let workspaces = group
+                    .workspaces
+                    .iter()
+                    .filter_map(|workspace| {
+                        let mut workspace = workspace.clone();
+                        workspace.sessions.retain(keep);
+                        (!workspace.sessions.is_empty()).then_some(workspace)
+                    })
+                    .collect::<Vec<_>>();
+                let compact_sessions = group
+                    .compact_sessions
+                    .iter()
+                    .filter(|session| keep(session))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (!compact_sessions.is_empty()).then(|| SidebarProjectProjection {
+                    row_id: group.row_id.clone(),
+                    project: group.project.clone(),
+                    workspaces,
+                    compact_sessions,
+                })
+            })
+            .collect::<Vec<_>>();
+        Rc::new(filtered)
     }
 
     /// Older sidebar folders only carried a project id. When their complete
@@ -37613,8 +38773,9 @@ impl VibexWorkbench {
     /// Mixed-worktree folders remain project-scoped and are intentionally left
     /// unchanged.
     fn reconcile_legacy_sidebar_folder_worktree_owners(&mut self) -> bool {
+        let runtime_id = self.active_sidebar_runtime_id();
         let inputs = (
-            self.sidebar_projection_revision,
+            self.sidebar_store.projection_revision(&runtime_id),
             self.sessions.len(),
             self.workspaces.len(),
             self.ui_state.sidebar.organization.folders.len(),
@@ -38813,11 +39974,13 @@ impl VibexWorkbench {
     /// draggable.
     fn render_group_navigation(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         group_id: &str,
+        sessions: &[AgentSession],
         reorder_enabled: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(group) = self.ui_state.sidebar.organization.group(group_id) else {
+        let Some(group) = rt.org_view.organization.group(group_id) else {
             return Vec::new();
         };
         let members = group.member_session_ids.clone();
@@ -38826,32 +39989,54 @@ impl VibexWorkbench {
         // geometry needs to know which row is last before it draws any of them,
         // because the last row's trunk stops at its elbow instead of running on
         // to a row that is not there.
-        let rows = members
-            .iter()
-            .filter(|id| {
-                !self
-                    .delegated_tree
-                    .get(*id)
-                    .and_then(|node| node.parent_session_ref.as_ref())
-                    .is_some_and(|parent| members.contains(&parent.id))
-            })
-            .filter(|id| {
-                self.registered_session(id)
-                    .is_some_and(|session| self.sidebar_session_visible_under_filter(session))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let rows = if rt.is_focal {
+            members
+                .iter()
+                .filter(|id| {
+                    !self
+                        .delegated_tree
+                        .get(*id)
+                        .and_then(|node| node.parent_session_ref.as_ref())
+                        .is_some_and(|parent| members.contains(&parent.id))
+                })
+                .filter(|id| {
+                    self.registered_session(id)
+                        .is_some_and(|session| self.sidebar_session_visible_under_filter(session))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            members
+                .iter()
+                .filter(|id| {
+                    sessions
+                        .iter()
+                        .any(|session| session.id.as_str() == id.as_str())
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let row_count = rows.len();
         for (index, id) in rows.iter().enumerate() {
-            let Some(session) = self.registered_session(id).cloned() else {
+            let Some(session) = (if rt.is_focal {
+                self.registered_session(id).cloned()
+            } else {
+                sessions
+                    .iter()
+                    .find(|session| session.id.as_str() == id.as_str())
+                    .cloned()
+            }) else {
                 continue;
             };
-            self.sidebar_visible_session_ids.push(id.clone());
-            let row = if let Some(node) = self
-                .delegated_tree
-                .get(id)
-                .filter(|node| node.parent_session_ref.is_some())
-                .cloned()
+            if rt.is_focal {
+                self.sidebar_visible_session_ids.push(id.clone());
+            }
+            let row = if rt.is_focal
+                && let Some(node) = self
+                    .delegated_tree
+                    .get(id)
+                    .filter(|node| node.parent_session_ref.is_some())
+                    .cloned()
             {
                 self.render_delegated_session_row(
                     &node,
@@ -38862,6 +40047,7 @@ impl VibexWorkbench {
                 )
             } else {
                 self.render_sidebar_session(
+                    rt,
                     &session,
                     session.project_id.as_str(),
                     reorder_enabled,
@@ -38885,7 +40071,9 @@ impl VibexWorkbench {
                     .child(sidebar_group_tree_guide(index + 1 == row_count, cx))
                     .into_any_element(),
             );
-            elements.extend(self.render_delegated_subtree(id, 0, cx));
+            if rt.is_focal {
+                elements.extend(self.render_delegated_subtree(id, 0, cx));
+            }
         }
         elements
     }
@@ -39043,6 +40231,8 @@ impl VibexWorkbench {
             self.render_sidebar_status_column(
                 SidebarSessionStatusColumn {
                     prefix: "sidebar-delegated",
+                    runtime_id: None,
+                    is_focal: true,
                     session_id: session_id.clone(),
                     display_state,
                     auto_continue_enabled: self.auto_continue_enabled_for(&session_id),
@@ -39050,7 +40240,11 @@ impl VibexWorkbench {
                         .auto_continue_paused_session_ids
                         .contains(&session_id),
                     last_message_at_ms: session.last_message_at_ms,
-                    scheduled_at_ms: self.scheduled_message_at_for_row(&session.id, display_state),
+                    scheduled_at_ms: self.scheduled_message_at_for_row(
+                        None,
+                        &session.id,
+                        display_state,
+                    ),
                     has_unread_completion: false,
                     pinned: self.sidebar_state.pinned_ids.contains(&session_id),
                     hover_group: None,
@@ -39360,7 +40554,11 @@ impl VibexWorkbench {
     /// A group is single-Worktree, so a selection spanning Worktrees cannot
     /// become one group; the action stays disabled instead of splitting it.
     fn sidebar_group_creation_candidates(&self) -> Option<(String, String, Vec<String>)> {
-        self.sidebar_group_creation_candidates_for(&self.sidebar_state.selected_ids)
+        let batch_rt = self.sidebar_batch_runtime_id();
+        self.sidebar_group_creation_candidates_for_runtime(
+            &batch_rt,
+            &self.sidebar_state.selected_ids,
+        )
     }
 
     /// The shift/ctrl selection as one group, when it can form one.
@@ -39388,12 +40586,29 @@ impl VibexWorkbench {
         &self,
         selected_ids: &BTreeSet<String>,
     ) -> Option<(String, String, Vec<String>)> {
+        let active_id = self.active_sidebar_runtime_id();
+        self.sidebar_group_creation_candidates_for_runtime(&active_id, selected_ids)
+    }
+
+    fn sidebar_group_creation_candidates_for_runtime(
+        &self,
+        runtime_id: &str,
+        selected_ids: &BTreeSet<String>,
+    ) -> Option<(String, String, Vec<String>)> {
         if selected_ids.is_empty() {
             return None;
         }
+        let mirror_sessions;
+        let sessions: &[AgentSession] = if self.sidebar_runtime_uses_focal_live(runtime_id) {
+            &self.sessions
+        } else {
+            let mirror = self.sidebar_mirrors.get(runtime_id)?;
+            mirror_sessions = mirror.to_projection_inputs().1;
+            &mirror_sessions
+        };
         let mut scope: Option<(String, String)> = None;
         let mut session_ids = Vec::new();
-        for session in &self.sessions {
+        for session in sessions {
             let session_id = session.id.as_str();
             if !selected_ids.contains(session_id) {
                 continue;
@@ -39464,12 +40679,23 @@ impl VibexWorkbench {
 
     /// Turns the current selection into a session group.
     fn create_session_group_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((project_id, workspace_id, session_ids)) =
-            self.sidebar_group_creation_candidates()
+        let batch_rt = self.sidebar_batch_runtime_id();
+        let Some((project_id, workspace_id, session_ids)) = self
+            .sidebar_group_creation_candidates_for_runtime(
+                &batch_rt,
+                &self.sidebar_state.selected_ids,
+            )
         else {
             return;
         };
-        self.create_session_group(&project_id, &workspace_id, &session_ids, window, cx);
+        self.create_session_group_for_runtime(
+            &batch_rt,
+            &project_id,
+            &workspace_id,
+            &session_ids,
+            window,
+            cx,
+        );
     }
 
     /// Turns the shift/ctrl selection into a session group.
@@ -39484,6 +40710,56 @@ impl VibexWorkbench {
             return;
         };
         self.create_session_group(&project_id, &workspace_id, &session_ids, window, cx);
+    }
+
+    fn create_session_group_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+        session_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_focal_sidebar_runtime(runtime_id) {
+            self.create_session_group(project_id, workspace_id, session_ids, window, cx);
+            return;
+        }
+        let view = self.sidebar_organization_view_for_runtime(runtime_id);
+        let name = view.organization.next_available_group_name(
+            project_id,
+            workspace_id,
+            self.strings().sidebar_group_stem,
+        );
+        let parent_folder_id = view.organization.common_parent_folder(
+            &session_ids
+                .iter()
+                .cloned()
+                .map(SidebarOrganizationItem::Session)
+                .collect::<Vec<_>>(),
+        );
+        let Ok((_, created_group_id)) = self.enqueue_sidebar_mutation_for_runtime_with_ids(
+            runtime_id,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateGroup {
+                name,
+                project_id: project_id.to_string(),
+                workspace_id: workspace_id.to_string(),
+                member_session_ids: session_ids.to_vec(),
+                parent_folder_id,
+            },
+            cx,
+        ) else {
+            return;
+        };
+        self.exit_sidebar_batch_mode();
+        self.clear_sidebar_move_selection();
+        self.begin_sidebar_group_rename_for_runtime(
+            runtime_id.to_string(),
+            created_group_id,
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     fn create_session_group(
@@ -39527,6 +40803,7 @@ impl VibexWorkbench {
         // Either selection may have started the group, and both stop meaning
         // anything once their sessions belong to it.
         self.sidebar_batch_mode = false;
+        self.sidebar_batch_runtime_id = None;
         self.sidebar_state.clear_selection();
         self.clear_sidebar_move_selection();
         self.queue_ui_state();
@@ -39586,76 +40863,6 @@ impl VibexWorkbench {
             }
         }
         projects
-    }
-
-    fn sidebar_root_organization_items(
-        &self,
-        groups: &[SidebarProjectProjection],
-        parent_folder_id: Option<&str>,
-    ) -> Vec<SidebarOrganizationItem> {
-        let project_ids = groups
-            .iter()
-            .map(|group| group.project.id.as_str().to_string())
-            .collect::<Vec<_>>();
-        sidebar_root_items(
-            &self.ui_state.sidebar.organization,
-            &project_ids,
-            parent_folder_id,
-        )
-    }
-
-    fn sidebar_project_organization_items(
-        &self,
-        project_id: &str,
-        sessions: &[AgentSession],
-        parent_folder_id: Option<&str>,
-    ) -> Vec<SidebarOrganizationItem> {
-        let session_ids = sessions
-            .iter()
-            .map(|session| session.id.as_str().to_string())
-            .collect::<Vec<_>>();
-        sidebar_project_items_with_sort(
-            &self.ui_state.sidebar.organization,
-            project_id,
-            &session_ids,
-            &self.sidebar_state.pinned_ids,
-            parent_folder_id,
-            self.ui_state.sidebar.session_sort,
-        )
-    }
-
-    fn sidebar_project_legacy_organization_items(
-        &self,
-        project_id: &str,
-        sessions: &[AgentSession],
-        parent_folder_id: Option<&str>,
-    ) -> Vec<SidebarOrganizationItem> {
-        let session_ids = sessions
-            .iter()
-            .map(|session| session.id.as_str().to_string())
-            .collect::<Vec<_>>();
-        sidebar_project_items_for_workspace_with_sort(
-            &self.ui_state.sidebar.organization,
-            project_id,
-            None,
-            true,
-            false,
-            &session_ids,
-            &self.sidebar_group_ids_for_project(project_id),
-            &self.sidebar_state.pinned_ids,
-            parent_folder_id,
-            self.ui_state.sidebar.session_sort,
-        )
-    }
-
-    fn sidebar_session_is_organized(&self, session_id: &VibexSessionId) -> bool {
-        self.ui_state
-            .sidebar
-            .organization
-            .parent_of(&SidebarOrganizationItem::Session(
-                session_id.as_str().to_string(),
-            ))
-            .is_some()
     }
 
     /// Whether two sidebar rows may be moved together.
@@ -40229,8 +41436,34 @@ impl VibexWorkbench {
     }
 
     fn toggle_sidebar_batch_mode(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_batch_mode = !self.sidebar_batch_mode;
         if self.sidebar_batch_mode {
+            self.exit_sidebar_batch_mode();
+            self.clear_sidebar_move_selection();
+            cx.notify();
+            return;
+        }
+        let target_rt = self
+            .sidebar_toolbar_target_runtime_id()
+            .unwrap_or_else(|| self.active_sidebar_runtime_id());
+        self.toggle_sidebar_batch_mode_for_runtime(&target_rt, cx);
+    }
+
+    fn toggle_sidebar_batch_mode_for_runtime(&mut self, runtime_id: &str, cx: &mut Context<Self>) {
+        if self.sidebar_batch_mode && self.sidebar_batch_runtime_id.as_deref() == Some(runtime_id) {
+            self.sidebar_batch_mode = false;
+            self.sidebar_batch_runtime_id = None;
+            self.sidebar_state.clear_selection();
+            self.clear_sidebar_move_selection();
+            cx.notify();
+            return;
+        }
+        if !self.sidebar_runtime_is_editable(runtime_id) {
+            return;
+        }
+        self.sidebar_batch_mode = true;
+        self.sidebar_batch_runtime_id = Some(runtime_id.to_string());
+        self.sidebar_state.clear_selection();
+        if self.is_focal_sidebar_runtime(runtime_id) {
             // A shift/ctrl selection is the same set of rows the user already
             // picked, so entering batch mode checks every one of them instead of
             // starting from an empty list.
@@ -40245,8 +41478,6 @@ impl VibexWorkbench {
             if !carried.is_empty() {
                 self.sidebar_state.selected_ids = carried;
             }
-        } else {
-            self.sidebar_state.clear_selection();
         }
         self.clear_sidebar_move_selection();
         cx.notify();
@@ -40273,17 +41504,30 @@ impl VibexWorkbench {
         // explain, so a narrowing filter drops the rows it hides from the
         // selection instead of quietly keeping them.
         if filters.narrowed() {
-            let visible = self
+            let focal_visible = self
                 .sidebar_filtered_groups()
                 .iter()
                 .flat_map(|group| &group.compact_sessions)
                 .map(|session| session.id.as_str().to_string())
                 .collect::<BTreeSet<_>>();
+            let batch_rt = self.sidebar_batch_runtime_id();
+            let batch_visible = if self.is_focal_sidebar_runtime(&batch_rt) {
+                None
+            } else {
+                Some(
+                    self.sidebar_filtered_groups_for_runtime(&batch_rt)
+                        .iter()
+                        .flat_map(|group| &group.compact_sessions)
+                        .map(|session| session.id.as_str().to_string())
+                        .collect::<BTreeSet<_>>(),
+                )
+            };
+            let active_batch_visible = batch_visible.as_ref().unwrap_or(&focal_visible);
             self.sidebar_state
                 .selected_ids
-                .retain(|session_id| visible.contains(session_id));
+                .retain(|session_id| active_batch_visible.contains(session_id));
             self.sidebar_move_selected_items.retain(|item| match item {
-                SidebarOrganizationItem::Session(session_id) => visible.contains(session_id),
+                SidebarOrganizationItem::Session(session_id) => focal_visible.contains(session_id),
                 _ => true,
             });
             if self
@@ -40341,8 +41585,13 @@ impl VibexWorkbench {
         // reader cannot see, or the next batch action would act on sessions the
         // current filter is hiding. Group members travel in `compact_sessions`
         // too, so the visible projection is the complete set of painted rows.
+        let batch_rt = self.sidebar_batch_runtime_id();
+        if !self.sidebar_runtime_is_editable(&batch_rt) {
+            return;
+        }
+        self.sidebar_batch_runtime_id = Some(batch_rt.clone());
         let all_ids = self
-            .sidebar_filtered_groups()
+            .sidebar_filtered_groups_for_runtime(&batch_rt)
             .iter()
             .flat_map(|group| &group.compact_sessions)
             .map(|session| session.id.as_str().to_string())
@@ -40374,6 +41623,39 @@ impl VibexWorkbench {
                 self.sidebar_state.selected_ids.insert(session_id);
             }
         }
+        cx.notify();
+    }
+
+    fn toggle_batch_sessions_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_runtime_is_editable(runtime_id) {
+            return;
+        }
+        if self.sidebar_batch_runtime_id.as_deref() != Some(runtime_id) {
+            self.sidebar_state.clear_selection();
+            self.sidebar_batch_runtime_id = Some(runtime_id.to_string());
+        }
+        self.toggle_batch_sessions(session_ids, cx);
+    }
+
+    fn toggle_single_batch_session_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_runtime_is_editable(runtime_id) {
+            return;
+        }
+        if self.sidebar_batch_runtime_id.as_deref() != Some(runtime_id) {
+            self.sidebar_state.clear_selection();
+            self.sidebar_batch_runtime_id = Some(runtime_id.to_string());
+        }
+        self.sidebar_state.toggle_selected(session_id);
         cx.notify();
     }
 
@@ -40791,14 +42073,16 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn set_sidebar_organization_drop_target(
+    fn set_sidebar_organization_drop_target_for_runtime(
         &mut self,
+        runtime_id: String,
         moving: Vec<SidebarOrganizationItem>,
         target: SidebarOrganizationItem,
         position: SidebarOrganizationDropPosition,
         cx: &mut Context<Self>,
     ) {
-        let session_projects = self.sidebar_session_projects();
+        let session_projects = self.sidebar_session_projects_for_runtime(&runtime_id);
+        let org_view = self.sidebar_organization_view_for_runtime(&runtime_id);
         let project_reorder = moving
             .iter()
             .all(|item| matches!(item, SidebarOrganizationItem::Project(_)))
@@ -40809,16 +42093,12 @@ impl VibexWorkbench {
             && matches!(&target, SidebarOrganizationItem::Session(_));
         let valid = match position {
             SidebarOrganizationDropPosition::Before | SidebarOrganizationDropPosition::After => {
-                self.ui_state.sidebar.organization.can_move_many_relative(
-                    &moving,
-                    &target,
-                    &session_projects,
-                )
+                org_view
+                    .organization
+                    .can_move_many_relative(&moving, &target, &session_projects)
             }
             SidebarOrganizationDropPosition::Into => match &target {
-                SidebarOrganizationItem::Folder(folder_id) => self
-                    .ui_state
-                    .sidebar
+                SidebarOrganizationItem::Folder(folder_id) => org_view
                     .organization
                     .can_move_many_into(&moving, folder_id, &session_projects),
                 SidebarOrganizationItem::Project(_)
@@ -40840,6 +42120,7 @@ impl VibexWorkbench {
             self.sidebar_session_drop_target = None;
         }
         let next = valid.then_some(SidebarOrganizationDropTarget {
+            runtime_id,
             moving,
             target,
             position,
@@ -40850,19 +42131,19 @@ impl VibexWorkbench {
         }
     }
 
-    fn set_sidebar_organization_root_drop_target(
+    fn set_sidebar_organization_root_drop_target_for_runtime(
         &mut self,
+        runtime_id: String,
         moving: Vec<SidebarOrganizationItem>,
         scope: SidebarOrganizationScope,
         cx: &mut Context<Self>,
     ) {
-        let session_projects = self.sidebar_session_projects();
-        let next = self
-            .ui_state
-            .sidebar
+        let session_projects = self.sidebar_session_projects_for_runtime(&runtime_id);
+        let org_view = self.sidebar_organization_view_for_runtime(&runtime_id);
+        let next = org_view
             .organization
             .can_move_many_to_scope_root(&moving, &scope, &session_projects)
-            .then_some((moving, scope));
+            .then_some((runtime_id, moving, scope));
         if next.is_none() {
             return;
         }
@@ -40877,22 +42158,69 @@ impl VibexWorkbench {
         }
     }
 
-    fn apply_sidebar_organization_drop(
+    fn apply_sidebar_organization_drop_for_runtime(
         &mut self,
+        runtime_id: &str,
         moving: &[SidebarOrganizationItem],
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.is_focal_sidebar_runtime(runtime_id) {
+            let target = self
+                .sidebar_organization_drop_target
+                .take()
+                .filter(|target| {
+                    target.runtime_id == runtime_id && target.moving.as_slice() == moving
+                });
+            if let Some(target) = target {
+                self.sidebar_organization_root_drop_target = None;
+                let _ = self.enqueue_sidebar_mutation_for_runtime(
+                    runtime_id,
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                        items: moving.iter().map(remote_sidebar_item_ref).collect(),
+                        anchor: Some(remote_sidebar_item_ref(&target.target)),
+                        position: remote_sidebar_drop_position(target.position),
+                        project_id: None,
+                    },
+                    cx,
+                );
+                cx.notify();
+                return true;
+            }
+            let Some((_, _, scope)) = self.sidebar_organization_root_drop_target.take().filter(
+                |(target_rt, target_moving, _)| {
+                    target_rt == runtime_id && target_moving.as_slice() == moving
+                },
+            ) else {
+                return false;
+            };
+            let project_id = match &scope {
+                SidebarOrganizationScope::Root => None,
+                SidebarOrganizationScope::Project(project_id) => Some(project_id.clone()),
+            };
+            let _ = self.enqueue_sidebar_mutation_for_runtime(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                    items: moving.iter().map(remote_sidebar_item_ref).collect(),
+                    anchor: None,
+                    position: vibex_core::RemoteSidebarDropPosition::After,
+                    project_id,
+                },
+                cx,
+            );
+            cx.notify();
+            return true;
+        }
         let target = self
             .sidebar_organization_drop_target
             .take()
-            .filter(|target| target.moving.as_slice() == moving);
+            .filter(|target| target.runtime_id == runtime_id && target.moving.as_slice() == moving);
         let session_projects = self.sidebar_session_projects();
         if target.is_none() {
-            let Some((_, scope)) = self
-                .sidebar_organization_root_drop_target
-                .take()
-                .filter(|(target_moving, _)| target_moving.as_slice() == moving)
-            else {
+            let Some((_, _, scope)) = self.sidebar_organization_root_drop_target.take().filter(
+                |(target_rt, target_moving, _)| {
+                    target_rt == runtime_id && target_moving.as_slice() == moving
+                },
+            ) else {
                 return false;
             };
             let changed = self
@@ -41040,20 +42368,44 @@ impl VibexWorkbench {
         true
     }
 
+    #[cfg(test)]
     fn sidebar_organization_drop_position(
         &self,
+        target: &SidebarOrganizationItem,
+        cx: &App,
+    ) -> Option<SidebarOrganizationDropPosition> {
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.sidebar_organization_drop_position_for_runtime(&runtime_id, target, cx)
+    }
+
+    fn sidebar_organization_drop_position_for_runtime(
+        &self,
+        runtime_id: &str,
         target: &SidebarOrganizationItem,
         cx: &App,
     ) -> Option<SidebarOrganizationDropPosition> {
         cx.has_active_drag()
             .then_some(self.sidebar_organization_drop_target.as_ref())
             .flatten()
-            .filter(|drop_target| &drop_target.target == target)
+            .filter(|drop_target| {
+                drop_target.runtime_id == runtime_id && &drop_target.target == target
+            })
             .map(|drop_target| drop_target.position)
     }
 
+    #[cfg(test)]
     fn sidebar_organization_root_drop_active(
         &self,
+        scope: &SidebarOrganizationScope,
+        cx: &App,
+    ) -> bool {
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.sidebar_organization_root_drop_active_for_runtime(&runtime_id, scope, cx)
+    }
+
+    fn sidebar_organization_root_drop_active_for_runtime(
+        &self,
+        runtime_id: &str,
         scope: &SidebarOrganizationScope,
         cx: &App,
     ) -> bool {
@@ -41061,7 +42413,9 @@ impl VibexWorkbench {
             && self
                 .sidebar_organization_root_drop_target
                 .as_ref()
-                .is_some_and(|(_, target_scope)| target_scope == scope)
+                .is_some_and(|(target_rt, _, target_scope)| {
+                    target_rt == runtime_id && target_scope == scope
+                })
     }
 
     fn clear_sidebar_drag_targets(&mut self) -> bool {
@@ -41080,7 +42434,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.session_group_tab_removal_active = false;
-        let groups = self.sidebar_workspace_groups("");
+        let groups = self.sidebar_workspace_groups_for_runtime(&drag.source_runtime_id, "");
         let Some(group) = groups
             .iter()
             .find(|group| group.project.id.as_str() == drag.project_id)
@@ -41115,6 +42469,7 @@ impl VibexWorkbench {
             })
             .unwrap_or_else(|| original_ids.clone());
         self.sidebar_workspace_drag_state = Some(SidebarWorkspaceDragState {
+            runtime_id: drag.source_runtime_id.clone(),
             workspace_id: drag.workspace_id.clone(),
             project_id: drag.project_id.clone(),
             original_ids,
@@ -41122,6 +42477,7 @@ impl VibexWorkbench {
         });
         self.sidebar_workspace_drop_target =
             initial_target.map(|(workspace_id, after)| SidebarWorkspaceDropTarget {
+                runtime_id: drag.source_runtime_id.clone(),
                 workspace_id,
                 after,
             });
@@ -41140,7 +42496,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.sidebar_workspace_drag_state.as_mut().filter(|state| {
-            state.workspace_id == drag.workspace_id && state.project_id == drag.project_id
+            state.runtime_id == drag.source_runtime_id
+                && state.workspace_id == drag.workspace_id
+                && state.project_id == drag.project_id
         }) else {
             return;
         };
@@ -41151,6 +42509,7 @@ impl VibexWorkbench {
             after,
         );
         let next_target = SidebarWorkspaceDropTarget {
+            runtime_id: drag.source_runtime_id.clone(),
             workspace_id: target_id.to_string(),
             after,
         };
@@ -41173,7 +42532,10 @@ impl VibexWorkbench {
         else {
             return;
         };
-        let direct_target = self.sidebar_workspace_drop_target.take();
+        let direct_target = self
+            .sidebar_workspace_drop_target
+            .take()
+            .filter(|target| target.runtime_id == state.runtime_id);
         let fallback_target = direct_target
             .map(|target| (target.workspace_id, target.after))
             .or_else(|| {
@@ -41184,6 +42546,24 @@ impl VibexWorkbench {
                 )
             });
         if let Some((target_id, after)) = fallback_target {
+            if state.runtime_id != self.active_sidebar_runtime_id() {
+                let _ = self.enqueue_sidebar_mutation_for_runtime(
+                    &state.runtime_id,
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveWorkspaces {
+                        project_id: project_id.to_string(),
+                        workspace_ids: vec![state.workspace_id],
+                        anchor_workspace_id: Some(target_id),
+                        position: if after {
+                            vibex_core::RemoteSidebarDropPosition::After
+                        } else {
+                            vibex_core::RemoteSidebarDropPosition::Before
+                        },
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
             self.move_workspace_order_relative(
                 project_id,
                 &state.workspace_id,
@@ -41255,10 +42635,12 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.session_group_tab_removal_active = false;
+        let is_focal = drag.source_runtime_id == self.active_sidebar_runtime_id();
         let project_id = drag.project_id.as_str();
-        if !self
-            .sidebar_move_selected_items
-            .contains(&SidebarOrganizationItem::Project(project_id.to_string()))
+        if is_focal
+            && !self
+                .sidebar_move_selected_items
+                .contains(&SidebarOrganizationItem::Project(project_id.to_string()))
         {
             self.update_sidebar_move_selection(
                 SidebarOrganizationItem::Project(project_id.to_string()),
@@ -41267,7 +42649,8 @@ impl VibexWorkbench {
                 cx,
             );
         }
-        let groups = self.sidebar_workspace_groups("");
+        let groups = self.sidebar_workspace_groups_for_runtime(&drag.source_runtime_id, "");
+        let org_view = self.sidebar_organization_view_for_runtime(&drag.source_runtime_id);
         let moving = drag
             .project_ids
             .iter()
@@ -41275,8 +42658,16 @@ impl VibexWorkbench {
             .map(SidebarOrganizationItem::Project)
             .collect::<Vec<_>>();
         let primary = SidebarOrganizationItem::Project(project_id.to_string());
-        let parent = self.ui_state.sidebar.organization.parent_of(&primary);
-        let sibling_items = self.sidebar_root_organization_items(&groups, parent.as_deref());
+        let parent = org_view.organization.parent_of(&primary);
+        let project_ids_in_groups = groups
+            .iter()
+            .map(|group| group.project.id.as_str().to_string())
+            .collect::<Vec<_>>();
+        let sibling_items = sidebar_root_items(
+            &org_view.organization,
+            &project_ids_in_groups,
+            parent.as_deref(),
+        );
         let flat_preview_enabled = sibling_items
             .iter()
             .all(|item| matches!(item, SidebarOrganizationItem::Project(_)));
@@ -41335,18 +42726,24 @@ impl VibexWorkbench {
             })
             .unwrap_or_else(|| original_ids.clone());
         self.sidebar_project_drag_state = Some(SidebarProjectDragState {
+            runtime_id: drag.source_runtime_id.clone(),
             project_id: project_id.to_string(),
             project_ids: drag.project_ids.clone(),
             preview_ids,
             original_ids,
             flat_preview_enabled,
         });
-        self.sidebar_project_drop_target = initial_target
-            .map(|(project_id, after)| SidebarProjectDropTarget { project_id, after });
+        self.sidebar_project_drop_target =
+            initial_target.map(|(project_id, after)| SidebarProjectDropTarget {
+                runtime_id: drag.source_runtime_id.clone(),
+                project_id,
+                after,
+            });
         self.sidebar_organization_drop_target = None;
         self.sidebar_organization_root_drop_target = None;
         if let Some(target) = self.sidebar_project_drop_target.clone() {
-            self.set_sidebar_organization_drop_target(
+            self.set_sidebar_organization_drop_target_for_runtime(
+                drag.source_runtime_id.clone(),
                 moving,
                 SidebarOrganizationItem::Project(target.project_id),
                 if target.after {
@@ -41369,7 +42766,9 @@ impl VibexWorkbench {
     ) {
         let next_ids = {
             let Some(state) = self.sidebar_project_drag_state.as_mut().filter(|state| {
-                state.project_id == drag.project_id && state.project_ids == drag.project_ids
+                state.runtime_id == drag.source_runtime_id
+                    && state.project_id == drag.project_id
+                    && state.project_ids == drag.project_ids
             }) else {
                 return;
             };
@@ -41379,12 +42778,14 @@ impl VibexWorkbench {
             next_ids
         };
         let next_target = SidebarProjectDropTarget {
+            runtime_id: drag.source_runtime_id.clone(),
             project_id: target_id.to_string(),
             after,
         };
         let target_changed = self.sidebar_project_drop_target.as_ref() != Some(&next_target);
         self.sidebar_project_drop_target = Some(next_target);
-        self.set_sidebar_organization_drop_target(
+        self.set_sidebar_organization_drop_target_for_runtime(
+            drag.source_runtime_id.clone(),
             drag.project_ids
                 .iter()
                 .cloned()
@@ -41416,13 +42817,14 @@ impl VibexWorkbench {
             .sidebar_project_drag_state
             .take()
             .expect("validated sidebar project drag state above");
+        let direct_target = direct_target.filter(|target| target.runtime_id == state.runtime_id);
         let moving = state
             .project_ids
             .iter()
             .cloned()
             .map(SidebarOrganizationItem::Project)
             .collect::<Vec<_>>();
-        if self.apply_sidebar_organization_drop(&moving, cx) {
+        if self.apply_sidebar_organization_drop_for_runtime(&state.runtime_id, &moving, cx) {
             return;
         }
         let fallback_target = direct_target
@@ -41435,6 +42837,27 @@ impl VibexWorkbench {
                 )
             });
         if let Some((target_id, after)) = fallback_target {
+            if state.runtime_id != self.active_sidebar_runtime_id() {
+                let _ = self.enqueue_sidebar_mutation_for_runtime(
+                    &state.runtime_id,
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                        items: moving.iter().map(remote_sidebar_item_ref).collect(),
+                        anchor: Some(vibex_core::RemoteSidebarItemRef {
+                            kind: vibex_core::RemoteSidebarItemKind::Project,
+                            id: target_id,
+                        }),
+                        position: if after {
+                            vibex_core::RemoteSidebarDropPosition::After
+                        } else {
+                            vibex_core::RemoteSidebarDropPosition::Before
+                        },
+                        project_id: None,
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
             self.move_project_order_relative(&state.project_ids, &target_id, after, cx);
         } else {
             cx.notify();
@@ -41450,6 +42873,7 @@ impl VibexWorkbench {
         // A new drag owns the sidebar's drop affordances; a tab drag that ended
         // somewhere else must not keep claiming them.
         self.session_group_tab_removal_active = false;
+        let is_focal = drag.source_runtime_id == self.active_sidebar_runtime_id();
         let primary = SidebarOrganizationItem::Session(drag.session_id.as_str().to_string());
         // A drag carries the rows the sidebar paints as part of the selection,
         // so a drag that starts on one of them keeps the rest of it. A drag that
@@ -41458,7 +42882,8 @@ impl VibexWorkbench {
         // drag threshold for the click the user meant to become a drag, and a
         // one-row selection written here would leave the session that is still
         // open wearing a second selected wash next to the row that was pressed.
-        if !self.sidebar_move_selected_items.contains(&primary)
+        if is_focal
+            && !self.sidebar_move_selected_items.contains(&primary)
             && self.sidebar_row_is_move_selected(&primary)
         {
             // The current session's row is painted like a move-selected row
@@ -41468,22 +42893,22 @@ impl VibexWorkbench {
             self.sidebar_move_selection_anchor = Some(primary.clone());
             cx.notify();
         }
-        let groups = self.sidebar_workspace_groups("");
+        let groups = self.sidebar_workspace_groups_for_runtime(&drag.source_runtime_id, "");
+        let org_view = self.sidebar_organization_view_for_runtime(&drag.source_runtime_id);
         let moving = drag
             .session_ids
             .iter()
             .cloned()
             .map(SidebarOrganizationItem::Session)
             .collect::<Vec<_>>();
-        let parent = self.ui_state.sidebar.organization.parent_of(&primary);
+        let parent = org_view.organization.parent_of(&primary);
         // A member row is painted by its group, so the rows it reorders are the
         // group's members: the placement band behind it is not the list the user
         // sees, and a preview computed from it would move rows that are not on
         // screen. The group's members are always contiguous siblings, so the
         // whole band is flat.
         let group_band = drag.group_id.as_deref().and_then(|group_id| {
-            self.ui_state
-                .sidebar
+            org_view
                 .organization
                 .group(group_id)
                 .filter(|group| group.contains(drag.session_id.as_str()))
@@ -41496,10 +42921,18 @@ impl VibexWorkbench {
                 .iter()
                 .find(|group| group.project.id.as_str() == drag.project_id)
                 .map(|group| {
-                    let sibling_items = self.sidebar_project_organization_items(
+                    let session_ids = group
+                        .compact_sessions
+                        .iter()
+                        .map(|session| session.id.as_str().to_string())
+                        .collect::<Vec<_>>();
+                    let sibling_items = sidebar_project_items_with_sort(
+                        &org_view.organization,
                         &drag.project_id,
-                        &group.compact_sessions,
+                        &session_ids,
+                        &org_view.pinned_session_ids,
                         parent.as_deref(),
+                        self.ui_state.sidebar.session_sort,
                     );
                     let flat_preview_enabled = sibling_items
                         .iter()
@@ -41508,7 +42941,7 @@ impl VibexWorkbench {
                         .into_iter()
                         .filter_map(|item| match item {
                             SidebarOrganizationItem::Session(id)
-                                if self.sidebar_state.pinned_ids.contains(&id) == drag.pinned =>
+                                if org_view.pinned_session_ids.contains(&id) == drag.pinned =>
                             {
                                 Some(id)
                             }
@@ -41539,10 +42972,16 @@ impl VibexWorkbench {
                     workspace
                         .sessions
                         .iter()
-                        .filter(|session| !self.sidebar_session_is_organized(&session.id))
                         .filter(|session| {
-                            self.sidebar_state.pinned_ids.contains(session.id.as_str())
-                                == drag.pinned
+                            org_view
+                                .organization
+                                .parent_of(&SidebarOrganizationItem::Session(
+                                    session.id.as_str().to_string(),
+                                ))
+                                .is_none()
+                        })
+                        .filter(|session| {
+                            org_view.pinned_session_ids.contains(session.id.as_str()) == drag.pinned
                         })
                         .map(|session| session.id.as_str().to_string())
                         .collect::<Vec<_>>()
@@ -41556,10 +42995,18 @@ impl VibexWorkbench {
                         .iter()
                         .find(|group| group.project.id.as_str() == drag.project_id)
                         .is_none_or(|group| {
-                            self.sidebar_project_organization_items(
+                            let session_ids = group
+                                .compact_sessions
+                                .iter()
+                                .map(|session| session.id.as_str().to_string())
+                                .collect::<Vec<_>>();
+                            sidebar_project_items_with_sort(
+                                &org_view.organization,
                                 &drag.project_id,
-                                &group.compact_sessions,
+                                &session_ids,
+                                &org_view.pinned_session_ids,
                                 None,
+                                self.ui_state.sidebar.session_sort,
                             )
                             .iter()
                             .all(|item| !matches!(item, SidebarOrganizationItem::Folder(_)))
@@ -41595,6 +43042,7 @@ impl VibexWorkbench {
             })
             .unwrap_or_else(|| original_ids.clone());
         self.sidebar_session_drag_state = Some(SidebarSessionDragState {
+            runtime_id: drag.source_runtime_id.clone(),
             workspace_id: drag.workspace_id.clone(),
             project_id: drag.project_id.clone(),
             session_id: drag.session_id.clone(),
@@ -41607,12 +43055,17 @@ impl VibexWorkbench {
         self.sidebar_session_drop_target = initial_target.and_then(|(session_id, after)| {
             VibexSessionId::parse(session_id)
                 .ok()
-                .map(|session_id| SidebarSessionDropTarget { session_id, after })
+                .map(|session_id| SidebarSessionDropTarget {
+                    runtime_id: drag.source_runtime_id.clone(),
+                    session_id,
+                    after,
+                })
         });
         self.sidebar_organization_drop_target = None;
         self.sidebar_organization_root_drop_target = None;
         if let Some(target) = self.sidebar_session_drop_target.clone() {
-            self.set_sidebar_organization_drop_target(
+            self.set_sidebar_organization_drop_target_for_runtime(
+                drag.source_runtime_id.clone(),
                 moving,
                 SidebarOrganizationItem::Session(target.session_id.as_str().to_string()),
                 if target.after {
@@ -41635,7 +43088,8 @@ impl VibexWorkbench {
     ) {
         let next_ids = {
             let Some(state) = self.sidebar_session_drag_state.as_mut().filter(|state| {
-                state.project_id == drag.project_id
+                state.runtime_id == drag.source_runtime_id
+                    && state.project_id == drag.project_id
                     && state.session_id == drag.session_id
                     && state.session_ids == drag.session_ids
             }) else {
@@ -41651,12 +43105,14 @@ impl VibexWorkbench {
             next_ids
         };
         let next_target = SidebarSessionDropTarget {
+            runtime_id: drag.source_runtime_id.clone(),
             session_id: target_id.clone(),
             after,
         };
         let target_changed = self.sidebar_session_drop_target.as_ref() != Some(&next_target);
         self.sidebar_session_drop_target = Some(next_target);
-        self.set_sidebar_organization_drop_target(
+        self.set_sidebar_organization_drop_target_for_runtime(
+            drag.source_runtime_id.clone(),
             drag.session_ids
                 .iter()
                 .cloned()
@@ -41696,6 +43152,8 @@ impl VibexWorkbench {
             .sidebar_session_drag_state
             .take()
             .expect("validated sidebar session drag state above");
+        let direct_target = direct_target.filter(|target| target.runtime_id == state.runtime_id);
+        let is_focal = state.runtime_id == self.active_sidebar_runtime_id();
         // GPUI turns a press into a drag as soon as the pointer slips past its
         // drag threshold, and the click that would have selected the row never
         // arrives afterwards. A drag that carried the row it started on alone,
@@ -41714,7 +43172,11 @@ impl VibexWorkbench {
             && self.sidebar_organization_drop_target.is_none()
             && self.sidebar_organization_root_drop_target.is_none();
         if incidental_click {
-            self.select_session(state.session_id.clone(), cx);
+            if is_focal {
+                self.select_session(state.session_id.clone(), cx);
+            } else {
+                self.select_scoped_session(state.runtime_id.clone(), state.session_id.clone(), cx);
+            }
             return;
         }
         let moving = state
@@ -41728,9 +43190,9 @@ impl VibexWorkbench {
         // one of the dragged rows themselves never updates the hover target, so
         // reading it there kept a member of the group the sessions just left and
         // turned "leave the group" into a no-op join.
+        let org_view = self.sidebar_organization_view_for_runtime(&state.runtime_id);
         let keep_group = landed_on.and_then(|session_id| {
-            self.ui_state
-                .sidebar
+            org_view
                 .organization
                 .group_of_session(session_id)
                 .map(str::to_string)
@@ -41756,15 +43218,36 @@ impl VibexWorkbench {
                     .group_id
                     .as_deref()
                     .expect("a group-scoped drag carries its group");
-                self.reorder_group_members(group_id, &state.session_ids, &target_id, after, cx);
+                if is_focal {
+                    self.reorder_group_members(group_id, &state.session_ids, &target_id, after, cx);
+                } else {
+                    self.reorder_group_members_for_runtime(
+                        &state.runtime_id,
+                        group_id,
+                        &state.session_ids,
+                        &target_id,
+                        after,
+                        cx,
+                    );
+                }
             } else {
                 cx.notify();
             }
             return;
         }
-        let group_ids = self.dragged_group_session_ids(&state.session_ids);
-        if self.apply_sidebar_organization_drop(&moving, cx) {
-            self.apply_sidebar_session_group_drop(&group_ids, keep_group.as_deref(), cx);
+        let group_ids = if is_focal {
+            self.dragged_group_session_ids(&state.session_ids)
+        } else {
+            state.session_ids.clone()
+        };
+        if self.apply_sidebar_organization_drop_for_runtime(&state.runtime_id, &moving, cx) {
+            if is_focal {
+                self.apply_sidebar_session_group_drop(&group_ids, keep_group.as_deref(), cx);
+            } else if let Some(group_id) = keep_group.as_deref() {
+                self.add_sessions_to_group_for_runtime(&state.runtime_id, group_id, &group_ids, cx);
+            } else {
+                self.remove_sessions_from_groups_for_runtime(&state.runtime_id, &group_ids, cx);
+            }
             return;
         }
         // A drag out of a group previews the group's own order, so the
@@ -41783,8 +43266,39 @@ impl VibexWorkbench {
                 )
             });
         if let Some((target_id, after)) = fallback_target {
-            self.move_session_order_relative(&state.session_ids, &target_id, after, cx);
-            self.apply_sidebar_session_group_drop(&group_ids, keep_group.as_deref(), cx);
+            if is_focal {
+                self.move_session_order_relative(&state.session_ids, &target_id, after, cx);
+                self.apply_sidebar_session_group_drop(&group_ids, keep_group.as_deref(), cx);
+            } else {
+                let _ = self.enqueue_sidebar_mutation_for_runtime(
+                    &state.runtime_id,
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                        items: moving.iter().map(remote_sidebar_item_ref).collect(),
+                        anchor: Some(vibex_core::RemoteSidebarItemRef {
+                            kind: vibex_core::RemoteSidebarItemKind::Session,
+                            id: target_id,
+                        }),
+                        position: if after {
+                            vibex_core::RemoteSidebarDropPosition::After
+                        } else {
+                            vibex_core::RemoteSidebarDropPosition::Before
+                        },
+                        project_id: None,
+                    },
+                    cx,
+                );
+                if let Some(group_id) = keep_group.as_deref() {
+                    self.add_sessions_to_group_for_runtime(
+                        &state.runtime_id,
+                        group_id,
+                        &group_ids,
+                        cx,
+                    );
+                } else {
+                    self.remove_sessions_from_groups_for_runtime(&state.runtime_id, &group_ids, cx);
+                }
+                cx.notify();
+            }
         } else {
             cx.notify();
         }
@@ -42002,16 +43516,12 @@ impl VibexWorkbench {
 
     fn start_sidebar_folder_drag(&mut self, drag: &SidebarFolderDrag, cx: &mut Context<Self>) {
         self.session_group_tab_removal_active = false;
-        if self
-            .ui_state
-            .sidebar
-            .organization
-            .folder_scope(&drag.folder_id)
-            != Some(drag.scope.clone())
-        {
+        let org_view = self.sidebar_organization_view_for_runtime(&drag.source_runtime_id);
+        if org_view.organization.folder_scope(&drag.folder_id) != Some(drag.scope.clone()) {
             return;
         }
         self.sidebar_folder_drag_state = Some(SidebarFolderDragState {
+            runtime_id: drag.source_runtime_id.clone(),
             folder_id: drag.folder_id.clone(),
             scope: drag.scope.clone(),
         });
@@ -42021,30 +43531,26 @@ impl VibexWorkbench {
     }
 
     fn finish_sidebar_folder_drag(&mut self, folder_id: &str, cx: &mut Context<Self>) {
-        let valid_drag = self
+        let Some(state) = self
             .sidebar_folder_drag_state
-            .as_ref()
-            .is_some_and(|state| state.folder_id == folder_id);
-        if !valid_drag {
+            .take()
+            .filter(|state| state.folder_id == folder_id)
+        else {
             return;
-        }
-        self.sidebar_folder_drag_state = None;
+        };
         let moving = [SidebarOrganizationItem::Folder(folder_id.to_string())];
-        let _ = self.apply_sidebar_organization_drop(&moving, cx);
+        let _ = self.apply_sidebar_organization_drop_for_runtime(&state.runtime_id, &moving, cx);
         cx.notify();
     }
 
     fn start_sidebar_group_drag(&mut self, drag: &SidebarGroupDrag, cx: &mut Context<Self>) {
         self.session_group_tab_removal_active = false;
-        let Some(scope) = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_scope(&drag.group_id)
-        else {
+        let org_view = self.sidebar_organization_view_for_runtime(&drag.source_runtime_id);
+        let Some(scope) = org_view.organization.group_scope(&drag.group_id) else {
             return;
         };
         self.sidebar_group_drag_state = Some(SidebarGroupDragState {
+            runtime_id: drag.source_runtime_id.clone(),
             group_id: drag.group_id.clone(),
             scope,
         });
@@ -42052,16 +43558,15 @@ impl VibexWorkbench {
     }
 
     fn finish_sidebar_group_drag(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        let valid_drag = self
+        let Some(state) = self
             .sidebar_group_drag_state
-            .as_ref()
-            .is_some_and(|state| state.group_id == group_id);
-        if !valid_drag {
+            .take()
+            .filter(|state| state.group_id == group_id)
+        else {
             return;
-        }
-        self.sidebar_group_drag_state = None;
+        };
         let moving = [SidebarOrganizationItem::Group(group_id.to_string())];
-        let _ = self.apply_sidebar_organization_drop(&moving, cx);
+        let _ = self.apply_sidebar_organization_drop_for_runtime(&state.runtime_id, &moving, cx);
         cx.notify();
     }
 
@@ -42077,7 +43582,35 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(group) = self.ui_state.sidebar.organization.group(group_id).cloned() else {
+        let runtime_id = self.active_sidebar_runtime_id();
+        self.finish_sidebar_session_drag_into_group_for_runtime(
+            &runtime_id,
+            &runtime_id,
+            drag_workspace_id,
+            session_ids,
+            group_id,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_sidebar_session_drag_into_group_for_runtime(
+        &mut self,
+        source_runtime_id: &str,
+        target_runtime_id: &str,
+        drag_workspace_id: &str,
+        session_ids: &[String],
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if source_runtime_id != target_runtime_id {
+            self.sidebar_session_drag_state = None;
+            return;
+        }
+        let org_view = self.sidebar_organization_view_for_runtime(target_runtime_id);
+        let Some(group) = org_view.organization.group(group_id).cloned() else {
             return;
         };
         self.sidebar_session_drag_state = None;
@@ -42093,8 +43626,12 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
-        let session_ids = self.dragged_group_session_ids(session_ids);
-        self.add_sessions_to_group_from_menu(group_id, &session_ids, cx);
+        if target_runtime_id == self.active_sidebar_runtime_id() {
+            let session_ids = self.dragged_group_session_ids(session_ids);
+            self.add_sessions_to_group_from_menu(group_id, &session_ids, cx);
+        } else {
+            self.add_sessions_to_group_for_runtime(target_runtime_id, group_id, session_ids, cx);
+        }
     }
 
     /// Adds one session to a group from the session's own menu.
@@ -42282,6 +43819,7 @@ impl VibexWorkbench {
             return;
         };
         self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(self.active_sidebar_runtime_id());
         self.sidebar_rename_target = Some(SidebarRenameTarget::Group(group_id));
         self.sidebar_rename_error = None;
         self.sidebar_rename_input.update(cx, |input, cx| {
@@ -59840,10 +61378,12 @@ impl VibexWorkbench {
             .collapsed_folder_ids
             .remove(&folder_id);
         self.queue_ui_state();
-        if self.remote_client.is_some() {
-            self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
-            self.pending_remote_sidebar_mutations
-                .push_back(PendingRemoteSidebarMutation {
+        if let Some(runtime_id) = self.active_remote_runtime_id() {
+            let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+            self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+            self.sidebar_store.enqueue_mutation(
+                &runtime_id,
+                PendingRemoteSidebarMutation {
                     mutation: vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
                         items: vec![vibex_core::RemoteSidebarItemRef {
                             kind: vibex_core::RemoteSidebarItemKind::Session,
@@ -59856,20 +61396,25 @@ impl VibexWorkbench {
                         position: vibex_core::RemoteSidebarDropPosition::Into,
                         project_id: None,
                     },
+                    authority_key: authority_key.clone(),
                     local_created_folder_id: None,
                     local_created_group_id: None,
                     local_enqueued_message_id: None,
-                });
-            self.pending_remote_sidebar_mutations
-                .push_back(PendingRemoteSidebarMutation {
+                },
+            );
+            self.sidebar_store.enqueue_mutation(
+                &runtime_id,
+                PendingRemoteSidebarMutation {
                     mutation: vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
                         folder_id,
                         collapsed: false,
                     },
+                    authority_key,
                     local_created_folder_id: None,
                     local_created_group_id: None,
                     local_enqueued_message_id: None,
-                });
+                },
+            );
         }
     }
 
@@ -62893,6 +64438,7 @@ impl VibexWorkbench {
             return;
         };
         self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(self.active_sidebar_runtime_id());
         self.sidebar_rename_target = Some(SidebarRenameTarget::Session(session_id));
         self.sidebar_rename_error = None;
         self.sidebar_rename_input.update(cx, |input, cx| {
@@ -62919,6 +64465,7 @@ impl VibexWorkbench {
             return;
         };
         self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(self.active_sidebar_runtime_id());
         self.sidebar_rename_target = Some(SidebarRenameTarget::Folder(folder_id));
         self.sidebar_rename_error = None;
         self.sidebar_rename_input.update(cx, |input, cx| {
@@ -62944,6 +64491,7 @@ impl VibexWorkbench {
             return;
         };
         self.retain_sidebar_hover_preview();
+        self.sidebar_rename_runtime_id = Some(self.active_sidebar_runtime_id());
         self.sidebar_rename_target = Some(SidebarRenameTarget::Project(project_id));
         self.sidebar_rename_error = None;
         self.sidebar_rename_input.update(cx, |input, cx| {
@@ -62966,6 +64514,7 @@ impl VibexWorkbench {
         else {
             return;
         };
+        self.sidebar_rename_runtime_id = Some(self.active_sidebar_runtime_id());
         self.sidebar_rename_target = Some(SidebarRenameTarget::TitleSession(session_id));
         self.sidebar_rename_error = None;
         self.sidebar_rename_input.update(cx, |input, cx| {
@@ -63225,6 +64774,7 @@ impl VibexWorkbench {
 
     fn cancel_sidebar_rename(&mut self, cx: &mut Context<Self>) {
         self.sidebar_rename_target = None;
+        self.sidebar_rename_runtime_id = None;
         self.sidebar_rename_error = None;
         cx.notify();
     }
@@ -63245,10 +64795,19 @@ impl VibexWorkbench {
         }
     }
 
+    fn sidebar_renaming_session_id_for_runtime(&self, runtime_id: &str) -> Option<&str> {
+        if !self.sidebar_rename_runtime_matches(runtime_id) {
+            return None;
+        }
+        self.sidebar_renaming_session_id()
+    }
+
     fn finish_sidebar_rename_on_blur(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.sidebar_rename_target.clone() else {
             return;
         };
+        let target_runtime_id = self.sidebar_rename_runtime_id();
+        let org_view = self.sidebar_organization_view_for_runtime(&target_runtime_id);
         let value = self
             .sidebar_rename_input
             .read(cx)
@@ -63260,32 +64819,23 @@ impl VibexWorkbench {
                 SidebarRenameTarget::Session(_)
                 | SidebarRenameTarget::TitleSession(_)
                 | SidebarRenameTarget::Project(_) => true,
-                SidebarRenameTarget::Folder(folder_id) => self
-                    .ui_state
-                    .sidebar
+                SidebarRenameTarget::Folder(folder_id) => org_view
                     .organization
                     .folder_name_available(folder_id, &value),
-                SidebarRenameTarget::Group(group_id) => self
-                    .ui_state
-                    .sidebar
-                    .organization
-                    .group(group_id)
-                    .is_some_and(|group| {
-                        self.ui_state
-                            .sidebar
-                            .organization
-                            .group_name_is_available_at(
-                                Some(group_id),
-                                &value,
-                                &group.project_id,
-                                &group.workspace_id,
-                                self.ui_state
-                                    .sidebar
-                                    .organization
-                                    .parent_of(&SidebarOrganizationItem::Group(group_id.clone()))
-                                    .as_deref(),
-                            )
-                    }),
+                SidebarRenameTarget::Group(group_id) => {
+                    org_view.organization.group(group_id).is_some_and(|group| {
+                        org_view.organization.group_name_is_available_at(
+                            Some(group_id),
+                            &value,
+                            &group.project_id,
+                            &group.workspace_id,
+                            org_view
+                                .organization
+                                .parent_of(&SidebarOrganizationItem::Group(group_id.clone()))
+                                .as_deref(),
+                        )
+                    })
+                }
             };
         if valid {
             self.commit_sidebar_rename(cx);
@@ -63298,6 +64848,8 @@ impl VibexWorkbench {
         let Some(target) = self.sidebar_rename_target.clone() else {
             return;
         };
+        let target_runtime_id = self.sidebar_rename_runtime_id();
+        let is_focal = target_runtime_id == self.active_sidebar_runtime_id();
         let value = self
             .sidebar_rename_input
             .read(cx)
@@ -63331,6 +64883,24 @@ impl VibexWorkbench {
         match target {
             SidebarRenameTarget::Session(session_id)
             | SidebarRenameTarget::TitleSession(session_id) => {
+                if !is_focal {
+                    let unchanged = self
+                        .sidebar_mirrors
+                        .get(&target_runtime_id)
+                        .and_then(|mirror| {
+                            mirror
+                                .sessions
+                                .iter()
+                                .find(|session| session.id == session_id)
+                        })
+                        .is_some_and(|session| session.title == value);
+                    if unchanged {
+                        self.cancel_sidebar_rename(cx);
+                        return;
+                    }
+                    self.rename_session_for_runtime(&target_runtime_id, session_id, value, cx);
+                    return;
+                }
                 if self.agent_action_pending {
                     return;
                 }
@@ -63344,6 +64914,24 @@ impl VibexWorkbench {
                 self.rename_session(session_id, value, cx);
             }
             SidebarRenameTarget::Project(project_id) => {
+                if !is_focal {
+                    let unchanged = self
+                        .sidebar_mirrors
+                        .get(&target_runtime_id)
+                        .and_then(|mirror| {
+                            mirror
+                                .projects
+                                .iter()
+                                .find(|project| project.id == project_id)
+                        })
+                        .is_some_and(|project| project.name == value);
+                    if unchanged {
+                        self.cancel_sidebar_rename(cx);
+                        return;
+                    }
+                    self.rename_project_for_runtime(&target_runtime_id, project_id, value, cx);
+                    return;
+                }
                 if self.project_rename_pending {
                     return;
                 }
@@ -63359,6 +64947,37 @@ impl VibexWorkbench {
                 self.rename_project(project_id, value, cx);
             }
             SidebarRenameTarget::Folder(folder_id) => {
+                if !is_focal {
+                    let org_view = self.sidebar_organization_view_for_runtime(&target_runtime_id);
+                    if !org_view
+                        .organization
+                        .folder_name_available(&folder_id, &value)
+                    {
+                        self.sidebar_rename_error = Some(
+                            locale::text(
+                                "A folder with this name already exists here.",
+                                "同级目录下已存在同名文件夹。",
+                                "同層目錄下已存在同名資料夾。",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    self.sidebar_rename_target = None;
+                    self.sidebar_rename_runtime_id = None;
+                    self.sidebar_rename_error = None;
+                    let _ = self.enqueue_sidebar_mutation_for_runtime(
+                        &target_runtime_id,
+                        vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                            folder_id,
+                            name: value,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
                 if !self
                     .ui_state
                     .sidebar
@@ -63382,6 +65001,7 @@ impl VibexWorkbench {
                     .organization
                     .rename_folder(&folder_id, &value);
                 self.sidebar_rename_target = None;
+                self.sidebar_rename_runtime_id = None;
                 self.sidebar_rename_error = None;
                 if changed {
                     self.queue_ui_state();
@@ -63397,6 +65017,46 @@ impl VibexWorkbench {
                 cx.notify();
             }
             SidebarRenameTarget::Group(group_id) => {
+                if !is_focal {
+                    let org_view = self.sidebar_organization_view_for_runtime(&target_runtime_id);
+                    let available = org_view.organization.group(&group_id).is_some_and(|group| {
+                        org_view.organization.group_name_is_available_at(
+                            Some(&group_id),
+                            &value,
+                            &group.project_id,
+                            &group.workspace_id,
+                            org_view
+                                .organization
+                                .parent_of(&SidebarOrganizationItem::Group(group_id.clone()))
+                                .as_deref(),
+                        )
+                    });
+                    if !available {
+                        self.sidebar_rename_error = Some(
+                            locale::text(
+                                "A session group with this name already exists here.",
+                                "同级目录下已存在同名会话组。",
+                                "同層目錄下已存在同名會話組。",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    self.sidebar_rename_target = None;
+                    self.sidebar_rename_runtime_id = None;
+                    self.sidebar_rename_error = None;
+                    let _ = self.enqueue_sidebar_mutation_for_runtime(
+                        &target_runtime_id,
+                        vibex_core::RemoteSidebarOrganizationMutation::RenameGroup {
+                            group_id,
+                            name: value,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
                 let available = self
                     .ui_state
                     .sidebar
@@ -63436,6 +65096,7 @@ impl VibexWorkbench {
                     .organization
                     .rename_group(&group_id, &value);
                 self.sidebar_rename_target = None;
+                self.sidebar_rename_runtime_id = None;
                 self.sidebar_rename_error = None;
                 if changed {
                     self.sync_user_session_group(&group_id);
@@ -63713,13 +65374,14 @@ impl VibexWorkbench {
     }
 
     fn confirm_delete_selected_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let batch_rt = self.sidebar_batch_runtime_id();
         let session_ids = self
             .sidebar_state
             .selected_ids
             .iter()
             .cloned()
             .collect::<Vec<_>>();
-        self.confirm_delete_sessions(session_ids, window, cx);
+        self.confirm_delete_sessions_for_runtime(batch_rt, session_ids, window, cx);
     }
 
     /// Asks before deleting the named sessions.
@@ -63777,6 +65439,7 @@ impl VibexWorkbench {
     /// selection those rows were part of stops with them.
     fn delete_sessions(&mut self, session_ids: Vec<String>, cx: &mut Context<Self>) {
         self.sidebar_batch_mode = false;
+        self.sidebar_batch_runtime_id = None;
         self.sidebar_state.clear_selection();
         let session_ids = session_ids
             .into_iter()
@@ -64759,6 +66422,7 @@ impl VibexWorkbench {
     /// mistaken archive is undone.
     fn archive_sessions(&mut self, session_ids: Vec<String>, cx: &mut Context<Self>) {
         self.sidebar_batch_mode = false;
+        self.sidebar_batch_runtime_id = None;
         self.sidebar_state.clear_selection();
         self.clear_sidebar_move_selection();
         let session_ids = session_ids
@@ -64777,13 +66441,14 @@ impl VibexWorkbench {
 
     /// Archives every session the batch bar holds.
     fn archive_selected_sessions(&mut self, cx: &mut Context<Self>) {
+        let batch_rt = self.sidebar_batch_runtime_id();
         let session_ids = self
             .sidebar_state
             .selected_ids
             .iter()
             .cloned()
             .collect::<Vec<_>>();
-        self.archive_sessions(session_ids, cx);
+        self.archive_sessions_for_runtime(&batch_rt, session_ids, cx);
     }
 
     /// Archives a project-scoped sidebar folder together with every nested
@@ -64815,6 +66480,7 @@ impl VibexWorkbench {
         self.prune_stale_sidebar_rename_target();
         self.clear_sidebar_context_menu_target(cx);
         self.sidebar_batch_mode = false;
+        self.sidebar_batch_runtime_id = None;
         self.sidebar_state.clear_selection();
         self.clear_sidebar_move_selection();
         self.queue_ui_state();
@@ -64862,6 +66528,7 @@ impl VibexWorkbench {
         self.prune_stale_sidebar_rename_target();
         self.clear_sidebar_context_menu_target(cx);
         self.sidebar_batch_mode = false;
+        self.sidebar_batch_runtime_id = None;
         self.sidebar_state.clear_selection();
         self.clear_sidebar_move_selection();
         self.queue_ui_state();
@@ -66504,6 +68171,78 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn toggle_collapse_all_projects_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_focal_sidebar_runtime(runtime_id) {
+            self.toggle_collapse_all_projects(cx);
+            return;
+        }
+        let project_ids = self.sidebar_runtime_project_ids(runtime_id);
+        if project_ids.is_empty() {
+            return;
+        }
+        let mut collapsed_ids = self
+            .sidebar_organization_view_for_runtime(runtime_id)
+            .collapsed_project_ids;
+        let previous = collapsed_ids.clone();
+        let mut restore_snapshot = self.collapsed_project_restore_by_runtime.remove(runtime_id);
+        toggle_sidebar_project_collapse_all(
+            &mut collapsed_ids,
+            &mut restore_snapshot,
+            &project_ids,
+        );
+        if let Some(snapshot) = restore_snapshot {
+            self.collapsed_project_restore_by_runtime
+                .insert(runtime_id.to_string(), snapshot);
+        }
+        let changed = previous
+            .symmetric_difference(&collapsed_ids)
+            .cloned()
+            .collect::<Vec<_>>();
+        for project_id in changed {
+            let collapsed = collapsed_ids.contains(&project_id);
+            self.apply_local_collapse_mutation_if_offline(
+                runtime_id,
+                vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed {
+                    project_id,
+                    collapsed,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn toggle_collapse_all_projects_across_visible_runtimes(&mut self, cx: &mut Context<Self>) {
+        let visible_ids = self.visible_aggregated_runtime_ids();
+        let any_restore = visible_ids
+            .iter()
+            .any(|rt_id| self.sidebar_collapse_restore_active_for_runtime(rt_id));
+        if any_restore {
+            for rt_id in visible_ids {
+                if self.sidebar_collapse_restore_active_for_runtime(&rt_id) {
+                    self.toggle_collapse_all_projects_for_runtime(&rt_id, cx);
+                }
+            }
+        } else {
+            for rt_id in visible_ids {
+                if self.sidebar_runtime_has_projects(&rt_id) {
+                    self.toggle_collapse_all_projects_for_runtime(&rt_id, cx);
+                }
+            }
+        }
+    }
+
+    fn toggle_collapse_all_projects_for_toolbar(&mut self, cx: &mut Context<Self>) {
+        match self.sidebar_toolbar_target_runtime_id() {
+            Some(runtime_id) => self.toggle_collapse_all_projects_for_runtime(&runtime_id, cx),
+            None => self.toggle_collapse_all_projects_across_visible_runtimes(cx),
+        }
+    }
+
     fn reveal_sidebar_organization_ancestors(&mut self, item: SidebarOrganizationItem) -> bool {
         let mut current = item;
         let mut seen = BTreeSet::new();
@@ -67267,15 +69006,18 @@ impl VibexWorkbench {
         self.sidebar_hover_preview_close_task = None;
     }
 
-    fn set_sidebar_context_menu_target_for_menu(
+    fn set_sidebar_context_menu_target_for_runtime_menu(
         &mut self,
         menu_id: EntityId,
+        runtime_id: String,
         target: SidebarContextMenuTarget,
         cx: &mut Context<Self>,
     ) {
         let changed = self.sidebar_context_menu_target.as_ref() != Some(&target)
-            || self.sidebar_context_menu_id != Some(menu_id);
+            || self.sidebar_context_menu_id != Some(menu_id)
+            || self.sidebar_context_menu_runtime_id.as_deref() != Some(runtime_id.as_str());
         self.sidebar_context_menu_id = Some(menu_id);
+        self.sidebar_context_menu_runtime_id = Some(runtime_id);
         self.sidebar_context_menu_target = Some(target);
         if changed {
             cx.notify();
@@ -67289,6 +69031,7 @@ impl VibexWorkbench {
     ) {
         if self.sidebar_context_menu_id == Some(menu_id) {
             self.sidebar_context_menu_id = None;
+            self.sidebar_context_menu_runtime_id = None;
             if self.sidebar_context_menu_target.take().is_some() {
                 cx.notify();
             }
@@ -67297,6 +69040,7 @@ impl VibexWorkbench {
 
     fn clear_sidebar_context_menu_target(&mut self, cx: &mut Context<Self>) {
         self.sidebar_context_menu_id = None;
+        self.sidebar_context_menu_runtime_id = None;
         if self.sidebar_context_menu_target.take().is_some() {
             cx.notify();
         }
@@ -67306,6 +69050,7 @@ impl VibexWorkbench {
     /// that specific popup dismisses (item click, Escape, or outside click).
     /// Comparing `menu_id` keeps an older menu's dismiss from clearing a newly
     /// opened menu's target.
+    #[cfg(test)]
     fn bind_sidebar_context_menu_target(
         menu: &Entity<PopupMenu>,
         target: SidebarContextMenuTarget,
@@ -67313,9 +69058,25 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let runtime_id = entity
+            .read_with(cx, |this, _| this.active_sidebar_runtime_id())
+            .unwrap_or_else(|_| LOCAL_RUNTIME_ID.to_string());
+        Self::bind_sidebar_context_menu_target_for_runtime(
+            menu, runtime_id, target, entity, window, cx,
+        );
+    }
+
+    fn bind_sidebar_context_menu_target_for_runtime(
+        menu: &Entity<PopupMenu>,
+        runtime_id: String,
+        target: SidebarContextMenuTarget,
+        entity: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let menu_id = menu.entity_id();
         let _ = entity.update(cx, |this, cx| {
-            this.set_sidebar_context_menu_target_for_menu(menu_id, target, cx);
+            this.set_sidebar_context_menu_target_for_runtime_menu(menu_id, runtime_id, target, cx);
         });
         let dismiss_entity = entity.clone();
         window
@@ -67338,13 +69099,18 @@ impl VibexWorkbench {
         .detach();
     }
 
-    fn set_sidebar_project_appearance_popover(
+    fn set_sidebar_project_appearance_popover_for_runtime(
         &mut self,
+        runtime_id: Option<String>,
         project_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_project_appearance_popover != project_id {
+        let next_runtime_id = project_id.as_ref().and(runtime_id);
+        if self.sidebar_project_appearance_popover != project_id
+            || self.sidebar_project_appearance_popover_runtime_id != next_runtime_id
+        {
             self.sidebar_project_appearance_popover = project_id;
+            self.sidebar_project_appearance_popover_runtime_id = next_runtime_id;
             cx.notify();
         }
     }
@@ -67363,6 +69129,21 @@ impl VibexWorkbench {
         self.default_sidebar_project_appearance(project_id)
     }
 
+    fn sidebar_project_appearance_for_runtime(
+        &self,
+        runtime_id: &str,
+        project_id: &str,
+    ) -> SidebarProjectAppearance {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            return self.sidebar_project_appearance(project_id);
+        }
+        let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
+        if let Some(appearance) = org_view.project_appearances.get(project_id) {
+            return appearance.clone();
+        }
+        self.default_sidebar_project_appearance_for_runtime(runtime_id, project_id)
+    }
+
     /// The appearance a project row falls back to while the reader has not
     /// chosen one.
     fn default_sidebar_project_appearance(&self, project_id: &str) -> SidebarProjectAppearance {
@@ -67370,6 +69151,30 @@ impl VibexWorkbench {
             .iter()
             .find(|(project, _)| project.id.as_str() == project_id)
             .map(|(project, _)| sidebar_project_default_appearance(project))
+            .unwrap_or_default()
+    }
+
+    fn default_sidebar_project_appearance_for_runtime(
+        &self,
+        runtime_id: &str,
+        project_id: &str,
+    ) -> SidebarProjectAppearance {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            return self.default_sidebar_project_appearance(project_id);
+        }
+        self.sidebar_mirrors
+            .get(runtime_id)
+            .and_then(|mirror| mirror.projects.iter().find(|p| p.id.as_str() == project_id))
+            .map(|p| {
+                let project = ProjectRecord {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    root_path: p.root_path.clone(),
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                };
+                sidebar_project_default_appearance(&project)
+            })
             .unwrap_or_default()
     }
 
@@ -67404,71 +69209,171 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn set_sidebar_project_logo(
+    fn store_sidebar_project_appearance_for_runtime(
         &mut self,
+        runtime_id: &str,
+        project_id: String,
+        appearance: SidebarProjectAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        if runtime_id == self.active_sidebar_runtime_id() {
+            self.store_sidebar_project_appearance(project_id, appearance, cx);
+            return;
+        }
+        let authority = self.sidebar_authority_for_runtime(runtime_id);
+        let default_appearance =
+            self.default_sidebar_project_appearance_for_runtime(runtime_id, &project_id);
+        let base_view = self.sidebar_organization_view_for_runtime(runtime_id);
+        if authority != self.ui_state.sidebar.active_authority()
+            && !self
+                .ui_state
+                .sidebar
+                .authority_arrangements
+                .contains_key(&authority)
+        {
+            self.ui_state
+                .sidebar
+                .mutate_arrangement_for(&authority, |arrangement| {
+                    arrangement.organization = base_view.organization.clone();
+                    arrangement.collapsed_project_ids = base_view.collapsed_project_ids.clone();
+                    arrangement.collapsed_workspace_ids = base_view.collapsed_workspace_ids.clone();
+                    arrangement.pinned_session_ids = base_view.pinned_session_ids.clone();
+                    arrangement.session_order = base_view.session_order.clone();
+                    arrangement.session_order_anchored_at_ms =
+                        base_view.session_order_anchored_at_ms;
+                    arrangement.project_order = base_view.project_order.clone();
+                    arrangement.workspace_order = base_view.workspace_order.clone();
+                    arrangement.project_appearances = base_view.project_appearances.clone();
+                    arrangement.worktree_titles = base_view.worktree_titles.clone();
+                    arrangement.project_location_preferences =
+                        base_view.project_location_preferences.clone();
+                });
+        }
+        self.ui_state
+            .sidebar
+            .mutate_arrangement_for(&authority, |arrangement| {
+                if appearance == default_appearance {
+                    arrangement.project_appearances.remove(&project_id);
+                } else {
+                    arrangement
+                        .project_appearances
+                        .insert(project_id.clone(), appearance.clone());
+                }
+            });
+        let updated_view = self.sidebar_organization_view_for_runtime(runtime_id);
+        self.sidebar_mirrors
+            .update_organization(runtime_id, updated_view.to_remote());
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn set_sidebar_project_logo_for_runtime(
+        &mut self,
+        runtime_id: &str,
         project_id: String,
         logo: SidebarProjectLogo,
         cx: &mut Context<Self>,
     ) {
-        let mut appearance = self.sidebar_project_appearance(&project_id);
+        let mut appearance = self.sidebar_project_appearance_for_runtime(runtime_id, &project_id);
         if appearance.logo == logo && appearance.custom_logo_file.is_none() {
             return;
         }
         appearance.logo = logo;
         appearance.custom_logo_file = None;
-        self.store_sidebar_project_appearance(project_id, appearance, cx);
+        self.store_sidebar_project_appearance_for_runtime(runtime_id, project_id, appearance, cx);
     }
 
-    fn auto_select_sidebar_project_logo(&mut self, project_id: String, cx: &mut Context<Self>) {
-        let Some(project) = self
-            .workspaces
-            .iter()
-            .find(|(project, _)| project.id.as_str() == project_id)
-            .map(|(project, _)| project)
-        else {
-            return;
-        };
-        let logo = if project.is_temporary() {
-            SidebarProjectLogo::Sparkles
+    fn auto_select_sidebar_project_logo_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let logo = if runtime_id == self.active_sidebar_runtime_id() {
+            let Some(project) = self
+                .workspaces
+                .iter()
+                .find(|(project, _)| project.id.as_str() == project_id)
+                .map(|(project, _)| project)
+            else {
+                return;
+            };
+            if project.is_temporary() {
+                SidebarProjectLogo::Sparkles
+            } else {
+                sidebar_project_logo_for_new_project(&project.id, &project.name)
+            }
         } else {
-            sidebar_project_logo_for_new_project(&project.id, &project.name)
+            let Some(project) = self
+                .sidebar_mirrors
+                .get(runtime_id)
+                .and_then(|m| m.projects.iter().find(|p| p.id.as_str() == project_id))
+            else {
+                return;
+            };
+            let project_record = ProjectRecord {
+                id: project.id.clone(),
+                name: project.name.clone(),
+                root_path: project.root_path.clone(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            if project_record.is_temporary() {
+                SidebarProjectLogo::Sparkles
+            } else {
+                sidebar_project_logo_for_new_project(&project.id, &project.name)
+            }
         };
-        self.set_sidebar_project_logo(project_id, logo, cx);
+        self.set_sidebar_project_logo_for_runtime(runtime_id, project_id, logo, cx);
     }
 
-    fn randomize_sidebar_project_logo(&mut self, project_id: String, cx: &mut Context<Self>) {
-        let appearance = self.sidebar_project_appearance(&project_id);
+    fn randomize_sidebar_project_logo_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let appearance = self.sidebar_project_appearance_for_runtime(runtime_id, &project_id);
         let exclude = appearance
             .custom_logo_file
             .is_none()
             .then_some(appearance.logo);
         let logo = sidebar_project_logo_random_distinct(exclude);
-        self.set_sidebar_project_logo(project_id, logo, cx);
+        self.set_sidebar_project_logo_for_runtime(runtime_id, project_id, logo, cx);
     }
 
-    fn set_sidebar_project_logo_color(
+    fn set_sidebar_project_logo_color_for_runtime(
         &mut self,
+        runtime_id: &str,
         project_id: String,
         color: SidebarProjectLogoColor,
         cx: &mut Context<Self>,
     ) {
-        let mut appearance = self.sidebar_project_appearance(&project_id);
+        let mut appearance = self.sidebar_project_appearance_for_runtime(runtime_id, &project_id);
         if appearance.color == color {
             return;
         }
         appearance.color = color;
-        self.store_sidebar_project_appearance(project_id, appearance, cx);
+        self.store_sidebar_project_appearance_for_runtime(runtime_id, project_id, appearance, cx);
     }
 
-    fn clear_sidebar_project_custom_logo(&mut self, project_id: String, cx: &mut Context<Self>) {
-        let mut appearance = self.sidebar_project_appearance(&project_id);
+    fn clear_sidebar_project_custom_logo_for_runtime(
+        &mut self,
+        runtime_id: &str,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.sidebar_project_appearance_for_runtime(runtime_id, &project_id);
         if appearance.custom_logo_file.take().is_some() {
-            self.store_sidebar_project_appearance(project_id, appearance, cx);
+            self.store_sidebar_project_appearance_for_runtime(
+                runtime_id, project_id, appearance, cx,
+            );
         }
     }
 
-    fn choose_sidebar_project_custom_logo(
+    fn choose_sidebar_project_custom_logo_for_runtime(
         &mut self,
+        runtime_id: String,
         project_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -67518,9 +69423,11 @@ impl VibexWorkbench {
                     this.sidebar_project_logo_upload_task = None;
                     match outcome {
                         Ok(Ok(Some(file_name))) => {
-                            let mut appearance = this.sidebar_project_appearance(&project_id);
+                            let mut appearance = this
+                                .sidebar_project_appearance_for_runtime(&runtime_id, &project_id);
                             appearance.custom_logo_file = Some(file_name);
-                            this.store_sidebar_project_appearance(
+                            this.store_sidebar_project_appearance_for_runtime(
+                                &runtime_id,
                                 project_id.clone(),
                                 appearance,
                                 cx,
@@ -73952,15 +75859,48 @@ impl VibexWorkbench {
         } else {
             BTreeMap::new()
         };
+        self.sidebar_folder_batch_ids_by_runtime.clear();
+        if self.sidebar_batch_mode {
+            let runtime_ids = if is_aggregated {
+                self.visible_aggregated_runtime_ids()
+            } else {
+                vec![self.active_sidebar_runtime_id()]
+            };
+            for rt_id in runtime_ids {
+                if self.sidebar_runtime_uses_focal_live(&rt_id) {
+                    continue;
+                }
+                if let Some(mirror) = self.sidebar_mirrors.get(&rt_id) {
+                    let view = self.sidebar_organization_view_for_runtime(&rt_id);
+                    let (_, mirror_sessions, _) = mirror.to_projection_inputs();
+                    let folder_batches =
+                        sidebar_folder_batch_ids(&view.organization, &mirror_sessions);
+                    self.sidebar_folder_batch_ids_by_runtime
+                        .insert(rt_id, folder_batches);
+                }
+            }
+        }
         let groups = self.sidebar_filtered_groups();
         let filter_narrowed = self.sidebar_session_filter.narrowed();
         let reorder_enabled = !self.sidebar_batch_mode;
+        let toolbar_target_runtime_id = self.sidebar_toolbar_target_runtime_id();
+        let toolbar_target_editable = toolbar_target_runtime_id
+            .as_deref()
+            .is_some_and(|rt_id| self.sidebar_runtime_is_editable(rt_id));
+        let is_grouped_mode =
+            is_aggregated && !self.ui_state.sidebar.multi_instance_layout.is_tabs();
+        let batch_runtime_id = self.sidebar_batch_runtime_id();
+        let batch_groups = if self.sidebar_batch_mode {
+            self.sidebar_filtered_groups_for_runtime(&batch_runtime_id)
+        } else {
+            groups.clone()
+        };
         // "All selected" only means something while the batch bar is up. It
         // used to allocate a `String` per session on every frame, visible or
         // not; the count comparison needs no allocation at all.
         // "All selected" describes the rows on screen, so a narrowed column
         // never claims everything is checked while its hidden rows are not.
-        let visible_session_ids = groups
+        let visible_session_ids = batch_groups
             .iter()
             .flat_map(|group| &group.compact_sessions)
             .map(|session| session.id.as_str().to_string())
@@ -73994,29 +75934,26 @@ impl VibexWorkbench {
             );
             (tabs_strip, elements, Vec::new())
         } else {
-            let mut single_elements = self.render_sidebar_root_children(
-                &groups,
+            let active_id = self.active_sidebar_runtime_id();
+            let use_focal_live =
+                self.sessions_loaded || self.sidebar_mirrors.get(&active_id).is_none();
+            let editable = use_focal_live || self.is_runtime_online(&active_id);
+            let rt = self.sidebar_runtime_render_context(&active_id, use_focal_live, editable);
+            let single_groups = if use_focal_live {
+                groups.clone()
+            } else {
+                self.sidebar_filtered_groups_for_runtime(&active_id)
+            };
+            let single_elements = self.render_sidebar_root_children(
+                &rt,
+                &single_groups,
                 None,
-                selected_workspace_id,
-                reorder_enabled,
+                use_focal_live.then_some(selected_workspace_id).flatten(),
+                reorder_enabled && rt.editable,
                 strings,
                 0,
                 cx,
             );
-            if !self.sessions_loaded && single_elements.is_empty() {
-                let active_id = self.runtime_registry.active_runtime_id().to_string();
-                if self.sidebar_mirrors.get(&active_id).is_some() {
-                    let authority_key = self.ui_state.sidebar.active_authority().to_string();
-                    let is_online = self.is_runtime_online(&active_id);
-                    single_elements = self.render_mirrored_runtime_tree_for(
-                        &active_id,
-                        &authority_key,
-                        is_online,
-                        strings,
-                        cx,
-                    );
-                }
-            }
             (None, Vec::new(), single_elements)
         };
         let selected_count = self.sidebar_state.selected_ids.len();
@@ -74027,13 +75964,22 @@ impl VibexWorkbench {
         let total_count = visible_session_ids.len();
         let selected_count_label =
             sidebar_selected_count_label(self.resolved_locale(), selected_count, total_count);
-        let collapse_label = if self.collapsed_project_restore.is_some() {
+        let batch_instance_label =
+            is_aggregated.then(|| self.sidebar_runtime_display_label(&batch_runtime_id));
+        let collapse_is_restore = self.sidebar_toolbar_collapse_is_restore();
+        let collapse_label = if collapse_is_restore {
             strings.sidebar_restore
         } else {
             strings.sidebar_collapse_all
         };
-        let root_drop_active =
-            self.sidebar_organization_root_drop_active(&SidebarOrganizationScope::Root, cx);
+        let collapse_disabled = !self.sidebar_toolbar_has_collapsible_projects();
+        let root_drop_active = toolbar_target_runtime_id.as_deref().is_some_and(|rt_id| {
+            self.sidebar_organization_root_drop_active_for_runtime(
+                rt_id,
+                &SidebarOrganizationScope::Root,
+                cx,
+            )
+        });
         // Only a live drag may light the sidebar up: the flag outlives a drag
         // that ended somewhere the sidebar never heard about.
         let session_group_tab_removal_active =
@@ -74042,13 +75988,27 @@ impl VibexWorkbench {
         let toolbar_more_entity = cx.weak_entity();
         let session_filter_state = self.sidebar_session_filter;
         let multi_instance_layout = self.ui_state.sidebar.multi_instance_layout;
+        let toolbar_sessions_empty = match toolbar_target_runtime_id.as_deref() {
+            Some(rt_id) => !self.sidebar_runtime_has_sessions(rt_id),
+            None => !self
+                .visible_aggregated_runtime_ids()
+                .iter()
+                .any(|rt_id| self.sidebar_runtime_has_sessions(rt_id)),
+        };
         let toolbar_more_state = SidebarToolbarMoreMenuState {
             strings,
             hierarchy_mode: self.ui_state.sidebar.hierarchy_mode,
             batch_mode: self.sidebar_batch_mode,
-            sessions_empty: self.sessions.is_empty(),
+            sessions_empty: toolbar_sessions_empty,
             import_disabled: self.agent_action_pending || self.sidebar_picker_task.is_some(),
+            target_runtime_id: toolbar_target_runtime_id.clone(),
+            target_editable: toolbar_target_editable,
+            is_grouped_mode,
         };
+        let new_project_target_runtime_id = toolbar_target_runtime_id.clone();
+        let new_project_disabled = self.agent_action_pending
+            || self.sidebar_picker_task.is_some()
+            || (is_aggregated && multi_instance_layout.is_tabs() && !toolbar_target_editable);
 
         v_flex()
             .id("agent-sidebar")
@@ -74129,6 +76089,9 @@ impl VibexWorkbench {
                                                     .to_string();
                                                 this.sidebar_multi_instance_selected_tab_id =
                                                     Some(active_id.clone());
+                                                this.sync_sidebar_batch_mode_on_tab_change(
+                                                    &active_id,
+                                                );
                                                 this.sidebar_last_rendered_instance_tab_id =
                                                     Some(active_id.clone());
                                                 this.pending_sidebar_tab_scroll = true;
@@ -74154,7 +76117,7 @@ impl VibexWorkbench {
                                         Self::build_sidebar_toolbar_more_menu(
                                             menu,
                                             toolbar_more_entity.clone(),
-                                            toolbar_more_state,
+                                            toolbar_more_state.clone(),
                                             window,
                                             cx,
                                         )
@@ -74182,20 +76145,15 @@ impl VibexWorkbench {
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
-                                    .icon(if self.collapsed_project_restore.is_some() {
+                                    .icon(if collapse_is_restore {
                                         sidebar_icon("icons/vibex/chevrons-left-right.svg")
                                     } else {
                                         sidebar_icon("icons/vibex/chevrons-right-left.svg")
                                     })
                                     .tooltip(collapse_label)
-                                    .disabled(
-                                        !self
-                                            .workspaces
-                                            .iter()
-                                            .any(|(_, ws)| !self.is_bot_home_workspace_record(ws)),
-                                    )
+                                    .disabled(collapse_disabled)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_collapse_all_projects(cx)
+                                        this.toggle_collapse_all_projects_for_toolbar(cx)
                                     })),
                             )
                             .child(
@@ -74216,27 +76174,38 @@ impl VibexWorkbench {
                                         this.locate_selected_session(window, cx)
                                     })),
                             )
-                            .child(
-                                Button::new("sidebar-new-project")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .icon(IconName::Plus)
-                                    .tooltip(strings.sidebar_new_project)
-                                    .disabled(
-                                        self.agent_action_pending
-                                            || self.sidebar_picker_task.is_some(),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_project_session(window, cx)
-                                    })),
-                            ),
+                            .when(!is_grouped_mode, |this| {
+                                this.child(
+                                    Button::new("sidebar-new-project")
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .icon(IconName::Plus)
+                                        .tooltip(strings.sidebar_new_project)
+                                        .disabled(new_project_disabled)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(target_rt) =
+                                                new_project_target_runtime_id.as_deref()
+                                                && !this.is_focal_sidebar_runtime(target_rt)
+                                            {
+                                                this.open_new_project_on_runtime(
+                                                    target_rt.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.open_new_project_session(window, cx);
+                                            }
+                                        })),
+                                )
+                            }),
                     ),
             )
             .when_some(aggregated_tabs_strip, |this, strip| this.child(strip))
             .when(self.sidebar_batch_mode, |this| {
+                let clone_batch_rt = batch_runtime_id.clone();
                 this.child(
                     v_flex()
                         .flex_none()
@@ -74256,7 +76225,29 @@ impl VibexWorkbench {
                                 .text_xs()
                                 .font_medium()
                                 .text_color(cx.theme().sidebar_foreground.opacity(0.60))
-                                .child(selected_count_label.clone())
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(selected_count_label.clone())
+                                        .when_some(batch_instance_label.clone(), |row, label| {
+                                            row.child(
+                                                div()
+                                                    .max_w(px(92.0))
+                                                    .truncate()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().foreground.opacity(0.07))
+                                                    .text_size(px(10.5))
+                                                    .text_color(
+                                                        cx.theme().sidebar_foreground.opacity(0.72),
+                                                    )
+                                                    .child(label),
+                                            )
+                                        }),
+                                )
                                 .child(
                                     h_flex()
                                         .gap_1()
@@ -74300,39 +76291,47 @@ impl VibexWorkbench {
                                     this.create_session_group_from_selection(window, cx)
                                 })),
                         )
-                        .when(self.has_clone_target_instances(), |bar| {
-                            let selected_strings: Vec<String> =
-                                self.sidebar_state.selected_ids.iter().cloned().collect();
-                            let single_project =
-                                self.batch_selection_is_single_project(&selected_strings);
-                            let selected_vec: Vec<VibexSessionId> = selected_strings
-                                .iter()
-                                .filter_map(|id| VibexSessionId::parse(id.as_str()).ok())
-                                .collect();
-                            bar.child(
-                                Button::new("sidebar-clone-selected")
-                                    .small()
-                                    .secondary()
-                                    .w_full()
-                                    .justify_center()
-                                    .icon(sidebar_icon("icons/vibex/monitor.svg"))
-                                    .label(locale::text(
-                                        "Clone to Instance",
-                                        "克隆到实例",
-                                        "複製到執行個體",
-                                    ))
-                                    .disabled(!single_project)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_session_clone_dialog(
-                                            session_clone::CloneSourceRequest::Sessions(
-                                                selected_vec.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        })
+                        .when(
+                            self.has_clone_target_instances_for_runtime(&clone_batch_rt),
+                            |bar| {
+                                let selected_strings: Vec<String> =
+                                    self.sidebar_state.selected_ids.iter().cloned().collect();
+                                let single_project = self
+                                    .batch_selection_is_single_project_for_runtime(
+                                        &clone_batch_rt,
+                                        &selected_strings,
+                                    );
+                                let selected_vec: Vec<VibexSessionId> = selected_strings
+                                    .iter()
+                                    .filter_map(|id| VibexSessionId::parse(id.as_str()).ok())
+                                    .collect();
+                                let clone_rt_for_click = clone_batch_rt.clone();
+                                bar.child(
+                                    Button::new("sidebar-clone-selected")
+                                        .small()
+                                        .secondary()
+                                        .w_full()
+                                        .justify_center()
+                                        .icon(sidebar_icon("icons/vibex/monitor.svg"))
+                                        .label(locale::text(
+                                            "Clone to Instance",
+                                            "克隆到实例",
+                                            "複製到執行個體",
+                                        ))
+                                        .disabled(!single_project)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_session_clone_dialog_for_runtime(
+                                                clone_rt_for_click.clone(),
+                                                session_clone::CloneSourceRequest::Sessions(
+                                                    selected_vec.clone(),
+                                                ),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            },
+                        )
                         .child(
                             h_flex()
                                 .gap(px(6.0))
@@ -74347,7 +76346,7 @@ impl VibexWorkbench {
                                         } else {
                                             strings.sidebar_select_all
                                         })
-                                        .disabled(self.sessions.is_empty())
+                                        .disabled(visible_session_ids.is_empty())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_all_batch_sessions(cx)
                                         })),
@@ -74570,13 +76569,26 @@ impl VibexWorkbench {
                                             if !event.bounds.contains(&event.event.position) {
                                                 return;
                                             }
+                                            let Some(target_rt) =
+                                                this.sidebar_toolbar_target_runtime_id()
+                                            else {
+                                                return;
+                                            };
                                             let drag = event.drag(cx);
-                                            this.set_sidebar_organization_root_drop_target(
-                                                drag.project_ids
-                                                    .iter()
-                                                    .cloned()
-                                                    .map(SidebarOrganizationItem::Project)
-                                                    .collect(),
+                                            if drag.source_runtime_id != target_rt
+                                                || !this.sidebar_runtime_is_editable(&target_rt)
+                                            {
+                                                return;
+                                            }
+                                            let items = drag
+                                                .project_ids
+                                                .iter()
+                                                .cloned()
+                                                .map(SidebarOrganizationItem::Project)
+                                                .collect();
+                                            this.set_sidebar_organization_root_drop_target_for_runtime(
+                                                target_rt,
+                                                items,
                                                 SidebarOrganizationScope::Root,
                                                 cx,
                                             );
@@ -74587,11 +76599,21 @@ impl VibexWorkbench {
                                             if !event.bounds.contains(&event.event.position) {
                                                 return;
                                             }
+                                            let Some(target_rt) =
+                                                this.sidebar_toolbar_target_runtime_id()
+                                            else {
+                                                return;
+                                            };
                                             let drag = event.drag(cx);
-                                            this.set_sidebar_organization_root_drop_target(
-                                                vec![SidebarOrganizationItem::Folder(
-                                                    drag.folder_id.clone(),
-                                                )],
+                                            if drag.source_runtime_id != target_rt
+                                                || !this.sidebar_runtime_is_editable(&target_rt)
+                                            {
+                                                return;
+                                            }
+                                            let folder_id = drag.folder_id.clone();
+                                            this.set_sidebar_organization_root_drop_target_for_runtime(
+                                                target_rt,
+                                                vec![SidebarOrganizationItem::Folder(folder_id)],
                                                 SidebarOrganizationScope::Root,
                                                 cx,
                                             );
@@ -74602,13 +76624,26 @@ impl VibexWorkbench {
                                             if !event.bounds.contains(&event.event.position) {
                                                 return;
                                             }
+                                            let Some(target_rt) =
+                                                this.sidebar_toolbar_target_runtime_id()
+                                            else {
+                                                return;
+                                            };
                                             let drag = event.drag(cx);
-                                            this.set_sidebar_organization_root_drop_target(
-                                                drag.session_ids
-                                                    .iter()
-                                                    .cloned()
-                                                    .map(SidebarOrganizationItem::Session)
-                                                    .collect(),
+                                            if drag.source_runtime_id != target_rt
+                                                || !this.sidebar_runtime_is_editable(&target_rt)
+                                            {
+                                                return;
+                                            }
+                                            let items = drag
+                                                .session_ids
+                                                .iter()
+                                                .cloned()
+                                                .map(SidebarOrganizationItem::Session)
+                                                .collect();
+                                            this.set_sidebar_organization_root_drop_target_for_runtime(
+                                                target_rt,
+                                                items,
                                                 SidebarOrganizationScope::Root,
                                                 cx,
                                             );
@@ -74683,17 +76718,39 @@ impl VibexWorkbench {
                 "切換為工作區視圖",
             )
         };
+        let new_folder_runtime_id = state.target_runtime_id.clone();
+        let batch_runtime_id = state.target_runtime_id;
 
-        menu.item(
-            PopupMenuItem::new(locale::text("New Folder", "新建文件夹", "新建資料夾"))
-                .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
-                .disabled(state.batch_mode)
-                .on_click(move |_, window, cx| {
-                    let _ = new_folder_entity.update(cx, |this, cx| {
-                        this.create_sidebar_folder(None, None, None, window, cx)
-                    });
-                }),
-        )
+        menu.when(!state.is_grouped_mode, |menu| {
+            menu.item(
+                PopupMenuItem::new(locale::text("New Folder", "新建文件夹", "新建資料夾"))
+                    .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
+                    .disabled(
+                        state.batch_mode
+                            || !state.target_editable
+                            || new_folder_runtime_id.is_none(),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let Some(runtime_id) = new_folder_runtime_id.clone() else {
+                            return;
+                        };
+                        let _ = new_folder_entity.update(cx, |this, cx| {
+                            if this.sidebar_runtime_uses_focal_live(&runtime_id) {
+                                this.create_sidebar_folder(None, None, None, window, cx)
+                            } else {
+                                this.create_sidebar_folder_for_runtime(
+                                    &runtime_id,
+                                    None,
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                )
+                            }
+                        });
+                    }),
+            )
+        })
         .item(
             PopupMenuItem::new(hierarchy_label)
                 .icon(IconName::Folder)
@@ -74702,19 +76759,29 @@ impl VibexWorkbench {
                         .update(cx, |this, cx| this.toggle_sidebar_hierarchy_mode(cx));
                 }),
         )
-        .item(
-            PopupMenuItem::new(if state.batch_mode {
-                state.strings.sidebar_exit_batch
-            } else {
-                state.strings.sidebar_batch
-            })
-            .icon(sidebar_icon("icons/vibex/list-checks.svg"))
-            .checked(state.batch_mode)
-            .disabled(!state.batch_mode && state.sessions_empty)
-            .on_click(move |_, _, cx| {
-                let _ = batch_entity.update(cx, |this, cx| this.toggle_sidebar_batch_mode(cx));
-            }),
-        )
+        .when(!state.is_grouped_mode || state.batch_mode, |menu| {
+            menu.item(
+                PopupMenuItem::new(if state.batch_mode {
+                    state.strings.sidebar_exit_batch
+                } else {
+                    state.strings.sidebar_batch
+                })
+                .icon(sidebar_icon("icons/vibex/list-checks.svg"))
+                .checked(state.batch_mode)
+                .disabled(!state.batch_mode && (!state.target_editable || state.sessions_empty))
+                .on_click(move |_, _, cx| {
+                    let _ = batch_entity.update(cx, |this, cx| {
+                        if this.sidebar_batch_mode {
+                            this.toggle_sidebar_batch_mode(cx);
+                        } else if let Some(runtime_id) = batch_runtime_id.as_deref() {
+                            this.toggle_sidebar_batch_mode_for_runtime(runtime_id, cx);
+                        } else {
+                            this.toggle_sidebar_batch_mode(cx);
+                        }
+                    });
+                }),
+            )
+        })
         .separator()
         .item(
             PopupMenuItem::new(state.strings.sidebar_import_sessions)
@@ -74752,28 +76819,43 @@ impl VibexWorkbench {
         let menu_entity = cx.entity();
         let _ = entity.update(cx, |this, cx| this.begin_sidebar_menu_hover(cx));
         Self::hold_sidebar_hover_preview_for_menu(&menu_entity, &entity, window, cx);
-        Self::bind_sidebar_context_menu_target(
+        Self::bind_sidebar_context_menu_target_for_runtime(
             &menu_entity,
+            target.runtime_id.clone(),
             SidebarContextMenuTarget::Project(target.project_id.to_string()),
             &entity,
             window,
             cx,
         );
+        let runtime_id = target.runtime_id;
+        let is_focal = target.is_focal;
+        let editable = target.editable;
         let rename_entity = entity.clone();
         let appearance_entity = entity.clone();
         let auto_continue_entity = entity.clone();
         let new_folder_entity = entity.clone();
+        let new_session_entity = entity.clone();
+        let focus_entity = entity.clone();
         let import_entity = entity.clone();
         let clone_entity = entity.clone();
-        let has_clone_targets = entity
-            .upgrade()
-            .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
-            .unwrap_or(false);
+        let has_clone_targets = is_focal
+            && entity
+                .upgrade()
+                .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
+                .unwrap_or(false);
         let delete_entity = entity;
+        let rename_rt = runtime_id.clone();
+        let appearance_rt = runtime_id.clone();
+        let auto_continue_rt = runtime_id.clone();
+        let new_folder_rt = runtime_id.clone();
+        let new_session_rt = runtime_id.clone();
+        let focus_rt = runtime_id.clone();
+        let delete_rt = runtime_id;
         let rename_project_id = target.project_id.clone();
         let appearance_project_id = target.project_id.clone();
         let auto_continue_project_id = target.project_id.clone();
         let new_folder_project_id = target.project_id.clone();
+        let new_session_project_id = target.project_id.clone();
         let import_workspace = target.import_workspace.clone();
         let import_project_name = target.project_search_name.clone();
         let clone_project_id = target.project_id.clone();
@@ -74784,21 +76866,67 @@ impl VibexWorkbench {
 
         menu.item(PopupMenuItem::label(target.project_name))
             .separator()
+            .when(!is_focal && editable, |menu| {
+                menu.item(
+                    PopupMenuItem::new(locale::text("New Session", "新建会话", "新增會話"))
+                        .icon(Icon::new(IconName::Plus))
+                        .on_click(move |_, window, cx| {
+                            let _ = new_session_entity.update(cx, |this, cx| {
+                                this.open_new_session_on_runtime_project(
+                                    new_session_rt.clone(),
+                                    new_session_project_id.clone(),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale::text(
+                        "Focus This Instance",
+                        "切换到此实例",
+                        "切換到此執行個體",
+                    ))
+                    .icon(sidebar_icon("icons/vibex/monitor.svg"))
+                    .on_click(move |_, _, cx| {
+                        let _ = focus_entity.update(cx, |this, cx| {
+                            this.switch_to_runtime(focus_rt.clone(), cx);
+                        });
+                    }),
+                )
+                .separator()
+            })
             .item(
                 PopupMenuItem::new(strings.sidebar_rename)
                     .icon(sidebar_icon("icons/vibex/pencil.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, window, cx| {
                         let _ = rename_entity.update(cx, |this, cx| {
-                            this.begin_sidebar_project_rename(rename_project_id.clone(), window, cx)
+                            if is_focal {
+                                this.begin_sidebar_project_rename(
+                                    rename_project_id.clone(),
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                this.begin_sidebar_project_rename_for_runtime(
+                                    rename_rt.clone(),
+                                    rename_project_id.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             )
             .item(
                 PopupMenuItem::new(locale::text("Customize Logo", "自定义图标", "自訂圖示"))
                     .icon(sidebar_icon("icons/vibex/sparkles.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, _, cx| {
                         let _ = appearance_entity.update(cx, |this, cx| {
-                            this.set_sidebar_project_appearance_popover(
+                            this.set_sidebar_project_appearance_popover_for_runtime(
+                                Some(appearance_rt.clone()),
                                 Some(appearance_project_id.as_str().to_string()),
                                 cx,
                             )
@@ -74808,15 +76936,27 @@ impl VibexWorkbench {
             .item(
                 PopupMenuItem::new(locale::text("New Folder", "新建文件夹", "新建資料夾"))
                     .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, window, cx| {
                         let _ = new_folder_entity.update(cx, |this, cx| {
-                            this.create_sidebar_folder(
-                                Some(new_folder_project_id.as_str().to_string()),
-                                None,
-                                None,
-                                window,
-                                cx,
-                            )
+                            if is_focal {
+                                this.create_sidebar_folder(
+                                    Some(new_folder_project_id.as_str().to_string()),
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                this.create_sidebar_folder_for_runtime(
+                                    &new_folder_rt,
+                                    Some(new_folder_project_id.as_str().to_string()),
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             )
@@ -74824,31 +76964,43 @@ impl VibexWorkbench {
             .item(
                 PopupMenuItem::new(auto_continue_label)
                     .checked(auto_continue_enabled)
+                    .disabled(!editable)
                     .on_click(move |_, _, cx| {
                         let _ = auto_continue_entity.update(cx, |this, cx| {
-                            this.set_project_auto_continue_enabled(
-                                auto_continue_project_id.clone(),
-                                !auto_continue_enabled,
-                                cx,
-                            )
+                            if is_focal {
+                                this.set_project_auto_continue_enabled(
+                                    auto_continue_project_id.clone(),
+                                    !auto_continue_enabled,
+                                    cx,
+                                )
+                            } else {
+                                this.set_project_auto_continue_enabled_for_runtime(
+                                    &auto_continue_rt,
+                                    auto_continue_project_id.clone(),
+                                    !auto_continue_enabled,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             )
             .separator()
-            .item(
-                PopupMenuItem::new(strings.sidebar_import_sessions)
-                    .icon(sidebar_icon("icons/vibex/import.svg"))
-                    .on_click(move |_, window, cx| {
-                        let _ = import_entity.update(cx, |this, cx| {
-                            this.open_local_history_import_dialog(
-                                Some(import_workspace.clone()),
-                                Some(import_project_name.clone()),
-                                window,
-                                cx,
-                            )
-                        });
-                    }),
-            )
+            .when(is_focal, |menu| {
+                menu.item(
+                    PopupMenuItem::new(strings.sidebar_import_sessions)
+                        .icon(sidebar_icon("icons/vibex/import.svg"))
+                        .on_click(move |_, window, cx| {
+                            let _ = import_entity.update(cx, |this, cx| {
+                                this.open_local_history_import_dialog(
+                                    Some(import_workspace.clone()),
+                                    Some(import_project_name.clone()),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                )
+            })
             .when(has_clone_targets, |menu| {
                 menu.item(
                     PopupMenuItem::new(locale::text(
@@ -74873,21 +77025,36 @@ impl VibexWorkbench {
             .item(
                 PopupMenuItem::new(strings.sidebar_delete_project)
                     .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, window, cx| {
                         let _ = delete_entity.update(cx, |this, cx| {
-                            this.confirm_delete_project(
-                                delete_project_id.clone(),
-                                delete_project_name.clone(),
-                                window,
-                                cx,
-                            )
+                            if is_focal {
+                                this.confirm_delete_project(
+                                    delete_project_id.clone(),
+                                    delete_project_name.clone(),
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                this.confirm_delete_project_for_runtime(
+                                    delete_rt.clone(),
+                                    delete_project_id.clone(),
+                                    delete_project_name.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_sidebar_workspace_menu(
         menu: PopupMenu,
+        runtime_id: String,
+        is_focal: bool,
+        editable: bool,
         project_id: ProjectId,
         workspace_id: vibex_core::WorkspaceId,
         branch: String,
@@ -74906,15 +77073,27 @@ impl VibexWorkbench {
                 "在此 Worktree 新增資料夾",
             ))
             .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
+            .disabled(!editable)
             .on_click(move |_, window, cx| {
                 let _ = new_folder_entity.update(cx, |this, cx| {
-                    this.create_sidebar_folder(
-                        Some(project_id.as_str().to_string()),
-                        Some(workspace_id.as_str().to_string()),
-                        None,
-                        window,
-                        cx,
-                    )
+                    if is_focal {
+                        this.create_sidebar_folder(
+                            Some(project_id.as_str().to_string()),
+                            Some(workspace_id.as_str().to_string()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        this.create_sidebar_folder_for_runtime(
+                            &runtime_id,
+                            Some(project_id.as_str().to_string()),
+                            Some(workspace_id.as_str().to_string()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    }
                 });
             }),
         )
@@ -74929,12 +77108,39 @@ impl VibexWorkbench {
         let menu_entity = cx.entity();
         let _ = entity.update(cx, |this, cx| this.begin_sidebar_menu_hover(cx));
         Self::hold_sidebar_hover_preview_for_menu(&menu_entity, &entity, window, cx);
+        let (target_runtime_id, target_editable, batch_mode) = entity
+            .upgrade()
+            .map(|this| {
+                this.read_with(cx, |this, _| {
+                    let target_runtime_id = this.sidebar_toolbar_target_runtime_id();
+                    let target_editable = target_runtime_id
+                        .as_deref()
+                        .is_some_and(|rt_id| this.sidebar_runtime_is_editable(rt_id));
+                    (target_runtime_id, target_editable, this.sidebar_batch_mode)
+                })
+            })
+            .unwrap_or((None, false, false));
         menu.item(
             PopupMenuItem::new(locale::text("New Folder", "新建文件夹", "新建資料夾"))
                 .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
+                .disabled(batch_mode || !target_editable || target_runtime_id.is_none())
                 .on_click(move |_, window, cx| {
+                    let Some(runtime_id) = target_runtime_id.clone() else {
+                        return;
+                    };
                     let _ = entity.update(cx, |this, cx| {
-                        this.create_sidebar_folder(None, None, None, window, cx)
+                        if this.sidebar_runtime_uses_focal_live(&runtime_id) {
+                            this.create_sidebar_folder(None, None, None, window, cx)
+                        } else {
+                            this.create_sidebar_folder_for_runtime(
+                                &runtime_id,
+                                None,
+                                None,
+                                None,
+                                window,
+                                cx,
+                            )
+                        }
                     });
                 }),
         )
@@ -74948,6 +77154,9 @@ impl VibexWorkbench {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let SidebarFolderMenuTarget {
+            runtime_id,
+            is_focal,
+            editable,
             folder_id,
             folder_name,
             project_id,
@@ -74957,8 +77166,9 @@ impl VibexWorkbench {
         let menu_entity = cx.entity();
         let _ = entity.update(cx, |this, cx| this.begin_sidebar_menu_hover(cx));
         Self::hold_sidebar_hover_preview_for_menu(&menu_entity, &entity, window, cx);
-        Self::bind_sidebar_context_menu_target(
+        Self::bind_sidebar_context_menu_target_for_runtime(
             &menu_entity,
+            runtime_id.clone(),
             SidebarContextMenuTarget::Folder(folder_id.clone()),
             &entity,
             window,
@@ -74969,11 +77179,17 @@ impl VibexWorkbench {
         let archive_entity = entity.clone();
         let archive_now_entity = entity.clone();
         let clone_entity = entity.clone();
-        let has_clone_targets = entity
-            .upgrade()
-            .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
-            .unwrap_or(false);
+        let has_clone_targets = is_focal
+            && entity
+                .upgrade()
+                .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
+                .unwrap_or(false);
         let delete_entity = entity;
+        let new_folder_rt = runtime_id.clone();
+        let rename_rt = runtime_id.clone();
+        let archive_rt = runtime_id.clone();
+        let archive_now_rt = runtime_id.clone();
+        let delete_rt = runtime_id;
         let child_parent_id = folder_id.clone();
         let rename_folder_id = folder_id.clone();
         let archive_folder_id = folder_id.clone();
@@ -74990,19 +77206,31 @@ impl VibexWorkbench {
             .item(
                 PopupMenuItem::new(locale::text("New Folder", "新建文件夹", "新建資料夾"))
                     .icon(sidebar_icon("icons/vibex/folder-plus.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, window, cx| {
                         let _ = new_folder_entity.update(cx, |this, cx| {
-                            this.create_sidebar_folder(
-                                project_id_for_child.clone(),
-                                workspace_id_for_child.clone(),
-                                Some(child_parent_id.clone()),
-                                window,
-                                cx,
-                            )
+                            if is_focal {
+                                this.create_sidebar_folder(
+                                    project_id_for_child.clone(),
+                                    workspace_id_for_child.clone(),
+                                    Some(child_parent_id.clone()),
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                this.create_sidebar_folder_for_runtime(
+                                    &new_folder_rt,
+                                    project_id_for_child.clone(),
+                                    workspace_id_for_child.clone(),
+                                    Some(child_parent_id.clone()),
+                                    window,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             );
-        if has_project_scope {
+        if has_project_scope && editable {
             menu = menu.submenu_with_icon(
                 Some(Icon::new(IconName::Settings2)),
                 locale::text("Advanced properties", "高级属性", "進階屬性"),
@@ -75011,6 +77239,7 @@ impl VibexWorkbench {
                 move |mut submenu, window, cx| {
                     let archive_entity = archive_entity.clone();
                     let archive_folder_id = archive_folder_id.clone();
+                    let archive_rt = archive_rt.clone();
                     submenu = submenu.submenu_with_icon(
                         None,
                         locale::text("Scheduled archive", "定时归档", "定時封存"),
@@ -75019,22 +77248,33 @@ impl VibexWorkbench {
                         move |mut archive_submenu, _, _| {
                             let off_entity = archive_entity.clone();
                             let off_folder_id = archive_folder_id.clone();
+                            let off_rt = archive_rt.clone();
                             archive_submenu = archive_submenu.item(
                                 PopupMenuItem::new(locale::text("Off", "关闭", "關閉"))
                                     .checked(auto_archive_after_days.is_none())
                                     .on_click(move |_, _, cx| {
                                         let _ = off_entity.update(cx, |this, cx| {
-                                            this.set_sidebar_folder_auto_archive_after_days(
-                                                &off_folder_id,
-                                                None,
-                                                cx,
-                                            )
+                                            if is_focal {
+                                                this.set_sidebar_folder_auto_archive_after_days(
+                                                    &off_folder_id,
+                                                    None,
+                                                    cx,
+                                                )
+                                            } else {
+                                                this.set_sidebar_folder_auto_archive_after_days_for_runtime(
+                                                    &off_rt,
+                                                    &off_folder_id,
+                                                    None,
+                                                    cx,
+                                                )
+                                            }
                                         });
                                     }),
                             );
                             for days in 1..=SIDEBAR_AUTO_ARCHIVE_MAX_DAYS {
                                 let entity = archive_entity.clone();
                                 let folder_id = archive_folder_id.clone();
+                                let day_rt = archive_rt.clone();
                                 archive_submenu = archive_submenu.item(
                                     PopupMenuItem::new(sidebar_auto_archive_days_label(
                                         days,
@@ -75044,11 +77284,20 @@ impl VibexWorkbench {
                                     .on_click(
                                         move |_, _, cx| {
                                             let _ = entity.update(cx, |this, cx| {
-                                                this.set_sidebar_folder_auto_archive_after_days(
-                                                    &folder_id,
-                                                    Some(days),
-                                                    cx,
-                                                )
+                                                if is_focal {
+                                                    this.set_sidebar_folder_auto_archive_after_days(
+                                                        &folder_id,
+                                                        Some(days),
+                                                        cx,
+                                                    )
+                                                } else {
+                                                    this.set_sidebar_folder_auto_archive_after_days_for_runtime(
+                                                        &day_rt,
+                                                        &folder_id,
+                                                        Some(days),
+                                                        cx,
+                                                    )
+                                                }
                                             });
                                         },
                                     ),
@@ -75065,9 +77314,19 @@ impl VibexWorkbench {
         menu.item(
             PopupMenuItem::new(locale::text("Rename", "重命名", "重新命名"))
                 .icon(sidebar_icon("icons/vibex/pencil.svg"))
+                .disabled(!editable)
                 .on_click(move |_, window, cx| {
                     let _ = rename_entity.update(cx, |this, cx| {
-                        this.begin_sidebar_folder_rename(rename_folder_id.clone(), window, cx)
+                        if is_focal {
+                            this.begin_sidebar_folder_rename(rename_folder_id.clone(), window, cx)
+                        } else {
+                            this.begin_sidebar_folder_rename_for_runtime(
+                                rename_rt.clone(),
+                                rename_folder_id.clone(),
+                                window,
+                                cx,
+                            )
+                        }
                     });
                 }),
         )
@@ -75095,9 +77354,18 @@ impl VibexWorkbench {
             menu.item(
                 PopupMenuItem::new(locale::text("Archive Folder", "归档文件夹", "封存資料夾"))
                     .icon(sidebar_icon("icons/vibex/package.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, _, cx| {
                         let _ = archive_now_entity.update(cx, |this, cx| {
-                            this.archive_sidebar_folder(&archive_now_folder_id, cx)
+                            if is_focal {
+                                this.archive_sidebar_folder(&archive_now_folder_id, cx)
+                            } else {
+                                this.archive_sidebar_folder_for_runtime(
+                                    &archive_now_rt,
+                                    &archive_now_folder_id,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             )
@@ -75105,9 +77373,19 @@ impl VibexWorkbench {
         .item(
             PopupMenuItem::new(locale::text("Delete Folder", "删除文件夹", "刪除資料夾"))
                 .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                .disabled(!editable)
                 .on_click(move |_, window, cx| {
                     let _ = delete_entity.update(cx, |this, cx| {
-                        this.confirm_delete_sidebar_folder(delete_folder_id.clone(), window, cx)
+                        if is_focal {
+                            this.confirm_delete_sidebar_folder(delete_folder_id.clone(), window, cx)
+                        } else {
+                            this.confirm_delete_sidebar_folder_for_runtime(
+                                delete_rt.clone(),
+                                delete_folder_id.clone(),
+                                window,
+                                cx,
+                            )
+                        }
                     });
                 }),
         )
@@ -75116,6 +77394,7 @@ impl VibexWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_root_children(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         groups: &Rc<Vec<SidebarProjectProjection>>,
         parent_folder_id: Option<String>,
         selected_workspace_id: Option<String>,
@@ -75127,12 +77406,18 @@ impl VibexWorkbench {
         if depth > 32 {
             return Vec::new();
         }
-        let mut items = self.sidebar_root_organization_items(groups, parent_folder_id.as_deref());
-        if let Some(drag) = self
-            .sidebar_project_drag_state
-            .as_ref()
-            .filter(|drag| drag.flat_preview_enabled && cx.has_active_drag())
-        {
+        let project_ids = groups
+            .iter()
+            .map(|group| group.project.id.as_str().to_string())
+            .collect::<Vec<_>>();
+        let mut items = sidebar_root_items(
+            &rt.org_view.organization,
+            &project_ids,
+            parent_folder_id.as_deref(),
+        );
+        if let Some(drag) = self.sidebar_project_drag_state.as_ref().filter(|drag| {
+            drag.runtime_id == rt.runtime_id && drag.flat_preview_enabled && cx.has_active_drag()
+        }) {
             let preview_items = drag
                 .preview_ids
                 .iter()
@@ -75154,14 +77439,16 @@ impl VibexWorkbench {
                     else {
                         continue;
                     };
-                    let active = groups[project_index].workspaces.iter().any(|workspace| {
-                        sidebar_project_is_active(
-                            selected_workspace_id.as_deref(),
-                            workspace.workspace.id.as_str(),
-                            self.selected_session_id.is_some(),
-                        )
-                    });
+                    let active = rt.is_focal
+                        && groups[project_index].workspaces.iter().any(|workspace| {
+                            sidebar_project_is_active(
+                                selected_workspace_id.as_deref(),
+                                workspace.workspace.id.as_str(),
+                                self.selected_session_id.is_some(),
+                            )
+                        });
                     elements.push(self.render_sidebar_project(
+                        rt,
                         groups,
                         project_index,
                         active,
@@ -75171,9 +77458,8 @@ impl VibexWorkbench {
                     ));
                 }
                 SidebarOrganizationItem::Folder(folder_id) => {
-                    let collapsed = self
-                        .ui_state
-                        .sidebar
+                    let collapsed = rt
+                        .org_view
                         .organization
                         .collapsed_folder_ids
                         .contains(&folder_id);
@@ -75181,6 +77467,7 @@ impl VibexWorkbench {
                         Vec::new()
                     } else {
                         self.render_sidebar_root_children(
+                            rt,
                             groups,
                             Some(folder_id.clone()),
                             selected_workspace_id.clone(),
@@ -75191,6 +77478,7 @@ impl VibexWorkbench {
                         )
                     };
                     elements.push(self.render_sidebar_folder(
+                        rt,
                         folder_id,
                         None,
                         children,
@@ -75208,6 +77496,7 @@ impl VibexWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_project_children(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         groups: &Rc<Vec<SidebarProjectProjection>>,
         project_index: usize,
         parent_folder_id: Option<String>,
@@ -75223,21 +77512,39 @@ impl VibexWorkbench {
         }
         let group = &groups[project_index];
         let project_id = group.project.id.as_str().to_string();
+        let session_ids = group
+            .compact_sessions
+            .iter()
+            .map(|session| session.id.as_str().to_string())
+            .collect::<Vec<_>>();
         let mut items = if legacy_project_folders_only {
-            self.sidebar_project_legacy_organization_items(
+            sidebar_project_items_for_workspace_with_sort(
+                &rt.org_view.organization,
                 &project_id,
-                &group.compact_sessions,
+                None,
+                true,
+                false,
+                &session_ids,
+                &rt.group_ids_for_project(&project_id),
+                &rt.org_view.pinned_session_ids,
                 parent_folder_id.as_deref(),
+                self.ui_state.sidebar.session_sort,
             )
         } else {
-            self.sidebar_project_organization_items(
+            sidebar_project_items_with_sort(
+                &rt.org_view.organization,
                 &project_id,
-                &group.compact_sessions,
+                &session_ids,
+                &rt.org_view.pinned_session_ids,
                 parent_folder_id.as_deref(),
+                self.ui_state.sidebar.session_sort,
             )
         };
         if let Some(drag) = self.sidebar_session_drag_state.as_ref().filter(|drag| {
-            drag.project_id == project_id && drag.flat_preview_enabled && cx.has_active_drag()
+            drag.runtime_id == rt.runtime_id
+                && drag.project_id == project_id
+                && drag.flat_preview_enabled
+                && cx.has_active_drag()
         }) {
             let preview_items = drag
                 .preview_ids
@@ -75258,17 +77565,24 @@ impl VibexWorkbench {
         let entity = cx.weak_entity();
         // Owned, not borrowed: the row builders below take `&mut self`, so a
         // borrow of the workbench could not stay live across them.
-        let rename_target = self.sidebar_renaming_session_id().map(str::to_string);
-        let selected_session = self
-            .selected_session_id
-            .as_ref()
-            .map(|id| id.as_str().to_string());
+        let rename_target = self
+            .sidebar_renaming_session_id_for_runtime(&rt.runtime_id)
+            .map(str::to_string);
+        let selected_session = rt
+            .is_focal
+            .then(|| {
+                self.selected_session_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string())
+            })
+            .flatten();
         let mut run = Vec::new();
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
             match item {
                 SidebarOrganizationItem::Folder(folder_id) => {
                     push_sidebar_session_run(
+                        rt,
                         &mut elements,
                         &mut run,
                         &entity,
@@ -75282,9 +77596,8 @@ impl VibexWorkbench {
                         selected_session.as_deref(),
                         strings,
                     );
-                    let collapsed = self
-                        .ui_state
-                        .sidebar
+                    let collapsed = rt
+                        .org_view
                         .organization
                         .collapsed_folder_ids
                         .contains(&folder_id);
@@ -75292,6 +77605,7 @@ impl VibexWorkbench {
                         Vec::new()
                     } else {
                         self.render_sidebar_project_children(
+                            rt,
                             groups,
                             project_index,
                             Some(folder_id.clone()),
@@ -75304,6 +77618,7 @@ impl VibexWorkbench {
                         )
                     };
                     elements.push(self.render_sidebar_folder(
+                        rt,
                         folder_id,
                         Some(project_id.clone()),
                         children,
@@ -75317,6 +77632,7 @@ impl VibexWorkbench {
                     // Flush the flat session run so the group row keeps its
                     // place among the sessions it was dropped between.
                     push_sidebar_session_run(
+                        rt,
                         &mut elements,
                         &mut run,
                         &entity,
@@ -75330,18 +77646,22 @@ impl VibexWorkbench {
                         selected_session.as_deref(),
                         strings,
                     );
-                    let collapsed = self
-                        .ui_state
-                        .sidebar
-                        .organization
-                        .group_is_collapsed(&group_id);
+                    let collapsed = rt.org_view.organization.group_is_collapsed(&group_id);
                     let children = if collapsed {
                         Vec::new()
                     } else {
-                        self.render_group_navigation(&group_id, reorder_enabled, cx)
+                        self.render_group_navigation(
+                            rt,
+                            &group_id,
+                            &group.compact_sessions,
+                            reorder_enabled,
+                            cx,
+                        )
                     };
                     elements.push(self.render_sidebar_group(
+                        rt,
                         group_id,
+                        &group.compact_sessions,
                         children,
                         reorder_enabled,
                         cx,
@@ -75350,27 +77670,32 @@ impl VibexWorkbench {
                 SidebarOrganizationItem::Session(session_id)
                     if parent_folder_id.is_some() || include_root_sessions =>
                 {
-                    self.sidebar_visible_session_ids.push(session_id.clone());
+                    if rt.is_focal {
+                        self.sidebar_visible_session_ids.push(session_id.clone());
+                    }
                     if let Some(index) = session_indices.get(session_id.as_str()) {
                         run.push(*index);
                     }
-                    let children = self.render_delegated_subtree(&session_id, 0, cx);
-                    if !children.is_empty() {
-                        push_sidebar_session_run(
-                            &mut elements,
-                            &mut run,
-                            &entity,
-                            groups,
-                            project_index,
-                            None,
-                            &project_id,
-                            reorder_enabled,
-                            true,
-                            rename_target.as_deref(),
-                            selected_session.as_deref(),
-                            strings,
-                        );
-                        elements.extend(children);
+                    if rt.is_focal {
+                        let children = self.render_delegated_subtree(&session_id, 0, cx);
+                        if !children.is_empty() {
+                            push_sidebar_session_run(
+                                rt,
+                                &mut elements,
+                                &mut run,
+                                &entity,
+                                groups,
+                                project_index,
+                                None,
+                                &project_id,
+                                reorder_enabled,
+                                true,
+                                rename_target.as_deref(),
+                                selected_session.as_deref(),
+                                strings,
+                            );
+                            elements.extend(children);
+                        }
                     }
                 }
                 SidebarOrganizationItem::Project(_)
@@ -75379,6 +77704,7 @@ impl VibexWorkbench {
             }
         }
         push_sidebar_session_run(
+            rt,
             &mut elements,
             &mut run,
             &entity,
@@ -75398,6 +77724,7 @@ impl VibexWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_workspace_children(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         groups: &Rc<Vec<SidebarProjectProjection>>,
         project_index: usize,
         workspace_index: usize,
@@ -75419,14 +77746,14 @@ impl VibexWorkbench {
             .map(|session| session.id.as_str().to_string())
             .collect::<Vec<_>>();
         let items = sidebar_project_items_for_workspace_with_sort(
-            &self.ui_state.sidebar.organization,
+            &rt.org_view.organization,
             &project_id,
             Some(&workspace_id),
             false,
             false,
             &session_ids,
-            &self.sidebar_group_ids_for_workspace(&project_id, &workspace_id),
-            &self.sidebar_state.pinned_ids,
+            &rt.group_ids_for_workspace(&project_id, &workspace_id),
+            &rt.org_view.pinned_session_ids,
             parent_folder_id.as_deref(),
             self.ui_state.sidebar.session_sort,
         );
@@ -75439,17 +77766,24 @@ impl VibexWorkbench {
         let entity = cx.weak_entity();
         // Owned, not borrowed: the row builders below take `&mut self`, so a
         // borrow of the workbench could not stay live across them.
-        let rename_target = self.sidebar_renaming_session_id().map(str::to_string);
-        let selected_session = self
-            .selected_session_id
-            .as_ref()
-            .map(|id| id.as_str().to_string());
+        let rename_target = self
+            .sidebar_renaming_session_id_for_runtime(&rt.runtime_id)
+            .map(str::to_string);
+        let selected_session = rt
+            .is_focal
+            .then(|| {
+                self.selected_session_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string())
+            })
+            .flatten();
         let mut run = Vec::new();
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
             match item {
                 SidebarOrganizationItem::Folder(folder_id) => {
                     push_sidebar_session_run(
+                        rt,
                         &mut elements,
                         &mut run,
                         &entity,
@@ -75463,9 +77797,8 @@ impl VibexWorkbench {
                         selected_session.as_deref(),
                         strings,
                     );
-                    let collapsed = self
-                        .ui_state
-                        .sidebar
+                    let collapsed = rt
+                        .org_view
                         .organization
                         .collapsed_folder_ids
                         .contains(&folder_id);
@@ -75473,6 +77806,7 @@ impl VibexWorkbench {
                         Vec::new()
                     } else {
                         self.render_sidebar_workspace_children(
+                            rt,
                             groups,
                             project_index,
                             workspace_index,
@@ -75484,6 +77818,7 @@ impl VibexWorkbench {
                         )
                     };
                     elements.push(self.render_sidebar_folder(
+                        rt,
                         folder_id,
                         Some(project_id.clone()),
                         children,
@@ -75495,6 +77830,7 @@ impl VibexWorkbench {
                     // Flush the flat session run so the group row keeps its
                     // place among the sessions it was dropped between.
                     push_sidebar_session_run(
+                        rt,
                         &mut elements,
                         &mut run,
                         &entity,
@@ -75508,54 +77844,64 @@ impl VibexWorkbench {
                         selected_session.as_deref(),
                         strings,
                     );
-                    let collapsed = self
-                        .ui_state
-                        .sidebar
-                        .organization
-                        .group_is_collapsed(&group_id);
+                    let collapsed = rt.org_view.organization.group_is_collapsed(&group_id);
                     let children = if collapsed {
                         Vec::new()
                     } else {
-                        self.render_group_navigation(&group_id, reorder_enabled, cx)
+                        self.render_group_navigation(
+                            rt,
+                            &group_id,
+                            &projection.sessions,
+                            reorder_enabled,
+                            cx,
+                        )
                     };
                     elements.push(self.render_sidebar_group(
+                        rt,
                         group_id,
+                        &projection.sessions,
                         children,
                         reorder_enabled,
                         cx,
                     ));
                 }
                 SidebarOrganizationItem::Session(session_id) => {
-                    self.sidebar_visible_session_ids.push(session_id.clone());
+                    if rt.is_focal {
+                        self.sidebar_visible_session_ids.push(session_id.clone());
+                    }
                     if let Some(index) = session_indices.get(session_id.as_str()) {
                         run.push(*index);
                     }
                     // The delegated subtree hangs off the row that created it.
                     // The run is flushed first so the child block lands in
                     // reading order instead of after the next unrelated band.
-                    let children = self.render_delegated_subtree(&session_id, 0, cx);
-                    if !children.is_empty() {
-                        push_sidebar_session_run(
-                            &mut elements,
-                            &mut run,
-                            &entity,
-                            groups,
-                            project_index,
-                            Some(workspace_index),
-                            &project_id,
-                            reorder_enabled,
-                            false,
-                            rename_target.as_deref(),
-                            selected_session.as_deref(),
-                            strings,
-                        );
-                        elements.extend(children);
+                    if rt.is_focal {
+                        let children = self.render_delegated_subtree(&session_id, 0, cx);
+                        if !children.is_empty() {
+                            push_sidebar_session_run(
+                                rt,
+                                &mut elements,
+                                &mut run,
+                                &entity,
+                                groups,
+                                project_index,
+                                Some(workspace_index),
+                                &project_id,
+                                reorder_enabled,
+                                false,
+                                rename_target.as_deref(),
+                                selected_session.as_deref(),
+                                strings,
+                            );
+                            elements.extend(children);
+                        }
                     }
                 }
                 SidebarOrganizationItem::Project(_) => {}
             }
         }
         push_sidebar_session_run(
+            rt,
             &mut elements,
             &mut run,
             &entity,
@@ -75660,6 +78006,71 @@ impl VibexWorkbench {
 
     fn session_group_avatars(&self, group: &SessionGroupUiState, cx: &App) -> AnyElement {
         let identities = self.session_group_agent_identities(group);
+        Self::render_agent_avatar_stack(&identities, cx)
+    }
+
+    fn session_group_status_for_runtime(
+        &self,
+        rt: &SidebarRuntimeRenderContext,
+        group: &SessionGroupUiState,
+        sessions: &[AgentSession],
+    ) -> Option<SidebarWorkspaceStatus> {
+        let mut summary = vibex_desktop_model::WorkspaceAgentSummary::default();
+        let mut awaiting_user = false;
+        let mut has_unread_completion = false;
+        for member_id in &group.member_session_ids {
+            let Some(session) = sessions
+                .iter()
+                .find(|session| session.id.as_str() == member_id.as_str())
+            else {
+                continue;
+            };
+            let state = session.display_state();
+            summary.total += 1;
+            match state {
+                AgentSessionState::Running | AgentSessionState::Initializing => {
+                    summary.running += 1;
+                }
+                AgentSessionState::NeedsInput => {
+                    summary.needs_input += 1;
+                    awaiting_user = true;
+                }
+                AgentSessionState::Error => summary.failed += 1,
+                _ => {}
+            }
+            has_unread_completion |= !session_display_state_suppresses_unread(state)
+                && rt.org_view.unread_session_ids.contains(member_id.as_str());
+        }
+        let status = sidebar_workspace_status(
+            summary,
+            false,
+            false,
+            has_unread_completion,
+            awaiting_user,
+            false,
+        );
+        (status != SidebarWorkspaceStatus::Complete).then_some(status)
+    }
+
+    fn session_group_avatars_for_runtime(
+        &self,
+        group: &SessionGroupUiState,
+        sessions: &[AgentSession],
+        cx: &App,
+    ) -> AnyElement {
+        let mut identities = Vec::new();
+        for member_id in &group.member_session_ids {
+            let Some(session) = sessions
+                .iter()
+                .find(|session| session.id.as_str() == member_id.as_str())
+            else {
+                continue;
+            };
+            let identity = session.agent_id.as_str().to_string();
+            if !identities.contains(&identity) {
+                identities.push(identity);
+            }
+        }
         Self::render_agent_avatar_stack(&identities, cx)
     }
 
@@ -78093,32 +80504,40 @@ impl VibexWorkbench {
 
     fn render_sidebar_group(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         group_id: String,
+        sessions: &[AgentSession],
         children: Vec<AnyElement>,
         reorder_enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(group) = self.ui_state.sidebar.organization.group(&group_id).cloned() else {
+        let Some(group) = rt.org_view.organization.group(&group_id).cloned() else {
             return Empty.into_any_element();
         };
-        let collapsed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_is_collapsed(&group_id);
-        let renaming =
-            self.sidebar_rename_target == Some(SidebarRenameTarget::Group(group_id.clone()));
+        let is_focal = rt.is_focal;
+        let editable = rt.editable;
+        let runtime_id = rt.runtime_id.clone();
+        let collapsed = rt.org_view.organization.group_is_collapsed(&group_id);
+        let renaming = self.sidebar_rename_runtime_matches(&runtime_id)
+            && self.sidebar_rename_target == Some(SidebarRenameTarget::Group(group_id.clone()));
         let group_name = group.name.clone();
         let member_count = group.member_count();
         // While this row's context menu is open the row keeps the hover wash,
         // the way a session row does, so the reader can see which group the
         // menu's commands act on while the pointer sits on the menu.
-        let context_menu_hovered = self.sidebar_context_menu_target
-            == Some(SidebarContextMenuTarget::Group(group_id.clone()));
+        let context_menu_hovered = self.sidebar_context_menu_runtime_matches(&runtime_id)
+            && self.sidebar_context_menu_target
+                == Some(SidebarContextMenuTarget::Group(group_id.clone()));
         // A collapsed group stands in for its members, so it reports their
         // status; an expanded one lets each member row speak for itself.
         let collapsed_status = collapsed
-            .then(|| self.session_group_status(&group))
+            .then(|| {
+                if is_focal {
+                    self.session_group_status(&group)
+                } else {
+                    self.session_group_status_for_runtime(rt, &group, sessions)
+                }
+            })
             .flatten();
         let pinned = group.pinned;
         // A group that never made its own choice follows its project, which is
@@ -78126,39 +80545,51 @@ impl VibexWorkbench {
         // touch.
         let auto_continue = group
             .auto_continue
-            .unwrap_or_else(|| self.project_auto_continue_enabled_for(&group.project_id));
-        let avatars = self.session_group_avatars(&group, cx);
-        let hover_group: SharedString = format!("sidebar-group-{group_id}").into();
+            .unwrap_or_else(|| rt.project_auto_continue_enabled(&group.project_id));
+        let avatars = if is_focal {
+            self.session_group_avatars(&group, cx)
+        } else {
+            self.session_group_avatars_for_runtime(&group, sessions, cx)
+        };
+        let hover_group = rt.scoped_id("sidebar-group", &group_id);
         let click_group_id = group_id.clone();
+        let click_rt_id = runtime_id.clone();
         let item = SidebarOrganizationItem::Group(group_id.clone());
-        let drop_position = self.sidebar_organization_drop_position(&item, cx);
+        let drop_position =
+            self.sidebar_organization_drop_position_for_runtime(&runtime_id, &item, cx);
         let active_session_drag = self
             .sidebar_session_drag_state
             .as_ref()
-            .filter(|_| cx.has_active_drag())
+            .filter(|state| cx.has_active_drag() && state.runtime_id == runtime_id)
             .map(|state| state.session_ids.clone());
         let drop_active = active_session_drag.is_some()
             && drop_position == Some(SidebarOrganizationDropPosition::Into);
-        let active_group_drag = self
-            .sidebar_group_drag_state
-            .as_ref()
-            .is_some_and(|state| cx.has_active_drag() && state.group_id == group_id);
+        let active_group_drag = self.sidebar_group_drag_state.as_ref().is_some_and(|state| {
+            cx.has_active_drag() && state.runtime_id == runtime_id && state.group_id == group_id
+        });
         let rename_error = renaming
             .then(|| self.sidebar_rename_error.clone())
             .flatten();
 
         let context_entity = cx.weak_entity();
+        let menu_rt_id = runtime_id.clone();
         let menu_group_id = group_id.clone();
         let menu_group_name = group_name.clone();
         let release_group_id = group_id.clone();
         let release_out_group_id = group_id.clone();
         let session_drop_group_id = group_id.clone();
+        let session_drop_rt_id = runtime_id.clone();
         let group_drag_target_group_id = group_id.clone();
+        let group_drag_target_rt_id = runtime_id.clone();
         let toggle_group_id = group_id.clone();
+        let toggle_rt_id = runtime_id.clone();
+        let menu_button_rt_id = runtime_id.clone();
         let menu_button_group_id = group_id.clone();
         let menu_button_group_name = group_name.clone();
         let menu_button_entity = cx.weak_entity();
         let new_session_group_id = group_id.clone();
+        let new_session_project_id = ProjectId::parse(group.project_id.as_str()).ok();
+        let new_session_rt_id = runtime_id.clone();
         let group_toggle_label = if collapsed {
             locale::text("Expand group", "展开会话组", "展開會話組")
         } else {
@@ -78169,12 +80600,13 @@ impl VibexWorkbench {
         let group_new_session_label =
             sidebar_new_session_for_group_label(self.resolved_locale(), &group_name);
         let drag_payload = SidebarGroupDrag {
+            source_runtime_id: runtime_id.clone(),
             group_id: group_id.clone(),
             label: group_name.clone().into(),
             member_count,
         };
         let drag_entity = cx.weak_entity();
-        let group_hover_key = motion::hover_key("sidebar-group", &group_id);
+        let group_hover_key = motion::hover_key("sidebar-group", rt.scoped_hover_target(&group_id));
         let row_rest_background = if drop_active {
             cx.theme().tokens.drop_target.into()
         } else if context_menu_hovered {
@@ -78189,9 +80621,9 @@ impl VibexWorkbench {
         };
 
         let mut row = div()
-            .id(format!("sidebar-group-row-{group_id}"))
+            .id(rt.scoped_id("sidebar-group-row", &group_id))
             .debug_selector({
-                let selector = format!("sidebar-group-row-{group_id}");
+                let selector = rt.debug_selector("sidebar-group-row", &group_id);
                 move || selector.clone()
             })
             .group(hover_group.clone())
@@ -78220,18 +80652,33 @@ impl VibexWorkbench {
                     return;
                 }
                 let modifiers = event.modifiers();
-                if !this.sidebar_batch_mode
+                if editable
+                    && !this.sidebar_row_shows_batch_checkbox(&click_rt_id, editable)
                     && event.click_count() >= 2
                     && !modifiers.shift
                     && !modifiers.control
                     && !modifiers.platform
                 {
                     // Restore the expansion state toggled by the first click of the pair.
-                    this.toggle_sidebar_group(&click_group_id, cx);
-                    this.begin_sidebar_group_rename(click_group_id.clone(), window, cx);
+                    if is_focal {
+                        this.toggle_sidebar_group(&click_group_id, cx);
+                        this.begin_sidebar_group_rename(click_group_id.clone(), window, cx);
+                    } else {
+                        this.toggle_sidebar_group_for_runtime(&click_rt_id, &click_group_id, cx);
+                        this.begin_sidebar_group_rename_for_runtime(
+                            click_rt_id.clone(),
+                            click_group_id.clone(),
+                            window,
+                            cx,
+                        );
+                    }
                     return;
                 }
-                this.toggle_sidebar_group(&click_group_id, cx);
+                if is_focal {
+                    this.toggle_sidebar_group(&click_group_id, cx);
+                } else {
+                    this.toggle_sidebar_group_for_runtime(&click_rt_id, &click_group_id, cx);
+                }
             }))
             .when_some(drop_position, |this, position| {
                 this.when(position != SidebarOrganizationDropPosition::Into, |this| {
@@ -78252,7 +80699,7 @@ impl VibexWorkbench {
                     )
                 })
             })
-            .when(reorder_enabled && !renaming, |this| {
+            .when(reorder_enabled && editable && !renaming, |this| {
                 this.on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -78279,12 +80726,17 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        let drag_group_id = event.drag(cx).group_id.clone();
+                        let drag = event.drag(cx);
+                        if drag.source_runtime_id != group_drag_target_rt_id {
+                            return;
+                        }
+                        let drag_group_id = drag.group_id.clone();
                         if drag_group_id == group_drag_target_group_id {
                             return;
                         }
                         cx.stop_propagation();
-                        this.set_sidebar_organization_drop_target(
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            group_drag_target_rt_id.clone(),
                             vec![SidebarOrganizationItem::Group(drag_group_id)],
                             SidebarOrganizationItem::Group(group_drag_target_group_id.clone()),
                             if event.event.position.y >= event.bounds.center().y {
@@ -78299,13 +80751,28 @@ impl VibexWorkbench {
             })
             .on_drop(
                 cx.listener(move |this, drag: &SidebarSessionDrag, window, cx| {
-                    this.finish_sidebar_session_drag_into_group(
-                        &drag.workspace_id,
-                        &drag.session_ids,
-                        &session_drop_group_id,
-                        window,
-                        cx,
-                    );
+                    if drag.source_runtime_id != session_drop_rt_id {
+                        return;
+                    }
+                    if is_focal {
+                        this.finish_sidebar_session_drag_into_group(
+                            &drag.workspace_id,
+                            &drag.session_ids,
+                            &session_drop_group_id,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.finish_sidebar_session_drag_into_group_for_runtime(
+                            &drag.source_runtime_id,
+                            &session_drop_rt_id,
+                            &drag.workspace_id,
+                            &drag.session_ids,
+                            &session_drop_group_id,
+                            window,
+                            cx,
+                        );
+                    }
                     cx.stop_propagation();
                 }),
             )
@@ -78323,10 +80790,14 @@ impl VibexWorkbench {
                     // itself, exactly as a session row's does. A trigger
                     // registered on the same element as the row's right-click
                     // guard never fires: the guard consumes the press first.
-                    .id(format!("sidebar-group-select-{group_id}"))
+                    .id(rt.scoped_id("sidebar-group-select", &group_id))
                     .context_menu(move |menu, window, cx| {
                         Self::build_sidebar_group_menu(
                             menu,
+                            menu_rt_id.clone(),
+                            is_focal,
+                            editable,
+                            pinned,
                             menu_group_id.clone(),
                             menu_group_name.clone(),
                             auto_continue,
@@ -78412,7 +80883,9 @@ impl VibexWorkbench {
                                         // session — so a group offers the same
                                         // three answers on hover.
                                         h_flex()
-                                            .id(format!("sidebar-group-actions-{group_id}"))
+                                            .id(rt.scoped_raw_id(format!(
+                                                "sidebar-group-actions-{group_id}"
+                                            )))
                                             .flex_none()
                                             .h(px(24.0))
                                             .items_center()
@@ -78424,9 +80897,9 @@ impl VibexWorkbench {
                                             })
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .child(
-                                                Button::new(format!(
+                                                Button::new(rt.scoped_raw_id(format!(
                                                     "sidebar-group-toggle-{group_id}"
-                                                ))
+                                                )))
                                                 .xsmall()
                                                 .ghost()
                                                 .compact()
@@ -78440,13 +80913,21 @@ impl VibexWorkbench {
                                                 .tooltip(group_toggle_label)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.toggle_sidebar_group(&toggle_group_id, cx);
+                                                    if is_focal {
+                                                        this.toggle_sidebar_group(&toggle_group_id, cx);
+                                                    } else {
+                                                        this.toggle_sidebar_group_for_runtime(
+                                                            &toggle_rt_id,
+                                                            &toggle_group_id,
+                                                            cx,
+                                                        );
+                                                    }
                                                 })),
                                             )
                                             .child(
-                                                Button::new(format!(
+                                                Button::new(rt.scoped_raw_id(format!(
                                                     "sidebar-group-menu-{group_id}"
-                                                ))
+                                                )))
                                                 .xsmall()
                                                 .ghost()
                                                 .compact()
@@ -78457,6 +80938,10 @@ impl VibexWorkbench {
                                                 .dropdown_menu(move |menu, window, cx| {
                                                     Self::build_sidebar_group_menu(
                                                         menu,
+                                                        menu_button_rt_id.clone(),
+                                                        is_focal,
+                                                        editable,
+                                                        pinned,
                                                         menu_button_group_id.clone(),
                                                         menu_button_group_name.clone(),
                                                         auto_continue,
@@ -78468,9 +80953,9 @@ impl VibexWorkbench {
                                                 .anchor(gpui::Anchor::TopRight),
                                             )
                                             .child(
-                                                Button::new(format!(
+                                                Button::new(rt.scoped_raw_id(format!(
                                                     "sidebar-group-new-{group_id}"
-                                                ))
+                                                )))
                                                 .xsmall()
                                                 .ghost()
                                                 .compact()
@@ -78484,11 +80969,22 @@ impl VibexWorkbench {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         cx.stop_propagation();
-                                                        this.open_new_session_in_group(
-                                                            new_session_group_id.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
+                                                        if is_focal {
+                                                            this.open_new_session_in_group(
+                                                                new_session_group_id.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else if let Some(project_id) =
+                                                            new_session_project_id.clone()
+                                                        {
+                                                            this.open_new_session_on_runtime_project(
+                                                                new_session_rt_id.clone(),
+                                                                project_id,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
                                                     },
                                                 )),
                                             ),
@@ -78534,8 +81030,13 @@ impl VibexWorkbench {
         container.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_sidebar_group_menu(
         mut menu: PopupMenu,
+        runtime_id: String,
+        is_focal: bool,
+        editable: bool,
+        pinned: bool,
         group_id: String,
         group_name: String,
         auto_continue: bool,
@@ -78546,8 +81047,9 @@ impl VibexWorkbench {
         let popup_entity = cx.entity();
         let _ = entity.update(cx, |this, cx| this.begin_sidebar_menu_hover(cx));
         Self::hold_sidebar_hover_preview_for_menu(&popup_entity, &entity, window, cx);
-        Self::bind_sidebar_context_menu_target(
+        Self::bind_sidebar_context_menu_target_for_runtime(
             &popup_entity,
+            runtime_id.clone(),
             SidebarContextMenuTarget::Group(group_id.clone()),
             &entity,
             window,
@@ -78555,19 +81057,10 @@ impl VibexWorkbench {
         );
         let auto_continue_entity = entity.clone();
         let auto_continue_id = group_id.clone();
+        let auto_continue_rt = runtime_id.clone();
         let pin_entity = entity.clone();
         let pin_id = group_id.clone();
-        let pinned = entity
-            .upgrade()
-            .map(|this| {
-                this.read_with(cx, |this, _| {
-                    this.ui_state
-                        .sidebar
-                        .organization
-                        .group_is_pinned(&group_id)
-                })
-            })
-            .unwrap_or(false);
+        let pin_rt = runtime_id.clone();
         let pin_label = if pinned {
             locale::text("Unpin", "取消置顶", "取消置頂")
         } else {
@@ -78575,18 +81068,23 @@ impl VibexWorkbench {
         };
         let rename_entity = entity.clone();
         let rename_id = group_id.clone();
+        let rename_rt = runtime_id.clone();
         let clone_entity = entity.clone();
         let clone_group_id = group_id.clone();
-        let has_clone_targets = entity
-            .upgrade()
-            .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
-            .unwrap_or(false);
+        let has_clone_targets = is_focal
+            && entity
+                .upgrade()
+                .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
+                .unwrap_or(false);
         let dissolve_entity = entity.clone();
         let dissolve_id = group_id.clone();
+        let dissolve_rt = runtime_id.clone();
         let archive_entity = entity.clone();
         let archive_id = group_id.clone();
+        let archive_rt = runtime_id.clone();
         let delete_entity = entity.clone();
         let delete_id = group_id.clone();
+        let delete_rt = runtime_id;
         menu = menu
             // The group's own name titles the menu, the way a folder's name
             // titles its menu, instead of trailing every action.
@@ -78599,9 +81097,23 @@ impl VibexWorkbench {
                     "自動繼續（組內全部會話）",
                 ))
                 .checked(auto_continue)
+                .disabled(!editable)
                 .on_click(move |_, _, cx| {
                     let _ = auto_continue_entity.update(cx, |this, cx| {
-                        this.set_session_group_auto_continue(&auto_continue_id, !auto_continue, cx)
+                        if is_focal {
+                            this.set_session_group_auto_continue(
+                                &auto_continue_id,
+                                !auto_continue,
+                                cx,
+                            )
+                        } else {
+                            this.set_session_group_auto_continue_for_runtime(
+                                &auto_continue_rt,
+                                &auto_continue_id,
+                                !auto_continue,
+                                cx,
+                            )
+                        }
                     });
                 }),
             )
@@ -78609,17 +81121,33 @@ impl VibexWorkbench {
             .item(
                 PopupMenuItem::new(pin_label)
                     .icon(sidebar_icon("icons/vibex/pin.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, _, cx| {
-                        let _ = pin_entity
-                            .update(cx, |this, cx| this.toggle_session_group_pin(&pin_id, cx));
+                        let _ = pin_entity.update(cx, |this, cx| {
+                            if is_focal {
+                                this.toggle_session_group_pin(&pin_id, cx)
+                            } else {
+                                this.toggle_session_group_pin_for_runtime(&pin_rt, &pin_id, cx)
+                            }
+                        });
                     }),
             )
             .item(
                 PopupMenuItem::new(locale::text("Rename", "重命名", "重新命名"))
                     .icon(sidebar_icon("icons/vibex/pencil.svg"))
+                    .disabled(!editable)
                     .on_click(move |_, window, cx| {
                         let _ = rename_entity.update(cx, |this, cx| {
-                            this.begin_sidebar_group_rename(rename_id.clone(), window, cx)
+                            if is_focal {
+                                this.begin_sidebar_group_rename(rename_id.clone(), window, cx)
+                            } else {
+                                this.begin_sidebar_group_rename_for_runtime(
+                                    rename_rt.clone(),
+                                    rename_id.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }
                         });
                     }),
             )
@@ -78650,9 +81178,15 @@ impl VibexWorkbench {
                     "解散會話組",
                 ))
                 .icon(sidebar_icon("icons/vibex/layers.svg"))
+                .disabled(!editable)
                 .on_click(move |_, _, cx| {
-                    let _ = dissolve_entity
-                        .update(cx, |this, cx| this.dissolve_session_group(&dissolve_id, cx));
+                    let _ = dissolve_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            this.dissolve_session_group(&dissolve_id, cx)
+                        } else {
+                            this.dissolve_session_group_for_runtime(&dissolve_rt, &dissolve_id, cx)
+                        }
+                    });
                 }),
             )
             .item(
@@ -78662,9 +81196,15 @@ impl VibexWorkbench {
                     "封存會話組及其會話",
                 ))
                 .icon(sidebar_icon("icons/vibex/package.svg"))
+                .disabled(!editable)
                 .on_click(move |_, _, cx| {
-                    let _ = archive_entity
-                        .update(cx, |this, cx| this.archive_session_group(&archive_id, cx));
+                    let _ = archive_entity.update(cx, |this, cx| {
+                        if is_focal {
+                            this.archive_session_group(&archive_id, cx)
+                        } else {
+                            this.archive_session_group_for_runtime(&archive_rt, &archive_id, cx)
+                        }
+                    });
                 }),
             )
             .item(
@@ -78674,9 +81214,19 @@ impl VibexWorkbench {
                     "刪除會話組及其會話",
                 ))
                 .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                .disabled(!editable)
                 .on_click(move |_, window, cx| {
                     let _ = delete_entity.update(cx, |this, cx| {
-                        this.confirm_delete_session_group(delete_id.clone(), window, cx)
+                        if is_focal {
+                            this.confirm_delete_session_group(delete_id.clone(), window, cx)
+                        } else {
+                            this.confirm_delete_session_group_for_runtime(
+                                delete_rt.clone(),
+                                delete_id.clone(),
+                                window,
+                                cx,
+                            )
+                        }
                     });
                 }),
             );
@@ -78685,75 +81235,99 @@ impl VibexWorkbench {
 
     fn render_sidebar_folder(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         folder_id: String,
         project_id: Option<String>,
         children: Vec<AnyElement>,
         reorder_enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some((folder_name, auto_archive_after_days)) = self
-            .ui_state
-            .sidebar
+        let Some((folder_name, auto_archive_after_days)) = rt
+            .org_view
             .organization
             .folder(&folder_id)
             .map(|folder| (folder.name.clone(), folder.auto_archive_after_days))
         else {
             return Empty.into_any_element();
         };
-        let collapsed = self
-            .ui_state
-            .sidebar
+        let is_focal = rt.is_focal;
+        let editable = rt.editable;
+        let runtime_id = rt.runtime_id.clone();
+        let batch_mode = self.sidebar_row_shows_batch_checkbox(&runtime_id, editable);
+        let collapsed = rt
+            .org_view
             .organization
             .collapsed_folder_ids
             .contains(&folder_id);
-        let renaming =
-            self.sidebar_rename_target == Some(SidebarRenameTarget::Folder(folder_id.clone()));
-        let hover_group: SharedString = format!("sidebar-folder-{folder_id}").into();
+        let renaming = self.sidebar_rename_runtime_matches(&runtime_id)
+            && self.sidebar_rename_target == Some(SidebarRenameTarget::Folder(folder_id.clone()));
+        let hover_group = rt.scoped_id("sidebar-folder", &folder_id);
         // While this row's context menu is open the row keeps the hover wash,
         // the way a session row does, so the menu never leaves its own row
         // unmarked while the pointer sits on the menu.
-        let context_menu_hovered = self.sidebar_context_menu_target
-            == Some(SidebarContextMenuTarget::Folder(folder_id.clone()));
+        let context_menu_hovered = self.sidebar_context_menu_runtime_matches(&runtime_id)
+            && self.sidebar_context_menu_target
+                == Some(SidebarContextMenuTarget::Folder(folder_id.clone()));
         let click_folder_id = folder_id.clone();
+        let click_rt_id = runtime_id.clone();
+        let context_rt_id = runtime_id.clone();
         let context_folder_id = folder_id.clone();
         let context_folder_name = folder_name.clone();
         let context_project_id = project_id.clone();
-        let context_workspace_id = self
-            .ui_state
-            .sidebar
+        let context_workspace_id = rt
+            .org_view
             .organization
             .folder(&folder_id)
             .and_then(|folder| folder.workspace_id.clone());
         let context_entity = cx.weak_entity();
+        let menu_rt_id = runtime_id.clone();
         let menu_folder_id = folder_id.clone();
         let menu_folder_name = folder_name.clone();
-        let menu_project_id = project_id;
+        let menu_project_id = project_id.clone();
         let menu_workspace_id = context_workspace_id.clone();
         let menu_entity = cx.weak_entity();
         // Only a folder some project owns can hold a session, so only such a
         // folder offers to start one.
-        let folder_starts_sessions = self
-            .ui_state
-            .sidebar
+        let folder_starts_sessions = rt
+            .org_view
             .organization
             .folder(&folder_id)
             .is_some_and(|folder| folder.project_id.is_some());
         let new_session_folder_id = folder_id.clone();
+        let new_session_project_id = project_id
+            .as_deref()
+            .and_then(|id| ProjectId::parse(id).ok());
+        let new_session_rt_id = runtime_id.clone();
         // The folder's checkbox speaks for everything the folder shows, and its
         // state is the selection the batch bar already holds. Both are resolved
-        // for the whole pass in [`Self::sidebar_folder_batch_ids`].
-        let folder_batch_ids = self
-            .sidebar_folder_batch_ids
-            .get(&folder_id)
-            .cloned()
-            .unwrap_or_default();
+        // for the whole pass in [`Self::sidebar_folder_batch_ids`] (focal) or
+        // [`Self::sidebar_folder_batch_ids_by_runtime`] (non-focal).
+        let folder_batch_ids = if batch_mode {
+            if self.sidebar_runtime_uses_focal_live(&runtime_id) {
+                self.sidebar_folder_batch_ids
+                    .get(&folder_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                self.sidebar_folder_batch_ids_by_runtime
+                    .get(&runtime_id)
+                    .and_then(|map| map.get(&folder_id))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
         let folder_has_sessions = !folder_batch_ids.is_empty();
-        let folder_batch_state =
-            sidebar_selection_state(&folder_batch_ids, &self.sidebar_state.selected_ids);
+        let folder_batch_state = if batch_mode && self.sidebar_batch_runtime_matches(&runtime_id) {
+            sidebar_selection_state(&folder_batch_ids, &self.sidebar_state.selected_ids)
+        } else {
+            SidebarSelectionState::Unchecked
+        };
         let rename_error = renaming
             .then(|| self.sidebar_rename_error.clone())
             .flatten();
-        let Some(folder_scope) = self.ui_state.sidebar.organization.folder_scope(&folder_id) else {
+        let Some(folder_scope) = rt.org_view.organization.folder_scope(&folder_id) else {
             return Empty.into_any_element();
         };
         // Root-scoped folders can be nested under other root folders, but every
@@ -78761,14 +81335,19 @@ impl VibexWorkbench {
         // folders instead share the session column.
         let root_level_folder = folder_scope == SidebarOrganizationScope::Root;
         let folder_item = SidebarOrganizationItem::Folder(folder_id.clone());
-        let drop_position = self.sidebar_organization_drop_position(&folder_item, cx);
+        let drop_position =
+            self.sidebar_organization_drop_position_for_runtime(&runtime_id, &folder_item, cx);
         let active_folder_drag = self
             .sidebar_folder_drag_state
             .as_ref()
             .is_some_and(|state| {
-                cx.has_active_drag() && state.folder_id == folder_id && state.scope == folder_scope
+                cx.has_active_drag()
+                    && state.runtime_id == runtime_id
+                    && state.folder_id == folder_id
+                    && state.scope == folder_scope
             });
         let drag_payload = SidebarFolderDrag {
+            source_runtime_id: runtime_id.clone(),
             folder_id: folder_id.clone(),
             scope: folder_scope,
             label: folder_name.clone().into(),
@@ -78777,10 +81356,15 @@ impl VibexWorkbench {
         let release_folder_id = folder_id.clone();
         let release_out_folder_id = folder_id.clone();
         let project_drop_folder_id = folder_id.clone();
+        let project_drop_rt_id = runtime_id.clone();
         let session_drop_folder_id = folder_id.clone();
+        let session_drop_rt_id = runtime_id.clone();
         let folder_drop_folder_id = folder_id.clone();
+        let folder_drop_rt_id = runtime_id.clone();
         let group_drag_target_folder_id = folder_id.clone();
-        let folder_hover_key = motion::hover_key("sidebar-folder", &folder_id);
+        let group_drag_target_rt_id = runtime_id.clone();
+        let folder_hover_key =
+            motion::hover_key("sidebar-folder", rt.scoped_hover_target(&folder_id));
         let folder_drop_into = drop_position == Some(SidebarOrganizationDropPosition::Into);
         let row_rest_background = if folder_drop_into {
             cx.theme().tokens.drop_target.into()
@@ -78796,9 +81380,9 @@ impl VibexWorkbench {
         };
 
         let row = div()
-            .id(format!("sidebar-folder-row-{folder_id}"))
+            .id(rt.scoped_id("sidebar-folder-row", &folder_id))
             .debug_selector({
-                let selector = format!("sidebar-folder-row-{folder_id}");
+                let selector = rt.debug_selector("sidebar-folder-row", &folder_id);
                 move || selector.clone()
             })
             .group(hover_group.clone())
@@ -78830,18 +81414,33 @@ impl VibexWorkbench {
                     return;
                 }
                 let modifiers = event.modifiers();
-                if !this.sidebar_batch_mode
+                if editable
+                    && !this.sidebar_row_shows_batch_checkbox(&click_rt_id, editable)
                     && event.click_count() >= 2
                     && !modifiers.shift
                     && !modifiers.control
                     && !modifiers.platform
                 {
                     // Restore the expansion state toggled by the first click of the pair.
-                    this.toggle_sidebar_folder(&click_folder_id, cx);
-                    this.begin_sidebar_folder_rename(click_folder_id.clone(), window, cx);
+                    if is_focal {
+                        this.toggle_sidebar_folder(&click_folder_id, cx);
+                        this.begin_sidebar_folder_rename(click_folder_id.clone(), window, cx);
+                    } else {
+                        this.toggle_sidebar_folder_for_runtime(&click_rt_id, &click_folder_id, cx);
+                        this.begin_sidebar_folder_rename_for_runtime(
+                            click_rt_id.clone(),
+                            click_folder_id.clone(),
+                            window,
+                            cx,
+                        );
+                    }
                     return;
                 }
-                this.toggle_sidebar_folder(&click_folder_id, cx);
+                if is_focal {
+                    this.toggle_sidebar_folder(&click_folder_id, cx);
+                } else {
+                    this.toggle_sidebar_folder_for_runtime(&click_rt_id, &click_folder_id, cx);
+                }
             }))
             .when_some(drop_position, |this, position| {
                 this.when(position != SidebarOrganizationDropPosition::Into, |this| {
@@ -78862,7 +81461,7 @@ impl VibexWorkbench {
                     )
                 })
             })
-            .when(reorder_enabled && !renaming, |this| {
+            .when(reorder_enabled && editable && !renaming, |this| {
                 this.on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -78886,8 +81485,17 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx);
+                        if drag.source_runtime_id != project_drop_rt_id {
+                            return;
+                        }
+                        let items = drag
+                            .project_ids
+                            .iter()
+                            .cloned()
+                            .map(SidebarOrganizationItem::Project)
+                            .collect();
+                        cx.stop_propagation();
                         let position = if event.event.position.y
                             < event.bounds.top() + px(SIDEBAR_FOLDER_DROP_EDGE_HEIGHT)
                         {
@@ -78899,12 +81507,9 @@ impl VibexWorkbench {
                         } else {
                             SidebarOrganizationDropPosition::Into
                         };
-                        this.set_sidebar_organization_drop_target(
-                            drag.project_ids
-                                .iter()
-                                .cloned()
-                                .map(SidebarOrganizationItem::Project)
-                                .collect(),
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            project_drop_rt_id.clone(),
+                            items,
                             SidebarOrganizationItem::Folder(project_drop_folder_id.clone()),
                             position,
                             cx,
@@ -78916,8 +81521,17 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx);
+                        if drag.source_runtime_id != session_drop_rt_id {
+                            return;
+                        }
+                        let items = drag
+                            .session_ids
+                            .iter()
+                            .cloned()
+                            .map(SidebarOrganizationItem::Session)
+                            .collect();
+                        cx.stop_propagation();
                         let position = if event.event.position.y
                             < event.bounds.top() + px(SIDEBAR_FOLDER_DROP_EDGE_HEIGHT)
                         {
@@ -78929,12 +81543,9 @@ impl VibexWorkbench {
                         } else {
                             SidebarOrganizationDropPosition::Into
                         };
-                        this.set_sidebar_organization_drop_target(
-                            drag.session_ids
-                                .iter()
-                                .cloned()
-                                .map(SidebarOrganizationItem::Session)
-                                .collect(),
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            session_drop_rt_id.clone(),
+                            items,
                             SidebarOrganizationItem::Folder(session_drop_folder_id.clone()),
                             position,
                             cx,
@@ -78946,8 +81557,12 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx);
+                        if drag.source_runtime_id != folder_drop_rt_id {
+                            return;
+                        }
+                        let drag_folder_id = drag.folder_id.clone();
+                        cx.stop_propagation();
                         let position = if event.event.position.y
                             < event.bounds.top() + px(SIDEBAR_FOLDER_DROP_EDGE_HEIGHT)
                         {
@@ -78959,8 +81574,9 @@ impl VibexWorkbench {
                         } else {
                             SidebarOrganizationDropPosition::Into
                         };
-                        this.set_sidebar_organization_drop_target(
-                            vec![SidebarOrganizationItem::Folder(drag.folder_id.clone())],
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            folder_drop_rt_id.clone(),
+                            vec![SidebarOrganizationItem::Folder(drag_folder_id)],
                             SidebarOrganizationItem::Folder(folder_drop_folder_id.clone()),
                             position,
                             cx,
@@ -78972,8 +81588,12 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx);
+                        if drag.source_runtime_id != group_drag_target_rt_id {
+                            return;
+                        }
+                        let drag_group_id = drag.group_id.clone();
+                        cx.stop_propagation();
                         let position = if event.event.position.y
                             < event.bounds.top() + px(SIDEBAR_FOLDER_DROP_EDGE_HEIGHT)
                         {
@@ -78985,8 +81605,9 @@ impl VibexWorkbench {
                         } else {
                             SidebarOrganizationDropPosition::Into
                         };
-                        this.set_sidebar_organization_drop_target(
-                            vec![SidebarOrganizationItem::Group(drag.group_id.clone())],
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            group_drag_target_rt_id.clone(),
+                            vec![SidebarOrganizationItem::Group(drag_group_id)],
                             SidebarOrganizationItem::Folder(group_drag_target_folder_id.clone()),
                             position,
                             cx,
@@ -79018,11 +81639,14 @@ impl VibexWorkbench {
                     // The menu hangs off the row's content, not off the row
                     // itself, so the row's right-click guard stops fall-through
                     // to the sidebar root menu without swallowing this trigger.
-                    .id(format!("sidebar-folder-content-{folder_id}"))
+                    .id(rt.scoped_id("sidebar-folder-content", &folder_id))
                     .context_menu(move |menu, window, cx| {
                         Self::build_sidebar_folder_menu(
                             menu,
                             SidebarFolderMenuTarget {
+                                runtime_id: context_rt_id.clone(),
+                                is_focal,
+                                editable,
                                 folder_id: context_folder_id.clone(),
                                 folder_name: context_folder_name.clone(),
                                 project_id: context_project_id.clone(),
@@ -79044,7 +81668,7 @@ impl VibexWorkbench {
                     }))
                     // The checkbox sits in the column the session rows share,
                     // so the folder icon yields the same leading strip they do.
-                    .when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())
+                    .when(batch_mode, |this| this.pl(px(28.0)).pr_2())
                     .child(
                         h_flex()
                             .size(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
@@ -79111,12 +81735,14 @@ impl VibexWorkbench {
                                     ),
                             )
                             .when(!renaming, |this| this.child(div().flex_1()))
-                            .when(!renaming && reorder_enabled, |this| {
+                            .when(!renaming && reorder_enabled && editable, |this| {
                                 this.child(
                                     // A row, not a column: the actions sit side by
                                     // side, the way the project row's do.
                                     h_flex()
-                                        .id(format!("sidebar-folder-actions-{folder_id}"))
+                                        .id(rt.scoped_raw_id(format!(
+                                            "sidebar-folder-actions-{folder_id}"
+                                        )))
                                         .flex_none()
                                         .h(px(24.0))
                                         .items_center()
@@ -79126,33 +81752,38 @@ impl VibexWorkbench {
                                         })
                                         .on_click(|_, _, cx| cx.stop_propagation())
                                         .child(
-                                            Button::new(format!("sidebar-folder-menu-{folder_id}"))
-                                                .xsmall()
-                                                .ghost()
-                                                .compact()
-                                                .size(px(24.0))
-                                                .icon(IconName::Ellipsis)
-                                                .tooltip(locale::text(
-                                                    "Folder Actions",
-                                                    "文件夹操作",
-                                                    "資料夾操作",
-                                                ))
-                                                .dropdown_menu(move |menu, window, cx| {
-                                                    Self::build_sidebar_folder_menu(
-                                                        menu,
-                                                        SidebarFolderMenuTarget {
-                                                            folder_id: menu_folder_id.clone(),
-                                                            folder_name: menu_folder_name.clone(),
-                                                            project_id: menu_project_id.clone(),
-                                                            workspace_id: menu_workspace_id.clone(),
-                                                            auto_archive_after_days,
-                                                        },
-                                                        menu_entity.clone(),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .anchor(gpui::Anchor::TopRight),
+                                            Button::new(rt.scoped_raw_id(format!(
+                                                "sidebar-folder-menu-{folder_id}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(24.0))
+                                            .icon(IconName::Ellipsis)
+                                            .tooltip(locale::text(
+                                                "Folder Actions",
+                                                "文件夹操作",
+                                                "資料夾操作",
+                                            ))
+                                            .dropdown_menu(move |menu, window, cx| {
+                                                Self::build_sidebar_folder_menu(
+                                                    menu,
+                                                    SidebarFolderMenuTarget {
+                                                        runtime_id: menu_rt_id.clone(),
+                                                        is_focal,
+                                                        editable,
+                                                        folder_id: menu_folder_id.clone(),
+                                                        folder_name: menu_folder_name.clone(),
+                                                        project_id: menu_project_id.clone(),
+                                                        workspace_id: menu_workspace_id.clone(),
+                                                        auto_archive_after_days,
+                                                    },
+                                                    menu_entity.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .anchor(gpui::Anchor::TopRight),
                                         )
                                         .when(folder_starts_sessions, |this| {
                                             let new_session_label =
@@ -79161,9 +81792,9 @@ impl VibexWorkbench {
                                                     &folder_name,
                                                 );
                                             this.child(
-                                                Button::new(format!(
+                                                Button::new(rt.scoped_raw_id(format!(
                                                     "sidebar-folder-new-{folder_id}"
-                                                ))
+                                                )))
                                                 .xsmall()
                                                 .ghost()
                                                 .compact()
@@ -79175,11 +81806,22 @@ impl VibexWorkbench {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         cx.stop_propagation();
-                                                        this.open_new_session_in_folder(
-                                                            new_session_folder_id.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
+                                                        if is_focal {
+                                                            this.open_new_session_in_folder(
+                                                                new_session_folder_id.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else if let Some(project_id) =
+                                                            new_session_project_id.clone()
+                                                        {
+                                                            this.open_new_session_on_runtime_project(
+                                                                new_session_rt_id.clone(),
+                                                                project_id,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
                                                     },
                                                 )),
                                             )
@@ -79190,10 +81832,11 @@ impl VibexWorkbench {
                             }),
                     ),
             )
-            .when(self.sidebar_batch_mode, |this| {
+            .when(batch_mode, |this| {
+                let batch_rt_id = runtime_id.clone();
                 this.child(
                     div()
-                        .id(format!("sidebar-folder-select-{folder_id}"))
+                        .id(rt.scoped_raw_id(format!("sidebar-folder-select-{folder_id}")))
                         .absolute()
                         .left_2()
                         .top(px(9.0))
@@ -79205,14 +81848,18 @@ impl VibexWorkbench {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             if !folder_batch_ids.is_empty() {
-                                this.toggle_batch_sessions(folder_batch_ids.clone(), cx);
+                                this.toggle_batch_sessions_for_runtime(
+                                    &batch_rt_id,
+                                    folder_batch_ids.clone(),
+                                    cx,
+                                );
                             }
                         })),
                 )
             });
 
         v_flex()
-            .id(format!("sidebar-folder-{folder_id}"))
+            .id(rt.scoped_id("sidebar-folder", &folder_id))
             .w_full()
             .min_w_0()
             .gap(px(2.0))
@@ -79255,43 +81902,54 @@ impl VibexWorkbench {
 
     fn render_sidebar_project_appearance_popover(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         project_id: String,
         project_name: String,
         appearance: SidebarProjectAppearance,
         trigger: Button,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let runtime_id = rt.runtime_id.clone();
         let entity = cx.weak_entity();
         let custom_logo_uploaded = appearance.custom_logo_file.is_some();
         let mut logo_buttons = Vec::with_capacity(SidebarProjectLogo::ALL.len());
         for logo in SidebarProjectLogo::ALL {
             let button_entity = entity.clone();
+            let button_rt_id = runtime_id.clone();
             let button_project_id = project_id.clone();
             logo_buttons.push(
-                Button::new(format!("sidebar-project-logo-choice-{project_id}-{logo:?}"))
-                    .xsmall()
-                    .ghost()
-                    .compact()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .selected(!custom_logo_uploaded && appearance.logo == logo)
-                    .icon(
-                        sidebar_project_logo_icon(logo)
-                            .size(px(14.0))
-                            .text_color(sidebar_project_logo_color(appearance.color, cx)),
-                    )
-                    .tooltip(sidebar_project_logo_label(logo))
-                    .on_click(move |_, _, cx| {
-                        let _ = button_entity.update(cx, |this, cx| {
-                            this.set_sidebar_project_logo(button_project_id.clone(), logo, cx)
-                        });
-                    }),
+                Button::new(
+                    rt.scoped_raw_id(format!("sidebar-project-logo-choice-{project_id}-{logo:?}")),
+                )
+                .xsmall()
+                .ghost()
+                .compact()
+                .w(px(26.0))
+                .h(px(26.0))
+                .selected(!custom_logo_uploaded && appearance.logo == logo)
+                .icon(
+                    sidebar_project_logo_icon(logo)
+                        .size(px(14.0))
+                        .text_color(sidebar_project_logo_color(appearance.color, cx)),
+                )
+                .tooltip(sidebar_project_logo_label(logo))
+                .on_click(move |_, _, cx| {
+                    let _ = button_entity.update(cx, |this, cx| {
+                        this.set_sidebar_project_logo_for_runtime(
+                            &button_rt_id,
+                            button_project_id.clone(),
+                            logo,
+                            cx,
+                        )
+                    });
+                }),
             );
         }
 
         let upload_entity = entity.clone();
+        let upload_rt_id = runtime_id.clone();
         let upload_project_id = project_id.clone();
-        let upload_button = Button::new(format!("sidebar-project-logo-upload-{project_id}"))
+        let upload_button = Button::new(rt.scoped_id("sidebar-project-logo-upload", &project_id))
             .small()
             .secondary()
             .compact()
@@ -79304,13 +81962,19 @@ impl VibexWorkbench {
             })
             .on_click(move |_, window, cx| {
                 let _ = upload_entity.update(cx, |this, cx| {
-                    this.choose_sidebar_project_custom_logo(upload_project_id.clone(), window, cx)
+                    this.choose_sidebar_project_custom_logo_for_runtime(
+                        upload_rt_id.clone(),
+                        upload_project_id.clone(),
+                        window,
+                        cx,
+                    )
                 });
             });
         let clear_button = custom_logo_uploaded.then(|| {
             let clear_entity = entity.clone();
+            let clear_rt_id = runtime_id.clone();
             let clear_project_id = project_id.clone();
-            Button::new(format!("sidebar-project-logo-remove-{project_id}"))
+            Button::new(rt.scoped_id("sidebar-project-logo-remove", &project_id))
                 .small()
                 .ghost()
                 .compact()
@@ -79322,7 +81986,11 @@ impl VibexWorkbench {
                 ))
                 .on_click(move |_, _, cx| {
                     let _ = clear_entity.update(cx, |this, cx| {
-                        this.clear_sidebar_project_custom_logo(clear_project_id.clone(), cx)
+                        this.clear_sidebar_project_custom_logo_for_runtime(
+                            &clear_rt_id,
+                            clear_project_id.clone(),
+                            cx,
+                        )
                     });
                 })
         });
@@ -79332,43 +82000,48 @@ impl VibexWorkbench {
             let selected = appearance.color == color;
             let swatch_color = sidebar_project_logo_color(color, cx);
             let button_entity = entity.clone();
+            let button_rt_id = runtime_id.clone();
             let button_project_id = project_id.clone();
             color_buttons.push(
-                Button::new(format!("sidebar-project-logo-color-{project_id}-{color:?}"))
-                    .xsmall()
-                    .ghost()
-                    .compact()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .selected(selected)
-                    .tooltip(sidebar_project_logo_color_label(color))
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if selected {
-                                cx.theme().foreground
-                            } else {
-                                cx.theme().border
-                            })
-                            .bg(swatch_color),
-                    )
-                    .on_click(move |_, _, cx| {
-                        let _ = button_entity.update(cx, |this, cx| {
-                            this.set_sidebar_project_logo_color(
-                                button_project_id.clone(),
-                                color,
-                                cx,
-                            )
-                        });
-                    }),
+                Button::new(
+                    rt.scoped_raw_id(format!("sidebar-project-logo-color-{project_id}-{color:?}")),
+                )
+                .xsmall()
+                .ghost()
+                .compact()
+                .w(px(26.0))
+                .h(px(26.0))
+                .selected(selected)
+                .tooltip(sidebar_project_logo_color_label(color))
+                .child(
+                    div()
+                        .size(px(14.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected {
+                            cx.theme().foreground
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(swatch_color),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = button_entity.update(cx, |this, cx| {
+                        this.set_sidebar_project_logo_color_for_runtime(
+                            &button_rt_id,
+                            button_project_id.clone(),
+                            color,
+                            cx,
+                        )
+                    });
+                }),
             );
         }
 
         let auto_entity = entity.clone();
+        let auto_rt_id = runtime_id.clone();
         let auto_project_id = project_id.clone();
-        let auto_button = Button::new(format!("sidebar-project-logo-auto-{project_id}"))
+        let auto_button = Button::new(rt.scoped_id("sidebar-project-logo-auto", &project_id))
             .xsmall()
             .ghost()
             .compact()
@@ -79381,12 +82054,17 @@ impl VibexWorkbench {
             ))
             .on_click(move |_, _, cx| {
                 let _ = auto_entity.update(cx, |this, cx| {
-                    this.auto_select_sidebar_project_logo(auto_project_id.clone(), cx)
+                    this.auto_select_sidebar_project_logo_for_runtime(
+                        &auto_rt_id,
+                        auto_project_id.clone(),
+                        cx,
+                    )
                 });
             });
         let random_entity = entity.clone();
+        let random_rt_id = runtime_id.clone();
         let random_project_id = project_id.clone();
-        let random_button = Button::new(format!("sidebar-project-logo-random-{project_id}"))
+        let random_button = Button::new(rt.scoped_id("sidebar-project-logo-random", &project_id))
             .xsmall()
             .ghost()
             .compact()
@@ -79399,7 +82077,11 @@ impl VibexWorkbench {
             ))
             .on_click(move |_, _, cx| {
                 let _ = random_entity.update(cx, |this, cx| {
-                    this.randomize_sidebar_project_logo(random_project_id.clone(), cx)
+                    this.randomize_sidebar_project_logo_for_runtime(
+                        &random_rt_id,
+                        random_project_id.clone(),
+                        cx,
+                    )
                 });
             });
 
@@ -79484,12 +82166,14 @@ impl VibexWorkbench {
             );
 
         let popover_project_id = project_id.clone();
-        Popover::new(format!("sidebar-project-logo-popover-{project_id}"))
+        let popover_rt_id = runtime_id.clone();
+        Popover::new(rt.scoped_id("sidebar-project-logo-popover", &project_id))
             .anchor(Anchor::TopLeft)
             .appearance(false)
-            .open(self.sidebar_project_appearance_popover.as_deref() == Some(project_id.as_str()))
+            .open(self.sidebar_project_appearance_popover_matches(&runtime_id, &project_id))
             .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-                this.set_sidebar_project_appearance_popover(
+                this.set_sidebar_project_appearance_popover_for_runtime(
+                    Some(popover_rt_id.clone()),
                     (*open).then(|| popover_project_id.clone()),
                     cx,
                 )
@@ -79499,8 +82183,10 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_sidebar_project(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         groups: &Rc<Vec<SidebarProjectProjection>>,
         project_index: usize,
         active: bool,
@@ -79508,6 +82194,10 @@ impl VibexWorkbench {
         strings: &'static Strings,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_focal = rt.is_focal;
+        let editable = rt.editable;
+        let runtime_id = rt.runtime_id.clone();
+        let batch_mode = self.sidebar_row_shows_batch_checkbox(&runtime_id, editable);
         let group = &groups[project_index];
         let project_id = group.project.id.clone();
         let project_id_string = project_id.as_str().to_string();
@@ -79542,23 +82232,23 @@ impl VibexWorkbench {
         let active_project_drag = self
             .sidebar_project_drag_state
             .clone()
-            .filter(|_| cx.has_active_drag());
-        let project_was_collapsed = self
-            .sidebar_state
-            .collapsed_ids
+            .filter(|state| cx.has_active_drag() && state.runtime_id == runtime_id);
+        let project_was_collapsed = rt
+            .org_view
+            .collapsed_project_ids
             .contains(&project_id_string);
         // Worktree hierarchy is meaningful only for projects with Git-backed
         // workspaces. A non-Git project keeps the compact project/session tree
         // even when the global sidebar mode is set to Detailed.
-        let detailed_hierarchy = sidebar_project_uses_detailed_hierarchy(
-            self.ui_state.sidebar.hierarchy_mode,
-            &group.workspaces,
-        );
+        let detailed_hierarchy =
+            sidebar_project_uses_detailed_hierarchy(rt.org_view.hierarchy_mode, &group.workspaces);
         let root_folder_drag_active =
             self.sidebar_folder_drag_state
                 .as_ref()
                 .is_some_and(|state| {
-                    cx.has_active_drag() && state.scope == SidebarOrganizationScope::Root
+                    cx.has_active_drag()
+                        && state.runtime_id == runtime_id
+                        && state.scope == SidebarOrganizationScope::Root
                 });
         let collapsed =
             active_project_drag.is_some() || root_folder_drag_active || project_was_collapsed;
@@ -79568,20 +82258,28 @@ impl VibexWorkbench {
             .map(|session| session.id.as_str().to_string())
             .collect::<Vec<_>>();
         let project_has_sessions = !project_session_ids.is_empty();
-        let selection_state =
-            sidebar_selection_state(&project_session_ids, &self.sidebar_state.selected_ids);
-        let hover_group: SharedString = format!("sidebar-project-{project_id_string}").into();
+        let selection_state = if batch_mode && self.sidebar_batch_runtime_matches(&runtime_id) {
+            sidebar_selection_state(&project_session_ids, &self.sidebar_state.selected_ids)
+        } else {
+            SidebarSelectionState::Unchecked
+        };
+        let hover_group: SharedString = rt.scoped_id("sidebar-project", &project_id_string);
         let project_item = SidebarOrganizationItem::Project(project_id_string.clone());
-        let drag_project_ids = self
-            .sidebar_drag_items(&project_item)
-            .into_iter()
-            .filter_map(|item| match item {
-                SidebarOrganizationItem::Project(id) => Some(id),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let organization_drop_position = self.sidebar_organization_drop_position(&project_item, cx);
-        let project_scope_drop_active = self.sidebar_organization_root_drop_active(
+        let drag_project_ids = if is_focal {
+            self.sidebar_drag_items(&project_item)
+                .into_iter()
+                .filter_map(|item| match item {
+                    SidebarOrganizationItem::Project(id) => Some(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            vec![project_id_string.clone()]
+        };
+        let organization_drop_position =
+            self.sidebar_organization_drop_position_for_runtime(&runtime_id, &project_item, cx);
+        let project_scope_drop_active = self.sidebar_organization_root_drop_active_for_runtime(
+            &runtime_id,
             &SidebarOrganizationScope::Project(project_id_string.clone()),
             cx,
         );
@@ -79595,20 +82293,31 @@ impl VibexWorkbench {
                 self.sidebar_project_drop_target
                     .as_ref()
                     .and_then(|target| {
-                        (cx.has_active_drag() && target.project_id == project_id_string)
+                        (cx.has_active_drag()
+                            && target.runtime_id == runtime_id
+                            && target.project_id == project_id_string)
                             .then_some(target.after)
                     })
             });
         let click_project_id = project_id.clone();
         let click_project_item = project_item.clone();
+        let click_rt_id = runtime_id.clone();
         let new_session_project_id = project_id.clone();
+        let new_session_rt_id = runtime_id.clone();
         let batch_ids = project_session_ids.clone();
         let project_menu_target = SidebarProjectMenuTarget {
+            runtime_id: runtime_id.clone(),
+            is_focal,
+            editable,
             project_id: project_id.clone(),
             project_name: project_name.clone(),
             project_search_name: group.project.name.clone(),
             import_workspace: (current_workspace.root_path.clone(), current_workspace.mode),
-            auto_continue_enabled: self.project_auto_continue_enabled(&project_id),
+            auto_continue_enabled: if is_focal {
+                self.project_auto_continue_enabled(&project_id)
+            } else {
+                rt.project_auto_continue_enabled(&project_id_string)
+            },
         };
         let context_menu_target = project_menu_target.clone();
         let context_menu_entity = cx.weak_entity();
@@ -79621,33 +82330,47 @@ impl VibexWorkbench {
         } else {
             locale::text("Collapse project", "折叠项目", "摺疊專案")
         };
-        let project_appearance = self.sidebar_project_appearance(&project_id_string);
+        let project_appearance =
+            self.sidebar_project_appearance_for_runtime(&runtime_id, &project_id_string);
         let project_logo = sidebar_project_logo(
             &project_appearance,
             self.config.as_ref().map(|config| config.home_dir.as_path()),
             px(SIDEBAR_PROJECT_LOGO_DISPLAY_SIZE),
             cx,
         );
-        let project_logo_trigger =
-            Button::new(format!("sidebar-project-logo-trigger-{project_id_string}"))
-                .xsmall()
-                .ghost()
-                .compact()
+        let project_logo_popover = if editable {
+            let project_logo_trigger = Button::new(
+                rt.scoped_raw_id(format!("sidebar-project-logo-trigger-{project_id_string}")),
+            )
+            .xsmall()
+            .ghost()
+            .compact()
+            .w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
+            .h(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
+            .child(project_logo)
+            .tooltip(locale::text(
+                "Customize project logo",
+                "自定义项目图标",
+                "自訂專案圖示",
+            ));
+            self.render_sidebar_project_appearance_popover(
+                rt,
+                project_id_string.clone(),
+                project_name.clone(),
+                project_appearance,
+                project_logo_trigger,
+                cx,
+            )
+        } else {
+            h_flex()
                 .w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
                 .h(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
+                .flex_none()
+                .items_center()
+                .justify_center()
                 .child(project_logo)
-                .tooltip(locale::text(
-                    "Customize project logo",
-                    "自定义项目图标",
-                    "自訂專案圖示",
-                ));
-        let project_logo_popover = self.render_sidebar_project_appearance_popover(
-            project_id_string.clone(),
-            project_name.clone(),
-            project_appearance,
-            project_logo_trigger,
-            cx,
-        );
+                .into_any_element()
+        };
         let project_session_count_badge = div()
             .size(px(20.0))
             .flex_none()
@@ -79660,8 +82383,8 @@ impl VibexWorkbench {
             .bg(cx.theme().muted.opacity(0.55))
             .text_color(cx.theme().muted_foreground)
             .child(project_session_count.to_string());
-        let renaming =
-            self.sidebar_rename_target == Some(SidebarRenameTarget::Project(project_id.clone()));
+        let renaming = self.sidebar_rename_runtime_matches(&runtime_id)
+            && self.sidebar_rename_target == Some(SidebarRenameTarget::Project(project_id.clone()));
         let rename_error = renaming
             .then(|| self.sidebar_rename_error.clone())
             .flatten();
@@ -79675,7 +82398,7 @@ impl VibexWorkbench {
         let project_running_session_mark =
             (!renaming && project_running_session_count > 0).then(|| {
                 div()
-                    .id(format!("sidebar-project-running-{project_id_string}"))
+                    .id(rt.scoped_raw_id(format!("sidebar-project-running-{project_id_string}")))
                     .absolute()
                     .right_2()
                     .top_0()
@@ -79684,7 +82407,7 @@ impl VibexWorkbench {
                     .items_center()
                     .text_xs()
                     .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                    .when(!self.sidebar_batch_mode, |this| {
+                    .when(!batch_mode, |this| {
                         this.group_hover(&hover_group, |style| style.invisible())
                     })
                     .child(format!(
@@ -79696,13 +82419,21 @@ impl VibexWorkbench {
         // While this row's context menu is open the row keeps the hover wash,
         // even after the pointer travels onto the menu: the highlight is what
         // tells the reader which row the menu's commands act on.
-        let context_menu_hovered = self.sidebar_context_menu_target
-            == Some(SidebarContextMenuTarget::Project(project_id_string.clone()));
+        let context_menu_hovered = self.sidebar_context_menu_runtime_matches(&runtime_id)
+            && self.sidebar_context_menu_target
+                == Some(SidebarContextMenuTarget::Project(project_id_string.clone()));
         let drag_target_project_id = project_id_string.clone();
+        let drag_target_rt_id = runtime_id.clone();
         let folder_drag_target_project_id = project_id_string.clone();
+        let folder_drag_target_rt_id = runtime_id.clone();
         let session_root_target_project_id = project_id_string.clone();
+        let session_root_target_rt_id = runtime_id.clone();
         let project_root_target_project_id = project_id_string.clone();
-        let project_hover_key = motion::hover_key("sidebar-project", &project_id_string);
+        let project_root_target_rt_id = runtime_id.clone();
+        let project_hover_key = motion::hover_key(
+            "sidebar-project",
+            rt.scoped_hover_target(&project_id_string),
+        );
         let row_rest_background = if project_scope_drop_active {
             cx.theme().tokens.drop_target.into()
         } else if context_menu_hovered {
@@ -79715,12 +82446,10 @@ impl VibexWorkbench {
         } else {
             theme::hover_wash(cx.theme().is_dark())
         };
+        let project_row_selector = rt.debug_selector("sidebar-project-row", &project_id_string);
         let project_row = div()
-            .id(format!("sidebar-project-row-{project_id_string}"))
-            .debug_selector({
-                let selector = format!("sidebar-project-row-{project_id_string}");
-                move || selector.clone()
-            })
+            .id(rt.scoped_raw_id(format!("sidebar-project-row-{project_id_string}")))
+            .debug_selector(move || project_row_selector.clone())
             .group(hover_group.clone())
             .relative()
             // The icon slot overhangs the list, but the row still has to end at
@@ -79749,122 +82478,179 @@ impl VibexWorkbench {
                 if renaming {
                     return;
                 }
-                if !this.sidebar_batch_mode {
+                if !batch_mode {
                     let modifiers = event.modifiers();
-                    if event.click_count() >= 2
+                    if editable
+                        && event.click_count() >= 2
                         && !modifiers.shift
                         && !modifiers.control
                         && !modifiers.platform
                     {
                         // Restore the expansion state toggled by the first click of the pair.
-                        this.toggle_sidebar_project(click_project_id.as_str(), cx);
-                        this.begin_sidebar_project_rename(click_project_id.clone(), window, cx);
+                        if is_focal {
+                            this.toggle_sidebar_project(click_project_id.as_str(), cx);
+                            this.begin_sidebar_project_rename(click_project_id.clone(), window, cx);
+                        } else {
+                            this.toggle_sidebar_project_for_runtime(
+                                &click_rt_id,
+                                click_project_id.as_str(),
+                                cx,
+                            );
+                            this.begin_sidebar_project_rename_for_runtime(
+                                click_rt_id.clone(),
+                                click_project_id.clone(),
+                                window,
+                                cx,
+                            );
+                        }
                         return;
                     }
-                    if this.update_sidebar_move_selection(
-                        click_project_item.clone(),
-                        modifiers.shift,
-                        modifiers.control || modifiers.platform,
-                        cx,
-                    ) {
+                    if is_focal
+                        && this.update_sidebar_move_selection(
+                            click_project_item.clone(),
+                            modifiers.shift,
+                            modifiers.control || modifiers.platform,
+                            cx,
+                        )
+                    {
                         return;
                     }
                 }
-                this.activate_and_toggle_project(click_project_id.clone(), cx)
+                if is_focal {
+                    this.activate_and_toggle_project(click_project_id.clone(), cx)
+                } else {
+                    this.toggle_sidebar_project_for_runtime(
+                        &click_rt_id,
+                        click_project_id.as_str(),
+                        cx,
+                    )
+                }
             }))
-            .on_drag_move(cx.listener(
-                move |this, event: &DragMoveEvent<SidebarProjectDrag>, _, cx| {
-                    let position = event.event.position;
-                    let inside_target = position.x
-                        >= event.bounds.left() - px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
-                        && position.x <= event.bounds.right() + px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
-                        && position.y >= event.bounds.top() - px(SIDEBAR_PROJECT_REORDER_GAP / 2.0)
-                        && position.y
-                            <= event.bounds.bottom() + px(SIDEBAR_PROJECT_REORDER_GAP / 2.0);
-                    if !inside_target {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let drag = event.drag(cx).clone();
-                    if !drag.project_ids.contains(&drag_target_project_id) {
-                        this.preview_sidebar_project_reorder(
-                            &drag,
-                            &drag_target_project_id,
-                            position.y >= event.bounds.center().y,
-                            cx,
+            .when(editable, |this| {
+                this.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<SidebarProjectDrag>, _, cx| {
+                        let position = event.event.position;
+                        let inside_target = position.x
+                            >= event.bounds.left() - px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
+                            && position.x
+                                <= event.bounds.right() + px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
+                            && position.y
+                                >= event.bounds.top() - px(SIDEBAR_PROJECT_REORDER_GAP / 2.0)
+                            && position.y
+                                <= event.bounds.bottom() + px(SIDEBAR_PROJECT_REORDER_GAP / 2.0);
+                        if !inside_target {
+                            return;
+                        }
+                        let drag = event.drag(cx).clone();
+                        if drag.source_runtime_id != drag_target_rt_id {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        if !drag.project_ids.contains(&drag_target_project_id) {
+                            this.preview_sidebar_project_reorder(
+                                &drag,
+                                &drag_target_project_id,
+                                position.y >= event.bounds.center().y,
+                                cx,
+                            );
+                        }
+                    },
+                ))
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<SidebarFolderDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let drag = event.drag(cx);
+                        if drag.source_runtime_id != folder_drag_target_rt_id {
+                            return;
+                        }
+                        let drag_scope = drag.scope.clone();
+                        let drag_folder_id = drag.folder_id.clone();
+                        cx.stop_propagation();
+                        let project_scope = SidebarOrganizationScope::Project(
+                            folder_drag_target_project_id.clone(),
                         );
-                    }
-                },
-            ))
-            .on_drag_move(cx.listener(
-                move |this, event: &DragMoveEvent<SidebarFolderDrag>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let drag = event.drag(cx);
-                    let project_scope =
-                        SidebarOrganizationScope::Project(folder_drag_target_project_id.clone());
-                    if drag.scope == project_scope {
-                        this.set_sidebar_organization_root_drop_target(
-                            vec![SidebarOrganizationItem::Folder(drag.folder_id.clone())],
-                            project_scope,
-                            cx,
-                        );
-                    } else {
-                        this.set_sidebar_organization_drop_target(
-                            vec![SidebarOrganizationItem::Folder(drag.folder_id.clone())],
-                            SidebarOrganizationItem::Project(folder_drag_target_project_id.clone()),
-                            if event.event.position.y >= event.bounds.center().y {
-                                SidebarOrganizationDropPosition::After
-                            } else {
-                                SidebarOrganizationDropPosition::Before
-                            },
-                            cx,
-                        );
-                    }
-                },
-            ))
-            .on_drag_move(cx.listener(
-                move |this, event: &DragMoveEvent<SidebarSessionDrag>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let drag = event.drag(cx);
-                    this.set_sidebar_organization_root_drop_target(
-                        drag.session_ids
+                        if drag_scope == project_scope {
+                            this.set_sidebar_organization_root_drop_target_for_runtime(
+                                folder_drag_target_rt_id.clone(),
+                                vec![SidebarOrganizationItem::Folder(drag_folder_id)],
+                                project_scope,
+                                cx,
+                            );
+                        } else {
+                            this.set_sidebar_organization_drop_target_for_runtime(
+                                folder_drag_target_rt_id.clone(),
+                                vec![SidebarOrganizationItem::Folder(drag_folder_id)],
+                                SidebarOrganizationItem::Project(
+                                    folder_drag_target_project_id.clone(),
+                                ),
+                                if event.event.position.y >= event.bounds.center().y {
+                                    SidebarOrganizationDropPosition::After
+                                } else {
+                                    SidebarOrganizationDropPosition::Before
+                                },
+                                cx,
+                            );
+                        }
+                    },
+                ))
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<SidebarSessionDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let drag = event.drag(cx);
+                        if drag.source_runtime_id != session_root_target_rt_id {
+                            return;
+                        }
+                        let moving = drag
+                            .session_ids
                             .iter()
                             .cloned()
                             .map(SidebarOrganizationItem::Session)
-                            .collect(),
-                        SidebarOrganizationScope::Project(session_root_target_project_id.clone()),
-                        cx,
-                    );
-                },
-            ))
-            // A group belongs to this project, so the project row is where a
-            // group dropped outside every folder is rooted.
-            .on_drag_move(cx.listener(
-                move |this, event: &DragMoveEvent<SidebarGroupDrag>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let drag = event.drag(cx);
-                    this.set_sidebar_organization_root_drop_target(
-                        vec![SidebarOrganizationItem::Group(drag.group_id.clone())],
-                        SidebarOrganizationScope::Project(project_root_target_project_id.clone()),
-                        cx,
-                    );
-                },
-            ))
+                            .collect();
+                        cx.stop_propagation();
+                        this.set_sidebar_organization_root_drop_target_for_runtime(
+                            session_root_target_rt_id.clone(),
+                            moving,
+                            SidebarOrganizationScope::Project(
+                                session_root_target_project_id.clone(),
+                            ),
+                            cx,
+                        );
+                    },
+                ))
+                // A group belongs to this project, so the project row is where a
+                // group dropped outside every folder is rooted.
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<SidebarGroupDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let drag = event.drag(cx);
+                        if drag.source_runtime_id != project_root_target_rt_id {
+                            return;
+                        }
+                        let drag_group_id = drag.group_id.clone();
+                        cx.stop_propagation();
+                        this.set_sidebar_organization_root_drop_target_for_runtime(
+                            project_root_target_rt_id.clone(),
+                            vec![SidebarOrganizationItem::Group(drag_group_id)],
+                            SidebarOrganizationScope::Project(
+                                project_root_target_project_id.clone(),
+                            ),
+                            cx,
+                        );
+                    },
+                ))
+            })
             .child(
                 h_flex()
                     // The menu hangs off the row's content, not off the row
                     // itself, so the row's right-click guard stops fall-through
                     // to the sidebar root menu without swallowing this trigger.
-                    .id(format!("sidebar-project-content-{project_id_string}"))
+                    .id(rt.scoped_raw_id(format!("sidebar-project-content-{project_id_string}")))
                     .context_menu(move |menu, window, cx| {
                         Self::build_sidebar_project_menu(
                             menu,
@@ -79879,11 +82665,11 @@ impl VibexWorkbench {
                     .min_w_0()
                     .items_center()
                     .gap(px(SIDEBAR_ICON_TITLE_GAP))
-                    .when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())
-                    .when(!self.sidebar_batch_mode && !renaming, |this| {
-                        this.pr(px(92.0))
+                    .when(batch_mode, |this| this.pl(px(28.0)).pr_2())
+                    .when(!batch_mode && !renaming, |this| {
+                        this.pr(px(if editable { 92.0 } else { 32.0 }))
                     })
-                    .when(!self.sidebar_batch_mode && renaming, |this| this.pr_2())
+                    .when(!batch_mode && renaming, |this| this.pr_2())
                     .text_color(if active {
                         cx.theme().sidebar_foreground
                     } else {
@@ -79920,10 +82706,11 @@ impl VibexWorkbench {
                     ),
             )
             .when_some(project_running_session_mark, |this, mark| this.child(mark))
-            .when(self.sidebar_batch_mode, |this| {
+            .when(batch_mode, |this| {
+                let batch_rt_id = runtime_id.clone();
                 this.child(
                     div()
-                        .id(format!("sidebar-project-select-{project_id_string}"))
+                        .id(rt.scoped_raw_id(format!("sidebar-project-select-{project_id_string}")))
                         .absolute()
                         .left_2()
                         .top(px(9.0))
@@ -79935,15 +82722,20 @@ impl VibexWorkbench {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             if !batch_ids.is_empty() {
-                                this.toggle_batch_sessions(batch_ids.clone(), cx);
+                                this.toggle_batch_sessions_for_runtime(
+                                    &batch_rt_id,
+                                    batch_ids.clone(),
+                                    cx,
+                                );
                             }
                         })),
                 )
             })
-            .when(!self.sidebar_batch_mode && !renaming, |this| {
+            .when(!batch_mode && !renaming, |this| {
                 this.child(
                     h_flex()
-                        .id(format!("sidebar-project-actions-{project_id_string}"))
+                        .id(rt
+                            .scoped_raw_id(format!("sidebar-project-actions-{project_id_string}")))
                         .absolute()
                         // The row reaches the list's right edge, so the same
                         // inset the session rows' action cluster uses keeps the
@@ -79957,28 +82749,42 @@ impl VibexWorkbench {
                         .group_hover(&hover_group, |style| style.visible())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
-                            Button::new(format!("sidebar-project-toggle-{project_id_string}"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(if project_was_collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .tooltip(project_toggle_label)
-                                .on_click(cx.listener({
-                                    let toggle_project_id = project_id_string.clone();
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
+                            Button::new(rt.scoped_raw_id(format!(
+                                "sidebar-project-toggle-{project_id_string}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .icon(if project_was_collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .tooltip(project_toggle_label)
+                            .on_click(cx.listener({
+                                let toggle_project_id = project_id_string.clone();
+                                let toggle_rt_id = runtime_id.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if is_focal {
                                         this.toggle_sidebar_project(&toggle_project_id, cx);
+                                    } else {
+                                        this.toggle_sidebar_project_for_runtime(
+                                            &toggle_rt_id,
+                                            &toggle_project_id,
+                                            cx,
+                                        );
                                     }
-                                })),
+                                }
+                            })),
                         )
-                        .child(
-                            Button::new(format!("sidebar-project-menu-{project_id_string}"))
+                        .when(editable, |this| {
+                            this.child(
+                                Button::new(rt.scoped_raw_id(format!(
+                                    "sidebar-project-menu-{project_id_string}"
+                                )))
                                 .xsmall()
                                 .ghost()
                                 .compact()
@@ -79997,9 +82803,11 @@ impl VibexWorkbench {
                                     )
                                 })
                                 .anchor(gpui::Anchor::TopRight),
-                        )
-                        .child(
-                            Button::new(format!("sidebar-project-new-{project_id_string}"))
+                            )
+                            .child(
+                                Button::new(rt.scoped_raw_id(format!(
+                                    "sidebar-project-new-{project_id_string}"
+                                )))
                                 .xsmall()
                                 .ghost()
                                 .compact()
@@ -80007,17 +82815,29 @@ impl VibexWorkbench {
                                 .h(px(24.0))
                                 .icon(IconName::Plus)
                                 .tooltip(new_session_label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_new_session(
-                                        Some(NewSessionOpenTarget::Project(
-                                            new_session_project_id.clone(),
-                                        )),
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        ),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if is_focal {
+                                            this.open_new_session(
+                                                Some(NewSessionOpenTarget::Project(
+                                                    new_session_project_id.clone(),
+                                                )),
+                                                window,
+                                                cx,
+                                            )
+                                        } else {
+                                            this.open_new_session_on_runtime_project(
+                                                new_session_rt_id.clone(),
+                                                new_session_project_id.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    },
+                                )),
+                            )
+                        }),
                 )
             });
 
@@ -80025,6 +82845,7 @@ impl VibexWorkbench {
         if !collapsed {
             if detailed_hierarchy {
                 session_elements.extend(self.render_sidebar_project_children(
+                    rt,
                     groups,
                     project_index,
                     None,
@@ -80037,6 +82858,7 @@ impl VibexWorkbench {
                 ));
                 for workspace_index in 0..group.workspaces.len() {
                     session_elements.push(self.render_sidebar_workspace(
+                        rt,
                         groups,
                         project_index,
                         workspace_index,
@@ -80047,6 +82869,7 @@ impl VibexWorkbench {
                 }
             } else {
                 session_elements = self.render_sidebar_project_children(
+                    rt,
                     groups,
                     project_index,
                     None,
@@ -80064,6 +82887,7 @@ impl VibexWorkbench {
         }
 
         let drag_payload = SidebarProjectDrag {
+            source_runtime_id: runtime_id.clone(),
             project_id: project_id_string.clone(),
             project_ids: drag_project_ids,
             label: project_name.into(),
@@ -80083,18 +82907,25 @@ impl VibexWorkbench {
             });
         let reorder_animation_id = active_project_drag
             .as_ref()
-            .zip(self.sidebar_project_drop_target.as_ref())
+            .zip(
+                self.sidebar_project_drop_target
+                    .as_ref()
+                    .filter(|target| target.runtime_id == runtime_id),
+            )
             .map(|(drag, target)| {
                 format!(
-                    "sidebar-project-reorder-{}-{}-{}-{}",
-                    drag.project_id, target.project_id, target.after, project_id_string
+                    "sidebar-project-reorder-{}-{}-{}-{}-{}",
+                    runtime_id, drag.project_id, target.project_id, target.after, project_id_string
                 )
             });
         let drag_entity = cx.weak_entity();
         let release_project_id = project_id_string.clone();
         let release_out_project_id = project_id_string.clone();
+        let project_being_dragged = active_project_drag
+            .as_ref()
+            .is_some_and(|drag| drag.project_ids.contains(&project_id_string));
         let project = v_flex()
-            .id(format!("sidebar-project-{project_id_string}"))
+            .id(rt.scoped_raw_id(format!("sidebar-project-{project_id_string}")))
             .relative()
             .w_full()
             .min_w_0()
@@ -80111,7 +82942,7 @@ impl VibexWorkbench {
                         .map(|line| if after { line.bottom_0() } else { line.top_0() }),
                 )
             })
-            .when(reorder_enabled && !renaming, |this| {
+            .when(reorder_enabled && editable && !renaming, |this| {
                 this.on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -80157,12 +82988,7 @@ impl VibexWorkbench {
                 this.finish_sidebar_group_drag(&drag.group_id, cx);
                 cx.stop_propagation();
             }))
-            .when(
-                active_project_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.project_ids.contains(&project_id_string)),
-                |this| this.opacity(0.45),
-            )
+            .when(project_being_dragged, |this| this.opacity(0.45))
             .child(project_row)
             .when_some(rename_error, |this, error| {
                 this.child(
@@ -80197,8 +83023,10 @@ impl VibexWorkbench {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_sidebar_workspace(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         groups: &Rc<Vec<SidebarProjectProjection>>,
         project_index: usize,
         workspace_index: usize,
@@ -80206,6 +83034,9 @@ impl VibexWorkbench {
         strings: &'static Strings,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_focal = rt.is_focal;
+        let editable = rt.editable;
+        let runtime_id = rt.runtime_id.clone();
         let projection = &groups[project_index].workspaces[workspace_index];
         let workspace = projection.workspace.clone();
         let workspace_id = workspace.id.as_str().to_string();
@@ -80217,8 +83048,7 @@ impl VibexWorkbench {
             .unwrap_or_else(|| locale::text("No branch", "无分支", "無分支").to_string());
         let branch_name = sidebar_workspace_branch_name(&branch).to_string();
         let workspace_title = if workspace.mode == WorkspaceMode::VibexWorktree {
-            self.ui_state
-                .sidebar
+            rt.org_view
                 .worktree_titles
                 .get(&workspace_id)
                 .cloned()
@@ -80228,18 +83058,18 @@ impl VibexWorkbench {
         };
         let managed_worktree = workspace.mode == WorkspaceMode::VibexWorktree;
         let lifecycle_state = projection.context.worktree_lifecycle_state;
-        let collapsed = self
-            .ui_state
-            .sidebar
-            .collapsed_workspace_ids
-            .contains(&workspace_id);
-        let selected =
-            self.ui_state.workbench.selected_workspace_id.as_deref() == Some(workspace_id.as_str());
+        let collapsed = rt.org_view.collapsed_workspace_ids.contains(&workspace_id);
+        let selected = is_focal
+            && self.ui_state.workbench.selected_workspace_id.as_deref()
+                == Some(workspace_id.as_str());
         let workspace_for_click = workspace.clone();
+        let click_rt_id = runtime_id.clone();
         let workspace_for_new = workspace.id.clone();
+        let new_session_project_id = workspace.project_id.clone();
+        let new_session_rt_id = runtime_id.clone();
         let workspace_for_folder = workspace.id.clone();
         let project_for_folder = workspace.project_id.clone();
-        let hover_group: SharedString = format!("sidebar-workspace-{workspace_id}").into();
+        let hover_group: SharedString = rt.scoped_id("sidebar-workspace", &workspace_id);
         let tooltip_branch = branch.clone();
         let workspace_offset = SIDEBAR_ROW_ICON_SLOT_OVERHANG;
         let workspace_title_color = if selected {
@@ -80274,39 +83104,53 @@ impl VibexWorkbench {
                     | WorktreeLifecycleDisplayState::Discarding
             )
         });
-        let session_belongs_to_workspace = |session: &AgentSession| {
-            session.workspace_id == workspace.id
-                || (session.project_id == workspace.project_id
-                    && session.workspace_root == workspace.root_path
-                    && session.workspace_mode == workspace.mode)
+        let (has_unread_completion, awaiting_user, turn_pending) = if is_focal {
+            let session_belongs_to_workspace = |session: &AgentSession| {
+                session.workspace_id == workspace.id
+                    || (session.project_id == workspace.project_id
+                        && session.workspace_root == workspace.root_path
+                        && session.workspace_mode == workspace.mode)
+            };
+            let has_unread = self.sessions.iter().any(|session| {
+                session.deleted_at_ms.is_none()
+                    && !session_display_state_suppresses_unread(session.display_state())
+                    && self
+                        .unread_agent_completion_session_ids
+                        .contains(session.id.as_str())
+                    && session_belongs_to_workspace(session)
+            });
+            let awaiting = self.sessions.iter().any(|session| {
+                session.deleted_at_ms.is_none()
+                    && session_awaits_user_input(
+                        session.display_state(),
+                        &self.pending_user_request_ids,
+                        session.id.as_str(),
+                    )
+                    && session_belongs_to_workspace(session)
+            });
+            // A locally dispatched turn keeps the workspace busy while its runtime
+            // is still being prepared, even though the authoritative summary has
+            // not counted the session as running yet.
+            let pending = self.sessions.iter().any(|session| {
+                session.deleted_at_ms.is_none()
+                    && self
+                        .pending_agent_turn_session_ids
+                        .contains(session.id.as_str())
+                    && session_belongs_to_workspace(session)
+            });
+            (has_unread, awaiting, pending)
+        } else {
+            let has_unread = projection.sessions.iter().any(|session| {
+                session.deleted_at_ms.is_none()
+                    && !session_display_state_suppresses_unread(session.display_state())
+                    && rt.org_view.unread_session_ids.contains(session.id.as_str())
+            });
+            let awaiting = projection.sessions.iter().any(|session| {
+                session.deleted_at_ms.is_none()
+                    && session.display_state() == AgentSessionState::NeedsInput
+            });
+            (has_unread, awaiting, false)
         };
-        let has_unread_completion = self.sessions.iter().any(|session| {
-            session.deleted_at_ms.is_none()
-                && !session_display_state_suppresses_unread(session.display_state())
-                && self
-                    .unread_agent_completion_session_ids
-                    .contains(session.id.as_str())
-                && session_belongs_to_workspace(session)
-        });
-        let awaiting_user = self.sessions.iter().any(|session| {
-            session.deleted_at_ms.is_none()
-                && session_awaits_user_input(
-                    session.display_state(),
-                    &self.pending_user_request_ids,
-                    session.id.as_str(),
-                )
-                && session_belongs_to_workspace(session)
-        });
-        // A locally dispatched turn keeps the workspace busy while its runtime
-        // is still being prepared, even though the authoritative summary has
-        // not counted the session as running yet.
-        let turn_pending = self.sessions.iter().any(|session| {
-            session.deleted_at_ms.is_none()
-                && self
-                    .pending_agent_turn_session_ids
-                    .contains(session.id.as_str())
-                && session_belongs_to_workspace(session)
-        });
         let workspace_status = sidebar_workspace_status(
             projection.agent_summary,
             lifecycle_running,
@@ -80320,24 +83164,26 @@ impl VibexWorkbench {
         // carrying one flag for all of its members can.
         let status_indicator = sidebar_aggregate_status_indicator(workspace_status, false, cx);
         let workspace_menu_entity = cx.weak_entity();
+        let workspace_menu_rt_id = runtime_id.clone();
         let workspace_menu_branch = branch.clone();
         let workspace_menu_project_id = project_for_folder.clone();
         let workspace_menu_workspace_id = workspace_for_folder.clone();
-        let active_workspace_drag = self
-            .sidebar_workspace_drag_state
-            .clone()
-            .filter(|drag| cx.has_active_drag() && drag.project_id == project_id);
+        let active_workspace_drag = self.sidebar_workspace_drag_state.clone().filter(|drag| {
+            cx.has_active_drag() && drag.runtime_id == runtime_id && drag.project_id == project_id
+        });
         let workspace_drop_after = self
             .sidebar_workspace_drop_target
             .as_ref()
-            .filter(|target| target.workspace_id == workspace_id)
+            .filter(|target| target.runtime_id == runtime_id && target.workspace_id == workspace_id)
             .map(|target| target.after);
         let workspace_drag_payload = SidebarWorkspaceDrag {
+            source_runtime_id: runtime_id.clone(),
             workspace_id: workspace_id.clone(),
             project_id: project_id.clone(),
             label: workspace_title.clone().into(),
         };
         let workspace_drag_entity = cx.weak_entity();
+        let workspace_drag_target_rt_id = runtime_id.clone();
         let workspace_drag_target_id = workspace_id.clone();
         let workspace_drag_target_project_id = project_id.clone();
         let release_workspace_id = workspace_id.clone();
@@ -80359,251 +83205,293 @@ impl VibexWorkbench {
             });
         let workspace_reorder_animation_id = active_workspace_drag
             .as_ref()
-            .zip(self.sidebar_workspace_drop_target.as_ref())
+            .zip(
+                self.sidebar_workspace_drop_target
+                    .as_ref()
+                    .filter(|target| target.runtime_id == runtime_id),
+            )
             .map(|(drag, target)| {
                 format!(
-                    "sidebar-workspace-reorder-{}-{}-{}-{}",
-                    drag.project_id, drag.workspace_id, target.after, workspace_id
+                    "sidebar-workspace-reorder-{}-{}-{}-{}-{}",
+                    runtime_id, drag.project_id, drag.workspace_id, target.after, workspace_id
                 )
             });
-        let row = div()
-            .id(format!("sidebar-workspace-row-{workspace_id}"))
-            .debug_selector({
-                let selector = format!("sidebar-workspace-row-{workspace_id}");
-                move || selector.clone()
-            })
-            .group(hover_group.clone())
-            .relative()
-            .w_full()
-            .min_w_0()
-            .min_h(px(44.0))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .rounded(px(8.0))
-            .when(collapsed, |this| {
-                this.border_1().border_color(cx.theme().transparent)
-            })
-            .tooltip(move |window, cx| Tooltip::new(tooltip_branch.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.activate_and_toggle_sidebar_workspace(workspace_for_click.clone(), cx)
-            }))
-            .when_some(workspace_drop_after, |this, after| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.0))
-                        .bg(cx.theme().drag_border)
-                        .map(|line| if after { line.bottom_0() } else { line.top_0() }),
-                )
-            })
-            .when(reorder_enabled, |this| {
-                this.on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.finish_sidebar_workspace_drag(
-                            &release_out_workspace_project_id,
-                            &release_out_workspace_id,
-                            cx,
-                        );
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.finish_sidebar_workspace_drag(
-                            &release_workspace_project_id,
-                            &release_workspace_id,
-                            cx,
-                        );
-                    }),
-                )
-                .on_drag(workspace_drag_payload, move |drag, cursor_offset, _, cx| {
-                    cx.stop_propagation();
-                    let _ = workspace_drag_entity.update(cx, |this, cx| {
-                        this.start_sidebar_workspace_drag(drag, f32::from(cursor_offset.y), cx);
-                    });
-                    cx.new(|_| drag.clone())
+        let workspace_row_selector = rt.debug_selector("sidebar-workspace-row", &workspace_id);
+        let row =
+            div()
+                .id(rt.scoped_raw_id(format!("sidebar-workspace-row-{workspace_id}")))
+                .debug_selector(move || workspace_row_selector.clone())
+                .group(hover_group.clone())
+                .relative()
+                .w_full()
+                .min_w_0()
+                .min_h(px(44.0))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .rounded(px(8.0))
+                .when(collapsed, |this| {
+                    this.border_1().border_color(cx.theme().transparent)
                 })
-                .on_drag_move(cx.listener(
-                    move |this, event: &DragMoveEvent<SidebarWorkspaceDrag>, _, cx| {
-                        let position = event.event.position;
-                        let inside_target = position.x
-                            >= event.bounds.left() - px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
-                            && position.x
-                                <= event.bounds.right() + px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
-                            && position.y
-                                >= event.bounds.top() - px(SIDEBAR_WORKSPACE_REORDER_GAP / 2.0)
-                            && position.y
-                                <= event.bounds.bottom() + px(SIDEBAR_WORKSPACE_REORDER_GAP / 2.0);
-                        if !inside_target {
-                            return;
-                        }
-                        let drag = event.drag(cx).clone();
-                        if drag.project_id == workspace_drag_target_project_id
-                            && drag.workspace_id != workspace_drag_target_id
-                        {
-                            cx.stop_propagation();
-                            this.preview_sidebar_workspace_reorder(
-                                &drag,
-                                &workspace_drag_target_id,
-                                position.y >= event.bounds.center().y,
+                .tooltip(move |window, cx| Tooltip::new(tooltip_branch.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_focal {
+                        this.activate_and_toggle_sidebar_workspace(workspace_for_click.clone(), cx)
+                    } else {
+                        this.activate_and_toggle_sidebar_workspace_for_runtime(
+                            &click_rt_id,
+                            workspace_for_click.clone(),
+                            cx,
+                        )
+                    }
+                }))
+                .when_some(workspace_drop_after, |this, after| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .bg(cx.theme().drag_border)
+                            .map(|line| if after { line.bottom_0() } else { line.top_0() }),
+                    )
+                })
+                .when(reorder_enabled && editable, |this| {
+                    this.on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.finish_sidebar_workspace_drag(
+                                &release_out_workspace_project_id,
+                                &release_out_workspace_id,
                                 cx,
                             );
-                        }
-                    },
-                ))
-            })
-            .on_drop(cx.listener(|this, drag: &SidebarWorkspaceDrag, _, cx| {
-                this.finish_sidebar_workspace_drag(&drag.project_id, &drag.workspace_id, cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                h_flex()
-                    // The menu hangs off the row's content, not off the row
-                    // itself, so the row's right-click guard stops fall-through
-                    // to the sidebar root menu without swallowing this trigger.
-                    .id(format!("sidebar-workspace-content-{workspace_id}"))
-                    .context_menu(move |menu, window, cx| {
-                        Self::build_sidebar_workspace_menu(
-                            menu,
-                            workspace_menu_project_id.clone(),
-                            workspace_menu_workspace_id.clone(),
-                            workspace_menu_branch.clone(),
-                            workspace_menu_entity.clone(),
-                            window,
-                            cx,
-                        )
-                    })
-                    .min_h(px(44.0))
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(SIDEBAR_ICON_TITLE_GAP))
-                    .pl_0()
-                    .pr(px(if managed_worktree { 106.0 } else { 34.0 }))
-                    .child(
-                        h_flex()
-                            .w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
-                            .h(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
-                            .flex_none()
-                            .items_start()
-                            .justify_center()
-                            .pt(px(SIDEBAR_WORKSPACE_STATUS_TOP_OFFSET))
-                            .child(status_indicator),
+                        }),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(0.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(workspace_title_color)
-                                    .group_hover(&hover_group, |style| {
-                                        style.text_color(cx.theme().sidebar_foreground)
-                                    })
-                                    .child(workspace_title),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                                    .truncate()
-                                    .child(branch),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .id(format!("sidebar-workspace-actions-{workspace_id}"))
-                    .absolute()
-                    .right_1()
-                    .top(px(8.0))
-                    .h(px(24.0))
-                    .items_center()
-                    .invisible()
-                    .group_hover(&hover_group, |style| style.visible())
-                    .child(
-                        Button::new(format!("sidebar-workspace-new-{workspace_id}"))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .icon(IconName::Plus)
-                            .tooltip(locale::text(
-                                "New Session in this Workspace",
-                                "在此工作区新建会话",
-                                "在此工作區新增工作階段",
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.finish_sidebar_workspace_drag(
+                                &release_workspace_project_id,
+                                &release_workspace_id,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_drag(workspace_drag_payload, move |drag, cursor_offset, _, cx| {
+                        cx.stop_propagation();
+                        let _ = workspace_drag_entity.update(cx, |this, cx| {
+                            this.start_sidebar_workspace_drag(drag, f32::from(cursor_offset.y), cx);
+                        });
+                        cx.new(|_| drag.clone())
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<SidebarWorkspaceDrag>, _, cx| {
+                            let position = event.event.position;
+                            let inside_target = position.x
+                                >= event.bounds.left() - px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
+                                && position.x
+                                    <= event.bounds.right() + px(SIDEBAR_DRAG_HORIZONTAL_SLOP)
+                                && position.y
+                                    >= event.bounds.top() - px(SIDEBAR_WORKSPACE_REORDER_GAP / 2.0)
+                                && position.y
+                                    <= event.bounds.bottom()
+                                        + px(SIDEBAR_WORKSPACE_REORDER_GAP / 2.0);
+                            if !inside_target {
+                                return;
+                            }
+                            let drag = event.drag(cx).clone();
+                            if drag.source_runtime_id == workspace_drag_target_rt_id
+                                && drag.project_id == workspace_drag_target_project_id
+                                && drag.workspace_id != workspace_drag_target_id
+                            {
                                 cx.stop_propagation();
-                                this.open_new_session(
-                                    Some(NewSessionOpenTarget::Workspace(
-                                        workspace_for_new.clone(),
-                                    )),
-                                    window,
+                                this.preview_sidebar_workspace_reorder(
+                                    &drag,
+                                    &workspace_drag_target_id,
+                                    position.y >= event.bounds.center().y,
                                     cx,
                                 );
-                            })),
-                    )
-                    .when(managed_worktree, |this| {
-                        this.child(
-                            Button::new(format!("sidebar-workspace-edit-{workspace_id}"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(sidebar_icon("icons/vibex/pencil.svg"))
-                                .tooltip(locale::text(
-                                    "Rename Worktree",
-                                    "重命名 Worktree",
-                                    "重新命名 Worktree",
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.confirm_rename_sidebar_worktree(
-                                        workspace_edit_id.clone(),
-                                        workspace_edit_title.clone(),
-                                        workspace_edit_branch.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
+                            }
+                        },
+                    ))
+                })
+                .on_drop(cx.listener(|this, drag: &SidebarWorkspaceDrag, _, cx| {
+                    this.finish_sidebar_workspace_drag(&drag.project_id, &drag.workspace_id, cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    h_flex()
+                        // The menu hangs off the row's content, not off the row
+                        // itself, so the row's right-click guard stops fall-through
+                        // to the sidebar root menu without swallowing this trigger.
+                        .id(rt.scoped_raw_id(format!("sidebar-workspace-content-{workspace_id}")))
+                        .context_menu(move |menu, window, cx| {
+                            Self::build_sidebar_workspace_menu(
+                                menu,
+                                workspace_menu_rt_id.clone(),
+                                is_focal,
+                                editable,
+                                workspace_menu_project_id.clone(),
+                                workspace_menu_workspace_id.clone(),
+                                workspace_menu_branch.clone(),
+                                workspace_menu_entity.clone(),
+                                window,
+                                cx,
+                            )
+                        })
+                        .min_h(px(44.0))
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(SIDEBAR_ICON_TITLE_GAP))
+                        .pl_0()
+                        .pr(px(if !editable {
+                            8.0
+                        } else if managed_worktree && is_focal {
+                            106.0
+                        } else {
+                            34.0
+                        }))
+                        .child(
+                            h_flex()
+                                .w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
+                                .h(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
+                                .flex_none()
+                                .items_start()
+                                .justify_center()
+                                .pt(px(SIDEBAR_WORKSPACE_STATUS_TOP_OFFSET))
+                                .child(status_indicator),
                         )
                         .child(
-                            Button::new(format!("sidebar-workspace-delete-{workspace_id}"))
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(0.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(workspace_title_color)
+                                        .group_hover(&hover_group, |style| {
+                                            style.text_color(cx.theme().sidebar_foreground)
+                                        })
+                                        .child(workspace_title),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                                        .truncate()
+                                        .child(branch),
+                                ),
+                        ),
+                )
+                .when(editable, |this| {
+                    this.child(
+                        h_flex()
+                            .id(rt
+                                .scoped_raw_id(format!("sidebar-workspace-actions-{workspace_id}")))
+                            .absolute()
+                            .right_1()
+                            .top(px(8.0))
+                            .h(px(24.0))
+                            .items_center()
+                            .invisible()
+                            .group_hover(&hover_group, |style| style.visible())
+                            .child(
+                                Button::new(rt.scoped_raw_id(format!(
+                                    "sidebar-workspace-new-{workspace_id}"
+                                )))
                                 .xsmall()
                                 .ghost()
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
-                                .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                                .icon(IconName::Plus)
                                 .tooltip(locale::text(
-                                    "Delete Worktree",
-                                    "删除 Worktree",
-                                    "刪除 Worktree",
+                                    "New Session in this Workspace",
+                                    "在此工作区新建会话",
+                                    "在此工作區新增工作階段",
                                 ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.confirm_delete_sidebar_worktree(
-                                        workspace_delete.clone(),
-                                        workspace_delete_title.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    }),
-            );
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if is_focal {
+                                            this.open_new_session(
+                                                Some(NewSessionOpenTarget::Workspace(
+                                                    workspace_for_new.clone(),
+                                                )),
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.open_new_session_on_runtime_project(
+                                                new_session_rt_id.clone(),
+                                                new_session_project_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            )
+                            .when(managed_worktree && is_focal, |this| {
+                                this.child(
+                                    Button::new(rt.scoped_raw_id(format!(
+                                        "sidebar-workspace-edit-{workspace_id}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .icon(sidebar_icon("icons/vibex/pencil.svg"))
+                                    .tooltip(locale::text(
+                                        "Rename Worktree",
+                                        "重命名 Worktree",
+                                        "重新命名 Worktree",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_rename_sidebar_worktree(
+                                            workspace_edit_id.clone(),
+                                            workspace_edit_title.clone(),
+                                            workspace_edit_branch.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(rt.scoped_raw_id(format!(
+                                        "sidebar-workspace-delete-{workspace_id}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                                    .tooltip(locale::text(
+                                        "Delete Worktree",
+                                        "删除 Worktree",
+                                        "刪除 Worktree",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_delete_sidebar_worktree(
+                                            workspace_delete.clone(),
+                                            workspace_delete_title.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            }),
+                    )
+                });
 
         if collapsed {
             if workspace_reorder_offset.is_none() || workspace_reorder_animation_id.is_none() {
@@ -80624,6 +83512,7 @@ impl VibexWorkbench {
         }
 
         let mut sessions = self.render_sidebar_workspace_children(
+            rt,
             groups,
             project_index,
             workspace_index,
@@ -80637,7 +83526,7 @@ impl VibexWorkbench {
             sessions.push(sidebar_empty_sessions(strings, cx));
         }
         let workspace = v_flex()
-            .id(format!("sidebar-workspace-{workspace_id}"))
+            .id(rt.scoped_raw_id(format!("sidebar-workspace-{workspace_id}")))
             .relative()
             .left(px(workspace_offset))
             .w_full()
@@ -80890,6 +83779,7 @@ impl VibexWorkbench {
     /// a closed session keeps its own.
     fn scheduled_message_at_for_row(
         &self,
+        rt: Option<&SidebarRuntimeRenderContext>,
         session_id: &VibexSessionId,
         display_state: AgentSessionState,
     ) -> Option<i64> {
@@ -80897,7 +83787,10 @@ impl VibexWorkbench {
             display_state,
             AgentSessionState::Initializing | AgentSessionState::Idle | AgentSessionState::Error
         )
-        .then(|| self.next_scheduled_message_at(session_id))
+        .then(|| match rt {
+            Some(rt) if !rt.is_focal => rt.next_scheduled_message_at(session_id.as_str()),
+            _ => self.next_scheduled_message_at(session_id),
+        })
         .flatten()
     }
 
@@ -80913,6 +83806,8 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let SidebarSessionStatusColumn {
             prefix,
+            runtime_id,
+            is_focal,
             session_id,
             display_state,
             auto_continue_enabled,
@@ -80923,6 +83818,18 @@ impl VibexWorkbench {
             pinned,
             hover_group,
         } = status;
+        let id_key = match runtime_id.as_deref() {
+            Some(rt_id) => format!("{rt_id}:{session_id}"),
+            None => session_id.clone(),
+        };
+        let status_selector = if is_focal {
+            format!("{prefix}-status-{session_id}")
+        } else {
+            format!(
+                "{prefix}-status-{}-{session_id}",
+                runtime_id.as_deref().unwrap_or("remote")
+            )
+        };
         let strings = self.strings();
         // The attention glyph answers the user, so it outranks the optimistic
         // local dispatch, the still-open provider turn and the row's own label.
@@ -80951,7 +83858,7 @@ impl VibexWorkbench {
         // A queued send outranks that mark: the session is already waiting on
         // the clock, and its countdown stands where the state's mark would.
         let status_mark = if let Some(at_ms) = scheduled_at_ms {
-            Some(self.render_scheduled_session_indicator(session_id.as_str(), at_ms, cx))
+            Some(self.render_scheduled_session_indicator(id_key.as_str(), at_ms, cx))
         } else {
             // One gate answers for both transports. A terminal session's state
             // is already its Agent's observed activity — [`AgentSession::display_state`]
@@ -80961,7 +83868,7 @@ impl VibexWorkbench {
             // terminal whose observation has not landed.
             sidebar_session_state_mark(
                 prefix,
-                session_id.as_str(),
+                id_key.as_str(),
                 display_state,
                 auto_continue_enabled,
                 has_unread_completion,
@@ -80982,11 +83889,16 @@ impl VibexWorkbench {
         };
         let auto_continue_paused_label =
             locale::text("Auto continue paused", "自动继续已暂停", "自動繼續已暫停");
+        let batch_active_here = self.sidebar_batch_mode
+            && match runtime_id.as_deref() {
+                Some(rt_id) => {
+                    self.sidebar_batch_runtime_matches(rt_id)
+                        && self.sidebar_runtime_is_editable(rt_id)
+                }
+                None => is_focal,
+            };
         h_flex()
-            .debug_selector({
-                let selector = format!("{prefix}-status-{session_id}");
-                move || selector.clone()
-            })
+            .debug_selector(move || status_selector.clone())
             .w(px(SIDEBAR_STATUS_COLUMN_WIDTH))
             .flex_none()
             .items_center()
@@ -80999,13 +83911,13 @@ impl VibexWorkbench {
             // row yields too: the cluster's own pin button carries the pinned
             // mark in the warning color while the pointer is on the row.
             .when_some(
-                hover_group.filter(|_| !self.sidebar_batch_mode),
+                hover_group.filter(|_| !batch_active_here),
                 |this, hover_group| this.group_hover(&hover_group, |style| style.invisible()),
             )
             .when(auto_continue_paused, |this| {
                 this.child(
                     div()
-                        .id(format!("{prefix}-auto-continue-paused-{session_id}"))
+                        .id(format!("{prefix}-auto-continue-paused-{id_key}"))
                         .flex_none()
                         .tooltip(move |window, cx| {
                             Tooltip::new(auto_continue_paused_label).build(window, cx)
@@ -81043,7 +83955,7 @@ impl VibexWorkbench {
             .when(has_unread_completion, |this| {
                 this.child(
                     div()
-                        .id(format!("{prefix}-unread-{session_id}"))
+                        .id(format!("{prefix}-unread-{id_key}"))
                         .size(px(7.0))
                         .flex_none()
                         .rounded_full()
@@ -81107,6 +84019,7 @@ impl VibexWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_session(
         &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
         session: &AgentSession,
         project_scope_id: &str,
         reorder_enabled: bool,
@@ -81115,134 +84028,190 @@ impl VibexWorkbench {
         strings: &'static Strings,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_focal = rt.is_focal;
+        let editable = rt.editable;
+        let runtime_id = rt.runtime_id.clone();
+        let batch_mode = self.sidebar_row_shows_batch_checkbox(&runtime_id, editable);
         let project_scope_id = project_scope_id.to_string();
-        let selected = self.selected_session_id.as_ref() == Some(&session.id);
-        let pinned = self.sidebar_state.pinned_ids.contains(session.id.as_str());
-        let batch_selected = self
-            .sidebar_state
-            .selected_ids
-            .contains(session.id.as_str());
-        let renaming =
-            self.sidebar_rename_target == Some(SidebarRenameTarget::Session(session.id.clone()));
+        let selected = is_focal && self.selected_session_id.as_ref() == Some(&session.id);
+        let pinned = rt.org_view.pinned_session_ids.contains(session.id.as_str());
+        let batch_selected = batch_mode
+            && self.sidebar_batch_runtime_matches(&runtime_id)
+            && self
+                .sidebar_state
+                .selected_ids
+                .contains(session.id.as_str());
+        let renaming = self.sidebar_rename_runtime_matches(&runtime_id)
+            && self.sidebar_rename_target == Some(SidebarRenameTarget::Session(session.id.clone()));
         let session_id_string = session.id.as_str().to_string();
-        let branch_collapsed = self.delegated_branch_is_collapsed(&session_id_string);
+        let branch_collapsed = is_focal && self.delegated_branch_is_collapsed(&session_id_string);
         // The line under the title reports what the branch is holding back, so
         // it stays while the rows it counts are off screen. Selecting the row
         // asks for the branch's page; a request that has not answered has
         // revealed nothing, and the line must not leave with it.
-        let branch_summary = self
-            .delegated_tree
-            .get(&session_id_string)
-            .filter(|_| self.delegated_branch_hides_descendants(&session_id_string))
-            .and_then(|node| {
-                sidebar_hidden_branch_summary(
-                    self.resolved_locale(),
-                    node.active_descendants,
-                    node.blocked_descendants,
-                )
-            });
-        let row_focus = self
-            .delegated_row_focus
-            .entry(session_id_string.clone())
-            .or_insert_with(|| cx.focus_handle())
-            .clone();
+        let branch_summary = if is_focal {
+            self.delegated_tree
+                .get(&session_id_string)
+                .filter(|_| self.delegated_branch_hides_descendants(&session_id_string))
+                .and_then(|node| {
+                    sidebar_hidden_branch_summary(
+                        self.resolved_locale(),
+                        node.active_descendants,
+                        node.blocked_descendants,
+                    )
+                })
+        } else {
+            None
+        };
+        let row_focus = is_focal.then(|| {
+            self.delegated_row_focus
+                .entry(session_id_string.clone())
+                .or_insert_with(|| cx.focus_handle())
+                .clone()
+        });
         let key_session_id = session_id_string.clone();
-        let display_state = self.sidebar_session_row_state(session);
+        let display_state = if is_focal {
+            self.sidebar_session_row_state(session)
+        } else {
+            session.display_state()
+        };
         let session_item = SidebarOrganizationItem::Session(session_id_string.clone());
         // A row that moves with the selection is painted like one, so the wash
         // the user sees is exactly the set a drag carries.
-        let move_selected = self.sidebar_row_is_move_selected(&session_item);
+        let move_selected = is_focal && self.sidebar_row_is_move_selected(&session_item);
         // A member row is painted by its group, so the drag it starts carries
         // the rows of that group rather than the project band behind it.
-        let drag_session_ids = match group_id {
-            Some(group_id) => {
-                self.sidebar_group_drag_session_ids(group_id, session_id_string.as_str())
+        let drag_session_ids = if is_focal {
+            match group_id {
+                Some(group_id) => {
+                    self.sidebar_group_drag_session_ids(group_id, session_id_string.as_str())
+                }
+                None => self
+                    .sidebar_drag_items(&session_item)
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        SidebarOrganizationItem::Session(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
             }
-            None => self
-                .sidebar_drag_items(&session_item)
-                .into_iter()
-                .filter_map(|item| match item {
-                    SidebarOrganizationItem::Session(id) => Some(id),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
+        } else {
+            vec![session_id_string.clone()]
         };
         let worktree_tooltip = (show_worktree_identity
             && session.workspace_mode == WorkspaceMode::VibexWorktree)
             .then(|| {
-                let context = self.workspace_contexts.get(session.workspace_id.as_str());
-                let branch = context
-                    .and_then(|context| context.branch.as_deref())
-                    .unwrap_or("unknown");
-                let lifecycle_state = context.and_then(|context| context.worktree_lifecycle_state);
-                let tooltip = lifecycle_state.map_or_else(
-                    || format!("Worktree · {branch}"),
-                    |state| {
-                        format!(
-                            "Worktree · {branch} · {}",
-                            sidebar_worktree_lifecycle_label(state)
-                        )
-                    },
-                );
-                (tooltip, lifecycle_state)
+                if is_focal {
+                    let context = self.workspace_contexts.get(session.workspace_id.as_str());
+                    let branch = context
+                        .and_then(|context| context.branch.as_deref())
+                        .unwrap_or("unknown");
+                    let lifecycle_state =
+                        context.and_then(|context| context.worktree_lifecycle_state);
+                    let tooltip = lifecycle_state.map_or_else(
+                        || format!("Worktree · {branch}"),
+                        |state| {
+                            format!(
+                                "Worktree · {branch} · {}",
+                                sidebar_worktree_lifecycle_label(state)
+                            )
+                        },
+                    );
+                    (tooltip, lifecycle_state)
+                } else {
+                    let branch = rt
+                        .org_view
+                        .worktree_titles
+                        .get(session.workspace_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or("worktree");
+                    let lifecycle_state = rt
+                        .org_view
+                        .worktree_lifecycle
+                        .get(session.workspace_id.as_str())
+                        .copied();
+                    let tooltip = lifecycle_state.map_or_else(
+                        || format!("Worktree · {branch}"),
+                        |state| {
+                            format!(
+                                "Worktree · {branch} · {}",
+                                sidebar_worktree_lifecycle_label(state)
+                            )
+                        },
+                    );
+                    (tooltip, lifecycle_state)
+                }
             });
-        let selected_runtime = selected.then(|| self.selected_runtime_selection());
-        let selected_desired_agent_id = selected_runtime
-            .as_ref()
-            .and_then(|selection| selection.as_ref().map(|selection| &selection.agent_id));
-        let cached_desired_agent_id = self.session_desired_agent_id(&session_id_string);
-        let sidebar_agent_id = sidebar_session_agent_id(
-            &session.agent_id,
-            selected_desired_agent_id,
-            cached_desired_agent_id,
-        );
-        let hover_group: SharedString = format!("sidebar-session-{session_id_string}").into();
+        let sidebar_agent_id = if is_focal {
+            let selected_runtime = selected.then(|| self.selected_runtime_selection());
+            let selected_desired_agent_id = selected_runtime
+                .as_ref()
+                .and_then(|selection| selection.as_ref().map(|selection| &selection.agent_id));
+            let cached_desired_agent_id = self.session_desired_agent_id(&session_id_string);
+            sidebar_session_agent_id(
+                &session.agent_id,
+                selected_desired_agent_id,
+                cached_desired_agent_id,
+            )
+        } else {
+            session.agent_id.clone()
+        };
+        let hover_group: SharedString = rt.scoped_id("sidebar-session", &session_id_string);
         // The branch toggle owns the row's trailing edge and is painted only
         // while the pointer is on the row: the left edge belongs to the Agent
         // logo, and the slot it keeps keeps the title from reflowing on hover.
-        let disclosure = self.delegated_toggle_slot(&session_id_string, &hover_group, cx);
-        let context_menu_hovered = self.sidebar_context_menu_target
-            == Some(SidebarContextMenuTarget::Session(session_id_string.clone()));
+        let disclosure = if is_focal {
+            self.delegated_toggle_slot(&session_id_string, &hover_group, cx)
+        } else {
+            None
+        };
+        let context_menu_hovered = self.sidebar_context_menu_runtime_matches(&runtime_id)
+            && self.sidebar_context_menu_target
+                == Some(SidebarContextMenuTarget::Session(session_id_string.clone()));
         // The menu offers the click path for group membership, so joining and
         // leaving do not depend on discovering the drag gesture.
         let menu_session_id_string = session_id_string.clone();
         // "Open in split" puts this row beside the session being read, so it
         // needs one to split beside, that session must not be this row, and a
         // split in front must have room for another pane.
-        let open_in_split_available = self.open_in_split_availability(&session_id_string)
-            == OpenInSplitAvailability::Available;
-        let session_group_membership = self
-            .ui_state
-            .sidebar
+        let open_in_split_available = is_focal
+            && self.open_in_split_availability(&session_id_string)
+                == OpenInSplitAvailability::Available;
+        let session_group_membership = rt
+            .org_view
             .organization
             .group_of_session(&session_id_string)
             .map(str::to_string);
         let session_group_candidates = if session_group_membership.is_some() {
             Vec::new()
         } else {
-            self.sidebar_group_ids_for_workspace(
-                session.project_id.as_str(),
-                session.workspace_id.as_str(),
-            )
-            .into_iter()
-            .filter_map(|group_id| {
-                self.ui_state
-                    .sidebar
-                    .organization
-                    .group(&group_id)
-                    .map(|group| (group_id, group.name.clone()))
-            })
-            .collect::<Vec<_>>()
+            rt.group_ids_for_workspace(session.project_id.as_str(), session.workspace_id.as_str())
+                .into_iter()
+                .filter_map(|group_id| {
+                    rt.org_view
+                        .organization
+                        .group(&group_id)
+                        .map(|group| (group_id, group.name.clone()))
+                })
+                .collect::<Vec<_>>()
         };
         // A right click inside a shift/ctrl selection makes the whole selection
         // the target of every command the menu offers; a right click on a row
         // outside it keeps the per-session menu, so a batch command never
         // appears for a selection the user cannot see.
-        let batch_selection = self.sidebar_batch_selection(&session_item);
+        let batch_selection = if is_focal {
+            self.sidebar_batch_selection(&session_item)
+        } else {
+            None
+        };
         // The selection is the same set the drag gesture carries, so the group
         // item names the rows the menu would put in one group — when they share
         // a Worktree, because a group only holds one.
-        let selection_group_creation = self.sidebar_move_group_creation_candidates();
+        let selection_group_creation = if is_focal {
+            self.sidebar_move_group_creation_candidates()
+        } else {
+            None
+        };
         let resolved_locale = self.resolved_locale();
         let row_background = if selected {
             sidebar_selected_session_background(cx.theme().sidebar_accent, cx.theme().is_dark())
@@ -81260,7 +84229,10 @@ impl VibexWorkbench {
             )
         };
         let is_dark = cx.theme().is_dark();
-        let session_hover_key = motion::hover_key("sidebar-session", &session_id_string);
+        let session_hover_key = motion::hover_key(
+            "sidebar-session",
+            rt.scoped_hover_target(&session_id_string),
+        );
         let row_hover_tone = if selected || move_selected {
             row_background
         } else {
@@ -81271,7 +84243,7 @@ impl VibexWorkbench {
             let rename_error = self.sidebar_rename_error.clone();
             let select_id = session_id_string.clone();
             return v_flex()
-                .id(format!("sidebar-rename-{session_id_string}"))
+                .id(rt.scoped_raw_id(format!("sidebar-rename-{session_id_string}")))
                 .relative()
                 .min_h(px(32.0))
                 .w_full()
@@ -81281,13 +84253,15 @@ impl VibexWorkbench {
                 .rounded(px(8.0))
                 .bg(row_background)
                 .py_1()
-                .when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())
-                .when(!self.sidebar_batch_mode, |this| this.pr_2())
+                .when(batch_mode, |this| this.pl(px(28.0)).pr_2())
+                .when(!batch_mode, |this| this.pr_2())
                 .on_key_down(cx.listener(Self::on_sidebar_rename_key_down))
-                .when(self.sidebar_batch_mode, |this| {
+                .when(batch_mode, |this| {
                     this.child(
                         div()
-                            .id(format!("sidebar-rename-select-{session_id_string}"))
+                            .id(rt.scoped_raw_id(format!(
+                                "sidebar-rename-select-{session_id_string}"
+                            )))
                             .absolute()
                             .left_2()
                             .top(px(9.0))
@@ -81315,7 +84289,9 @@ impl VibexWorkbench {
                         .when_some(worktree_tooltip.clone(), |this, (tooltip, state)| {
                             this.child(
                                 div()
-                                    .id(format!("sidebar-session-worktree-{session_id_string}"))
+                                    .id(rt.scoped_raw_id(format!(
+                                        "sidebar-session-worktree-{session_id_string}"
+                                    )))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tooltip.clone()).build(window, cx)
                                     })
@@ -81340,7 +84316,7 @@ impl VibexWorkbench {
                                 .h(px(24.0))
                                 .flex_1()
                                 .min_w_0()
-                                .disabled(self.agent_action_pending),
+                                .disabled(is_focal && self.agent_action_pending),
                         ),
                 )
                 .when_some(rename_error, |this, error| {
@@ -81360,11 +84336,16 @@ impl VibexWorkbench {
 
         let select_session_id = session.id.clone();
         let select_session_item = session_item.clone();
+        let click_rt_id = runtime_id.clone();
         let batch_id = session_id_string.clone();
         let pin_session_id = session.id.clone();
+        let pin_rt_id = runtime_id.clone();
         let rename_session_id = session.id.clone();
+        let rename_rt_id = runtime_id.clone();
         let archive_session_id = session.id.clone();
+        let archive_rt_id = runtime_id.clone();
         let context_entity = cx.weak_entity();
+        let context_rt_id = runtime_id.clone();
         let context_menu_session_id = session_id_string.clone();
         let context_auto_continue_id = session.id.clone();
         let context_pin_id = session.id.clone();
@@ -81391,18 +84372,20 @@ impl VibexWorkbench {
         let batch_has_group_members = batch_selection
             .as_ref()
             .is_some_and(|slice| slice.has_group_members);
-        let mutation_pending = self.agent_action_pending;
-        let session_deletion_pending = self
-            .pending_session_deletion_ids
-            .contains(session.id.as_str());
+        let mutation_pending = is_focal && self.agent_action_pending;
+        let session_deletion_pending = is_focal
+            && self
+                .pending_session_deletion_ids
+                .contains(session.id.as_str());
         let batch_deletion_pending = batch_selection
             .as_ref()
             .is_some_and(|slice| slice.deletion_pending);
         // An archive already in flight has nothing to do with a second click, so
         // the item follows the clicked row and the selection it stands for.
-        let session_archive_pending = self
-            .pending_session_archive_ids
-            .contains(session.id.as_str());
+        let session_archive_pending = is_focal
+            && self
+                .pending_session_archive_ids
+                .contains(session.id.as_str());
         let batch_archive_pending = batch_selection
             .as_ref()
             .is_some_and(|slice| slice.archive_pending);
@@ -81416,13 +84399,17 @@ impl VibexWorkbench {
             || batch_deletion_pending;
         let auto_continue_enabled = match batch_selection.as_ref() {
             Some(slice) => slice.auto_continue_enabled,
-            None => self.auto_continue_enabled(&session.id),
+            None if is_focal => self.auto_continue_enabled(&session.id),
+            None => {
+                rt.session_auto_continue_enabled(session.id.as_str(), session.project_id.as_str())
+            }
         };
         let auto_continue_paused = match batch_selection.as_ref() {
             Some(slice) => slice.auto_continue_paused,
-            None => self
+            None if is_focal => self
                 .auto_continue_paused_session_ids
                 .contains(session.id.as_str()),
+            None => rt.session_auto_continue_paused(session.id.as_str()),
         };
         let auto_continue_label =
             batch_label(locale::text("Auto continue", "自动继续", "自動繼續"));
@@ -81460,13 +84447,19 @@ impl VibexWorkbench {
                     | AgentSessionState::NeedsInput
                     | AgentSessionState::Error
             )
-            && self
-                .unread_agent_completion_session_ids
-                .contains(session.id.as_str());
-        let scheduled_at_ms = self.scheduled_message_at_for_row(&session.id, display_state);
+            && if is_focal {
+                self.unread_agent_completion_session_ids
+                    .contains(session.id.as_str())
+            } else {
+                rt.org_view.unread_session_ids.contains(session.id.as_str())
+            };
+        let scheduled_at_ms =
+            self.scheduled_message_at_for_row(Some(rt), &session.id, display_state);
         let status_column = self.render_sidebar_status_column(
             SidebarSessionStatusColumn {
                 prefix: "sidebar-session",
+                runtime_id: Some(runtime_id.clone()),
+                is_focal,
                 session_id: session_id_string.clone(),
                 display_state,
                 auto_continue_enabled,
@@ -81475,7 +84468,7 @@ impl VibexWorkbench {
                 scheduled_at_ms,
                 has_unread_completion,
                 pinned,
-                hover_group: Some(hover_group.clone()),
+                hover_group: editable.then(|| hover_group.clone()),
             },
             cx,
         );
@@ -81486,15 +84479,20 @@ impl VibexWorkbench {
         // reader typed instead: the placeholder is the manager's bookkeeping,
         // not a name, and drawing it made the title alternate with the typed
         // one as snapshots arrived.
-        let row_title = self
-            .pending_scheduled_session_title(session)
-            .or_else(|| self.typed_session_title(session))
-            .unwrap_or_else(|| session.title.clone());
-        let active_session_drag = self
-            .sidebar_session_drag_state
-            .clone()
-            .filter(|state| cx.has_active_drag() && state.project_id == project_scope_id);
-        let organization_drop_position = self.sidebar_organization_drop_position(&session_item, cx);
+        let row_title = if is_focal {
+            self.pending_scheduled_session_title(session)
+                .or_else(|| self.typed_session_title(session))
+                .unwrap_or_else(|| session.title.clone())
+        } else {
+            session.title.clone()
+        };
+        let active_session_drag = self.sidebar_session_drag_state.clone().filter(|state| {
+            cx.has_active_drag()
+                && state.runtime_id == runtime_id
+                && state.project_id == project_scope_id
+        });
+        let organization_drop_position =
+            self.sidebar_organization_drop_position_for_runtime(&runtime_id, &session_item, cx);
         let active_drop_after = organization_drop_position
             .and_then(|position| match position {
                 SidebarOrganizationDropPosition::Before => Some(false),
@@ -81505,7 +84503,9 @@ impl VibexWorkbench {
                 self.sidebar_session_drop_target
                     .as_ref()
                     .and_then(|target| {
-                        (cx.has_active_drag() && target.session_id == session.id)
+                        (cx.has_active_drag()
+                            && target.runtime_id == runtime_id
+                            && target.session_id == session.id)
                             .then_some(target.after)
                     })
             });
@@ -81519,6 +84519,7 @@ impl VibexWorkbench {
             row_background
         };
         let drag_payload = SidebarSessionDrag {
+            source_runtime_id: runtime_id.clone(),
             session_id: session.id.clone(),
             session_ids: drag_session_ids,
             workspace_id: session.workspace_id.as_str().to_string(),
@@ -81528,8 +84529,11 @@ impl VibexWorkbench {
             pinned,
             group_id: group_id.map(str::to_string),
         };
-        let active_control_marks =
-            self.render_sidebar_active_control_marks(&session_id_string, "sidebar-session", cx);
+        let active_control_marks = is_focal
+            .then(|| {
+                self.render_sidebar_active_control_marks(&session_id_string, "sidebar-session", cx)
+            })
+            .flatten();
         // The running cue reaches the title itself: while the Agent generates,
         // the label runs the same sweep the timeline's thinking row does, at the
         // shared pace and spread, and the light in the status column and the
@@ -81545,7 +84549,7 @@ impl VibexWorkbench {
         let row_title: AnyElement = if session_generating && self.live_label_frame_gate.animating()
         {
             ShimmerText::new(row_title)
-                .id(format!("sidebar-session-title-{session_id_string}"))
+                .id(rt.scoped_raw_id(format!("sidebar-session-title-{session_id_string}")))
                 .duration(TIMELINE_SHIMMER_SWEEP)
                 .spread(TIMELINE_SHIMMER_SPREAD)
                 .into_any_element()
@@ -81567,10 +84571,15 @@ impl VibexWorkbench {
             });
         let reorder_animation_id = active_session_drag
             .as_ref()
-            .zip(self.sidebar_session_drop_target.as_ref())
+            .zip(
+                self.sidebar_session_drop_target
+                    .as_ref()
+                    .filter(|target| target.runtime_id == runtime_id),
+            )
             .map(|(drag, target)| {
                 format!(
-                    "sidebar-session-reorder-{}-{}-{}-{}",
+                    "sidebar-session-reorder-{}-{}-{}-{}-{}",
+                    runtime_id,
                     drag.session_id.as_str(),
                     target.session_id.as_str(),
                     target.after,
@@ -81578,9 +84587,12 @@ impl VibexWorkbench {
                 )
             });
         let drag_entity = cx.weak_entity();
+        let drag_target_rt_id = runtime_id.clone();
         let drag_target_session_id = session.id.clone();
         let drag_target_project_id = project_scope_id;
+        let folder_drag_target_rt_id = runtime_id.clone();
         let folder_drag_target_session_id = session.id.as_str().to_string();
+        let group_drag_target_rt_id = runtime_id.clone();
         let group_drag_target_session_id = session.id.as_str().to_string();
         let release_session_id = session.id.clone();
         let release_workspace_id = session.workspace_id.as_str().to_string();
@@ -81596,24 +84608,34 @@ impl VibexWorkbench {
         } else {
             SidebarSelectionState::Unchecked
         };
+        let session_row_selector = rt.debug_selector("sidebar-session-row", &session_id_string);
+        let session_select_selector =
+            rt.debug_selector("sidebar-session-select", &session_id_string);
+        let session_logo_selector = rt.debug_selector("sidebar-session-logo", &session_id_string);
 
         let row = div()
-            .id(format!("sidebar-session-row-{session_id_string}"))
-            .debug_selector({
-                let selector = format!("sidebar-session-row-{session_id_string}");
-                move || selector.clone()
+            .id(rt.scoped_raw_id(format!("sidebar-session-row-{session_id_string}")))
+            .debug_selector(move || session_row_selector.clone())
+            .when_some(row_focus.clone(), |row, focus| {
+                row.track_focus(&focus)
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_1().border_color(cx.theme().ring))
             })
-            .track_focus(&row_focus)
-            .tab_index(0)
-            .focus_visible(|style| style.border_1().border_color(cx.theme().ring))
-            .when(self.delegated_has_children(&session_id_string), |row| row.aria_expanded(!branch_collapsed))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                if matches!(key, "left" | "right" | "up" | "down" | "home" | "end" | "enter" | "space") {
-                    cx.stop_propagation();
-                    this.delegated_tree_key(&key_session_id, key, window, cx);
-                }
-            }))
+            .when(is_focal && self.delegated_has_children(&session_id_string), |row| {
+                row.aria_expanded(!branch_collapsed)
+            })
+            .when(is_focal, |row| {
+                row.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    let key = event.keystroke.key.as_str();
+                    if matches!(
+                        key,
+                        "left" | "right" | "up" | "down" | "home" | "end" | "enter" | "space"
+                    ) {
+                        cx.stop_propagation();
+                        this.delegated_tree_key(&key_session_id, key, window, cx);
+                    }
+                }))
+            })
             .group(hover_group.clone())
             .relative()
             .h(px(SIDEBAR_SESSION_ROW_HEIGHT))
@@ -81640,7 +84662,7 @@ impl VibexWorkbench {
                         .map(|line| if after { line.bottom_0() } else { line.top_0() }),
                 )
             })
-            .when(reorder_enabled, |this| {
+            .when(reorder_enabled && editable, |this| {
                 this.on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -81702,8 +84724,11 @@ impl VibexWorkbench {
                         if !inside_target {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx).clone();
+                        if drag.source_runtime_id != drag_target_rt_id {
+                            return;
+                        }
+                        cx.stop_propagation();
                         let next = (inside_target
                             && !drag
                                 .session_ids
@@ -81712,6 +84737,7 @@ impl VibexWorkbench {
                             && drag.project_id == drag_target_project_id
                             && drag.pinned == pinned)
                             .then_some(SidebarSessionDropTarget {
+                                runtime_id: drag_target_rt_id.clone(),
                                 session_id: drag_target_session_id.clone(),
                                 after: position.y >= event.bounds.center().y,
                             });
@@ -81730,11 +84756,18 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx);
-                        this.set_sidebar_organization_drop_target(
-                            vec![SidebarOrganizationItem::Folder(drag.folder_id.clone())],
-                            SidebarOrganizationItem::Session(folder_drag_target_session_id.clone()),
+                        if drag.source_runtime_id != folder_drag_target_rt_id {
+                            return;
+                        }
+                        let drag_folder_id = drag.folder_id.clone();
+                        cx.stop_propagation();
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            folder_drag_target_rt_id.clone(),
+                            vec![SidebarOrganizationItem::Folder(drag_folder_id)],
+                            SidebarOrganizationItem::Session(
+                                folder_drag_target_session_id.clone(),
+                            ),
                             if event.event.position.y >= event.bounds.center().y {
                                 SidebarOrganizationDropPosition::After
                             } else {
@@ -81751,10 +84784,15 @@ impl VibexWorkbench {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        cx.stop_propagation();
                         let drag = event.drag(cx);
-                        this.set_sidebar_organization_drop_target(
-                            vec![SidebarOrganizationItem::Group(drag.group_id.clone())],
+                        if drag.source_runtime_id != group_drag_target_rt_id {
+                            return;
+                        }
+                        let drag_group_id = drag.group_id.clone();
+                        cx.stop_propagation();
+                        this.set_sidebar_organization_drop_target_for_runtime(
+                            group_drag_target_rt_id.clone(),
+                            vec![SidebarOrganizationItem::Group(drag_group_id)],
                             SidebarOrganizationItem::Session(
                                 group_drag_target_session_id.clone(),
                             ),
@@ -81793,86 +84831,112 @@ impl VibexWorkbench {
             )
             .child(
                 h_flex()
-                    .id(format!("sidebar-session-select-{session_id_string}"))
-                    .debug_selector({
-                        let selector = format!("sidebar-session-select-{session_id_string}");
-                        move || selector.clone()
-                    })
+                    .id(rt.scoped_raw_id(format!("sidebar-session-select-{session_id_string}")))
+                    .debug_selector(move || session_select_selector.clone())
                     .size_full()
                     .min_w_0()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        window.focus(&row_focus, cx);
+                        if let Some(focus) = row_focus.as_ref() {
+                            window.focus(focus, cx);
+                        }
                         this.clear_sidebar_context_menu_target(cx);
-                        if this.sidebar_batch_mode {
-                            this.sidebar_state.toggle_selected(batch_id.clone());
-                            cx.notify();
+                        if batch_mode {
+                            this.toggle_single_batch_session_for_runtime(
+                                &click_rt_id,
+                                batch_id.clone(),
+                                cx,
+                            );
                         } else {
                             let modifiers = event.modifiers();
-                            if event.click_count() >= 2
+                            if editable
+                                && event.click_count() >= 2
                                 && !modifiers.shift
                                 && !modifiers.control
                                 && !modifiers.platform
                             {
-                                this.begin_sidebar_rename(select_session_id.clone(), window, cx);
+                                if is_focal {
+                                    this.begin_sidebar_rename(
+                                        select_session_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.begin_sidebar_rename_for_runtime(
+                                        click_rt_id.clone(),
+                                        select_session_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 return;
                             }
-                            // Alt-click opens the row in a split to the right
-                            // of the session being read. With nothing to
-                            // split beside — no selection, or the row is the
-                            // selection — it is an ordinary click. A split
-                            // already at its pane limit refuses in place: the
-                            // reader stays on the split and is told why,
-                            // rather than being navigated away from it.
-                            if modifiers.alt
-                                && !modifiers.shift
-                                && !modifiers.control
-                                && !modifiers.platform
-                            {
-                                match this.open_in_split_availability(select_session_id.as_str())
+                            if is_focal {
+                                // Alt-click opens the row in a split to the right
+                                // of the session being read. With nothing to
+                                // split beside — no selection, or the row is the
+                                // selection — it is an ordinary click. A split
+                                // already at its pane limit refuses in place: the
+                                // reader stays on the split and is told why,
+                                // rather than being navigated away from it.
+                                if modifiers.alt
+                                    && !modifiers.shift
+                                    && !modifiers.control
+                                    && !modifiers.platform
                                 {
-                                    OpenInSplitAvailability::Available => {
-                                        if this.open_in_split(
-                                            select_session_id.as_str(),
-                                            vibex_desktop_model::SplitDirection::Horizontal,
-                                            cx,
-                                        ) {
+                                    match this
+                                        .open_in_split_availability(select_session_id.as_str())
+                                    {
+                                        OpenInSplitAvailability::Available => {
+                                            if this.open_in_split(
+                                                select_session_id.as_str(),
+                                                vibex_desktop_model::SplitDirection::Horizontal,
+                                                cx,
+                                            ) {
+                                                return;
+                                            }
+                                        }
+                                        OpenInSplitAvailability::PaneLimitReached => {
+                                            hint_layer::push_if_mounted(
+                                                window,
+                                                hint_notification(
+                                                    NotificationType::Info,
+                                                    ad_hoc_split_pane_limit_notice(),
+                                                )
+                                                .id::<AdHocSplitPaneLimitNotification>()
+                                                .autohide(true),
+                                                cx,
+                                            );
                                             return;
                                         }
+                                        OpenInSplitAvailability::NothingToSplitBeside => {}
                                     }
-                                    OpenInSplitAvailability::PaneLimitReached => {
-                                        hint_layer::push_if_mounted(
-                                            window,
-                                            hint_notification(
-                                                NotificationType::Info,
-                                                ad_hoc_split_pane_limit_notice(),
-                                            )
-                                            .id::<AdHocSplitPaneLimitNotification>()
-                                            .autohide(true),
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    OpenInSplitAvailability::NothingToSplitBeside => {}
                                 }
+                                if this.update_sidebar_move_selection(
+                                    select_session_item.clone(),
+                                    modifiers.shift,
+                                    modifiers.control || modifiers.platform,
+                                    cx,
+                                ) {
+                                    return;
+                                }
+                                this.select_session(select_session_id.clone(), cx);
+                            } else {
+                                this.select_scoped_session(
+                                    click_rt_id.clone(),
+                                    select_session_id.clone(),
+                                    cx,
+                                );
                             }
-                            if this.update_sidebar_move_selection(
-                                select_session_item.clone(),
-                                modifiers.shift,
-                                modifiers.control || modifiers.platform,
-                                cx,
-                            ) {
-                                return;
-                            }
-                            this.select_session(select_session_id.clone(), cx);
                         }
                     }))
                     .context_menu(move |menu, window, cx| {
                         let menu_entity = cx.entity();
-                        Self::bind_sidebar_context_menu_target(
+                        Self::bind_sidebar_context_menu_target_for_runtime(
                             &menu_entity,
+                            context_rt_id.clone(),
                             SidebarContextMenuTarget::Session(context_menu_session_id.clone()),
                             &context_entity,
                             window,
@@ -81890,6 +84954,7 @@ impl VibexWorkbench {
                         let batch_ids = batch_session_ids.clone();
                         let batch_count = batch_session_count;
                         let auto_continue_entity = context_entity.clone();
+                        let auto_continue_rt_id = context_rt_id.clone();
                         let auto_continue_id = context_auto_continue_id.clone();
                         let auto_continue_targets = batch_ids.clone();
                         let resume_auto_continue_entity = context_entity.clone();
@@ -81898,58 +84963,78 @@ impl VibexWorkbench {
                         let clone_entity = context_entity.clone();
                         let clone_single_id = context_pin_id.clone();
                         let clone_batch_targets = batch_ids.clone();
-                        let (has_clone_targets, clone_disabled) = context_entity
-                            .upgrade()
-                            .map(|this| {
-                                this.read_with(cx, |this, _| {
-                                    let has = this.has_clone_target_instances();
-                                    let valid = match clone_batch_targets.as_ref() {
-                                        Some(ids) => this.batch_selection_is_single_project(ids),
-                                        None => this
-                                            .registered_session(clone_single_id.as_str())
-                                            .is_some_and(|s| !s.is_terminal()),
-                                    };
-                                    (has, !valid)
+                        let (has_clone_targets, clone_disabled) = if is_focal {
+                            context_entity
+                                .upgrade()
+                                .map(|this| {
+                                    this.read_with(cx, |this, _| {
+                                        let has = this.has_clone_target_instances();
+                                        let valid = match clone_batch_targets.as_ref() {
+                                            Some(ids) => {
+                                                this.batch_selection_is_single_project(ids)
+                                            }
+                                            None => this
+                                                .registered_session(clone_single_id.as_str())
+                                                .is_some_and(|s| !s.is_terminal()),
+                                        };
+                                        (has, !valid)
+                                    })
                                 })
-                            })
-                            .unwrap_or((false, true));
+                                .unwrap_or((false, true))
+                        } else {
+                            (false, true)
+                        };
                         let clone_label = context_clone_label.clone();
                         let pin_entity = context_entity.clone();
+                        let pin_menu_rt_id = context_rt_id.clone();
                         let pin_id = context_pin_id.clone();
                         let pin_targets = batch_ids.clone();
                         let rename_entity = context_entity.clone();
+                        let rename_menu_rt_id = context_rt_id.clone();
                         let rename_id = context_rename_id.clone();
                         let fork_entity = context_entity.clone();
                         let fork_id = context_fork_id.clone();
                         let fork_targets = batch_ids.clone();
                         let archive_entity = context_entity.clone();
+                        let archive_menu_rt_id = context_rt_id.clone();
                         let archive_id = context_archive_id.clone();
                         let archive_targets = batch_ids.clone();
                         let delete_entity = context_entity.clone();
+                        let delete_menu_rt_id = context_rt_id.clone();
                         let delete_id = context_delete_id.clone();
                         let delete_targets = batch_ids.clone();
                         let mut menu = menu.item(
                             PopupMenuItem::new(auto_continue_label.clone())
                                 .checked(auto_continue_enabled)
+                                .disabled(!editable)
                                 .on_click(move |_, _, cx| {
                                     let _ = auto_continue_entity.update(cx, |this, cx| {
-                                        match auto_continue_targets.clone() {
-                                            Some(session_ids) => this
-                                                .set_auto_continue_enabled_for_sessions(
-                                                    &session_ids,
+                                        if is_focal {
+                                            match auto_continue_targets.clone() {
+                                                Some(session_ids) => this
+                                                    .set_auto_continue_enabled_for_sessions(
+                                                        &session_ids,
+                                                        !auto_continue_enabled,
+                                                        cx,
+                                                    ),
+                                                None => this.set_auto_continue_enabled(
+                                                    auto_continue_id.clone(),
                                                     !auto_continue_enabled,
                                                     cx,
                                                 ),
-                                            None => this.set_auto_continue_enabled(
+                                            }
+                                        } else {
+                                            this.set_auto_continue_enabled_for_runtime(
+                                                &auto_continue_rt_id,
                                                 auto_continue_id.clone(),
                                                 !auto_continue_enabled,
                                                 cx,
-                                            ),
+                                            );
                                         }
                                     });
                                 }),
                         );
-                        if auto_continue_paused {
+                        if is_focal && auto_continue_paused {
                             menu = menu.item(
                                 PopupMenuItem::new(resume_auto_continue_label.clone())
                                     .on_click(move |_, _, cx| {
@@ -81969,7 +85054,7 @@ impl VibexWorkbench {
                                     }),
                             );
                         }
-                        if batch_ids.is_some() {
+                        if is_focal && batch_ids.is_some() {
                             // Every command below covers the whole selection, so
                             // the membership items speak for all of it too.
                             let create_entity = context_entity.clone();
@@ -82054,6 +85139,7 @@ impl VibexWorkbench {
                             }
                         } else if let Some(membership) = session_group_membership.clone() {
                             let leave_entity = context_entity.clone();
+                            let leave_rt_id = context_rt_id.clone();
                             let leave_group_id = membership.clone();
                             let leave_session_id = menu_session_id_string.clone();
                             menu = menu.separator().item(
@@ -82063,23 +85149,33 @@ impl VibexWorkbench {
                                     "移出會話組",
                                 ))
                                 .icon(sidebar_icon("icons/vibex/layers.svg"))
+                                .disabled(!editable)
                                 .on_click(move |_, _, cx| {
                                     let _ = leave_entity.update(cx, |this, cx| {
-                                        this.remove_session_from_group_from_menu(
-                                            &leave_group_id,
-                                            &leave_session_id,
-                                            cx,
-                                        )
+                                        if is_focal {
+                                            this.remove_session_from_group_from_menu(
+                                                &leave_group_id,
+                                                &leave_session_id,
+                                                cx,
+                                            )
+                                        } else {
+                                            this.remove_sessions_from_groups_for_runtime(
+                                                &leave_rt_id,
+                                                std::slice::from_ref(&leave_session_id),
+                                                cx,
+                                            )
+                                        }
                                     });
                                 }),
                             );
-                        } else if !session_group_candidates.is_empty() {
+                        } else if !session_group_candidates.is_empty() && editable {
                             // The candidate groups live in a submenu, the same
                             // shape the file row uses for its advanced
                             // properties, so the menu stays short and the
                             // choices are one hover away.
                             let candidates = session_group_candidates.clone();
                             let submenu_entity = context_entity.clone();
+                            let submenu_rt_id = context_rt_id.clone();
                             let submenu_session_id = menu_session_id_string.clone();
                             menu = menu.separator().submenu_with_icon(
                                 Some(sidebar_icon("icons/vibex/layers.svg")),
@@ -82089,17 +85185,29 @@ impl VibexWorkbench {
                                 move |mut submenu, _window, _cx| {
                                     for (candidate_id, candidate_name) in candidates.clone() {
                                         let join_entity = submenu_entity.clone();
+                                        let join_rt_id = submenu_rt_id.clone();
                                         let join_session_id = submenu_session_id.clone();
                                         submenu = submenu.item(
                                             PopupMenuItem::new(candidate_name)
                                                 .icon(sidebar_icon("icons/vibex/layers.svg"))
                                                 .on_click(move |_, _, cx| {
                                                     let _ = join_entity.update(cx, |this, cx| {
-                                                        this.add_session_to_group_from_menu(
-                                                            &candidate_id,
-                                                            &join_session_id,
-                                                            cx,
-                                                        )
+                                                        if is_focal {
+                                                            this.add_session_to_group_from_menu(
+                                                                &candidate_id,
+                                                                &join_session_id,
+                                                                cx,
+                                                            )
+                                                        } else {
+                                                            this.add_sessions_to_group_for_runtime(
+                                                                &join_rt_id,
+                                                                &candidate_id,
+                                                                std::slice::from_ref(
+                                                                    &join_session_id,
+                                                                ),
+                                                                cx,
+                                                            )
+                                                        }
                                                     });
                                                 }),
                                         );
@@ -82108,7 +85216,7 @@ impl VibexWorkbench {
                                 },
                             );
                         }
-                        if batch_ids.is_none() {
+                        if is_focal && batch_ids.is_none() {
                             // An ad-hoc split is local and asks nothing of the
                             // row's group or project, so every single row can
                             // open in one beside the session being read.
@@ -82164,7 +85272,7 @@ impl VibexWorkbench {
                                 },
                             );
                         }
-                        if has_clone_targets {
+                        if is_focal && has_clone_targets {
                             menu = menu.separator().item(
                                 PopupMenuItem::new(clone_label)
                                     .icon(sidebar_icon("icons/vibex/monitor.svg"))
@@ -82191,7 +85299,8 @@ impl VibexWorkbench {
                                     }),
                             );
                         }
-                        if batch_ids.is_none()
+                        if is_focal
+                            && batch_ids.is_none()
                             && let Ok(bot_session_id) =
                                 VibexSessionId::parse(context_menu_session_id.as_str())
                         {
@@ -82206,22 +85315,32 @@ impl VibexWorkbench {
                         menu = menu.separator().item(
                             PopupMenuItem::new(pin_label)
                                 .icon(sidebar_icon("icons/vibex/pin.svg"))
+                                .disabled(!editable)
                                 .on_click(move |_, _, cx| {
                                     let _ = pin_entity.update(cx, |this, cx| {
-                                        match pin_targets.clone() {
-                                            Some(session_ids) => {
-                                                let pinned = session_ids.iter().all(|session_id| {
-                                                    this.sidebar_state
-                                                        .pinned_ids
-                                                        .contains(session_id)
-                                                });
-                                                this.set_sessions_pinned(
-                                                    &session_ids,
-                                                    !pinned,
-                                                    cx,
-                                                );
+                                        if is_focal {
+                                            match pin_targets.clone() {
+                                                Some(session_ids) => {
+                                                    let pinned =
+                                                        session_ids.iter().all(|session_id| {
+                                                            this.sidebar_state
+                                                                .pinned_ids
+                                                                .contains(session_id)
+                                                        });
+                                                    this.set_sessions_pinned(
+                                                        &session_ids,
+                                                        !pinned,
+                                                        cx,
+                                                    );
+                                                }
+                                                None => this.toggle_session_pin(&pin_id, cx),
                                             }
-                                            None => this.toggle_session_pin(&pin_id, cx),
+                                        } else {
+                                            this.toggle_session_pin_for_runtime(
+                                                &pin_menu_rt_id,
+                                                &pin_id,
+                                                cx,
+                                            );
                                         }
                                     });
                                 }),
@@ -82233,16 +85352,29 @@ impl VibexWorkbench {
                             menu = menu.item(
                                 PopupMenuItem::new(strings.sidebar_rename)
                                     .icon(sidebar_icon("icons/vibex/pencil.svg"))
-                                    .disabled(mutation_pending)
+                                    .disabled(!editable || mutation_pending)
                                     .on_click(move |_, window, cx| {
                                         let _ = rename_entity.update(cx, |this, cx| {
-                                            this.begin_sidebar_rename(rename_id.clone(), window, cx)
+                                            if is_focal {
+                                                this.begin_sidebar_rename(
+                                                    rename_id.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            } else {
+                                                this.begin_sidebar_rename_for_runtime(
+                                                    rename_menu_rt_id.clone(),
+                                                    rename_id.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }
                                         });
                                     }),
                             );
                         }
-                        menu
-                            .item(
+                        if is_focal {
+                            menu = menu.item(
                                 PopupMenuItem::new(fork_label.clone())
                                     .icon(sidebar_icon("icons/vibex/git-branch.svg"))
                                     .disabled(fork_disabled)
@@ -82263,13 +85395,15 @@ impl VibexWorkbench {
                                             }
                                         });
                                     }),
-                            )
-                            .item(
-                                PopupMenuItem::new(archive_label.clone())
-                                    .icon(sidebar_icon("icons/vibex/package.svg"))
-                                    .disabled(archive_pending)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = archive_entity.update(cx, |this, cx| {
+                            );
+                        }
+                        menu.item(
+                            PopupMenuItem::new(archive_label.clone())
+                                .icon(sidebar_icon("icons/vibex/package.svg"))
+                                .disabled(!editable || archive_pending)
+                                .on_click(move |_, _, cx| {
+                                    let _ = archive_entity.update(cx, |this, cx| {
+                                        if is_focal {
                                             match archive_targets.clone() {
                                                 Some(session_ids) => {
                                                     this.archive_sessions(session_ids, cx)
@@ -82277,15 +85411,23 @@ impl VibexWorkbench {
                                                 None => this
                                                     .archive_session(archive_id.clone(), cx),
                                             }
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new(delete_label.clone())
-                                    .icon(sidebar_icon("icons/vibex/trash-2.svg"))
-                                    .disabled(session_deletion_pending)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = delete_entity.update(cx, |this, cx| {
+                                        } else {
+                                            this.archive_session_for_runtime(
+                                                &archive_menu_rt_id,
+                                                archive_id.clone(),
+                                                cx,
+                                            )
+                                        }
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(delete_label.clone())
+                                .icon(sidebar_icon("icons/vibex/trash-2.svg"))
+                                .disabled(!editable || session_deletion_pending)
+                                .on_click(move |_, window, cx| {
+                                    let _ = delete_entity.update(cx, |this, cx| {
+                                        if is_focal {
                                             match delete_targets.clone() {
                                                 Some(session_ids) => this.confirm_delete_sessions(
                                                     session_ids,
@@ -82298,12 +85440,20 @@ impl VibexWorkbench {
                                                     cx,
                                                 ),
                                             }
-                                        });
-                                    }),
-                            )
+                                        } else {
+                                            this.confirm_delete_session_for_runtime(
+                                                delete_menu_rt_id.clone(),
+                                                delete_id.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    });
+                                }),
+                        )
                     })
-                    .when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())
-                    .when(!self.sidebar_batch_mode, |this| this.pr_2())
+                    .when(batch_mode, |this| this.pl(px(28.0)).pr_2())
+                    .when(!batch_mode, |this| this.pr_2())
                     .text_color(row_foreground)
                     .child(
                         h_flex()
@@ -82315,7 +85465,9 @@ impl VibexWorkbench {
                             .when_some(worktree_tooltip, |this, (tooltip, state)| {
                                 this.child(
                                     div()
-                                        .id(format!("sidebar-session-worktree-{session_id_string}"))
+                                        .id(rt.scoped_raw_id(format!(
+                                            "sidebar-session-worktree-{session_id_string}"
+                                        )))
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(tooltip.clone()).build(window, cx)
                                         })
@@ -82333,11 +85485,7 @@ impl VibexWorkbench {
                             })
                             .child(
                                 div()
-                                    .debug_selector({
-                                        let selector =
-                                            format!("sidebar-session-logo-{session_id_string}");
-                                        move || selector.clone()
-                                    })
+                                    .debug_selector(move || session_logo_selector.clone())
                                     .flex_none()
                                     .opacity(if selected { 1.0 } else { 0.90 })
                                     .group_hover(&hover_group, |style| style.opacity(1.0))
@@ -82367,10 +85515,14 @@ impl VibexWorkbench {
                                                 this.child(marks)
                                             })
                                             .when_some(
-                                                self.render_sidebar_bot_session_badge(
-                                                    &session.id,
-                                                    cx,
-                                                ),
+                                                is_focal
+                                                    .then(|| {
+                                                        self.render_sidebar_bot_session_badge(
+                                                            &session.id,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .flatten(),
                                                 |this, badge| this.child(badge),
                                             ),
                                     )
@@ -82398,20 +85550,24 @@ impl VibexWorkbench {
                     )
                     .child(status_column),
             )
-            .when(self.sidebar_batch_mode, |this| {
+            .when(batch_mode, |this| {
                 this.child(
                     div()
-                        .id(format!("sidebar-session-check-{session_id_string}"))
+                        .id(rt.scoped_raw_id(format!(
+                            "sidebar-session-check-{session_id_string}"
+                        )))
                         .absolute()
                         .left_2()
                         .top(px(7.0))
                         .child(sidebar_selection_indicator(selection_indicator_state, cx)),
                 )
             })
-            .when(!self.sidebar_batch_mode, |this| {
+            .when(!batch_mode && editable, |this| {
                 this.child(
                     h_flex()
-                        .id(format!("sidebar-session-actions-{session_id_string}"))
+                        .id(rt.scoped_raw_id(format!(
+                            "sidebar-session-actions-{session_id_string}"
+                        )))
                         .absolute()
                         .right_1()
                         .top(px(8.0))
@@ -82424,50 +85580,85 @@ impl VibexWorkbench {
                         .group_hover(&hover_group, |style| style.visible())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
-                            Button::new(format!("sidebar-pin-{session_id_string}"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(if pinned {
-                                    sidebar_icon("icons/vibex/pin.svg")
-                                        .text_color(cx.theme().warning)
-                                } else {
-                                    sidebar_icon("icons/vibex/pin.svg")
-                                })
-                                .tooltip(pin_label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new(rt.scoped_raw_id(format!(
+                                "sidebar-pin-{session_id_string}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .icon(if pinned {
+                                sidebar_icon("icons/vibex/pin.svg")
+                                    .text_color(cx.theme().warning)
+                            } else {
+                                sidebar_icon("icons/vibex/pin.svg")
+                            })
+                            .tooltip(pin_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_focal {
                                     this.toggle_session_pin(&pin_session_id, cx)
-                                })),
+                                } else {
+                                    this.toggle_session_pin_for_runtime(
+                                        &pin_rt_id,
+                                        &pin_session_id,
+                                        cx,
+                                    )
+                                }
+                            })),
                         )
                         .child(
-                            Button::new(format!("sidebar-rename-{session_id_string}"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(sidebar_icon("icons/vibex/pencil.svg"))
-                                .tooltip(strings.sidebar_rename)
-                                .disabled(self.agent_action_pending)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.begin_sidebar_rename(rename_session_id.clone(), window, cx)
-                                })),
+                            Button::new(rt.scoped_raw_id(format!(
+                                "sidebar-rename-{session_id_string}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .icon(sidebar_icon("icons/vibex/pencil.svg"))
+                            .tooltip(strings.sidebar_rename)
+                            .disabled(mutation_pending)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if is_focal {
+                                    this.begin_sidebar_rename(
+                                        rename_session_id.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    this.begin_sidebar_rename_for_runtime(
+                                        rename_rt_id.clone(),
+                                        rename_session_id.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            })),
                         )
                         .child(
-                            Button::new(format!("sidebar-archive-{session_id_string}"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(sidebar_icon("icons/vibex/package.svg"))
-                                .tooltip(locale::text("Archive", "归档", "封存"))
-                                .disabled(session_archive_pending)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new(rt.scoped_raw_id(format!(
+                                "sidebar-archive-{session_id_string}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .icon(sidebar_icon("icons/vibex/package.svg"))
+                            .tooltip(locale::text("Archive", "归档", "封存"))
+                            .disabled(session_archive_pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_focal {
                                     this.archive_session(archive_session_id.clone(), cx)
-                                })),
+                                } else {
+                                    this.archive_session_for_runtime(
+                                        &archive_rt_id,
+                                        archive_session_id.clone(),
+                                        cx,
+                                    )
+                                }
+                            })),
                         ),
                 )
             });
@@ -93151,7 +96342,6 @@ impl VibexWorkbench {
                     .min_h_0()
                     .child(body),
             )
-            .contain_text_selection("child-agent-rail-selection-scope")
             .into_any_element()
     }
 
@@ -106066,7 +109256,7 @@ impl VibexWorkbench {
                     cx,
                 ));
             }
-            Some(panel.contain_text_selection("sidebar-selection-scope"))
+            Some(panel)
         } else {
             None
         };
@@ -110863,6 +114053,7 @@ const SIDEBAR_SESSION_ROW_STRIDE: f32 = SIDEBAR_SESSION_ROW_HEIGHT + SIDEBAR_SES
 /// that projection and resolve its own sessions while it lays them out instead
 /// of copying any of them.
 struct SidebarSessionRunSource {
+    rt: Rc<SidebarRuntimeRenderContext>,
     groups: Rc<Vec<SidebarProjectProjection>>,
     project_index: usize,
     /// `Some` when the rows belong to one worktree of the project.
@@ -111675,6 +114866,7 @@ fn sidebar_session_run(
             entity
                 .update(cx, |this, cx| {
                     this.render_sidebar_session(
+                        &build_source.rt,
                         session,
                         &build_source.project_scope_id,
                         build_source.reorder_enabled,
@@ -111695,6 +114887,7 @@ fn sidebar_session_run(
 /// Flushes the pending band of session rows into one run element.
 #[allow(clippy::too_many_arguments)]
 fn push_sidebar_session_run(
+    rt: &Rc<SidebarRuntimeRenderContext>,
     elements: &mut Vec<AnyElement>,
     run: &mut Vec<usize>,
     entity: &WeakEntity<VibexWorkbench>,
@@ -111714,6 +114907,7 @@ fn push_sidebar_session_run(
     elements.push(sidebar_session_run(
         entity.clone(),
         Rc::new(SidebarSessionRunSource {
+            rt: rt.clone(),
             groups: groups.clone(),
             project_index,
             workspace_index,
@@ -116784,132 +119978,6 @@ fn sidebar_session_matches_filter_on_date(
             && display_state == AgentSessionState::Error)
         || (posture_filters.contains(SidebarSessionFilter::Pinned)
             && pinned.contains(session.id.as_str()))
-}
-
-struct MirroredSidebarTreeContext {
-    runtime_id: String,
-    authority_key: String,
-    is_online: bool,
-    locale: locale::ResolvedLocale,
-    org_view: SidebarOrganizationView,
-    collapsed_projects: BTreeSet<String>,
-    collapsed_folders: BTreeSet<String>,
-    collapsed_groups: BTreeSet<String>,
-    projects_by_id: BTreeMap<String, SidebarProjectMirror>,
-    all_sessions_by_project: BTreeMap<String, Vec<SidebarSessionMirror>>,
-    filtered_sessions_by_project: BTreeMap<String, Vec<SidebarSessionMirror>>,
-    session_by_id: BTreeMap<String, SidebarSessionMirror>,
-    ordered_project_ids: Vec<String>,
-}
-
-fn parse_mirrored_session_state(
-    state: &str,
-    is_running: bool,
-    needs_attention: bool,
-) -> AgentSessionState {
-    match state {
-        "needs_input" => AgentSessionState::NeedsInput,
-        "running" => AgentSessionState::Running,
-        "initializing" => AgentSessionState::Initializing,
-        "error" => AgentSessionState::Error,
-        "closed" => AgentSessionState::Closed,
-        "archived" => AgentSessionState::Archived,
-        "idle" => AgentSessionState::Idle,
-        _ if needs_attention => AgentSessionState::NeedsInput,
-        _ if is_running => AgentSessionState::Running,
-        _ => AgentSessionState::Idle,
-    }
-}
-
-fn mirrored_session_matches_filter(
-    session: &SidebarSessionMirror,
-    filters: SidebarSessionFilters,
-    unread: &BTreeSet<String>,
-    pinned: &BTreeSet<String>,
-    today: chrono::NaiveDate,
-) -> bool {
-    if !filters.narrowed() {
-        return true;
-    }
-    if filters.contains(SidebarSessionFilter::Today) {
-        let activity_at_ms = session
-            .last_message_at_ms
-            .unwrap_or(session.updated_at_ms)
-            .max(session.created_at_ms);
-        let is_today = activity_at_ms > 0
-            && chrono::DateTime::<chrono::Utc>::from_timestamp_millis(activity_at_ms)
-                .is_some_and(|ts| ts.with_timezone(&chrono::Local).date_naive() == today);
-        if !is_today {
-            return false;
-        }
-    }
-    let posture_filters = filters.without(SidebarSessionFilter::Today);
-    if !posture_filters.narrowed() {
-        return true;
-    }
-    let display_state =
-        parse_mirrored_session_state(&session.state, session.is_running, session.needs_attention);
-    let running = matches!(
-        display_state,
-        AgentSessionState::Running | AgentSessionState::Initializing
-    );
-    (posture_filters.contains(SidebarSessionFilter::Running) && running)
-        || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
-            && display_state == AgentSessionState::NeedsInput)
-        || (posture_filters.contains(SidebarSessionFilter::Unread)
-            && !running
-            && display_state != AgentSessionState::NeedsInput
-            && display_state != AgentSessionState::Error
-            && unread.contains(session.id.as_str()))
-        || (posture_filters.contains(SidebarSessionFilter::Failed)
-            && display_state == AgentSessionState::Error)
-        || (posture_filters.contains(SidebarSessionFilter::Pinned)
-            && pinned.contains(session.id.as_str()))
-}
-
-fn sort_mirrored_sessions(
-    sessions: &mut [SidebarSessionMirror],
-    sort: SidebarSessionSort,
-    manual_order: &[String],
-) {
-    match sort {
-        SidebarSessionSort::Created => {
-            sessions.sort_by(|a, b| {
-                b.created_at_ms
-                    .cmp(&a.created_at_ms)
-                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-            });
-        }
-        SidebarSessionSort::Updated => {
-            sessions.sort_by(|a, b| {
-                let ta = a.last_message_at_ms.unwrap_or(a.updated_at_ms);
-                let tb = b.last_message_at_ms.unwrap_or(b.updated_at_ms);
-                tb.cmp(&ta).then_with(|| a.id.as_str().cmp(b.id.as_str()))
-            });
-        }
-        SidebarSessionSort::Title => {
-            sessions.sort_by(|a, b| {
-                a.title
-                    .to_lowercase()
-                    .cmp(&b.title.to_lowercase())
-                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-            });
-        }
-        SidebarSessionSort::Manual => {
-            let rank: BTreeMap<&str, usize> = manual_order
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (id.as_str(), i))
-                .collect();
-            sessions.sort_by(|a, b| {
-                let ra = rank.get(a.id.as_str()).copied().unwrap_or(usize::MAX);
-                let rb = rank.get(b.id.as_str()).copied().unwrap_or(usize::MAX);
-                ra.cmp(&rb)
-                    .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-            });
-        }
-    }
 }
 
 /// What a branch is holding back, in the sidebar's own words.
@@ -124847,11 +127915,24 @@ impl Render for VibexWorkbench {
             });
         }
         if let Some(target) = self.pending_new_session_workspace_setup.take() {
+            let open_project_menu = std::mem::take(&mut self.pending_new_session_open_project_menu);
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = workbench.update(cx, |this, cx| {
                     if this.new_session_open {
                         this.select_new_session_target(target, window, cx);
+                        if open_project_menu {
+                            this.set_new_session_project_menu_open(true, window, cx);
+                        }
+                    }
+                });
+            });
+        } else if std::mem::take(&mut self.pending_new_session_open_project_menu) {
+            let workbench = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = workbench.update(cx, |this, cx| {
+                    if this.new_session_open {
+                        this.set_new_session_project_menu_open(true, window, cx);
                     }
                 });
             });
@@ -136075,19 +139156,19 @@ mod tests {
                 "render_sidebar_group",
                 "    fn render_sidebar_group(",
                 "\n    fn build_sidebar_group_menu(",
-                "motion::hover_key(\"sidebar-group\",",
+                "\"sidebar-group\",",
             ),
             (
                 "render_sidebar_folder",
                 "    fn render_sidebar_folder(",
                 "\n    fn render_sidebar_project_appearance_popover(",
-                "motion::hover_key(\"sidebar-folder\",",
+                "\"sidebar-folder\",",
             ),
             (
                 "render_sidebar_project",
                 "    fn render_sidebar_project(",
                 "\n    fn render_sidebar_workspace(",
-                "motion::hover_key(\"sidebar-project\",",
+                "\"sidebar-project\",",
             ),
         ] {
             let body = source
@@ -136096,7 +139177,7 @@ mod tests {
                 .map(|(body, _)| body)
                 .unwrap_or_else(|| panic!("{name} should remain inspectable"));
             assert!(
-                body.contains(key_ns),
+                body.contains("motion::hover_key(") && body.contains(key_ns),
                 "{name} should allocate its own motion hover key"
             );
             assert!(
@@ -136240,28 +139321,28 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn build_sidebar_workspace_menu("))
             .map(|(body, _)| body)
             .expect("project menu builder should remain inspectable");
-        assert!(project_menu.contains("Self::bind_sidebar_context_menu_target("));
+        assert!(project_menu.contains("Self::bind_sidebar_context_menu_target_for_runtime("));
 
         let folder_menu = source
             .split_once("    fn build_sidebar_folder_menu(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_root_children("))
             .map(|(body, _)| body)
             .expect("folder menu builder should remain inspectable");
-        assert!(folder_menu.contains("Self::bind_sidebar_context_menu_target("));
+        assert!(folder_menu.contains("Self::bind_sidebar_context_menu_target_for_runtime("));
 
         let group_menu = source
             .split_once("    fn build_sidebar_group_menu(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_folder("))
             .map(|(body, _)| body)
             .expect("group menu builder should remain inspectable");
-        assert!(group_menu.contains("Self::bind_sidebar_context_menu_target("));
+        assert!(group_menu.contains("Self::bind_sidebar_context_menu_target_for_runtime("));
 
         let session_row = source
             .split_once("    fn render_sidebar_session(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_choice_popover("))
             .map(|(body, _)| body)
             .expect("session row renderer should remain inspectable");
-        assert!(session_row.contains("Self::bind_sidebar_context_menu_target("));
+        assert!(session_row.contains("Self::bind_sidebar_context_menu_target_for_runtime("));
 
         // Clearing the target from `on_hover` drops the highlight as soon as
         // the pointer moves from the row onto the popup menu itself.
@@ -136342,7 +139423,9 @@ mod tests {
 
         let workspace_toggle = source
             .split_once("    fn activate_and_toggle_sidebar_workspace(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn set_sidebar_organization_drop_target("))
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn set_sidebar_organization_drop_target_for_runtime(")
+            })
             .map(|(body, _)| body)
             .expect("workspace toggle should remain inspectable");
         assert!(workspace_toggle.contains("collapsed_workspace_ids"));
@@ -136395,20 +139478,20 @@ mod tests {
             .map(|(body, _)| body)
             .expect("project menu should remain inspectable");
 
-        assert!(picker.contains("Popover::new(format!(\"sidebar-project-logo-popover-"));
+        assert!(picker.contains("Popover::new(rt.scoped_id(\"sidebar-project-logo-popover\""));
         assert!(picker.contains(".anchor(Anchor::TopLeft)"));
         assert!(picker.contains("for logo in SidebarProjectLogo::ALL"));
         assert!(picker.contains(".flex_wrap()"));
         assert!(picker.contains("for color in SidebarProjectLogoColor::ALL"));
-        assert!(picker.contains("this.set_sidebar_project_logo("));
-        assert!(picker.contains("this.auto_select_sidebar_project_logo("));
-        assert!(picker.contains("this.randomize_sidebar_project_logo("));
-        assert!(picker.contains("this.set_sidebar_project_logo_color("));
-        assert!(picker.contains("this.choose_sidebar_project_custom_logo("));
-        assert!(picker.contains("this.clear_sidebar_project_custom_logo("));
+        assert!(picker.contains("this.set_sidebar_project_logo_for_runtime("));
+        assert!(picker.contains("this.auto_select_sidebar_project_logo_for_runtime("));
+        assert!(picker.contains("this.randomize_sidebar_project_logo_for_runtime("));
+        assert!(picker.contains("this.set_sidebar_project_logo_color_for_runtime("));
+        assert!(picker.contains("this.choose_sidebar_project_custom_logo_for_runtime("));
+        assert!(picker.contains("this.clear_sidebar_project_custom_logo_for_runtime("));
         assert!(picker.contains("Upload image"));
         let chooser = source
-            .split_once("    fn choose_sidebar_project_custom_logo(")
+            .split_once("    fn choose_sidebar_project_custom_logo_for_runtime(")
             .and_then(|(_, tail)| {
                 tail.split_once("\n    fn render_sidebar_project_appearance_popover(")
             })
@@ -136418,7 +139501,7 @@ mod tests {
         assert!(project.contains("sidebar-project-logo-trigger-"));
         assert!(project.contains("render_sidebar_project_appearance_popover("));
         assert!(menu.contains("Customize Logo"));
-        assert!(menu.contains("set_sidebar_project_appearance_popover("));
+        assert!(menu.contains("set_sidebar_project_appearance_popover_for_runtime("));
     }
 
     #[test]
@@ -136918,7 +140001,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once(".on_click(move |_, window, cx|"))
             .map(|(body, _)| body)
             .expect("sidebar session delete menu item should remain inspectable");
-        assert!(menu.contains(".disabled(session_deletion_pending)"));
+        assert!(menu.contains(".disabled(!editable || session_deletion_pending)"));
         assert!(!menu.contains("mutation_pending"));
     }
 
@@ -136929,7 +140012,7 @@ mod tests {
     fn sidebar_session_hover_actions_archive_instead_of_delete() {
         let source = include_str!("app.rs");
         let row_actions = source
-            .split_once("format!(\"sidebar-session-actions-{session_id_string}\")")
+            .split_once("\"sidebar-session-actions-{session_id_string}\"")
             .and_then(|(_, tail)| {
                 tail.split_once("if let (Some(offset), Some(animation_id)) = (reorder_offset")
             })
@@ -136937,7 +140020,7 @@ mod tests {
             .expect("sidebar session row actions should remain inspectable");
 
         assert!(
-            row_actions.contains("format!(\"sidebar-archive-{session_id_string}\")"),
+            row_actions.contains("\"sidebar-archive-{session_id_string}\""),
             "the hover action should archive the row"
         );
         assert!(row_actions.contains("icons/vibex/package.svg"));
@@ -137001,7 +140084,7 @@ mod tests {
             .expect("the sidebar archive item should remain inspectable");
 
         assert!(archive.contains(".icon(sidebar_icon(\"icons/vibex/package.svg\"))"));
-        assert!(archive.contains(".disabled(archive_pending)"));
+        assert!(archive.contains(".disabled(!editable || archive_pending)"));
         assert!(archive.contains("archive_targets.clone()"));
         assert!(archive.contains("Some(session_ids) => {"));
         assert!(archive.contains("this.archive_sessions(session_ids, cx)"));
@@ -140417,9 +143500,9 @@ mod tests {
     fn sidebar_drop_keeps_the_last_valid_target_until_release() {
         let source = include_str!("app.rs");
         let setter = source
-            .split_once("    fn set_sidebar_organization_drop_target(")
+            .split_once("    fn set_sidebar_organization_drop_target_for_runtime(")
             .and_then(|(_, tail)| {
-                tail.split_once("\n    fn set_sidebar_organization_root_drop_target(")
+                tail.split_once("\n    fn set_sidebar_organization_root_drop_target_for_runtime(")
             })
             .map(|(body, _)| body)
             .expect("organization drop target setter should remain inspectable");
@@ -140704,13 +143787,13 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_project("))
             .map(|(body, _)| body)
             .expect("folder renderer should remain inspectable");
-        assert!(folder.contains("let folder_starts_sessions = self"));
+        assert!(folder.contains("let folder_starts_sessions = rt"));
         assert!(folder.contains("is_some_and(|folder| folder.project_id.is_some())"));
         assert!(folder.contains(".when(folder_starts_sessions, |this| {"));
         // The actions are a row: a column would stack the glyphs the moment a
         // second one joins the folder menu.
         assert!(folder.contains(
-            "h_flex()\n                                        .id(format!(\"sidebar-folder-actions-{folder_id}\"))"
+            "h_flex()\n                                        .id(rt.scoped_raw_id(format!(\n                                            \"sidebar-folder-actions-{folder_id}\"\n                                        )))"
         ));
         assert!(folder.contains("sidebar-folder-new-{folder_id}"));
         assert!(folder.contains("IconName::Plus"));
@@ -140899,13 +143982,17 @@ mod tests {
         ));
 
         assert!(folder.contains("sidebar_selection_state(&folder_batch_ids"));
-        assert!(folder.contains(".when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())"));
-        assert!(folder.contains(".id(format!(\"sidebar-folder-select-{folder_id}\"))"));
+        assert!(folder.contains(".when(batch_mode, |this| this.pl(px(28.0)).pr_2())"));
+        assert!(
+            folder
+                .contains(".id(rt.scoped_raw_id(format!(\"sidebar-folder-select-{folder_id}\")))")
+        );
         assert!(folder.contains(
             ".absolute()\n                        .left_2()\n                        .top(px(9.0))"
         ));
         assert!(folder.contains("sidebar_selection_indicator(folder_batch_state, cx)"));
-        assert!(folder.contains("this.toggle_batch_sessions(folder_batch_ids.clone(), cx);"));
+        assert!(folder.contains("this.toggle_batch_sessions_for_runtime("));
+        assert!(folder.contains("folder_batch_ids.clone(),"));
         // The row's own click expands the folder, so the checkbox has to stop
         // the click at the control.
         assert!(folder.contains("cx.stop_propagation();"));
@@ -140988,7 +144075,9 @@ mod tests {
         assert!(posture.contains("AgentSessionState::Idle"));
         assert!(!posture.contains("AgentSessionState::Running"));
 
-        assert!(row.contains("self.scheduled_message_at_for_row(&session.id, display_state)"));
+        assert!(
+            row.contains("self.scheduled_message_at_for_row(Some(rt), &session.id, display_state)")
+        );
         assert!(row.contains(".pending_scheduled_session_title(session)"));
         assert!(row.contains(".child(row_title)"));
 
@@ -141001,16 +144090,14 @@ mod tests {
             .map(|(body, _)| body)
             .expect("the status column should remain inspectable");
         assert!(
-            column.contains(
-                "self.render_scheduled_session_indicator(session_id.as_str(), at_ms, cx)"
-            )
+            column.contains("self.render_scheduled_session_indicator(id_key.as_str(), at_ms, cx)")
         );
         assert!(
             column.contains("message_schedule::format_schedule_countdown("),
             "a waiting row reads as the time left to wait"
         );
         let mark = column
-            .find("Some(self.render_scheduled_session_indicator(session_id.as_str(), at_ms, cx))")
+            .find("Some(self.render_scheduled_session_indicator(id_key.as_str(), at_ms, cx))")
             .expect("the column should render the scheduled indicator");
         let spinner = column
             .find("sidebar_session_state_mark(")
@@ -141221,8 +144308,10 @@ mod tests {
             .map(|(body, _)| body)
             .expect("session drag setup should remain inspectable");
         let drop = source
-            .split_once("    fn apply_sidebar_organization_drop(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn sidebar_organization_drop_position("))
+            .split_once("    fn apply_sidebar_organization_drop_for_runtime(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn sidebar_organization_drop_position_for_runtime(")
+            })
             .map(|(body, _)| body)
             .expect("organization drop should remain inspectable");
 
@@ -141242,8 +144331,10 @@ mod tests {
             .map(|(body, _)| body)
             .expect("session reorder should remain inspectable");
         let drop = source
-            .split_once("    fn apply_sidebar_organization_drop(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn sidebar_organization_drop_position("))
+            .split_once("    fn apply_sidebar_organization_drop_for_runtime(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn sidebar_organization_drop_position_for_runtime(")
+            })
             .map(|(body, _)| body)
             .expect("organization drop should remain inspectable");
 
@@ -141286,8 +144377,10 @@ mod tests {
     fn sidebar_organization_drop_preserves_target_folder_collapsed_state() {
         let source = include_str!("app.rs");
         let drop = source
-            .split_once("    fn apply_sidebar_organization_drop(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn sidebar_organization_drop_position("))
+            .split_once("    fn apply_sidebar_organization_drop_for_runtime(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn sidebar_organization_drop_position_for_runtime(")
+            })
             .map(|(body, _)| body)
             .expect("organization drop should remain inspectable");
 
@@ -142731,7 +145824,9 @@ mod tests {
         let source = include_str!("app.rs");
         let workspace_toggle = source
             .split_once("    fn activate_and_toggle_sidebar_workspace(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn set_sidebar_organization_drop_target("))
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn set_sidebar_organization_drop_target_for_runtime(")
+            })
             .map(|(body, _)| body)
             .expect("workspace toggle should remain inspectable");
         assert!(
@@ -142797,7 +145892,8 @@ mod tests {
         assert!(sidebar_session.contains("prefix: \"sidebar-session\","));
         assert!(sidebar_session.contains("self.render_sidebar_status_column("));
         assert!(
-            sidebar_session.contains("let scheduled_at_ms = self.scheduled_message_at_for_row(")
+            sidebar_session.contains("let scheduled_at_ms =")
+                && sidebar_session.contains("self.scheduled_message_at_for_row(")
         );
         assert!(sidebar_session.contains(".child(status_column)"));
         assert!(sidebar_session.contains("icons/vibex/pin.svg"));
@@ -153729,7 +156825,7 @@ mod tests {
         );
 
         let row = source
-            .split_once("        let row_title = self")
+            .split_once("        let row_title = if is_focal {")
             .map(|(_, tail)| tail)
             .expect("the sidebar row title should remain inspectable");
         let row = &row[..row.find(';').expect("the row title ends its statement")];
@@ -160013,26 +163109,40 @@ Intro paragraph.
     #[test]
     fn mirrored_sessions_honor_auto_continue_live_state_and_refresh_on_session_events() {
         let source = include_str!("app.rs");
+        let sidebar_store_source = include_str!("sidebar_store.rs");
 
-        let mirrored_fn = source
-            .split_once("    fn render_mirrored_session(")
+        let prod_source = source
+            .split_once("\n#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(source);
+        assert!(
+            !prod_source.contains("fn render_mirrored_session("),
+            "mirrored sessions now render through the unified render_sidebar_session pipeline"
+        );
+        let session_fn = source
+            .split_once("    fn render_sidebar_session(")
             .and_then(|(_, tail)| {
                 tail.split_once("\n    /// Remote twin of [`Self::attach_event_stream`]")
+                    .or_else(|| tail.split_once("\n    fn render_"))
             })
             .map(|(body, _)| body)
-            .expect("render_mirrored_session should remain inspectable");
+            .expect("render_sidebar_session should remain inspectable");
         assert!(
-            mirrored_fn
-                .contains(".auto_continue_session_enabled(&sid_str, session.project_id.as_str())"),
-            "mirrored session rows must read auto_continue_enabled from org_view so the running spinner uses the right color"
+            session_fn.contains("rt.session_auto_continue_enabled("),
+            "unified session rows must read auto_continue_enabled from SidebarRuntimeRenderContext so non-focal runtimes match focal status color"
         );
         assert!(
-            mirrored_fn.contains(".auto_continue_paused_session_ids"),
-            "mirrored session rows must mirror auto_continue_paused state"
+            session_fn.contains("rt.session_auto_continue_paused("),
+            "unified session rows must read auto_continue_paused from SidebarRuntimeRenderContext"
         );
         assert!(
-            !mirrored_fn.contains("auto_continue_enabled: false"),
-            "mirrored session rows must not hardcode auto_continue_enabled to false"
+            sidebar_store_source.contains("self.org_view.auto_continue_session_ids")
+                && sidebar_store_source.contains(".auto_continue_session_overrides"),
+            "SidebarRuntimeRenderContext must delegate non-focal auto_continue_enabled to org_view"
+        );
+        assert!(
+            sidebar_store_source.contains(".auto_continue_paused_session_ids"),
+            "SidebarRuntimeRenderContext must delegate non-focal auto_continue_paused to org_view"
         );
 
         let mirror_pump = source
@@ -160825,15 +163935,22 @@ Intro paragraph.
             .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_session("))
             .map(|(body, _)| body)
             .expect("sidebar workspace renderer should remain inspectable");
+        let workspace_trimmed = workspace
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n");
 
         assert!(source.contains("const SIDEBAR_WORKSPACE_STATUS_TOP_OFFSET: f32 = 4.0;"));
         assert!(source.contains("const SIDEBAR_ICON_TITLE_GAP: f32 = 4.0;"));
-        assert!(workspace.contains(".items_start()\n                            .justify_center()\n                            .pt(px(SIDEBAR_WORKSPACE_STATUS_TOP_OFFSET))"));
+        assert!(workspace_trimmed.contains(
+            ".items_start()\n.justify_center()\n.pt(px(SIDEBAR_WORKSPACE_STATUS_TOP_OFFSET))"
+        ));
         assert!(workspace.contains("let workspace_title_color = if selected"));
         assert!(workspace.contains(".text_color(workspace_title_color)"));
         assert!(workspace.contains(".text_base()"));
-        assert!(workspace.contains(
-            ".group_hover(&hover_group, |style| {\n                                        style.text_color(cx.theme().sidebar_foreground)"
+        assert!(workspace_trimmed.contains(
+            ".group_hover(&hover_group, |style| {\nstyle.text_color(cx.theme().sidebar_foreground)"
         ));
 
         let project = source
@@ -160853,8 +163970,13 @@ Intro paragraph.
             .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_session("))
             .map(|(body, _)| body)
             .expect("sidebar workspace renderer should remain inspectable");
-        assert!(workspace.contains(
-            "h_flex()\n                    .id(format!(\"sidebar-workspace-actions-{workspace_id}\"))"
+        let workspace_compact = workspace
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(workspace_compact.contains(
+            "h_flex().id(rt.scoped_raw_id(format!(\"sidebar-workspace-actions-{workspace_id}\")))"
         ));
 
         let rename = source
@@ -160901,7 +164023,7 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("sidebar workspace renderer should remain inspectable");
         let row = workspace
-            .split_once("        let row = div()")
+            .split_once("        let row =")
             .and_then(|(_, tail)| tail.split_once("\n        if collapsed {"))
             .map(|(body, _)| body)
             .expect("worktree row should remain inspectable");
@@ -160981,7 +164103,7 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("sidebar renderer should remain inspectable");
         assert!(!sidebar.contains("render_delegated_page_action"));
-        assert!(sidebar.contains("let mut single_elements = self.render_sidebar_root_children("));
+        assert!(sidebar.contains("let single_elements = self.render_sidebar_root_children("));
 
         let refresh = source
             .split_once("    fn refresh_delegated_sessions(")
@@ -161421,7 +164543,11 @@ Intro paragraph.
         // at a time. A group that never chose follows its project default, so
         // the row resolves the effective answer once and both the ring and the
         // menu read it.
-        assert!(group_row.contains(".unwrap_or_else(|| self.project_auto_continue_enabled_for("));
+        assert!(
+            group_row.contains(
+                ".unwrap_or_else(|| rt.project_auto_continue_enabled(&group.project_id))"
+            )
+        );
         assert!(group_row.contains("auto_continue,"));
         assert!(!group_row.contains("rotate-ccw.svg"));
 
@@ -162366,7 +165492,7 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("folder renderer should remain inspectable");
         assert!(folder.contains("DragMoveEvent<SidebarGroupDrag>"));
-        assert!(folder.contains("SidebarOrganizationItem::Group(drag.group_id.clone())"));
+        assert!(folder.contains("SidebarOrganizationItem::Group(drag_group_id)"));
         assert!(folder.contains(".on_drop(cx.listener(|this, drag: &SidebarGroupDrag"));
 
         // The group row orders itself against other groups, the session row
@@ -162385,9 +165511,8 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("project renderer should remain inspectable");
         assert!(project.contains("DragMoveEvent<SidebarGroupDrag>"));
-        assert!(
-            project.contains("SidebarOrganizationScope::Project(project_root_target_project_id")
-        );
+        assert!(project.contains("SidebarOrganizationScope::Project("));
+        assert!(project.contains("project_root_target_project_id.clone()"));
 
         let sidebar = source
             .split_once("    fn render_agent_sidebar(")
@@ -162708,10 +165833,9 @@ Intro paragraph.
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_choice_popover("))
             .map(|(body, _)| body)
             .expect("session row renderer should remain inspectable");
-        assert!(
-            session_row
-                .contains("let move_selected = self.sidebar_row_is_move_selected(&session_item);")
-        );
+        assert!(session_row.contains(
+            "let move_selected = is_focal && self.sidebar_row_is_move_selected(&session_item);"
+        ));
 
         let group_drop = source
             .split_once("    fn dragged_group_session_ids(")
@@ -162790,9 +165914,8 @@ Intro paragraph.
             .and_then(|(_, tail)| tail.split_once("\n    /// Applies the group half"))
             .map(|(body, _)| body)
             .expect("session drag finish should remain inspectable");
-        assert!(
-            finish.contains("let group_ids = self.dragged_group_session_ids(&state.session_ids);")
-        );
+        assert!(finish.contains("let group_ids = if is_focal {"));
+        assert!(finish.contains("self.dragged_group_session_ids(&state.session_ids)"));
         assert!(finish.contains("self.apply_sidebar_session_group_drop(&group_ids,"));
         assert!(!finish.contains("apply_sidebar_session_group_drop(&state.session_ids"));
 
@@ -167926,8 +171049,1270 @@ mod route_picker_tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn "))
             .map(|(body, _)| body)
             .expect("reset_authority_state should remain inspectable");
-        assert!(reset.contains("self.remote_sidebar_organization_revision = None;"));
-        assert!(reset.contains("self.pending_remote_sidebar_mutations.clear();"));
+        assert!(
+            !reset.contains("sidebar_store.disconnect_runtime")
+                && !reset.contains("clear_pending_mutations"),
+            "switching focal authority must not discard queued sidebar mutations for other online runtimes"
+        );
+        assert!(reset.contains("self.invalidate_sidebar_projection_cache();"));
+    }
+
+    #[gpui::test]
+    fn sidebar_store_preserves_remote_mutations_across_authority_switches_and_isolates_projections(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            assert!(ui_state.sidebar.organization.create_folder(
+                "local-folder",
+                "Local Old",
+                Some("project_local".to_string()),
+                None,
+            ));
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            // Seed a remote-b arrangement and mirror, plus a warm projection cache for remote-a.
+            let project_b = ProjectId::parse("project_remote_b").unwrap();
+            let ws_b = vibex_core::WorkspaceId::parse("workspace_remote_b").unwrap();
+            this.ui_state
+                .sidebar
+                .mutate_arrangement_for("server:remote-b", |arrangement| {
+                    assert!(arrangement.organization.create_folder(
+                        "folder-b",
+                        "Before B",
+                        Some(project_b.as_str().to_string()),
+                        None,
+                    ));
+                });
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-b".to_string(),
+                display_name: "Remote B".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: project_b.clone(),
+                    name: "Project B".to_string(),
+                    root_path: "/srv/project-b".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: ws_b,
+                    project_id: project_b,
+                    root_path: "/srv/project-b".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: Vec::new(),
+                session_groups: Vec::new(),
+                organization: Some(
+                    this.sidebar_organization_view_for("server:remote-b")
+                        .to_remote(),
+                ),
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+            let cached_a = Rc::new(Vec::new());
+            this.sidebar_store
+                .store_projection("remote-a", cached_a.clone());
+            let rev_a_before = this.sidebar_store.projection_revision("remote-a");
+
+            // Queue 3 mutations on remote-b directly without switching focal authority.
+            for (idx, name) in ["Step 1", "Step 2", "Step 3"].into_iter().enumerate() {
+                this.sidebar_store.enqueue_mutation(
+                    "remote-b",
+                    PendingRemoteSidebarMutation {
+                        mutation: vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                            folder_id: "folder-b".to_string(),
+                            name: name.to_string(),
+                        },
+                        authority_key: "server:remote-b".to_string(),
+                        local_created_folder_id: None,
+                        local_created_group_id: None,
+                        local_enqueued_message_id: None,
+                    },
+                );
+                assert_eq!(
+                    this.sidebar_store.mutation_epoch("remote-b"),
+                    idx as u64 + 1
+                );
+            }
+            assert!(this.sidebar_store.has_in_flight_mutations("remote-b"));
+
+            // Switch focal authority away (reset_authority_state + activate_sidebar_authority).
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-a", cx);
+
+            // Remote B's 3 queued mutations and sync generation must survive untouched.
+            assert_eq!(
+                this.sidebar_store
+                    .get("remote-b")
+                    .map(|entry| entry.pending_mutations.len()),
+                Some(3),
+                "focal authority switch must not drop another runtime's pending sidebar mutations"
+            );
+            assert_eq!(this.sidebar_store.sync_generation("remote-b"), 0);
+
+            // A stale mirror poll for remote-b while mutations are in flight must not clobber
+            // remote-b's optimistic organization.
+            let mut stale_mirror = this.sidebar_mirrors.get("remote-b").unwrap().clone();
+            stale_mirror.organization = Some(vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 0,
+                folders: vec![vibex_core::RemoteSidebarFolder {
+                    id: "folder-b".to_string(),
+                    name: "Stale Server Name".to_string(),
+                    project_id: Some("project_remote_b".to_string()),
+                    workspace_id: None,
+                    auto_archive_after_days: None,
+                }],
+                ..Default::default()
+            });
+            let preserve_org = this.sidebar_store.has_in_flight_mutations("remote-b");
+            assert!(preserve_org);
+            this.sidebar_mirrors
+                .upsert_with_barrier(stale_mirror, preserve_org);
+            assert_eq!(
+                this.sidebar_mirrors
+                    .get("remote-b")
+                    .and_then(|m| m.organization.as_ref())
+                    .and_then(|org| org.folders.first())
+                    .map(|f| f.name.as_str()),
+                Some("Before B"),
+                "anti-rebound barrier must protect optimistic organization while queue is non-empty"
+            );
+
+            // Editing parked LOCAL_RUNTIME_ID via the unified runtime mutation entrypoint works
+            // while focal authority stays on remote-a, and never invalidates remote-a's cache.
+            this.enqueue_sidebar_mutation_for_runtime(
+                LOCAL_RUNTIME_ID,
+                vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                    folder_id: "local-folder".to_string(),
+                    name: "Local Renamed While Parked".to_string(),
+                },
+                cx,
+            )
+            .expect("parked local mutation via unified entrypoint should succeed");
+            assert_eq!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .organization
+                    .folder("local-folder")
+                    .map(|f| f.name.as_str()),
+                Some("Local Renamed While Parked")
+            );
+            assert_eq!(this.ui_state.sidebar.active_authority(), "server:remote-a");
+            assert_eq!(
+                this.sidebar_store.projection_revision("remote-a"),
+                rev_a_before,
+                "invalidating local projection must not bump remote-a's projection revision"
+            );
+            assert!(
+                this.sidebar_store
+                    .cached_projection("remote-a")
+                    .is_some_and(|rc| Rc::ptr_eq(&rc, &cached_a)),
+                "remote-a's cached projection must stay warm when local or remote-b changes"
+            );
+
+            // Explicitly disconnecting remote-b clears only remote-b's queue and bumps its generation.
+            this.sidebar_store.disconnect_runtime("remote-b");
+            assert!(!this.sidebar_store.has_in_flight_mutations("remote-b"));
+            assert_eq!(this.sidebar_store.sync_generation("remote-b"), 1);
+            assert_eq!(this.sidebar_store.sync_generation("remote-a"), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn phase3_direct_non_focal_edits_isolate_focal_state_and_offline_collapse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            assert!(ui_state.sidebar.organization.create_folder(
+                "folder_shared",
+                "Local Folder",
+                Some("project_shared".to_string()),
+                None,
+            ));
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let shared_project = ProjectId::parse("project_shared").unwrap();
+            let primary_ws = vibex_core::WorkspaceId::parse("workspace_primary").unwrap();
+            let worktree_ws = vibex_core::WorkspaceId::parse("workspace_worktree").unwrap();
+            let shared_session = VibexSessionId::parse("session_shared").unwrap();
+            let wt_session = VibexSessionId::parse("session_worktree").unwrap();
+            let local_selected = VibexSessionId::parse("session_focal_selected").unwrap();
+            this.selected_session_id = Some(local_selected.clone());
+
+            // Seed offline remote-b with the SAME project/folder/session IDs plus a worktree.
+            this.ui_state
+                .sidebar
+                .mutate_arrangement_for("server:remote-b", |arrangement| {
+                    assert!(arrangement.organization.create_folder(
+                        "folder_shared",
+                        "Remote B Folder",
+                        Some(shared_project.as_str().to_string()),
+                        None,
+                    ));
+                });
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-b".to_string(),
+                display_name: "Remote B".to_string(),
+                is_live: false,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: shared_project.clone(),
+                    name: "Shared Project".to_string(),
+                    root_path: "/srv/shared".to_string(),
+                }],
+                workspaces: vec![
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: primary_ws.clone(),
+                        project_id: shared_project.clone(),
+                        root_path: "/srv/shared".to_string(),
+                        branch: Some("main".to_string()),
+                        is_worktree: false,
+                    },
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: worktree_ws.clone(),
+                        project_id: shared_project.clone(),
+                        root_path: "/srv/shared/.worktrees/feat".to_string(),
+                        branch: Some("feat/phase3".to_string()),
+                        is_worktree: true,
+                    },
+                ],
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: shared_session.clone(),
+                        workspace_id: primary_ws.clone(),
+                        project_id: shared_project.clone(),
+                        title: "Remote Shared Session".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        last_message_at_ms: Some(200),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: wt_session.clone(),
+                        workspace_id: worktree_ws.clone(),
+                        project_id: shared_project.clone(),
+                        title: "Remote Worktree Session".to_string(),
+                        agent_id: "claude".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 150,
+                        updated_at_ms: 250,
+                        last_message_at_ms: Some(250),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                ],
+                session_groups: Vec::new(),
+                organization: Some(
+                    this.sidebar_organization_view_for("server:remote-b")
+                        .to_remote(),
+                ),
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+
+            // 1. Same-ID cross-runtime UI state isolation (rename, context menu, appearance popover).
+            this.sidebar_rename_runtime_id = Some("remote-b".to_string());
+            assert!(this.sidebar_rename_runtime_matches("remote-b"));
+            assert!(!this.sidebar_rename_runtime_matches(LOCAL_RUNTIME_ID));
+
+            this.sidebar_context_menu_runtime_id = Some("remote-b".to_string());
+            assert!(this.sidebar_context_menu_runtime_matches("remote-b"));
+            assert!(!this.sidebar_context_menu_runtime_matches(LOCAL_RUNTIME_ID));
+
+            this.set_sidebar_project_appearance_popover_for_runtime(
+                Some("remote-b".to_string()),
+                Some(shared_project.as_str().to_string()),
+                cx,
+            );
+            assert!(this.sidebar_project_appearance_popover_matches("remote-b", "project_shared"));
+            assert!(!this.sidebar_project_appearance_popover_matches(
+                LOCAL_RUNTIME_ID,
+                "project_shared"
+            ));
+
+            // 2. Unified offline projection preserves Detailed worktree hierarchy and caches per runtime.
+            let offline_rt = this.sidebar_runtime_render_context("remote-b", false, false);
+            assert!(!offline_rt.editable);
+            assert!(!offline_rt.is_focal);
+            let offline_groups = this.sidebar_workspace_groups_for_runtime("remote-b", "");
+            assert_eq!(offline_groups.len(), 1);
+            assert_eq!(
+                offline_groups[0].workspaces.len(),
+                2,
+                "unified offline projection must preserve both primary and worktree workspaces"
+            );
+            assert!(
+                offline_groups[0]
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.workspace.id == worktree_ws && ws.sessions.len() == 1)
+            );
+            assert!(this.sidebar_store.cached_projection("remote-b").is_some());
+
+            // 3. Offline remote runtime rejects write mutations, while local collapse/expand still works.
+            let write_err = this.enqueue_sidebar_mutation_for_runtime(
+                "remote-b",
+                vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                    folder_id: "folder_shared".to_string(),
+                    name: "Should Not Apply Offline".to_string(),
+                },
+                cx,
+            );
+            assert!(
+                write_err.is_err(),
+                "offline remote runtime with no backend must reject write mutations"
+            );
+            assert_eq!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-b")
+                    .organization
+                    .folder("folder_shared")
+                    .map(|f| f.name.as_str()),
+                Some("Remote B Folder")
+            );
+            assert!(!this.sidebar_store.has_in_flight_mutations("remote-b"));
+
+            this.toggle_sidebar_project_for_runtime("remote-b", "project_shared", cx);
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-b")
+                    .collapsed_project_ids
+                    .contains("project_shared"),
+                "offline runtime must still permit local collapse/expand"
+            );
+            assert!(
+                !this
+                    .ui_state
+                    .sidebar
+                    .collapsed_project_ids
+                    .contains("project_shared"),
+                "toggling offline remote-b project must not collapse focal local project with the same ID"
+            );
+            assert_eq!(this.selected_session_id, Some(local_selected.clone()));
+
+            // 4. Cross-runtime drag target mismatch is rejected.
+            let moving = vec![SidebarOrganizationItem::Session(
+                shared_session.as_str().to_string(),
+            )];
+            this.set_sidebar_organization_drop_target_for_runtime(
+                "remote-b".to_string(),
+                moving.clone(),
+                SidebarOrganizationItem::Folder("folder_shared".to_string()),
+                SidebarOrganizationDropPosition::Into,
+                cx,
+            );
+            assert!(this.sidebar_organization_drop_target.is_some());
+            assert!(
+                !this.apply_sidebar_organization_drop_for_runtime(LOCAL_RUNTIME_ID, &moving, cx),
+                "drop target set on remote-b must not apply to focal local runtime"
+            );
+
+            // 5. Direct non-focal online edits (parked LOCAL_RUNTIME_ID while focal is server:remote-a)
+            //    mutate LOCAL_RUNTIME_ID's arrangement and mirror without disturbing focal state.
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: LOCAL_RUNTIME_ID.to_string(),
+                display_name: "Local".to_string(),
+                is_live: true,
+                synced_at_ms: Some(2_000),
+                projects: vec![SidebarProjectMirror {
+                    id: shared_project.clone(),
+                    name: "Local Shared Project".to_string(),
+                    root_path: "/local/shared".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: primary_ws.clone(),
+                    project_id: shared_project.clone(),
+                    root_path: "/local/shared".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![crate::sidebar_mirror::SidebarSessionMirror {
+                    id: shared_session.clone(),
+                    workspace_id: primary_ws.clone(),
+                    project_id: shared_project.clone(),
+                    title: "Local Shared Session".to_string(),
+                    agent_id: "codex".to_string(),
+                    state: "idle".to_string(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    last_message_at_ms: Some(200),
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    needs_attention: false,
+                    is_running: false,
+                }],
+                session_groups: Vec::new(),
+                organization: Some(this.sidebar_organization_view().to_remote()),
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+            this.activate_sidebar_authority("server:remote-a", cx);
+            assert_eq!(this.ui_state.sidebar.active_authority(), "server:remote-a");
+
+            let (created_folder_id, _) = this
+                .enqueue_sidebar_mutation_for_runtime_with_ids(
+                    LOCAL_RUNTIME_ID,
+                    vibex_core::RemoteSidebarOrganizationMutation::CreateFolder {
+                        name: "Direct Non-Focal Folder".to_string(),
+                        project_id: Some("project_shared".to_string()),
+                        workspace_id: None,
+                        parent_folder_id: None,
+                    },
+                    cx,
+                )
+                .expect("creating folder on non-focal online local runtime should succeed");
+            this.enqueue_sidebar_mutation_for_runtime(
+                LOCAL_RUNTIME_ID,
+                vibex_core::RemoteSidebarOrganizationMutation::SetSessionPinned {
+                    session_id: shared_session.as_str().to_string(),
+                    pinned: true,
+                },
+                cx,
+            )
+            .expect("pinning session on non-focal online local runtime should succeed");
+            this.set_sidebar_organization_drop_target_for_runtime(
+                LOCAL_RUNTIME_ID.to_string(),
+                moving.clone(),
+                SidebarOrganizationItem::Folder(created_folder_id.clone()),
+                SidebarOrganizationDropPosition::Into,
+                cx,
+            );
+            assert!(this.apply_sidebar_organization_drop_for_runtime(
+                LOCAL_RUNTIME_ID,
+                &moving,
+                cx
+            ));
+
+            // Verify parked LOCAL_RUNTIME_ID updated both arrangement and mirror...
+            let local_arrangement = this
+                .ui_state
+                .sidebar
+                .arrangement_for(SidebarUiState::LOCAL_AUTHORITY);
+            assert_eq!(
+                local_arrangement
+                    .organization
+                    .folder(&created_folder_id)
+                    .map(|f| f.name.as_str()),
+                Some("Direct Non-Focal Folder")
+            );
+            assert!(
+                local_arrangement
+                    .pinned_session_ids
+                    .contains(shared_session.as_str())
+            );
+            assert_eq!(
+                local_arrangement
+                    .organization
+                    .parent_of(&SidebarOrganizationItem::Session(
+                        shared_session.as_str().to_string()
+                    )),
+                Some(created_folder_id.clone())
+            );
+            assert!(
+                this.sidebar_mirrors
+                    .get(LOCAL_RUNTIME_ID)
+                    .and_then(|m| m.organization.as_ref())
+                    .is_some_and(|org| org.pinned_session_ids.contains(&shared_session.as_str().to_string()))
+            );
+
+            // ...while focal server:remote-a workbench stayed completely untouched.
+            assert_eq!(this.ui_state.sidebar.active_authority(), "server:remote-a");
+            assert_eq!(this.selected_session_id, Some(local_selected));
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .organization
+                    .folder(&created_folder_id)
+                    .is_none()
+            );
+            assert!(
+                !this
+                    .ui_state
+                    .sidebar
+                    .pinned_session_ids
+                    .contains(shared_session.as_str())
+            );
+        });
+    }
+
+    fn phase4_test_registered_runtime(id: &str, name: &str) -> RegisteredRuntime {
+        let credential = crate::remote_client::DesktopRemoteCredential {
+            schema_version: "1".to_string(),
+            record: vibex_remote_client::RemoteCredentialRecord {
+                server_url: "http://127.0.0.1:18765".to_string(),
+                auth: vibex_core::RemoteAuthProof {
+                    device_id: vibex_core::DeviceId::new(),
+                    auth_token: "token".to_string(),
+                },
+                device_identity_public_key: "pub".to_string(),
+                server_identity_public_key: Some("srv".to_string()),
+            },
+            identity_private_key: "priv".to_string(),
+            expected_server_id: id.to_string(),
+            allow_insecure_local_dev: true,
+            display_name: Some(name.to_string()),
+            server_kind: vibex_core::RemoteServerKind::Headless,
+            pinned_tls_certificate_der: None,
+            relay: None,
+        };
+        RegisteredRuntime {
+            id: id.to_string(),
+            display_name: Some(name.to_string()),
+            credential,
+            added_at_ms: 100,
+            last_connected_at_ms: None,
+            auto_connect: false,
+        }
+    }
+
+    #[gpui::test]
+    fn phase4_tabs_and_grouped_toolbar_routing_respect_target_runtime_and_offline_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(gpui_tokio::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            // Register remote-a (focal) and remote-c (offline) alongside parked online local.
+            this.runtime_registry
+                .runtimes
+                .push(phase4_test_registered_runtime("remote-a", "Remote A"));
+            this.runtime_registry
+                .runtimes
+                .push(phase4_test_registered_runtime("remote-c", "Remote C"));
+            this.runtime_registry.active_runtime_id = "remote-a".to_string();
+            this.activate_sidebar_authority("server:remote-a", cx);
+
+            let focal_proj = ProjectId::parse("project_focal_a").unwrap();
+            let focal_ws = vibex_core::WorkspaceId::parse("workspace_focal_a").unwrap();
+            let focal_sess = VibexSessionId::parse("session_focal_a").unwrap();
+            this.workspaces = vec![(
+                ProjectRecord {
+                    id: focal_proj.clone(),
+                    name: "Focal A".to_string(),
+                    root_path: "/srv/focal-a".to_string(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                WorkspaceRecord {
+                    id: focal_ws.clone(),
+                    project_id: focal_proj.clone(),
+                    root_path: "/srv/focal-a".to_string(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            )];
+            this.sessions_loaded = true;
+            this.selected_session_id = Some(focal_sess.clone());
+
+            let local_proj = ProjectId::parse("project_local_b").unwrap();
+            let local_ws = vibex_core::WorkspaceId::parse("workspace_local_b").unwrap();
+            let local_sess = VibexSessionId::parse("session_local_b").unwrap();
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: LOCAL_RUNTIME_ID.to_string(),
+                display_name: "Local".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: local_proj.clone(),
+                    name: "Local Project".to_string(),
+                    root_path: "/local/b".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: local_ws.clone(),
+                    project_id: local_proj.clone(),
+                    root_path: "/local/b".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![crate::sidebar_mirror::SidebarSessionMirror {
+                    id: local_sess,
+                    workspace_id: local_ws,
+                    project_id: local_proj.clone(),
+                    title: "Local Session".to_string(),
+                    agent_id: "codex".to_string(),
+                    state: "idle".to_string(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    last_message_at_ms: Some(200),
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    needs_attention: false,
+                    is_running: false,
+                }],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+
+            let offline_proj = ProjectId::parse("project_offline_c").unwrap();
+            let offline_ws = vibex_core::WorkspaceId::parse("workspace_offline_c").unwrap();
+            let offline_sess = VibexSessionId::parse("session_offline_c").unwrap();
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-c".to_string(),
+                display_name: "Remote C".to_string(),
+                is_live: false,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: offline_proj.clone(),
+                    name: "Offline Project".to_string(),
+                    root_path: "/srv/offline-c".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: offline_ws.clone(),
+                    project_id: offline_proj.clone(),
+                    root_path: "/srv/offline-c".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![crate::sidebar_mirror::SidebarSessionMirror {
+                    id: offline_sess,
+                    workspace_id: offline_ws,
+                    project_id: offline_proj.clone(),
+                    title: "Offline Session".to_string(),
+                    agent_id: "claude".to_string(),
+                    state: "idle".to_string(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    last_message_at_ms: Some(200),
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    needs_attention: false,
+                    is_running: false,
+                }],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+
+            // 1. Tabs mode targeting non-focal online Tab (LOCAL_RUNTIME_ID).
+            this.ui_state.sidebar.runtime_scope = vibex_desktop_model::SidebarRuntimeScope::All;
+            this.ui_state.sidebar.multi_instance_layout =
+                vibex_desktop_model::SidebarMultiInstanceLayout::Tabs;
+            this.select_sidebar_instance_tab(LOCAL_RUNTIME_ID, false, cx);
+            assert_eq!(
+                this.sidebar_toolbar_target_runtime_id().as_deref(),
+                Some(LOCAL_RUNTIME_ID)
+            );
+            assert!(this.sidebar_runtime_is_editable(LOCAL_RUNTIME_ID));
+            assert!(this.sidebar_toolbar_has_collapsible_projects());
+            assert!(!this.sidebar_toolbar_collapse_is_restore());
+
+            // Top "Collapse All" collapses ONLY the selected tab (LOCAL_RUNTIME_ID),
+            // leaving focal remote-a completely untouched.
+            this.toggle_collapse_all_projects_for_toolbar(cx);
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .collapsed_project_ids
+                    .contains(local_proj.as_str())
+            );
+            assert!(
+                !this
+                    .ui_state
+                    .sidebar
+                    .collapsed_project_ids
+                    .contains(focal_proj.as_str()),
+                "Tabs-mode Collapse All must not touch focal runtime when another tab is selected"
+            );
+            assert!(this.sidebar_toolbar_collapse_is_restore());
+            assert_eq!(this.selected_session_id, Some(focal_sess.clone()));
+
+            // Clicking Collapse All again restores LOCAL_RUNTIME_ID.
+            this.toggle_collapse_all_projects_for_toolbar(cx);
+            assert!(
+                !this
+                    .ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .collapsed_project_ids
+                    .contains(local_proj.as_str())
+            );
+            assert!(!this.sidebar_toolbar_collapse_is_restore());
+
+            // 2. Tabs mode targeting offline Tab ("remote-c"): writes disabled, local collapse allowed.
+            this.select_sidebar_instance_tab("remote-c", false, cx);
+            assert_eq!(
+                this.sidebar_toolbar_target_runtime_id().as_deref(),
+                Some("remote-c")
+            );
+            assert!(
+                !this.sidebar_runtime_is_editable("remote-c"),
+                "offline tab must not allow write actions"
+            );
+            this.toggle_collapse_all_projects_for_toolbar(cx);
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-c")
+                    .collapsed_project_ids
+                    .contains(offline_proj.as_str()),
+                "offline tab must still allow local Collapse All"
+            );
+            this.toggle_collapse_all_projects_for_toolbar(cx);
+            assert!(
+                !this
+                    .ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-c")
+                    .collapsed_project_ids
+                    .contains(offline_proj.as_str())
+            );
+
+            // 3. Grouped mode: top toolbar has no single target runtime; top Collapse All
+            //    collapses and restores projects across all visible runtimes.
+            this.ui_state.sidebar.multi_instance_layout =
+                vibex_desktop_model::SidebarMultiInstanceLayout::Grouped;
+            assert_eq!(this.sidebar_toolbar_target_runtime_id(), None);
+            this.toggle_collapse_all_projects_for_toolbar(cx);
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .collapsed_project_ids
+                    .contains(focal_proj.as_str())
+            );
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .collapsed_project_ids
+                    .contains(local_proj.as_str())
+            );
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-c")
+                    .collapsed_project_ids
+                    .contains(offline_proj.as_str())
+            );
+            assert!(this.sidebar_toolbar_collapse_is_restore());
+
+            // Restores all visible runtimes together.
+            this.toggle_collapse_all_projects_for_toolbar(cx);
+            assert!(this.ui_state.sidebar.collapsed_project_ids.is_empty());
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .collapsed_project_ids
+                    .is_empty()
+            );
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-c")
+                    .collapsed_project_ids
+                    .is_empty()
+            );
+
+            // Instance-level Collapse All on remote-c isolates remote-c from other sections.
+            this.toggle_collapse_all_projects_for_runtime("remote-c", cx);
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for("server:remote-c")
+                    .collapsed_project_ids
+                    .contains(offline_proj.as_str())
+            );
+            assert!(this.ui_state.sidebar.collapsed_project_ids.is_empty());
+            assert!(
+                this.ui_state
+                    .sidebar
+                    .arrangement_for(SidebarUiState::LOCAL_AUTHORITY)
+                    .collapsed_project_ids
+                    .is_empty()
+            );
+            assert_eq!(this.selected_session_id, Some(focal_sess));
+        });
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                // Non-focal New Project routes to the requested runtime and marks the project picker
+                // menu to open once the runtime switch arrives.
+                this.open_new_project_on_runtime("remote-c".to_string(), window, cx);
+                assert_eq!(
+                    this.pending_scoped_new_session_runtime.as_deref(),
+                    Some("remote-c")
+                );
+                assert!(this.pending_scoped_new_project_menu);
+
+                // Reset pending switch state and confirm New Session does NOT set project-menu flag.
+                this.runtime_switch_pending = None;
+                this.open_new_session_on_runtime("remote-c".to_string(), window, cx);
+                assert_eq!(
+                    this.pending_scoped_new_session_runtime.as_deref(),
+                    Some("remote-c")
+                );
+                assert!(!this.pending_scoped_new_project_menu);
+                this.boot_task = None;
+                this.runtime_switch_pending = None;
+            });
+        });
+
+        // Verify top-toolbar New Project is hidden in Grouped mode and routed via
+        // `open_new_project_on_runtime` in Tabs mode and each Grouped instance menu.
+        let source = include_str!("app.rs");
+        let sidebar = source
+            .split_once("    fn render_agent_sidebar(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_sidebar_toolbar_more_menu("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar should remain inspectable");
+        assert!(sidebar.contains(".when(!is_grouped_mode, |this| {"));
+        assert!(sidebar.contains("this.open_new_project_on_runtime("));
+
+        let instance_menu = source
+            .split_once("    fn build_aggregated_runtime_menu(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_aggregated_instance_tabs("))
+            .map(|(body, _)| body)
+            .expect("build_aggregated_runtime_menu should remain inspectable");
+        assert!(instance_menu.contains("this.open_new_project_on_runtime("));
+    }
+
+    #[gpui::test]
+    fn phase4_batch_mode_scopes_selection_group_clone_filter_and_tab_switches_by_runtime(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            this.runtime_registry
+                .runtimes
+                .push(phase4_test_registered_runtime("remote-a", "Remote A"));
+            this.runtime_registry
+                .runtimes
+                .push(phase4_test_registered_runtime("remote-c", "Remote C"));
+            this.runtime_registry.active_runtime_id = "remote-a".to_string();
+            this.activate_sidebar_authority("server:remote-a", cx);
+            this.sessions_loaded = true;
+            let focal_sess = VibexSessionId::parse("session_focal_a").unwrap();
+            this.selected_session_id = Some(focal_sess.clone());
+
+            let p1 = ProjectId::parse("project_b1").unwrap();
+            let p2 = ProjectId::parse("project_b2").unwrap();
+            let ws1 = vibex_core::WorkspaceId::parse("workspace_b1").unwrap();
+            let ws2 = vibex_core::WorkspaceId::parse("workspace_b2").unwrap();
+            let s1 = VibexSessionId::parse("session_b1").unwrap();
+            let s2 = VibexSessionId::parse("session_b2").unwrap();
+            let s3 = VibexSessionId::parse("session_b3").unwrap();
+
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: LOCAL_RUNTIME_ID.to_string(),
+                display_name: "Local".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![
+                    SidebarProjectMirror {
+                        id: p1.clone(),
+                        name: "Project B1".to_string(),
+                        root_path: "/local/b1".to_string(),
+                    },
+                    SidebarProjectMirror {
+                        id: p2.clone(),
+                        name: "Project B2".to_string(),
+                        root_path: "/local/b2".to_string(),
+                    },
+                ],
+                workspaces: vec![
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: ws1.clone(),
+                        project_id: p1.clone(),
+                        root_path: "/local/b1".to_string(),
+                        branch: Some("main".to_string()),
+                        is_worktree: false,
+                    },
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: ws2.clone(),
+                        project_id: p2.clone(),
+                        root_path: "/local/b2".to_string(),
+                        branch: Some("main".to_string()),
+                        is_worktree: false,
+                    },
+                ],
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: s1.clone(),
+                        workspace_id: ws1.clone(),
+                        project_id: p1.clone(),
+                        title: "Idle 1".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        last_message_at_ms: Some(200),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: s2.clone(),
+                        workspace_id: ws1.clone(),
+                        project_id: p1.clone(),
+                        title: "Running 2".to_string(),
+                        agent_id: "claude".to_string(),
+                        state: "running".to_string(),
+                        created_at_ms: 110,
+                        updated_at_ms: 210,
+                        last_message_at_ms: Some(210),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: true,
+                    },
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: s3.clone(),
+                        workspace_id: ws2.clone(),
+                        project_id: p2.clone(),
+                        title: "Idle 3".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 120,
+                        updated_at_ms: 220,
+                        last_message_at_ms: Some(220),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 1,
+            });
+
+            // Offline remote-c mirror
+            let pc = ProjectId::parse("project_c1").unwrap();
+            let wsc = vibex_core::WorkspaceId::parse("workspace_c1").unwrap();
+            let sc1 = VibexSessionId::parse("session_c1").unwrap();
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-c".to_string(),
+                display_name: "Remote C".to_string(),
+                is_live: false,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: pc.clone(),
+                    name: "Offline C".to_string(),
+                    root_path: "/srv/c1".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: wsc.clone(),
+                    project_id: pc.clone(),
+                    root_path: "/srv/c1".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![crate::sidebar_mirror::SidebarSessionMirror {
+                    id: sc1,
+                    workspace_id: wsc,
+                    project_id: pc,
+                    title: "Offline Session".to_string(),
+                    agent_id: "codex".to_string(),
+                    state: "idle".to_string(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    last_message_at_ms: Some(200),
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    needs_attention: false,
+                    is_running: false,
+                }],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+
+            // Enter Tabs mode on non-focal online LOCAL_RUNTIME_ID and start batch mode.
+            this.ui_state.sidebar.runtime_scope = vibex_desktop_model::SidebarRuntimeScope::All;
+            this.ui_state.sidebar.multi_instance_layout =
+                vibex_desktop_model::SidebarMultiInstanceLayout::Tabs;
+            this.select_sidebar_instance_tab(LOCAL_RUNTIME_ID, false, cx);
+            this.toggle_sidebar_batch_mode(cx);
+
+            assert!(this.sidebar_batch_mode);
+            assert_eq!(
+                this.sidebar_batch_runtime_id.as_deref(),
+                Some(LOCAL_RUNTIME_ID)
+            );
+            assert!(this.sidebar_row_shows_batch_checkbox(LOCAL_RUNTIME_ID, true));
+            assert!(!this.sidebar_row_shows_batch_checkbox("remote-a", true));
+            assert!(!this.sidebar_row_shows_batch_checkbox("remote-c", false));
+
+            // Select two sessions from the same project/worktree on non-focal LOCAL_RUNTIME_ID.
+            this.toggle_single_batch_session_for_runtime(
+                LOCAL_RUNTIME_ID,
+                s1.as_str().to_string(),
+                cx,
+            );
+            this.toggle_batch_sessions_for_runtime(
+                LOCAL_RUNTIME_ID,
+                vec![s1.as_str().to_string(), s2.as_str().to_string()],
+                cx,
+            );
+            assert_eq!(this.sidebar_state.selected_ids.len(), 2);
+
+            // Group creation candidates and single-project clone guard both resolve against LOCAL_RUNTIME_ID.
+            let candidates = this
+                .sidebar_group_creation_candidates()
+                .expect("two sessions in the same non-focal worktree should form a group");
+            assert_eq!(candidates.0, p1.as_str());
+            assert_eq!(candidates.1, ws1.as_str());
+            assert_eq!(candidates.2.len(), 2);
+            assert!(this.batch_selection_is_single_project_for_runtime(
+                LOCAL_RUNTIME_ID,
+                &[s1.as_str().to_string(), s2.as_str().to_string()],
+            ));
+            assert!(!this.batch_selection_is_single_project_for_runtime(
+                LOCAL_RUNTIME_ID,
+                &[s1.as_str().to_string(), s3.as_str().to_string()],
+            ));
+
+            // Select All targets LOCAL_RUNTIME_ID's 3 sessions without changing focal workbench.
+            this.toggle_all_batch_sessions(cx);
+            assert_eq!(this.sidebar_state.selected_ids.len(), 3);
+            assert!(this.sidebar_state.selected_ids.contains(s1.as_str()));
+            assert!(this.sidebar_state.selected_ids.contains(s2.as_str()));
+            assert!(this.sidebar_state.selected_ids.contains(s3.as_str()));
+            assert_eq!(this.selected_session_id, Some(focal_sess));
+
+            // Session filter prunes batch selection against LOCAL_RUNTIME_ID's visible sessions (only running s2).
+            let mut running_filter = SidebarSessionFilters::default();
+            running_filter.toggle(SidebarSessionFilter::Running, true);
+            this.set_sidebar_session_filter(running_filter, cx);
+            assert_eq!(
+                this.sidebar_state.selected_ids,
+                BTreeSet::from([s2.as_str().to_string()])
+            );
+            this.set_sidebar_session_filter(SidebarSessionFilters::default(), cx);
+
+            // Switching to offline Tab "remote-c" exits batch mode and clears selection.
+            this.select_sidebar_instance_tab("remote-c", false, cx);
+            assert!(!this.sidebar_batch_mode);
+            assert!(this.sidebar_batch_runtime_id.is_none());
+            assert!(this.sidebar_state.selected_ids.is_empty());
+
+            // Offline runtime refuses entering batch mode directly.
+            this.toggle_sidebar_batch_mode_for_runtime("remote-c", cx);
+            assert!(!this.sidebar_batch_mode);
+            assert!(this.sidebar_batch_runtime_id.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn phase4_five_runtime_hundred_session_projection_cache_isolation_and_skip_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, _cx| {
+            // Seed 5 runtimes × 100 sessions (5 projects × 20 sessions each = 500 sessions total).
+            let runtime_ids = (0..5)
+                .map(|idx| format!("bench-rt-{idx}"))
+                .collect::<Vec<_>>();
+            for (rt_idx, rt_id) in runtime_ids.iter().enumerate() {
+                let mut projects = Vec::with_capacity(5);
+                let mut workspaces = Vec::with_capacity(5);
+                let mut sessions = Vec::with_capacity(100);
+                for proj_idx in 0..5 {
+                    let project_id =
+                        ProjectId::parse(format!("project_rt{rt_idx}_p{proj_idx}")).unwrap();
+                    let workspace_id =
+                        vibex_core::WorkspaceId::parse(format!("workspace_rt{rt_idx}_p{proj_idx}"))
+                            .unwrap();
+                    projects.push(SidebarProjectMirror {
+                        id: project_id.clone(),
+                        name: format!("Project {rt_idx}-{proj_idx}"),
+                        root_path: format!("/srv/rt{rt_idx}/proj{proj_idx}"),
+                    });
+                    workspaces.push(crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: workspace_id.clone(),
+                        project_id: project_id.clone(),
+                        root_path: format!("/srv/rt{rt_idx}/proj{proj_idx}"),
+                        branch: Some("main".to_string()),
+                        is_worktree: false,
+                    });
+                    for sess_idx in 0..20 {
+                        let ts = 10_000 + (proj_idx * 20 + sess_idx) as i64;
+                        sessions.push(crate::sidebar_mirror::SidebarSessionMirror {
+                            id: VibexSessionId::parse(format!(
+                                "session_rt{rt_idx}_p{proj_idx}_s{sess_idx}"
+                            ))
+                            .unwrap(),
+                            workspace_id: workspace_id.clone(),
+                            project_id: project_id.clone(),
+                            title: format!("Session {rt_idx}-{proj_idx}-{sess_idx}"),
+                            agent_id: "codex".to_string(),
+                            state: if sess_idx == 0 {
+                                "running".to_string()
+                            } else {
+                                "idle".to_string()
+                            },
+                            created_at_ms: ts,
+                            updated_at_ms: ts,
+                            last_message_at_ms: Some(ts),
+                            archived_at_ms: None,
+                            deleted_at_ms: None,
+                            needs_attention: false,
+                            is_running: sess_idx == 0,
+                        });
+                    }
+                }
+                this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                    runtime_id: rt_id.clone(),
+                    display_name: format!("Bench {rt_idx}"),
+                    is_live: true,
+                    synced_at_ms: Some(5_000),
+                    projects,
+                    workspaces,
+                    sessions,
+                    session_groups: Vec::new(),
+                    organization: None,
+                    attention_session_ids: BTreeSet::new(),
+                    running_session_count: 5,
+                });
+            }
+
+            // First projection pass warms per-runtime caches for all 5 runtimes.
+            let initial_rcs = runtime_ids
+                .iter()
+                .map(|rt_id| {
+                    let groups = this.sidebar_workspace_groups_for_runtime(rt_id, "");
+                    assert_eq!(groups.len(), 5);
+                    let total_sessions: usize =
+                        groups.iter().map(|g| g.compact_sessions.len()).sum();
+                    assert_eq!(total_sessions, 100);
+                    groups
+                })
+                .collect::<Vec<_>>();
+
+            // Second read hits the cache with identical Rc pointers (zero recomputation).
+            for (rt_id, expected_rc) in runtime_ids.iter().zip(initial_rcs.iter()) {
+                let again = this.sidebar_workspace_groups_for_runtime(rt_id, "");
+                assert!(
+                    Rc::ptr_eq(&again, expected_rc),
+                    "cached projection for {rt_id} should reuse the exact Rc on repeat reads"
+                );
+            }
+
+            // Invalidating only bench-rt-2 leaves the other 4 runtimes' projection caches untouched.
+            this.sidebar_store.invalidate_projection("bench-rt-2");
+            assert!(this.sidebar_store.cached_projection("bench-rt-2").is_none());
+            for (idx, (rt_id, expected_rc)) in
+                runtime_ids.iter().zip(initial_rcs.iter()).enumerate()
+            {
+                let next = this.sidebar_workspace_groups_for_runtime(rt_id, "");
+                if idx == 2 {
+                    assert!(
+                        !Rc::ptr_eq(&next, expected_rc),
+                        "invalidated runtime bench-rt-2 must rebuild its projection"
+                    );
+                } else {
+                    assert!(
+                        Rc::ptr_eq(&next, expected_rc),
+                        "untouched runtime {rt_id} must keep its cached projection Rc"
+                    );
+                }
+            }
+        });
+
+        // Verify collapsed sections/projects skip subtree element construction and menus stay lazy.
+        let source = include_str!("app.rs");
+        let grouped_body = source
+            .split_once("    fn render_aggregated_sidebar_content(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    #[allow(clippy::too_many_arguments)]\n    fn build_aggregated_runtime_menu(")
+            })
+            .map(|(body, _)| body)
+            .expect("render_aggregated_sidebar_content should remain inspectable");
+        assert!(grouped_body.contains("if !section.collapsed {"));
+        assert!(grouped_body.contains(".dropdown_menu(move |menu, window, cx| {"));
+
+        let project_body = source
+            .split_once("    fn render_sidebar_project(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_workspace("))
+            .map(|(body, _)| body)
+            .expect("render_sidebar_project should remain inspectable");
+        assert!(project_body.contains(".when(!collapsed, |this| {"));
     }
 
     #[test]

@@ -19,9 +19,11 @@ use gpui::Task;
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendFacade, BackendResult};
 use vibex_core::{
-    AgentSession, AgentSessionState, ProjectId, RemoteSidebarOrganizationSnapshot, VibexSessionId,
-    WorkspaceId, WorkspaceMode,
+    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, ProjectId, ProjectRecord,
+    RemoteSidebarOrganizationSnapshot, SessionToolSettings, VibexSessionId, WorkspaceId,
+    WorkspaceMode, WorkspaceRecord,
 };
+use vibex_desktop_model::WorkspaceContextProjection;
 
 pub const SIDEBAR_CACHE_SCHEMA_VERSION: u32 = 1;
 pub const SIDEBAR_CACHE_SUBDIR: &str = "desktop";
@@ -29,6 +31,12 @@ pub const SIDEBAR_CACHE_FILE_NAME: &str = "remote-sidebar-cache.json";
 pub const MAX_CACHED_SESSIONS_PER_RUNTIME: usize = 200;
 pub const MAX_CACHE_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const CACHE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(2000);
+
+pub type SidebarMirrorProjectionInputs = (
+    Vec<(ProjectRecord, WorkspaceRecord)>,
+    Vec<AgentSession>,
+    BTreeMap<String, WorkspaceContextProjection>,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -259,6 +267,22 @@ impl RuntimeSidebarMirror {
             .count();
     }
 
+    /// Compares all user-visible fields (ignoring `synced_at_ms`) so background
+    /// mirror polls that produce an identical snapshot do not trigger redundant
+    /// UI redraws or projection cache invalidations.
+    pub fn visually_equivalent_to(&self, other: &Self) -> bool {
+        self.runtime_id == other.runtime_id
+            && self.display_name == other.display_name
+            && self.is_live == other.is_live
+            && self.projects == other.projects
+            && self.workspaces == other.workspaces
+            && self.sessions == other.sessions
+            && self.session_groups == other.session_groups
+            && self.organization == other.organization
+            && self.attention_session_ids == other.attention_session_ids
+            && self.running_session_count == other.running_session_count
+    }
+
     /// Compares only durable cached fields so transient running-state churn
     /// does not trigger redundant disk writes.
     pub fn cache_equivalent_to(&self, other: &Self) -> bool {
@@ -268,6 +292,242 @@ impl RuntimeSidebarMirror {
         b.synced_at_ms = None;
         a == b
     }
+
+    /// Converts this L1 mirror into the standard `(ProjectRecord, WorkspaceRecord)`,
+    /// `AgentSession`, and `WorkspaceContextProjection` inputs consumed by
+    /// `sidebar_project_projections_with_workspace_order_and_sort`.
+    ///
+    /// Isolated Bot homes are excluded so non-focal trees share the exact same
+    /// project/worktree/session projection pipeline as the focal workbench.
+    pub fn to_projection_inputs(&self) -> SidebarMirrorProjectionInputs {
+        let mut projects_by_id = BTreeMap::<String, ProjectRecord>::new();
+        for project in &self.projects {
+            if vibex_core::is_bot_home_root_path(&project.root_path, None) {
+                continue;
+            }
+            projects_by_id.insert(
+                project.id.as_str().to_string(),
+                ProjectRecord {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    root_path: project.root_path.clone(),
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+            );
+        }
+
+        let worktree_lifecycle = self
+            .organization
+            .as_ref()
+            .map(|org| &org.worktree_lifecycle);
+        let mut workspace_pairs = Vec::with_capacity(self.workspaces.len());
+        let mut workspace_contexts = BTreeMap::<String, WorkspaceContextProjection>::new();
+        let mut workspace_lookup = BTreeMap::<String, (String, WorkspaceMode)>::new();
+        let mut projects_with_workspaces = BTreeSet::<String>::new();
+
+        for ws in &self.workspaces {
+            let pid = ws.project_id.as_str().to_string();
+            let Some(project) = projects_by_id.get(&pid) else {
+                continue;
+            };
+            if vibex_core::is_bot_home_root_path(&ws.root_path, None) {
+                continue;
+            }
+            let mode = if ws.is_worktree {
+                WorkspaceMode::VibexWorktree
+            } else {
+                WorkspaceMode::CurrentCheckout
+            };
+            let workspace_record = WorkspaceRecord {
+                id: ws.id.clone(),
+                project_id: ws.project_id.clone(),
+                root_path: ws.root_path.clone(),
+                mode,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            let ws_id = ws.id.as_str().to_string();
+            workspace_lookup.insert(ws_id.clone(), (ws.root_path.clone(), mode));
+            let lifecycle_state = worktree_lifecycle
+                .and_then(|map| map.get(&ws_id))
+                .copied()
+                .map(vibex_desktop_model::WorktreeLifecycleDisplayState::from);
+            workspace_contexts.insert(
+                ws_id,
+                WorkspaceContextProjection {
+                    project_id: project.id.clone(),
+                    project_name: project.name.clone(),
+                    workspace_id: ws.id.clone(),
+                    workspace_mode: mode,
+                    workspace_root: ws.root_path.clone(),
+                    branch: ws.branch.clone(),
+                    managed_worktree_id: None,
+                    git_available: ws.branch.is_some() || ws.is_worktree,
+                    git_dirty: false,
+                    worktree_lifecycle_state: lifecycle_state,
+                },
+            );
+            projects_with_workspaces.insert(pid);
+            workspace_pairs.push((project.clone(), workspace_record));
+        }
+
+        // Ensure projects without explicit workspace rows still project cleanly.
+        for (pid, project) in &projects_by_id {
+            if !projects_with_workspaces.contains(pid)
+                && let Ok(fallback_ws_id) = WorkspaceId::parse(format!("ws_mirror_{pid}"))
+            {
+                let workspace_record = WorkspaceRecord {
+                    id: fallback_ws_id,
+                    project_id: project.id.clone(),
+                    root_path: project.root_path.clone(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                };
+                workspace_pairs.push((project.clone(), workspace_record));
+            }
+        }
+
+        let mut sessions = Vec::with_capacity(self.sessions.len());
+        for s in &self.sessions {
+            if !s.is_visible_on_sidebar() {
+                continue;
+            }
+            let pid = s.project_id.as_str();
+            let Some(project) = projects_by_id.get(pid) else {
+                continue;
+            };
+            let (workspace_root, workspace_mode) = workspace_lookup
+                .get(s.workspace_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| (project.root_path.clone(), WorkspaceMode::CurrentCheckout));
+            let agent_id = AgentId::parse(s.agent_id.clone())
+                .unwrap_or_else(|_| AgentId::parse("codex").expect("default agent id"));
+            let state = parse_mirrored_session_state(&s.state, s.is_running, s.needs_attention);
+            sessions.push(AgentSession {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                project_id: s.project_id.clone(),
+                workspace_id: s.workspace_id.clone(),
+                workspace_root,
+                workspace_mode,
+                agent_id,
+                state,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: s.created_at_ms,
+                updated_at_ms: s.updated_at_ms,
+                last_message_at_ms: s.last_message_at_ms.unwrap_or(s.updated_at_ms),
+                archived_at_ms: s.archived_at_ms,
+                deleted_at_ms: s.deleted_at_ms,
+                tools: SessionToolSettings::default(),
+                transport: Default::default(),
+                terminal: None,
+            });
+        }
+
+        (workspace_pairs, sessions, workspace_contexts)
+    }
+
+    pub fn rename_project_optimistic(&mut self, project_id: &ProjectId, name: &str) -> bool {
+        let mut changed = false;
+        for project in &mut self.projects {
+            if &project.id == project_id && project.name != name {
+                project.name = name.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn rename_session_optimistic(&mut self, session_id: &VibexSessionId, title: &str) -> bool {
+        let mut changed = false;
+        for session in &mut self.sessions {
+            if &session.id == session_id && session.title != title {
+                session.title = title.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn remove_session_optimistic(&mut self, session_id: &VibexSessionId) -> bool {
+        let before = self.sessions.len();
+        self.sessions.retain(|s| &s.id != session_id);
+        let removed = self.sessions.len() != before;
+        if removed {
+            self.attention_session_ids.remove(session_id);
+            self.running_session_count = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .count();
+        }
+        removed
+    }
+
+    pub fn remove_project_optimistic(&mut self, project_id: &ProjectId) -> bool {
+        let before_projects = self.projects.len();
+        self.projects.retain(|p| &p.id != project_id);
+        self.workspaces.retain(|w| &w.project_id != project_id);
+        self.sessions.retain(|s| &s.project_id != project_id);
+        let removed = self.projects.len() != before_projects;
+        if removed {
+            let live_ids = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar())
+                .map(|s| s.id.clone())
+                .collect::<BTreeSet<_>>();
+            self.attention_session_ids
+                .retain(|id| live_ids.contains(id));
+            self.running_session_count = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .count();
+        }
+        removed
+    }
+}
+
+/// Parses a serialized mirrored session state string plus transient flags into
+/// an [`AgentSessionState`].
+pub fn parse_mirrored_session_state(
+    state: &str,
+    is_running: bool,
+    needs_attention: bool,
+) -> AgentSessionState {
+    if is_running {
+        return AgentSessionState::Running;
+    }
+    if needs_attention {
+        return if state == "error" {
+            AgentSessionState::Error
+        } else {
+            AgentSessionState::NeedsInput
+        };
+    }
+    match state {
+        "initializing" => AgentSessionState::Initializing,
+        "running" => AgentSessionState::Running,
+        "needs_input" => AgentSessionState::NeedsInput,
+        "error" => AgentSessionState::Error,
+        "closed" => AgentSessionState::Closed,
+        "archived" => AgentSessionState::Archived,
+        _ => AgentSessionState::Idle,
+    }
+}
+
+/// Outcome of upserting a [`RuntimeSidebarMirror`] into [`SidebarMirrorRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorUpsertOutcome {
+    /// Whether any visually observable field changed (caller should invalidate
+    /// that runtime's projection cache and notify the UI).
+    pub visual_changed: bool,
+    /// Whether any durable cached field changed (caller should schedule a
+    /// debounced offline-cache disk flush).
+    pub cache_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,20 +690,51 @@ impl SidebarMirrorRegistry {
     /// Updates the in-memory mirror and returns `true` when durable cached
     /// fields changed (meaning the caller should schedule a debounced flush).
     pub fn upsert(&mut self, mirror: RuntimeSidebarMirror) -> bool {
-        let cache_changed = self
-            .mirrors
-            .get(&mirror.runtime_id)
-            .is_none_or(|prev| !prev.cache_equivalent_to(&mirror));
+        self.upsert_with_barrier(mirror, false).cache_changed
+    }
+
+    /// Updates the in-memory mirror with an optional optimistic-organization
+    /// anti-rebound barrier.
+    ///
+    /// When `preserve_organization` is `true` (because the runtime has pending
+    /// or in-flight sidebar mutations), live projects, workspaces, sessions,
+    /// running counts, and attention badges are merged from `mirror` while the
+    /// existing optimistic `organization` and `session_groups` are preserved
+    /// until the mutation queue drains.
+    pub fn upsert_with_barrier(
+        &mut self,
+        mut mirror: RuntimeSidebarMirror,
+        preserve_organization: bool,
+    ) -> MirrorUpsertOutcome {
+        if preserve_organization
+            && let Some(prev) = self.mirrors.get(&mirror.runtime_id)
+            && prev.organization.is_some()
+        {
+            mirror.organization = prev.organization.clone();
+            mirror.session_groups = prev.session_groups.clone();
+        }
+        let (visual_changed, cache_changed) = match self.mirrors.get(&mirror.runtime_id) {
+            Some(prev) => (
+                !prev.visually_equivalent_to(&mirror),
+                !prev.cache_equivalent_to(&mirror),
+            ),
+            None => (true, true),
+        };
         self.mirrors.insert(mirror.runtime_id.clone(), mirror);
-        self.revision = self.revision.wrapping_add(1);
+        if visual_changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if cache_changed {
             self.dirty = true;
         }
-        cache_changed
+        MirrorUpsertOutcome {
+            visual_changed,
+            cache_changed,
+        }
     }
 
-    /// Updates only the organization snapshot of an existing mirror in place,
-    /// returning `true` when the cached mirror payload changed.
+    /// Updates only the organization snapshot (and derived `session_groups`) of
+    /// an existing mirror in place, returning `true` when the mirror changed.
     pub fn update_organization(
         &mut self,
         runtime_id: &str,
@@ -452,10 +743,79 @@ impl SidebarMirrorRegistry {
         let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
             return false;
         };
-        if mirror.organization.as_ref() == Some(&organization) {
+        let session_groups: Vec<SidebarSessionGroupMirror> = organization
+            .groups
+            .iter()
+            .map(|group| SidebarSessionGroupMirror {
+                id: group.id.clone(),
+                name: group.name.clone(),
+                session_ids: group
+                    .member_session_ids
+                    .iter()
+                    .filter_map(|id| VibexSessionId::parse(id.clone()).ok())
+                    .collect(),
+            })
+            .collect();
+        if mirror.organization.as_ref() == Some(&organization)
+            && mirror.session_groups == session_groups
+        {
             return false;
         }
         mirror.organization = Some(organization);
+        mirror.session_groups = session_groups;
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn rename_project(&mut self, runtime_id: &str, project_id: &ProjectId, name: &str) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.rename_project_optimistic(project_id, name) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn rename_session(
+        &mut self,
+        runtime_id: &str,
+        session_id: &VibexSessionId,
+        title: &str,
+    ) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.rename_session_optimistic(session_id, title) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn remove_session(&mut self, runtime_id: &str, session_id: &VibexSessionId) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.remove_session_optimistic(session_id) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn remove_project(&mut self, runtime_id: &str, project_id: &ProjectId) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.remove_project_optimistic(project_id) {
+            return false;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -743,5 +1103,132 @@ mod tests {
         assert_eq!(mirror.sessions[0].id.as_str(), "session_s1");
         assert!(mirror.attention_session_ids.is_empty());
         assert_eq!(mirror.running_session_count, 0);
+    }
+
+    #[test]
+    fn upsert_with_barrier_preserves_optimistic_organization_while_merging_live_sessions() {
+        let mut registry = SidebarMirrorRegistry::new(None);
+        let mut initial = sample_mirror("remote-b", vec![sample_session("s1", 500, false, false)]);
+        initial.organization = Some(RemoteSidebarOrganizationSnapshot {
+            revision: 3,
+            folders: vec![vibex_core::RemoteSidebarFolder {
+                id: "folder-1".to_string(),
+                name: "Optimistic Name".to_string(),
+                project_id: Some("project_1".to_string()),
+                workspace_id: None,
+                auto_archive_after_days: None,
+            }],
+            ..Default::default()
+        });
+        let first = registry.upsert_with_barrier(initial, false);
+        assert!(first.visual_changed);
+        assert!(first.cache_changed);
+
+        // Background poll returns a newer live session list paired with an older
+        // pre-mutation organization snapshot.
+        let mut stale_poll = sample_mirror(
+            "remote-b",
+            vec![
+                sample_session("s1", 500, true, false),
+                sample_session("s2", 600, false, true),
+            ],
+        );
+        stale_poll.synced_at_ms = Some(1_700_000_001_000);
+        stale_poll.organization = Some(RemoteSidebarOrganizationSnapshot {
+            revision: 2,
+            folders: vec![vibex_core::RemoteSidebarFolder {
+                id: "folder-1".to_string(),
+                name: "Stale Name".to_string(),
+                project_id: Some("project_1".to_string()),
+                workspace_id: None,
+                auto_archive_after_days: None,
+            }],
+            ..Default::default()
+        });
+
+        let guarded = registry.upsert_with_barrier(stale_poll, true);
+        assert!(guarded.visual_changed);
+        assert!(guarded.cache_changed);
+
+        let merged = registry.get("remote-b").expect("mirror present");
+        assert_eq!(
+            merged.sessions.len(),
+            2,
+            "live session updates must still merge while barrier is active"
+        );
+        assert_eq!(merged.running_session_count, 1);
+        assert_eq!(
+            merged
+                .organization
+                .as_ref()
+                .expect("organization preserved")
+                .folders[0]
+                .name,
+            "Optimistic Name",
+            "stale poll must not clobber optimistic organization while mutations are in flight"
+        );
+    }
+
+    #[test]
+    fn upsert_with_barrier_suppresses_visual_changed_when_only_synced_at_differs() {
+        let mut registry = SidebarMirrorRegistry::new(None);
+        let first = sample_mirror("remote-a", vec![sample_session("s1", 500, false, false)]);
+        assert!(
+            registry
+                .upsert_with_barrier(first.clone(), false)
+                .visual_changed
+        );
+        let rev_after_first = registry.revision();
+
+        let mut identical = first;
+        identical.synced_at_ms = Some(1_700_000_099_000);
+        let second = registry.upsert_with_barrier(identical, false);
+        assert!(
+            !second.visual_changed,
+            "identical poll differing only in synced_at_ms must not trigger UI redraws"
+        );
+        assert!(!second.cache_changed);
+        assert_eq!(registry.revision(), rev_after_first);
+    }
+
+    #[test]
+    fn mirror_projection_inputs_and_optimistic_mutators_stay_consistent() {
+        let mut registry = SidebarMirrorRegistry::new(None);
+        let mirror = sample_mirror(
+            "remote-b",
+            vec![
+                sample_session("s1", 500, true, false),
+                sample_session("s2", 600, false, true),
+            ],
+        );
+        registry.upsert(mirror);
+
+        let proj_id = ProjectId::parse("project_1").expect("project id");
+        let s1_id = VibexSessionId::parse("session_s1").expect("session id");
+        let s2_id = VibexSessionId::parse("session_s2").expect("session id");
+
+        assert!(registry.rename_project("remote-b", &proj_id, "Renamed Repo"));
+        assert!(registry.rename_session("remote-b", &s1_id, "Renamed Session 1"));
+
+        let (workspaces, sessions, contexts) = registry
+            .get("remote-b")
+            .expect("mirror present")
+            .to_projection_inputs();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].0.name, "Renamed Repo");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].title, "Renamed Session 1");
+        assert_eq!(sessions[0].state, AgentSessionState::Running);
+        assert_eq!(sessions[1].state, AgentSessionState::NeedsInput);
+        let ws_ctx = contexts.get("workspace_1").expect("workspace context");
+        assert_eq!(ws_ctx.branch.as_deref(), Some("main"));
+        assert!(ws_ctx.git_available);
+
+        assert!(registry.remove_session("remote-b", &s1_id));
+        let after_remove = registry.get("remote-b").expect("mirror present");
+        assert_eq!(after_remove.sessions.len(), 1);
+        assert_eq!(after_remove.sessions[0].id, s2_id);
+        assert_eq!(after_remove.running_session_count, 0);
+        assert!(after_remove.attention_session_ids.contains(&s2_id));
     }
 }

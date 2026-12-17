@@ -46,6 +46,7 @@ mod settings_nsh_host;
 pub mod shimmer;
 pub mod sidebar_aggregate;
 pub mod sidebar_mirror;
+pub mod sidebar_store;
 pub mod single_instance;
 pub mod skeleton;
 pub mod spinner;

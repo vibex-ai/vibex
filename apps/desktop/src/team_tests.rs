@@ -5627,22 +5627,30 @@ fn ad_hoc_center_drop_clears_sidebar_drag_targets_and_idle_helpers_return_none(
     workbench.update(cx, |workbench, cx| {
         let seed_sidebar_drag = |workbench: &mut VibexWorkbench| {
             let item = SidebarOrganizationItem::Session(session(0).id.to_string());
+            let runtime_id = LOCAL_RUNTIME_ID.to_string();
             workbench.sidebar_organization_drop_target = Some(SidebarOrganizationDropTarget {
+                runtime_id: runtime_id.clone(),
                 moving: vec![SidebarOrganizationItem::Session(session(1).id.to_string())],
                 target: item.clone(),
                 position: SidebarOrganizationDropPosition::After,
             });
-            workbench.sidebar_organization_root_drop_target =
-                Some((vec![item], SidebarOrganizationScope::Root));
+            workbench.sidebar_organization_root_drop_target = Some((
+                runtime_id.clone(),
+                vec![item],
+                SidebarOrganizationScope::Root,
+            ));
             workbench.sidebar_session_drop_target = Some(SidebarSessionDropTarget {
+                runtime_id: runtime_id.clone(),
                 session_id: session(0).id,
                 after: true,
             });
             workbench.sidebar_project_drop_target = Some(SidebarProjectDropTarget {
+                runtime_id: runtime_id.clone(),
                 project_id: "project-1".to_string(),
                 after: false,
             });
             workbench.sidebar_session_drag_state = Some(SidebarSessionDragState {
+                runtime_id,
                 workspace_id: "ws-1".to_string(),
                 project_id: "project-1".to_string(),
                 session_id: session(1).id,
