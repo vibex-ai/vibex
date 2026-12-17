@@ -32,8 +32,9 @@ use serde::Deserialize;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use vibex_core::{
-    EventId, RemoteControlMessageV2, RemoteEventV2, RemoteJsonMessageV2, RemoteRelayBehindV1,
-    RemoteRpcRequestV2, RemoteSidebarEventPayload, RequestId, VibexSessionId, unix_timestamp_ms,
+    EventId, RemoteControlMessageV2, RemoteDeviceRenamed, RemoteEventV2, RemoteJsonMessageV2,
+    RemoteRelayBehindV1, RemoteRpcRequestV2, RemoteRuntimeRenamed, RemoteSidebarEventPayload,
+    RequestId, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_remote::RelayRemoteOutbound;
 
@@ -680,66 +681,31 @@ impl PeerPacing {
         }
     }
 
-    /// Keeps one event per invalidation channel: the latest, without its
-    /// payload (a payload-less invalidation means "re-read all of it"). A
-    /// `sidebar` event keeps the latest catalogue revision with `overflow`
-    /// set, which tells a client that reads deltas to read from the revision
-    /// it holds.
+    /// Collapses the background-event lane, in one pass: each run of events
+    /// on one invalidation channel keeps its latest, without its payload
+    /// when it stands for more than one (a payload-less invalidation means
+    /// "re-read all of it"). A `sidebar` run keeps the latest catalogue
+    /// revision with `overflow` set, which tells a client that reads deltas
+    /// to read from the revision it holds.
+    ///
+    /// A `device` event that renames the runtime or a device carries the new
+    /// name the client applies without a refetch, so it is never folded:
+    /// it ends the `device` run before it and is kept with its payload, and
+    /// the run before it keeps its own latest event, so no gap (which the
+    /// client would answer by refetching, and by dropping that frame) lands
+    /// on a rename. Only if the lane is still a backlog after that (over
+    /// half the threshold) is everything folded, renames included, into one
+    /// payload-less event per channel; the device then refetches the
+    /// projection.
     fn collapse_background(&mut self) {
-        let mut latest: Vec<RemoteEventV2> = Vec::new();
-        let mut sidebar_payload: Option<RemoteSidebarEventPayload> = None;
-        let mut kept = VecDeque::new();
-        let mut collapsed = 0_u64;
-        for queued in self.take_lane(Lane::BackgroundEvents) {
-            let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = queued.message
-            else {
-                kept.push_back(queued);
-                continue;
-            };
-            collapsed += 1;
-            if event.channel == "sidebar"
-                && let Some(payload) = event
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| serde_json::from_value(payload.clone()).ok())
-            {
-                let payload: RemoteSidebarEventPayload = payload;
-                if sidebar_payload
-                    .as_ref()
-                    .is_none_or(|held| payload.revision >= held.revision)
-                {
-                    sidebar_payload = Some(payload);
-                }
-            }
-            match latest.iter_mut().find(|held| held.channel == event.channel) {
-                Some(held) if held.sequence <= event.sequence => *held = event,
-                Some(_) => {}
-                None => latest.push(event),
-            }
+        let items: Vec<Queued> = self.take_lane(Lane::BackgroundEvents).into();
+        let before = items.len();
+        let mut kept = collapse_background_items(items, true);
+        if kept.len() > BACKGROUND_COLLAPSE_FRAMES / 2 {
+            kept = collapse_background_items(kept, false);
         }
-        for mut event in latest {
-            collapsed -= 1;
-            event.payload = if event.channel == "sidebar" {
-                sidebar_payload.take().map(|payload| {
-                    serde_json::to_value(RemoteSidebarEventPayload {
-                        changed_session_ids: Vec::new(),
-                        removed_session_ids: Vec::new(),
-                        overflow: true,
-                        ..payload
-                    })
-                    .unwrap_or_default()
-                })
-            } else {
-                None
-            };
-            kept.push_back(Queued {
-                message: RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)),
-                bytes: 0,
-                intake: false,
-            });
-        }
-        self.restore_lane(Lane::BackgroundEvents, kept);
-        self.stats.background_events_collapsed += collapsed;
+        self.stats.background_events_collapsed += before.saturating_sub(kept.len()) as u64;
+        self.restore_lane(Lane::BackgroundEvents, kept.into());
     }
 
     fn restore_lane(&mut self, lane: Lane, items: VecDeque<Queued>) {
@@ -854,6 +820,101 @@ impl PeerPacing {
             self.last_progress = now;
         }
     }
+}
+
+/// Whether `event` renames the runtime or a device: the payloads a client
+/// applies from the `device` channel (as `vibex-remote-client` decodes them).
+fn is_rename(event: &RemoteEventV2) -> bool {
+    event.channel == "device"
+        && event.payload.as_ref().is_some_and(|payload| {
+            serde_json::from_value::<RemoteRuntimeRenamed>(payload.clone()).is_ok()
+                || serde_json::from_value::<RemoteDeviceRenamed>(payload.clone()).is_ok()
+        })
+}
+
+/// One pass of [`PeerPacing::collapse_background`] over `items`, in linear
+/// time. `keep_renames`: a `device` rename ends its channel's run and is
+/// kept as it is.
+fn collapse_background_items(items: Vec<Queued>, keep_renames: bool) -> Vec<Queued> {
+    struct Run {
+        position: usize,
+        queued: Queued,
+        count: usize,
+        sidebar: Option<RemoteSidebarEventPayload>,
+    }
+    fn finish(run: Run) -> (usize, Queued) {
+        let mut queued = run.queued;
+        if run.count > 1
+            && let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) =
+                &mut queued.message
+        {
+            event.payload = run.sidebar.map(|payload| {
+                serde_json::to_value(RemoteSidebarEventPayload {
+                    changed_session_ids: Vec::new(),
+                    removed_session_ids: Vec::new(),
+                    overflow: true,
+                    ..payload
+                })
+                .unwrap_or_default()
+            });
+            queued.bytes = 0;
+        }
+        (run.position, queued)
+    }
+    let mut kept: Vec<(usize, Queued)> = Vec::new();
+    let mut runs: HashMap<String, Run> = HashMap::new();
+    for (position, queued) in items.into_iter().enumerate() {
+        let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = &queued.message else {
+            kept.push((position, queued));
+            continue;
+        };
+        if keep_renames && is_rename(event) {
+            if let Some(run) = runs.remove(&event.channel) {
+                kept.push(finish(run));
+            }
+            kept.push((position, queued));
+            continue;
+        }
+        let sidebar = (event.channel == "sidebar")
+            .then(|| {
+                event.payload.as_ref().and_then(|payload| {
+                    serde_json::from_value::<RemoteSidebarEventPayload>(payload.clone()).ok()
+                })
+            })
+            .flatten();
+        match runs.get_mut(&event.channel) {
+            Some(run) => {
+                if let Some(payload) = sidebar
+                    && run
+                        .sidebar
+                        .as_ref()
+                        .is_none_or(|held| payload.revision >= held.revision)
+                {
+                    run.sidebar = Some(payload);
+                }
+                run.position = position;
+                run.count += 1;
+                run.queued = queued;
+            }
+            None => {
+                let channel = event.channel.clone();
+                runs.insert(
+                    channel,
+                    Run {
+                        position,
+                        queued,
+                        count: 1,
+                        sidebar,
+                    },
+                );
+            }
+        }
+    }
+    kept.extend(runs.into_values().map(finish));
+    // Each survivor sits where the last event it stands for sat, so every
+    // channel's sequences stay ascending.
+    kept.sort_unstable_by_key(|(position, _)| *position);
+    kept.into_iter().map(|(_, queued)| queued).collect()
 }
 
 /// One pass of [`PeerPacing::collapse_live`] over `items`, in linear time.
@@ -1641,6 +1702,57 @@ mod tests {
         assert_eq!(marker.after_sequence, None);
         assert_eq!(marker.skipped_events, LIVE_COLLAPSE_FRAMES as u64 + 1);
         assert_eq!(event.sequence, LIVE_COLLAPSE_FRAMES as u64 + 1);
+    }
+
+    /// A rename on the `device` channel carries the name the client applies
+    /// without a refetch: a collapse keeps it with its payload, at its own
+    /// sequence, and keeps the invalidations around it from landing a gap on
+    /// it.
+    #[test]
+    fn background_collapse_keeps_device_rename_payloads() {
+        let mut peer = acked_peer(MIB);
+        let runtime_renamed = serde_json::to_value(RemoteRuntimeRenamed {
+            display_name: "Studio".to_string(),
+        })
+        .unwrap();
+        let device_renamed = serde_json::to_value(RemoteDeviceRenamed {
+            device_id: vibex_core::DeviceId::new(),
+            display_name: "Phone".to_string(),
+        })
+        .unwrap();
+        for sequence in 1..=10 {
+            peer.enqueue(event("device", sequence, None));
+        }
+        peer.enqueue(event("device", 11, Some(runtime_renamed.clone())));
+        for sequence in 12..=20 {
+            peer.enqueue(event("device", sequence, None));
+        }
+        peer.enqueue(event("device", 21, Some(device_renamed.clone())));
+        // Enough other invalidations to overflow the lane.
+        for sequence in 1..=BACKGROUND_COLLAPSE_FRAMES as u64 {
+            peer.enqueue(event("git", sequence, None));
+        }
+        assert!(peer.stats().background_events_collapsed > 0);
+        let device: Vec<(u64, Option<serde_json::Value>)> = drain(&mut peer)
+            .into_iter()
+            .filter_map(|(_, message)| match message {
+                RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event))
+                    if event.channel == "device" =>
+                {
+                    Some((event.sequence, event.payload))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            device,
+            vec![
+                (10, None),
+                (11, Some(runtime_renamed)),
+                (20, None),
+                (21, Some(device_renamed)),
+            ]
+        );
     }
 
     /// What the forwarder does with a frame from the bulk outbound.
