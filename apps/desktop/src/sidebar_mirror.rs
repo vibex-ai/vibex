@@ -19,9 +19,11 @@ use gpui::Task;
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendFacade, BackendResult};
 use vibex_core::{
-    AgentSession, AgentSessionState, ProjectId, RemoteSidebarOrganizationSnapshot, VibexSessionId,
-    WorkspaceId, WorkspaceMode,
+    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, ProjectId, ProjectRecord,
+    RemoteSidebarOrganizationSnapshot, SessionToolSettings, VibexSessionId, WorkspaceId,
+    WorkspaceMode, WorkspaceRecord,
 };
+use vibex_desktop_model::WorkspaceContextProjection;
 
 pub const SIDEBAR_CACHE_SCHEMA_VERSION: u32 = 1;
 pub const SIDEBAR_CACHE_SUBDIR: &str = "desktop";
@@ -29,6 +31,12 @@ pub const SIDEBAR_CACHE_FILE_NAME: &str = "remote-sidebar-cache.json";
 pub const MAX_CACHED_SESSIONS_PER_RUNTIME: usize = 200;
 pub const MAX_CACHE_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const CACHE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(2000);
+
+pub type SidebarMirrorProjectionInputs = (
+    Vec<(ProjectRecord, WorkspaceRecord)>,
+    Vec<AgentSession>,
+    BTreeMap<String, WorkspaceContextProjection>,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +292,231 @@ impl RuntimeSidebarMirror {
         b.synced_at_ms = None;
         a == b
     }
+
+    /// Converts this L1 mirror into the standard `(ProjectRecord, WorkspaceRecord)`,
+    /// `AgentSession`, and `WorkspaceContextProjection` inputs consumed by
+    /// `sidebar_project_projections_with_workspace_order_and_sort`.
+    ///
+    /// Isolated Bot homes are excluded so non-focal trees share the exact same
+    /// project/worktree/session projection pipeline as the focal workbench.
+    pub fn to_projection_inputs(&self) -> SidebarMirrorProjectionInputs {
+        let mut projects_by_id = BTreeMap::<String, ProjectRecord>::new();
+        for project in &self.projects {
+            if vibex_core::is_bot_home_root_path(&project.root_path, None) {
+                continue;
+            }
+            projects_by_id.insert(
+                project.id.as_str().to_string(),
+                ProjectRecord {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    root_path: project.root_path.clone(),
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+            );
+        }
+
+        let worktree_lifecycle = self
+            .organization
+            .as_ref()
+            .map(|org| &org.worktree_lifecycle);
+        let mut workspace_pairs = Vec::with_capacity(self.workspaces.len());
+        let mut workspace_contexts = BTreeMap::<String, WorkspaceContextProjection>::new();
+        let mut workspace_lookup = BTreeMap::<String, (String, WorkspaceMode)>::new();
+        let mut projects_with_workspaces = BTreeSet::<String>::new();
+
+        for ws in &self.workspaces {
+            let pid = ws.project_id.as_str().to_string();
+            let Some(project) = projects_by_id.get(&pid) else {
+                continue;
+            };
+            if vibex_core::is_bot_home_root_path(&ws.root_path, None) {
+                continue;
+            }
+            let mode = if ws.is_worktree {
+                WorkspaceMode::VibexWorktree
+            } else {
+                WorkspaceMode::CurrentCheckout
+            };
+            let workspace_record = WorkspaceRecord {
+                id: ws.id.clone(),
+                project_id: ws.project_id.clone(),
+                root_path: ws.root_path.clone(),
+                mode,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            let ws_id = ws.id.as_str().to_string();
+            workspace_lookup.insert(ws_id.clone(), (ws.root_path.clone(), mode));
+            let lifecycle_state = worktree_lifecycle
+                .and_then(|map| map.get(&ws_id))
+                .copied()
+                .map(vibex_desktop_model::WorktreeLifecycleDisplayState::from);
+            workspace_contexts.insert(
+                ws_id,
+                WorkspaceContextProjection {
+                    project_id: project.id.clone(),
+                    project_name: project.name.clone(),
+                    workspace_id: ws.id.clone(),
+                    workspace_mode: mode,
+                    workspace_root: ws.root_path.clone(),
+                    branch: ws.branch.clone(),
+                    managed_worktree_id: None,
+                    git_available: ws.branch.is_some() || ws.is_worktree,
+                    git_dirty: false,
+                    worktree_lifecycle_state: lifecycle_state,
+                },
+            );
+            projects_with_workspaces.insert(pid);
+            workspace_pairs.push((project.clone(), workspace_record));
+        }
+
+        // Ensure projects without explicit workspace rows still project cleanly.
+        for (pid, project) in &projects_by_id {
+            if !projects_with_workspaces.contains(pid)
+                && let Ok(fallback_ws_id) = WorkspaceId::parse(format!("ws_mirror_{pid}"))
+            {
+                let workspace_record = WorkspaceRecord {
+                    id: fallback_ws_id,
+                    project_id: project.id.clone(),
+                    root_path: project.root_path.clone(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                };
+                workspace_pairs.push((project.clone(), workspace_record));
+            }
+        }
+
+        let mut sessions = Vec::with_capacity(self.sessions.len());
+        for s in &self.sessions {
+            if !s.is_visible_on_sidebar() {
+                continue;
+            }
+            let pid = s.project_id.as_str();
+            let Some(project) = projects_by_id.get(pid) else {
+                continue;
+            };
+            let (workspace_root, workspace_mode) = workspace_lookup
+                .get(s.workspace_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| (project.root_path.clone(), WorkspaceMode::CurrentCheckout));
+            let agent_id = AgentId::parse(s.agent_id.clone())
+                .unwrap_or_else(|_| AgentId::parse("codex").expect("default agent id"));
+            let state = parse_mirrored_session_state(&s.state, s.is_running, s.needs_attention);
+            sessions.push(AgentSession {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                project_id: s.project_id.clone(),
+                workspace_id: s.workspace_id.clone(),
+                workspace_root,
+                workspace_mode,
+                agent_id,
+                state,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: s.created_at_ms,
+                updated_at_ms: s.updated_at_ms,
+                last_message_at_ms: s.last_message_at_ms.unwrap_or(s.updated_at_ms),
+                archived_at_ms: s.archived_at_ms,
+                deleted_at_ms: s.deleted_at_ms,
+                tools: SessionToolSettings::default(),
+                transport: Default::default(),
+                terminal: None,
+            });
+        }
+
+        (workspace_pairs, sessions, workspace_contexts)
+    }
+
+    pub fn rename_project_optimistic(&mut self, project_id: &ProjectId, name: &str) -> bool {
+        let mut changed = false;
+        for project in &mut self.projects {
+            if &project.id == project_id && project.name != name {
+                project.name = name.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn rename_session_optimistic(&mut self, session_id: &VibexSessionId, title: &str) -> bool {
+        let mut changed = false;
+        for session in &mut self.sessions {
+            if &session.id == session_id && session.title != title {
+                session.title = title.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn remove_session_optimistic(&mut self, session_id: &VibexSessionId) -> bool {
+        let before = self.sessions.len();
+        self.sessions.retain(|s| &s.id != session_id);
+        let removed = self.sessions.len() != before;
+        if removed {
+            self.attention_session_ids.remove(session_id);
+            self.running_session_count = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .count();
+        }
+        removed
+    }
+
+    pub fn remove_project_optimistic(&mut self, project_id: &ProjectId) -> bool {
+        let before_projects = self.projects.len();
+        self.projects.retain(|p| &p.id != project_id);
+        self.workspaces.retain(|w| &w.project_id != project_id);
+        self.sessions.retain(|s| &s.project_id != project_id);
+        let removed = self.projects.len() != before_projects;
+        if removed {
+            let live_ids = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar())
+                .map(|s| s.id.clone())
+                .collect::<BTreeSet<_>>();
+            self.attention_session_ids
+                .retain(|id| live_ids.contains(id));
+            self.running_session_count = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .count();
+        }
+        removed
+    }
+}
+
+/// Parses a serialized mirrored session state string plus transient flags into
+/// an [`AgentSessionState`].
+pub fn parse_mirrored_session_state(
+    state: &str,
+    is_running: bool,
+    needs_attention: bool,
+) -> AgentSessionState {
+    if is_running {
+        return AgentSessionState::Running;
+    }
+    if needs_attention {
+        return if state == "error" {
+            AgentSessionState::Error
+        } else {
+            AgentSessionState::NeedsInput
+        };
+    }
+    match state {
+        "initializing" => AgentSessionState::Initializing,
+        "running" => AgentSessionState::Running,
+        "needs_input" => AgentSessionState::NeedsInput,
+        "error" => AgentSessionState::Error,
+        "closed" => AgentSessionState::Closed,
+        "archived" => AgentSessionState::Archived,
+        _ => AgentSessionState::Idle,
+    }
 }
 
 /// Outcome of upserting a [`RuntimeSidebarMirror`] into [`SidebarMirrorRegistry`].
@@ -530,6 +763,59 @@ impl SidebarMirrorRegistry {
         }
         mirror.organization = Some(organization);
         mirror.session_groups = session_groups;
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn rename_project(&mut self, runtime_id: &str, project_id: &ProjectId, name: &str) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.rename_project_optimistic(project_id, name) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn rename_session(
+        &mut self,
+        runtime_id: &str,
+        session_id: &VibexSessionId,
+        title: &str,
+    ) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.rename_session_optimistic(session_id, title) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn remove_session(&mut self, runtime_id: &str, session_id: &VibexSessionId) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.remove_session_optimistic(session_id) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
+    }
+
+    pub fn remove_project(&mut self, runtime_id: &str, project_id: &ProjectId) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        if !mirror.remove_project_optimistic(project_id) {
+            return false;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -903,5 +1189,46 @@ mod tests {
         );
         assert!(!second.cache_changed);
         assert_eq!(registry.revision(), rev_after_first);
+    }
+
+    #[test]
+    fn mirror_projection_inputs_and_optimistic_mutators_stay_consistent() {
+        let mut registry = SidebarMirrorRegistry::new(None);
+        let mirror = sample_mirror(
+            "remote-b",
+            vec![
+                sample_session("s1", 500, true, false),
+                sample_session("s2", 600, false, true),
+            ],
+        );
+        registry.upsert(mirror);
+
+        let proj_id = ProjectId::parse("project_1").expect("project id");
+        let s1_id = VibexSessionId::parse("session_s1").expect("session id");
+        let s2_id = VibexSessionId::parse("session_s2").expect("session id");
+
+        assert!(registry.rename_project("remote-b", &proj_id, "Renamed Repo"));
+        assert!(registry.rename_session("remote-b", &s1_id, "Renamed Session 1"));
+
+        let (workspaces, sessions, contexts) = registry
+            .get("remote-b")
+            .expect("mirror present")
+            .to_projection_inputs();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].0.name, "Renamed Repo");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].title, "Renamed Session 1");
+        assert_eq!(sessions[0].state, AgentSessionState::Running);
+        assert_eq!(sessions[1].state, AgentSessionState::NeedsInput);
+        let ws_ctx = contexts.get("workspace_1").expect("workspace context");
+        assert_eq!(ws_ctx.branch.as_deref(), Some("main"));
+        assert!(ws_ctx.git_available);
+
+        assert!(registry.remove_session("remote-b", &s1_id));
+        let after_remove = registry.get("remote-b").expect("mirror present");
+        assert_eq!(after_remove.sessions.len(), 1);
+        assert_eq!(after_remove.sessions[0].id, s2_id);
+        assert_eq!(after_remove.running_session_count, 0);
+        assert!(after_remove.attention_session_ids.contains(&s2_id));
     }
 }

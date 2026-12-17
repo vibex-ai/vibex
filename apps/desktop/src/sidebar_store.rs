@@ -9,9 +9,116 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use gpui::Task;
+use gpui::{SharedString, Task};
 use vibex_core::RemoteSidebarOrganizationMutation;
-use vibex_desktop_model::SidebarProjectProjection;
+use vibex_desktop_model::{SidebarOrganizationView, SidebarProjectProjection};
+
+/// Per-runtime rendering context passed through the unified sidebar tree
+/// (`render_sidebar_root_children` -> `render_sidebar_session`).
+///
+/// Every sidebar renderer reads runtime identity, editability, organization
+/// layout, collapse/pin state, and scoped GPUI element IDs from this context
+/// rather than hardcoding the single-focal workbench authority.
+#[derive(Debug, Clone)]
+pub struct SidebarRuntimeRenderContext {
+    pub runtime_id: String,
+    pub authority_key: String,
+    pub is_focal: bool,
+    pub editable: bool,
+    pub org_view: SidebarOrganizationView,
+}
+
+impl SidebarRuntimeRenderContext {
+    /// Returns a GPUI `ElementId` / hover-group key scoped by `runtime_id` so
+    /// identical project/folder/group/session IDs across different instances
+    /// never collide in GPUI element identity or hover state, and stay stable
+    /// when focus switches between runtimes.
+    pub fn scoped_id(&self, prefix: &str, item: &str) -> SharedString {
+        format!("{prefix}-{}-{item}", self.runtime_id).into()
+    }
+
+    /// Scopes an already-formatted GPUI element ID string by `runtime_id`.
+    pub fn scoped_raw_id(&self, id: impl AsRef<str>) -> SharedString {
+        format!("{}:{}", self.runtime_id, id.as_ref()).into()
+    }
+
+    /// Returns a hover-animation key scoped by `runtime_id`.
+    pub fn scoped_hover_target(&self, item: &str) -> String {
+        format!("{}:{item}", self.runtime_id)
+    }
+
+    /// Returns a debug selector that preserves existing single-instance
+    /// test selectors for the focal runtime while disambiguating non-focal
+    /// runtimes by `runtime_id`.
+    pub fn debug_selector(&self, prefix: &str, item: &str) -> String {
+        if self.is_focal {
+            format!("{prefix}-{item}")
+        } else {
+            format!("{prefix}-{}-{item}", self.runtime_id)
+        }
+    }
+
+    pub fn project_auto_continue_enabled(&self, project_id: &str) -> bool {
+        if self.org_view.auto_continue_project_ids.contains(project_id) {
+            return true;
+        }
+        if self
+            .org_view
+            .auto_continue_disabled_project_ids
+            .contains(project_id)
+        {
+            return false;
+        }
+        self.org_view.auto_continue_enabled_by_default
+    }
+
+    pub fn session_auto_continue_enabled(&self, session_id: &str, project_id: &str) -> bool {
+        if self.org_view.auto_continue_session_ids.contains(session_id) {
+            return true;
+        }
+        if let Some(&override_val) = self
+            .org_view
+            .auto_continue_session_overrides
+            .get(session_id)
+        {
+            return override_val;
+        }
+        self.project_auto_continue_enabled(project_id)
+    }
+
+    pub fn session_auto_continue_paused(&self, session_id: &str) -> bool {
+        self.org_view
+            .auto_continue_paused_session_ids
+            .contains(session_id)
+    }
+
+    pub fn next_scheduled_message_at(&self, session_id: &str) -> Option<i64> {
+        self.org_view
+            .scheduled_sends
+            .iter()
+            .filter(|send| send.session_id == session_id)
+            .map(|send| send.scheduled_at_ms)
+            .min()
+    }
+
+    pub fn group_ids_for_project(&self, project_id: &str) -> Vec<String> {
+        self.org_view
+            .organization
+            .groups_for_project(project_id)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub fn group_ids_for_workspace(&self, project_id: &str, workspace_id: &str) -> Vec<String> {
+        self.org_view
+            .organization
+            .groups_for_workspace(project_id, workspace_id)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
 
 /// One optimistically applied remote sidebar organization mutation waiting to
 /// be sent serially to its target runtime.
@@ -332,5 +439,89 @@ mod tests {
             Rc::ptr_eq(&cached_a, &groups_a),
             "remote-a must hit the exact cached Rc without reallocation"
         );
+    }
+
+    #[test]
+    fn sidebar_runtime_render_context_scopes_ids_and_reads_org_view() {
+        let mut org_view = SidebarOrganizationView {
+            auto_continue_enabled_by_default: false,
+            ..Default::default()
+        };
+        org_view
+            .auto_continue_project_ids
+            .insert("proj-1".to_string());
+        org_view
+            .auto_continue_session_overrides
+            .insert("sess-off".to_string(), false);
+        org_view
+            .auto_continue_session_ids
+            .insert("sess-on".to_string());
+        org_view
+            .auto_continue_paused_session_ids
+            .insert("sess-on".to_string());
+        org_view
+            .scheduled_sends
+            .push(vibex_desktop_model::SidebarScheduledSend {
+                session_id: "sess-on".to_string(),
+                message_id: 1,
+                text: "later".to_string(),
+                attachments: Vec::new(),
+                scheduled_at_ms: 5_000,
+            });
+        org_view
+            .scheduled_sends
+            .push(vibex_desktop_model::SidebarScheduledSend {
+                session_id: "sess-on".to_string(),
+                message_id: 2,
+                text: "sooner".to_string(),
+                attachments: Vec::new(),
+                scheduled_at_ms: 3_000,
+            });
+
+        let focal = SidebarRuntimeRenderContext {
+            runtime_id: "local".to_string(),
+            authority_key: "local".to_string(),
+            is_focal: true,
+            editable: true,
+            org_view: org_view.clone(),
+        };
+        let remote = SidebarRuntimeRenderContext {
+            runtime_id: "remote-b".to_string(),
+            authority_key: "server:remote-b".to_string(),
+            is_focal: false,
+            editable: true,
+            org_view,
+        };
+
+        assert_ne!(
+            focal.scoped_id("sidebar-session", "sess-1"),
+            remote.scoped_id("sidebar-session", "sess-1")
+        );
+        assert_ne!(
+            focal.scoped_raw_id("sidebar-folder-f1"),
+            remote.scoped_raw_id("sidebar-folder-f1")
+        );
+        assert_ne!(
+            focal.scoped_hover_target("sess-1"),
+            remote.scoped_hover_target("sess-1")
+        );
+        assert_eq!(
+            focal.debug_selector("sidebar-session", "sess-1"),
+            "sidebar-session-sess-1"
+        );
+        assert_eq!(
+            remote.debug_selector("sidebar-session", "sess-1"),
+            "sidebar-session-remote-b-sess-1"
+        );
+
+        assert!(remote.project_auto_continue_enabled("proj-1"));
+        assert!(!remote.project_auto_continue_enabled("proj-2"));
+        assert!(remote.session_auto_continue_enabled("sess-on", "proj-2"));
+        assert!(!remote.session_auto_continue_enabled("sess-off", "proj-1"));
+        assert!(remote.session_auto_continue_enabled("sess-inherited", "proj-1"));
+        assert!(remote.session_auto_continue_paused("sess-on"));
+        assert!(!remote.session_auto_continue_paused("sess-off"));
+        assert_eq!(remote.next_scheduled_message_at("sess-on"), Some(3_000));
+        assert_eq!(remote.next_scheduled_message_at("sess-off"), None);
     }
 }
