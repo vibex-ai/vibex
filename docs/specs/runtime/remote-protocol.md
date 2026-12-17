@@ -324,10 +324,18 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     subscription takes effect; `Subscribed` is queued on the connection's
     outbound queue (the one the pump writes to; on the Relay, the session's
     outbound queue) and only then is the batch released. The pump sends the
-    batch, then the held events, dropping those below the newest replayed
-    row of their session (only a session's newest row changes in place, so
-    that row is sent again). A Relay path without a session outbound queue
-    (the legacy bridge) does not replay and keeps the resync.
+    batch, then the held events: those below the newest replayed row of
+    their session are dropped (only a session's newest row changes in place),
+    only the last held version of a row is sent, and the newest replayed row
+    is sent again only when it changed after the read. A live-queue lag while
+    holding sends its `agent_session` resync after the batch, never ahead of
+    `Subscribed`. One replay is held at a time: a second replaying
+    subscription before the first is released keeps its handoff resync. A
+    Relay path without a session outbound queue (the legacy bridge) does not
+    replay and keeps the resync.
+  - The item cap is `vibex_core::REMOTE_REPLAY_MAX_ITEMS` (128). A desktop
+    Relay pacer that collapses a backlog into a resync must collapse only
+    above it, so a whole replay never trips the collapse.
   - `sidebar` is not resynced only when the client's catalogue revision is
     the current one. A revision behind it keeps the handoff resync, so a
     client whose route changed under it (Auto) still learns to read

@@ -5462,31 +5462,45 @@ pub struct GatewaySubscriptions {
     /// Hands replayed timeline items to this connection's timeline pump, so
     /// they are numbered in the same `agent_session` sequence as live events.
     /// `None` while no pump runs (no agent sessions, or no read grant).
-    timeline_replay: Option<mpsc::UnboundedSender<Vec<TimelineLiveEvent>>>,
+    timeline_replay: Option<mpsc::UnboundedSender<ReplayBatch>>,
     /// Live events of the sessions a replay is reading, held back by the
     /// pump until the replay batch is released after `Subscribed`.
     replay_hold: Option<ReplayHold>,
+    /// Numbers holds, so the pump ends only the hold of the batch it sends.
+    next_replay_id: u64,
 }
+
+/// A released replay: the hold it ends, and its rows.
+type ReplayBatch = (u64, Vec<TimelineLiveEvent>);
 
 /// What the timeline pump holds while a replay is read.
 #[derive(Default)]
 struct ReplayHold {
+    /// The replay whose release ends this hold. A replay that starts while
+    /// an earlier one is still on its way to the pump joins its hold and
+    /// takes over its id: the hold then ends with the later batch.
+    id: u64,
     sessions: HashSet<VibexSessionId>,
     held: Vec<TimelineLiveEvent>,
+    /// The live receiver lagged while holding: what was held is not whole,
+    /// and the lag resync goes out after the replay, not ahead of
+    /// `Subscribed`.
+    lagged: bool,
 }
 
 /// A replay read and ready to go, released only once the `Subscribed` answer
 /// is on the connection's outbound queue.
 pub(crate) struct PendingReplay {
-    pump: mpsc::UnboundedSender<Vec<TimelineLiveEvent>>,
+    pump: mpsc::UnboundedSender<ReplayBatch>,
+    id: u64,
     events: Vec<TimelineLiveEvent>,
 }
 
 impl PendingReplay {
     /// Hands the batch (possibly empty) to the pump, which also ends the hold
-    /// on the replayed sessions' live events.
+    /// on the replayed sessions' live events, unless a later replay joined it.
     fn release(self) {
-        let _ = self.pump.send(self.events);
+        let _ = self.pump.send((self.id, self.events));
     }
 }
 
@@ -5575,15 +5589,20 @@ async fn subscribe_with_replay(
         .and_then(|replay| {
             let mut active = subscriptions.lock().ok()?;
             let pump = active.timeline_replay.clone()?;
-            active.replay_hold = Some(ReplayHold {
-                sessions: replay
+            active.next_replay_id = active.next_replay_id.wrapping_add(1);
+            let id = active.next_replay_id;
+            // An earlier replay's batch may still be on its way to the pump:
+            // its hold is kept (what it holds must still follow that batch)
+            // and now ends with this one.
+            let hold = active.replay_hold.get_or_insert_with(ReplayHold::default);
+            hold.id = id;
+            hold.sessions.extend(
+                replay
                     .timelines
                     .iter()
-                    .map(|cursor| cursor.session_id.clone())
-                    .collect(),
-                held: Vec::new(),
-            });
-            Some(pump)
+                    .map(|cursor| cursor.session_id.clone()),
+            );
+            Some((pump, id))
         });
     let mut accepted = update_device_subscriptions(subscriptions, request, auth);
     let Some(replay) = replay else {
@@ -5634,19 +5653,21 @@ async fn subscribe_with_replay(
     }
     let manager = state.dispatcher.state.agent_manager.clone();
     let pending = match (replaying, manager, pump) {
-        (true, Some(manager), Some(pump)) => {
+        (true, Some(manager), Some((pump, id))) => {
             let replay = replay_agent_timelines(&manager, &cursors).await;
             if replay.out_of_range {
                 accepted.resync_required.push(out_of_range("agent_session"));
             }
             Some(PendingReplay {
                 pump,
+                id,
                 events: replay.events,
             })
         }
         // Nothing to replay: end any hold right away, so held events flow.
-        (_, _, Some(pump)) => Some(PendingReplay {
+        (_, _, Some((pump, id))) => Some(PendingReplay {
             pump,
+            id,
             events: Vec::new(),
         }),
         _ => None,
@@ -5858,7 +5879,7 @@ fn spawn_timeline_events(
     };
     let mut events = agent_manager.subscribe();
     let generation = state.session_epoch;
-    let (replay_sender, mut replayed) = mpsc::unbounded_channel::<Vec<TimelineLiveEvent>>();
+    let (replay_sender, mut replayed) = mpsc::unbounded_channel::<ReplayBatch>();
     if let Ok(mut subscriptions) = subscriptions.lock() {
         subscriptions.timeline_replay = Some(replay_sender);
     }
@@ -5867,28 +5888,21 @@ fn spawn_timeline_events(
         loop {
             let received = tokio::select! {
                 biased;
-                Some(batch) = replayed.recv() => {
+                Some((id, batch)) = replayed.recv() => {
                     // The replay, then what was held while it was read. A
-                    // held row below the newest replayed one is already in
-                    // the batch (only a session's newest row changes in
-                    // place); the newest row itself may have changed since
-                    // the read, so it goes again, and the client replaces it.
-                    let held = subscriptions
+                    // hold a later replay joined stays until that one's
+                    // batch: its rows then follow both.
+                    let (held, lagged) = subscriptions
                         .lock()
                         .ok()
-                        .and_then(|mut subscriptions| subscriptions.replay_hold.take())
-                        .map(|hold| hold.held)
+                        .and_then(|mut subscriptions| {
+                            subscriptions
+                                .replay_hold
+                                .take_if(|hold| hold.id == id)
+                        })
+                        .map(|hold| (hold.held, hold.lagged))
                         .unwrap_or_default();
-                    let mut newest = HashMap::<VibexSessionId, i64>::new();
-                    for event in &batch {
-                        let entry = newest.entry(event.session_id.clone()).or_insert(event.sequence);
-                        *entry = (*entry).max(event.sequence);
-                    }
-                    let held = held.into_iter().filter(|event| {
-                        newest
-                            .get(&event.session_id)
-                            .is_none_or(|newest| event.sequence >= *newest)
-                    });
+                    let held = held_after_replay(&batch, held);
                     for event in batch.into_iter().chain(held) {
                         let wanted = subscriptions
                             .lock()
@@ -5913,6 +5927,13 @@ fn spawn_timeline_events(
                         {
                             return;
                         }
+                    }
+                    if lagged
+                        && send_json(&outbound, timeline_lag_resync(generation))
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
                     continue;
                 }
@@ -5948,23 +5969,71 @@ fn spawn_timeline_events(
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = send_json(
-                        &outbound,
-                        RemoteJsonMessageV2::Control(RemoteControlMessageV2::ResyncRequired(
-                            RemoteResyncRequired {
-                                domain: "agent_session".to_string(),
-                                generation,
-                                reason: "live event queue lagged".to_string(),
-                                authoritative_operation: "agent_session".to_string(),
-                            },
-                        )),
-                    )
-                    .await;
+                    // While a replay is read, the resync waits for it: it
+                    // must not reach the client ahead of `Subscribed`.
+                    let holding = subscriptions
+                        .lock()
+                        .ok()
+                        .and_then(|mut subscriptions| {
+                            subscriptions
+                                .replay_hold
+                                .as_mut()
+                                .map(|hold| hold.lagged = true)
+                        })
+                        .is_some();
+                    if !holding {
+                        let _ = send_json(&outbound, timeline_lag_resync(generation)).await;
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     })
+}
+
+fn timeline_lag_resync(generation: u64) -> RemoteJsonMessageV2 {
+    RemoteJsonMessageV2::Control(RemoteControlMessageV2::ResyncRequired(
+        RemoteResyncRequired {
+            domain: "agent_session".to_string(),
+            generation,
+            reason: "live event queue lagged".to_string(),
+            authoritative_operation: "agent_session".to_string(),
+        },
+    ))
+}
+
+/// The live events held during a replay that still need to go after it.
+///
+/// Only a session's newest row changes in place, so a held row below the
+/// newest replayed one is already in the batch. Of the rows left, only the
+/// last version of each is kept (it is the newest write), and a newest
+/// replayed row the client is about to receive unchanged is not sent twice.
+fn held_after_replay(
+    batch: &[TimelineLiveEvent],
+    held: Vec<TimelineLiveEvent>,
+) -> Vec<TimelineLiveEvent> {
+    let mut newest = HashMap::<&VibexSessionId, &TimelineLiveEvent>::new();
+    for event in batch {
+        let entry = newest.entry(&event.session_id).or_insert(event);
+        if event.sequence >= entry.sequence {
+            *entry = event;
+        }
+    }
+    let mut seen = HashSet::<(VibexSessionId, i64)>::new();
+    let mut kept = held
+        .into_iter()
+        .rev()
+        .filter(|event| seen.insert((event.session_id.clone(), event.sequence)))
+        .filter(|event| match newest.get(&event.session_id) {
+            None => true,
+            Some(replayed) => {
+                event.sequence > replayed.sequence
+                    || (event.sequence == replayed.sequence && event.item != replayed.item)
+            }
+        })
+        .collect::<Vec<_>>();
+    kept.reverse();
+    kept
 }
 
 fn timeline_domain_event(
@@ -14810,8 +14879,10 @@ mod tests {
         let pump = {
             let mut subs = fixture.subs.lock().unwrap();
             subs.replay_hold = Some(ReplayHold {
+                id: 7,
                 sessions: [fixture.session.clone()].into_iter().collect(),
                 held: Vec::new(),
+                lagged: false,
             });
             subs.timeline_replay.clone().unwrap()
         };
@@ -14830,13 +14901,69 @@ mod tests {
                 item: fixture.live_item(sequence, "replayed"),
             })
             .collect();
+        // An earlier replay this hold was joined to ends nothing.
+        PendingReplay {
+            pump: pump.clone(),
+            id: 6,
+            events: Vec::new(),
+        }
+        .release();
+        assert!(
+            fixture.replayed().await.is_empty(),
+            "held until its own batch"
+        );
+        assert!(fixture.subs.lock().unwrap().replay_hold.is_some());
         PendingReplay {
             pump,
+            id: 7,
             events: replayed,
         }
         .release();
         assert_eq!(fixture.replayed().await, vec![3, 4, 5, 5, 6]);
         assert!(fixture.subs.lock().unwrap().replay_hold.is_none());
+    }
+
+    /// Of the held rows, only the last version of each goes after the replay,
+    /// and a newest replayed row that did not change is not sent again.
+    #[tokio::test]
+    async fn held_rows_after_a_replay_are_deduplicated() {
+        let fixture = ReplayFixture::new(0, 64).await;
+        let event = |item: vibex_core::TimelineItem| TimelineLiveEvent {
+            session_id: item.session_id.clone(),
+            sequence: item.sequence,
+            item,
+        };
+        let tail = fixture.live_item(5, "tail");
+        let mut tail_newer = tail.clone();
+        tail_newer.payload =
+            vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "tail, newer".to_string(),
+                is_final: false,
+            });
+        let batch = vec![event(fixture.live_item(4, "row")), event(tail.clone())];
+
+        // The tail changed after the read, then back: its last version is
+        // what the replay already carries.
+        let held = vec![
+            event(fixture.live_item(3, "old")),
+            event(tail_newer.clone()),
+            event(tail.clone()),
+            event(fixture.live_item(6, "new")),
+        ];
+        let kept = held_after_replay(&batch, held);
+        assert_eq!(
+            kept.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // The tail changed after the read: only its newest version follows.
+        let held = vec![event(tail.clone()), event(tail_newer.clone())];
+        let kept = held_after_replay(&batch, held);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].item, tail_newer);
+
+        // A session the replay did not carry keeps all of its rows.
+        assert_eq!(held_after_replay(&[], vec![event(tail.clone())]).len(), 1);
     }
 
     /// A position the server cannot answer whole is resynced, with the
