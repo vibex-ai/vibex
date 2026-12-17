@@ -1521,6 +1521,26 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                     ),
                 )
                 .detail(strings.config_field_version(), managed_line(agent, strings))
+                .detail(
+                    "Upgrade",
+                    match &agent.resolved_origin {
+                        Some(vibex_core::ResolvedAgentProgramOrigin::UserCli {
+                            install_method,
+                            ..
+                        }) => install_method
+                            .upgrade_command(agent.id.as_str())
+                            .unwrap_or_default(),
+                        Some(
+                            vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                                cli_install_method,
+                                ..
+                            },
+                        ) => cli_install_method
+                            .upgrade_command(agent.id.as_str())
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    },
+                )
                 // A failure the reader cannot see is a failure they will meet
                 // again: the authority's own words are kept on the record, and
                 // the row is where they are read.

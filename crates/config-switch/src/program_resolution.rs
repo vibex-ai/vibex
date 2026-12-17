@@ -46,6 +46,150 @@ pub struct ResolvedAgentProgram {
     pub preference: AgentProgramPreference,
 }
 
+/// Minimum and known-broken version policy for a user-installed CLI binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserCliCompatibilityPolicy {
+    pub min_user_version: Option<&'static str>,
+    pub broken_user_versions: &'static [&'static str],
+}
+
+/// Returns the user-CLI compatibility policy for built-in Agents whose older
+/// releases lack required ACP flags or contain known protocol breakages.
+pub fn user_cli_compatibility_policy(agent_id: &AgentId) -> UserCliCompatibilityPolicy {
+    match agent_id.as_str() {
+        "claude" => UserCliCompatibilityPolicy {
+            min_user_version: Some("1.0.0"),
+            broken_user_versions: &[],
+        },
+        "kimi" => UserCliCompatibilityPolicy {
+            min_user_version: Some("1.0.0"),
+            broken_user_versions: &[],
+        },
+        "gemini" => UserCliCompatibilityPolicy {
+            min_user_version: Some("0.1.0"),
+            broken_user_versions: &[],
+        },
+        _ => UserCliCompatibilityPolicy {
+            min_user_version: None,
+            broken_user_versions: &[],
+        },
+    }
+}
+
+/// Parses the leading `major.minor.patch` triple out of a CLI version string
+/// such as `"v1.2.3"`, `"claude 2.0.14 (Claude Code)"`, or `"1.4"`.
+pub fn parse_cli_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    for token in raw.split(|ch: char| ch.is_whitespace() || ch == '(' || ch == ')' || ch == ',') {
+        let trimmed = token.trim().trim_start_matches('v').trim_start_matches('V');
+        let core = trimmed.split(['-', '+']).next().unwrap_or("");
+        let mut parts = core.split('.');
+        let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(minor) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+            continue;
+        };
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(0);
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+/// Checks whether `detected_version` satisfies `agent_id`'s user CLI
+/// compatibility policy. Returns `Err(reason)` when the version is below
+/// `min_user_version` or matches `broken_user_versions`.
+pub fn check_user_cli_version_compatibility(
+    agent_id: &AgentId,
+    detected_version: &str,
+) -> Result<(), String> {
+    let policy = user_cli_compatibility_policy(agent_id);
+    let Some(detected) = parse_cli_semver_triple(detected_version) else {
+        return Ok(());
+    };
+    for broken in policy.broken_user_versions {
+        if let Some(broken_triple) = parse_cli_semver_triple(broken)
+            && detected == broken_triple
+        {
+            return Err(format!(
+                "version {}.{}.{} has a known compatibility issue",
+                detected.0, detected.1, detected.2
+            ));
+        }
+    }
+    if let Some(min_raw) = policy.min_user_version
+        && let Some(min_triple) = parse_cli_semver_triple(min_raw)
+        && detected < min_triple
+    {
+        return Err(format!(
+            "version {}.{}.{} is below the minimum supported version {}",
+            detected.0, detected.1, detected.2, min_raw
+        ));
+    }
+    Ok(())
+}
+
+/// Applies the user-CLI version compatibility gate to an already resolved
+/// program when a user CLI version has been probed.
+///
+/// If the user CLI fails compatibility and a usable Vibex-managed copy exists,
+/// transparently falls back to `ManagedCopy`. Otherwise transitions to
+/// `Unavailable` with an actionable reason (including an upgrade command hint
+/// when known).
+pub fn apply_user_cli_compatibility_policy(
+    definition: &AgentDefinition,
+    resolved: ResolvedAgentProgram,
+    detected_version: Option<&str>,
+    managed_record: Option<&AgentManagedInstallationRecord>,
+) -> ResolvedAgentProgram {
+    let Some(version) = detected_version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return resolved;
+    };
+    let install_method = match &resolved.origin {
+        ResolvedAgentProgramOrigin::UserCli { install_method, .. } => Some(*install_method),
+        ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+            cli_install_method, ..
+        } => Some(*cli_install_method),
+        _ => None,
+    };
+    let Some(install_method) = install_method else {
+        return resolved;
+    };
+    let Err(incompatibility) = check_user_cli_version_compatibility(&definition.id, version) else {
+        return resolved;
+    };
+
+    if let Some(record) = managed_record
+        && record.state.has_usable_installation()
+        && let Some(managed_cmd) = record.command.clone()
+    {
+        return ResolvedAgentProgram {
+            origin: ResolvedAgentProgramOrigin::ManagedCopy {
+                binary_path: managed_cmd.command.clone(),
+                version: record.state.installed_version.clone(),
+            },
+            command: Some(managed_cmd),
+            extra_env: BTreeMap::new(),
+            preference: resolved.preference,
+        };
+    }
+
+    let upgrade_suffix = install_method
+        .upgrade_command(definition.id.as_str())
+        .map(|cmd| format!("; upgrade with `{cmd}`"))
+        .unwrap_or_default();
+    ResolvedAgentProgram {
+        command: definition.command.clone(),
+        extra_env: BTreeMap::new(),
+        origin: ResolvedAgentProgramOrigin::Unavailable {
+            reason: format!("{} CLI {incompatibility}{upgrade_suffix}", definition.label),
+        },
+        preference: resolved.preference,
+    }
+}
+
 /// Returns `true` when `path` (or its symlink target) points inside a macOS GUI
 /// `.app/Contents/MacOS/` bundle, which must not be mistaken for a CLI binary.
 pub fn is_macos_gui_app_binary(path: &Path) -> bool {
@@ -954,5 +1098,72 @@ mod tests {
             ),
             CliInstallMethod::VibexManaged
         );
+    }
+
+    #[test]
+    fn user_cli_compatibility_policy_parses_versions_and_falls_back_cleanly() {
+        assert_eq!(
+            parse_cli_semver_triple("claude 2.0.14 (Claude Code)"),
+            Some((2, 0, 14))
+        );
+        assert_eq!(parse_cli_semver_triple("v0.9.3-beta.1"), Some((0, 9, 3)));
+        assert_eq!(parse_cli_semver_triple("1.4"), Some((1, 4, 0)));
+
+        let claude = AgentId::parse("claude").unwrap();
+        assert!(check_user_cli_version_compatibility(&claude, "2.0.14").is_ok());
+        assert!(check_user_cli_version_compatibility(&claude, "0.8.2").is_err());
+
+        let def = vibex_core::builtin_agent_definitions()
+            .into_iter()
+            .find(|d| d.id.as_str() == "claude")
+            .expect("claude definition");
+        let user_resolved = ResolvedAgentProgram {
+            command: Some(AgentCommandConfig {
+                command: "/opt/homebrew/bin/claude".to_string(),
+                args: Vec::new(),
+            }),
+            extra_env: BTreeMap::new(),
+            origin: ResolvedAgentProgramOrigin::UserCli {
+                binary_path: "/opt/homebrew/bin/claude".to_string(),
+                version: Some("0.8.2".to_string()),
+                install_method: CliInstallMethod::Homebrew,
+            },
+            preference: AgentProgramPreference::PreferUser,
+        };
+
+        // Without a managed copy, reports Unavailable with Homebrew upgrade hint.
+        let degraded =
+            apply_user_cli_compatibility_policy(&def, user_resolved.clone(), Some("0.8.2"), None);
+        match degraded.origin {
+            ResolvedAgentProgramOrigin::Unavailable { reason } => {
+                assert!(reason.contains("0.8.2"));
+                assert!(reason.contains("brew upgrade claude-code"));
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        // With a usable managed copy, transparently falls back to ManagedCopy.
+        let managed = AgentManagedInstallationRecord {
+            agent_id: claude.clone(),
+            registry_agent_id: "claude".to_string(),
+            install_root: Some("/home/dev/.vibex/agents/claude".to_string()),
+            command: Some(AgentCommandConfig {
+                command: "/home/dev/.vibex/agents/claude/bin/claude-acp".to_string(),
+                args: Vec::new(),
+            }),
+            state: vibex_core::AgentManagedInstallState {
+                managed: true,
+                status: vibex_core::AgentManagedInstallStatus::Installed,
+                installed_version: Some("1.2.0".to_string()),
+                ..Default::default()
+            },
+            updated_at_ms: 0,
+        };
+        let fallback =
+            apply_user_cli_compatibility_policy(&def, user_resolved, Some("0.8.2"), Some(&managed));
+        assert!(matches!(
+            fallback.origin,
+            ResolvedAgentProgramOrigin::ManagedCopy { .. }
+        ));
     }
 }

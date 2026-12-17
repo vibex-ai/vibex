@@ -56,6 +56,10 @@ pub struct AgentReadinessSummary {
     pub quota_tone: AgentQuotaTone,
     pub needs_sign_in: bool,
     pub is_ready: bool,
+    /// Non-intrusive terminal upgrade command hint for a user-managed CLI
+    /// (e.g. `brew upgrade claude-code` or `npm i -g @openai/codex@latest`).
+    /// Vibex never mutates user package managers automatically.
+    pub upgrade_command: Option<String>,
 }
 
 impl AgentReadinessSummary {
@@ -143,6 +147,16 @@ pub fn project_agent_readiness_summary(
         }
     };
 
+    let upgrade_command = match &agent.resolved_origin {
+        Some(ResolvedAgentProgramOrigin::UserCli { install_method, .. }) => {
+            install_method.upgrade_command(agent.id.as_str())
+        }
+        Some(ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+            cli_install_method, ..
+        }) => cli_install_method.upgrade_command(agent.id.as_str()),
+        _ => None,
+    };
+
     let account_kind =
         auth_context
             .and_then(|ctx| ctx.account_kind)
@@ -215,6 +229,39 @@ pub fn project_agent_readiness_summary(
         quota_tone,
         needs_sign_in,
         is_ready,
+        upgrade_command,
+    }
+}
+
+/// Formats a gentle, localized `config-notice` message when an upgraded or
+/// restored Agent CLI no longer supports a previously selected option value
+/// (such as `mode` or `reasoning_effort`) and Vibex fell back cleanly.
+pub fn format_runtime_config_degradation_notice(
+    option_label: &str,
+    requested_value: &str,
+    effective_value: Option<&str>,
+    locale: Locale,
+) -> String {
+    match effective_value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(effective) => locale.text_filled(
+            "Option \"{option}\" value \"{requested}\" is no longer supported by this CLI; using \"{effective}\" instead.",
+            "当前 CLI 不再支持「{option}」选项值「{requested}」，已自动回退为「{effective}」。",
+            "目前 CLI 不再支援「{option}」選項值「{requested}」，已自動回退為「{effective}」。",
+            &[
+                ("option", option_label.to_string()),
+                ("requested", requested_value.to_string()),
+                ("effective", effective.to_string()),
+            ],
+        ),
+        None => locale.text_filled(
+            "Option \"{option}\" value \"{requested}\" is no longer supported by this CLI; using the CLI default instead.",
+            "当前 CLI 不再支持「{option}」选项值「{requested}」，已改用 CLI 默认设置。",
+            "目前 CLI 不再支援「{option}」選項值「{requested}」，已改用 CLI 預設設定。",
+            &[
+                ("option", option_label.to_string()),
+                ("requested", requested_value.to_string()),
+            ],
+        ),
     }
 }
 
@@ -554,5 +601,34 @@ mod tests {
                 .iter()
                 .all(|offer| !offer.official_install_command.is_empty())
         );
+    }
+
+    #[test]
+    fn readiness_projects_upgrade_command_and_formats_config_degradation_notice() {
+        let agent = sample_agent(Some(
+            ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                cli_path: "/opt/homebrew/bin/claude".to_string(),
+                cli_version: Some("1.0.0".to_string()),
+                cli_install_method: vibex_core::CliInstallMethod::Homebrew,
+                adapter_path: "/home/u/.vibex/adapters/claude".to_string(),
+                adapter_version: None,
+            },
+        ));
+        let summary = project_agent_readiness_summary(&agent, None, None);
+        assert_eq!(
+            summary.upgrade_command.as_deref(),
+            Some("brew upgrade claude-code")
+        );
+
+        let en = format_runtime_config_degradation_notice(
+            "mode",
+            "legacy_fast",
+            Some("default"),
+            Locale::En,
+        );
+        assert!(en.contains("legacy_fast") && en.contains("default"));
+
+        let zh = format_runtime_config_degradation_notice("推理强度", "ultra", None, Locale::ZhCn);
+        assert!(zh.contains("ultra") && zh.contains("默认"));
     }
 }

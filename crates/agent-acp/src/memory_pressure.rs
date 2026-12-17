@@ -11,6 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_TTL_SECS: u64 = 60;
 const TIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Standard upstream ephemeral prompt-cache window (5 minutes). Under tight
+/// memory pressure, idle processes whose last turn finished within this window
+/// are retained behind cold-cache processes so active conversations avoid
+/// avoidable prompt-cache misses.
+pub const PROMPT_CACHE_HOT_WINDOW: Duration = Duration::from_secs(300);
 
 /// Coarse host memory pressure tier used to scale ACP idle-process timeouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,15 +49,43 @@ impl MemoryPressureLevel {
 static LAST_SAMPLED_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
 static CACHED_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
 
+/// Returns `true` when an idle process's last activity still falls within the
+/// 5-minute ephemeral prompt-cache hot window.
+pub fn is_prompt_cache_hot(last_used_at_ms: i64, now_ms: i64) -> bool {
+    let elapsed_ms = now_ms.saturating_sub(last_used_at_ms);
+    elapsed_ms >= 0 && (elapsed_ms as u64) < PROMPT_CACHE_HOT_WINDOW.as_millis() as u64
+}
+
 /// Computes the effective idle-process reclamation timeout for the current
-/// host memory pressure level.
+/// host memory pressure level (without prompt-cache heat protection).
 pub fn effective_process_idle_timeout(
     base_timeout: Duration,
     level: MemoryPressureLevel,
 ) -> Duration {
+    effective_process_idle_timeout_with_cache(base_timeout, level, false)
+}
+
+/// Computes the effective idle-process reclamation timeout taking both host
+/// memory pressure and prompt-cache warmth into account:
+/// - `Plenty`: preserves `base_timeout`.
+/// - `Tight`: cold-cache processes shrink to `min(base_timeout, 120s)`, while
+///   hot-cache processes are protected up to `min(base_timeout, 5m)` so active
+///   prompt caches expire naturally before eviction.
+/// - `Critical`: reaps immediately (`Duration::ZERO`) to protect host stability.
+pub fn effective_process_idle_timeout_with_cache(
+    base_timeout: Duration,
+    level: MemoryPressureLevel,
+    prompt_cache_hot: bool,
+) -> Duration {
     match level {
         MemoryPressureLevel::Plenty => base_timeout,
-        MemoryPressureLevel::Tight => base_timeout.min(TIGHT_IDLE_TIMEOUT),
+        MemoryPressureLevel::Tight => {
+            if prompt_cache_hot {
+                base_timeout.min(PROMPT_CACHE_HOT_WINDOW)
+            } else {
+                base_timeout.min(TIGHT_IDLE_TIMEOUT)
+            }
+        }
         MemoryPressureLevel::Critical => Duration::ZERO,
     }
 }
@@ -99,10 +132,66 @@ fn sample_host_memory_pressure() -> MemoryPressureLevel {
             .and_then(|raw| parse_macos_vm_pressure_level(&raw))
             .unwrap_or(MemoryPressureLevel::Plenty)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        sample_windows_memory_load()
+            .map(classify_windows_memory_load)
+            .unwrap_or(MemoryPressureLevel::Plenty)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         MemoryPressureLevel::Plenty
     }
+}
+
+/// Classifies Windows `MEMORYSTATUSEX.dwMemoryLoad` (`0..=100` percent in use):
+/// `< 80%` Plenty, `80%..90%` Tight, `>= 90%` Critical.
+pub fn classify_windows_memory_load(dw_memory_load: u32) -> MemoryPressureLevel {
+    if dw_memory_load >= 90 {
+        MemoryPressureLevel::Critical
+    } else if dw_memory_load >= 80 {
+        MemoryPressureLevel::Tight
+    } else {
+        MemoryPressureLevel::Plenty
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_memory_load() -> Option<u32> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is properly aligned, stack-allocated, and its `dw_length`
+    // field is initialized to the exact byte size of `MemoryStatusEx` as
+    // required by Win32 `GlobalMemoryStatusEx`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some(status.dw_memory_load)
 }
 
 /// Parses Linux `/proc/meminfo` and classifies memory pressure from
@@ -190,23 +279,50 @@ mod tests {
     }
 
     #[test]
-    fn scales_idle_timeout_under_pressure() {
+    fn classifies_windows_memory_load_thresholds() {
+        assert_eq!(
+            classify_windows_memory_load(65),
+            MemoryPressureLevel::Plenty
+        );
+        assert_eq!(classify_windows_memory_load(80), MemoryPressureLevel::Tight);
+        assert_eq!(classify_windows_memory_load(89), MemoryPressureLevel::Tight);
+        assert_eq!(
+            classify_windows_memory_load(90),
+            MemoryPressureLevel::Critical
+        );
+        assert_eq!(
+            classify_windows_memory_load(98),
+            MemoryPressureLevel::Critical
+        );
+    }
+
+    #[test]
+    fn scales_idle_timeout_under_pressure_and_protects_hot_prompt_cache() {
         let base = Duration::from_secs(900);
         assert_eq!(
             effective_process_idle_timeout(base, MemoryPressureLevel::Plenty),
             Duration::from_secs(900)
         );
         assert_eq!(
-            effective_process_idle_timeout(base, MemoryPressureLevel::Tight),
+            effective_process_idle_timeout_with_cache(base, MemoryPressureLevel::Tight, false),
             Duration::from_secs(120)
+        );
+        assert_eq!(
+            effective_process_idle_timeout_with_cache(base, MemoryPressureLevel::Tight, true),
+            Duration::from_secs(300)
         );
         assert_eq!(
             effective_process_idle_timeout(Duration::from_secs(45), MemoryPressureLevel::Tight),
             Duration::from_secs(45)
         );
         assert_eq!(
-            effective_process_idle_timeout(base, MemoryPressureLevel::Critical),
+            effective_process_idle_timeout_with_cache(base, MemoryPressureLevel::Critical, true),
             Duration::ZERO
         );
+
+        let now_ms = 1_700_000_000_000;
+        assert!(is_prompt_cache_hot(now_ms - 180_000, now_ms));
+        assert!(!is_prompt_cache_hot(now_ms - 300_000, now_ms));
+        assert!(!is_prompt_cache_hot(now_ms - 600_000, now_ms));
     }
 }

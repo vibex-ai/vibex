@@ -30,6 +30,7 @@ pub mod ids;
 pub mod im;
 pub mod local_history;
 pub mod market;
+pub mod mode_ceiling;
 pub mod model_gateway;
 pub mod model_route;
 pub mod operator;
@@ -285,6 +286,7 @@ pub use local_history::{
     LocalHistorySessionSummary, LocalHistorySource, LocalHistoryTimelineEntry,
 };
 pub use market::*;
+pub use mode_ceiling::*;
 pub use model_gateway::*;
 pub use model_route::*;
 pub use operator::*;

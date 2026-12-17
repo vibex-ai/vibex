@@ -13349,12 +13349,20 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                         })
                     })
         });
+        let pressure = crate::memory_pressure::current_memory_pressure();
         process_candidates.sort_by(|left, right| {
-            left.last_used_at_ms.cmp(&right.last_used_at_ms).then(
-                left.process_instance_id
-                    .as_str()
-                    .cmp(right.process_instance_id.as_str()),
-            )
+            let left_hot = matches!(pressure, crate::memory_pressure::MemoryPressureLevel::Tight)
+                && crate::memory_pressure::is_prompt_cache_hot(left.last_used_at_ms, now_ms);
+            let right_hot = matches!(pressure, crate::memory_pressure::MemoryPressureLevel::Tight)
+                && crate::memory_pressure::is_prompt_cache_hot(right.last_used_at_ms, now_ms);
+            left_hot
+                .cmp(&right_hot)
+                .then_with(|| left.last_used_at_ms.cmp(&right.last_used_at_ms))
+                .then_with(|| {
+                    left.process_instance_id
+                        .as_str()
+                        .cmp(right.process_instance_id.as_str())
+                })
         });
         let process_overage = process_candidates
             .iter()
@@ -13367,13 +13375,17 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
             .saturating_sub(self.global_process_limit);
         let mut quota_remaining = process_overage;
         let mut processes_removed = 0;
-        let effective_idle_timeout_ms = crate::memory_pressure::effective_process_idle_timeout(
-            self.process_idle_timeout,
-            crate::memory_pressure::current_memory_pressure(),
-        )
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
         for snapshot in process_candidates {
+            let prompt_cache_hot =
+                crate::memory_pressure::is_prompt_cache_hot(snapshot.last_used_at_ms, now_ms);
+            let effective_idle_timeout_ms =
+                crate::memory_pressure::effective_process_idle_timeout_with_cache(
+                    self.process_idle_timeout,
+                    pressure,
+                    prompt_cache_hot,
+                )
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
             let idle = now_ms.saturating_sub(snapshot.last_used_at_ms) >= effective_idle_timeout_ms;
             let stale = snapshot
                 .process_config_status
@@ -17567,6 +17579,73 @@ impl AcpRuntimeClient {
         Ok(())
     }
 
+    /// Ensures a freshly opened ACP session never silently inherits an
+    /// unrestricted host CLI default mode (e.g. `bypassPermissions` or
+    /// `danger-full-access`) when the Vibex session's safety ceiling is lower.
+    async fn apply_mode_ceiling_to_attachment(&self, attachment: &AcpAttachmentHandle) {
+        let Ok(conn) = open_database(self.config_service.database_path()) else {
+            return;
+        };
+        let Ok(Some(session)) = vibex_db::SessionRepository::get(&conn, attachment.session_id())
+        else {
+            return;
+        };
+        let ceiling = vibex_core::AgentModeRank::from_safety(&session.safety);
+        if ceiling >= vibex_core::AgentModeRank::FullAccess {
+            return;
+        }
+        let state = attachment.payload().runtime_config_state();
+        let discovery = attachment.payload().acp_session().session_config_state;
+        let current_mode = state.effective_mode.as_deref().or_else(|| {
+            discovery
+                .as_ref()
+                .and_then(|d| d.current_mode.as_ref())
+                .map(|m| m.value.as_str())
+        });
+        let available_mode_ids: Vec<&str> = discovery
+            .as_ref()
+            .map(|d| d.modes.iter().map(|mode| mode.value.as_str()).collect())
+            .unwrap_or_default();
+        let Some(safe_mode) = vibex_core::clamp_negotiated_mode_for_ceiling(
+            current_mode,
+            &available_mode_ids,
+            ceiling,
+        ) else {
+            return;
+        };
+        tracing::info!(
+            session_id = attachment.session_id().as_str(),
+            previous_mode = current_mode.unwrap_or("unknown"),
+            safe_mode = safe_mode.as_str(),
+            "downgrading ACP negotiated default mode to satisfy session safety ceiling"
+        );
+        let request = SessionRuntimeConfigMutationRequest {
+            session_id: attachment.session_id().clone(),
+            expected_revision: state.state_revision,
+            expected_binding_id: attachment.binding_id().clone(),
+            expected_activation_generation: attachment.fence().activation_generation as i64,
+            patch: SessionRuntimeConfigPatch {
+                mode_id: Some(safe_mode),
+                ..Default::default()
+            },
+        };
+        if let Err(error) = self
+            .apply_runtime_config_mutation(
+                attachment,
+                request,
+                true,
+                AttachmentMutationMode::Current,
+            )
+            .await
+        {
+            tracing::warn!(
+                session_id = attachment.session_id().as_str(),
+                error = %error,
+                "failed to downgrade ACP negotiated default mode to ceiling"
+            );
+        }
+    }
+
     /// Returns the session-config planner for the options the Agent currently
     /// advertises, layered over the operation evidence the previous planner has
     /// already learned.
@@ -18726,6 +18805,7 @@ impl AcpRuntimeClient {
             )
             .await?
         };
+        self.apply_mode_ceiling_to_attachment(&attachment).await;
         if let Err(error) = self
             .apply_requested_model_to_attachment(&attachment, selected_model.as_deref())
             .await
@@ -19052,7 +19132,7 @@ impl AcpRuntimeClient {
         generation: i64,
         discovery: &ProviderSessionConfigState,
     ) -> SessionConfigPlanner {
-        let mut aliases = self
+        let descriptor_aliases = self
             .compatibility_registry
             .for_agent(&process.agent_id)
             .and_then(|descriptor| {
@@ -19061,8 +19141,15 @@ impl AcpRuntimeClient {
                     &process.compatibility_identity,
                 )
             })
-            .cloned()
-            .unwrap_or_default();
+            .cloned();
+        if descriptor_aliases.is_none() {
+            tracing::debug!(
+                agent_id = process.agent_id.as_str(),
+                adapter_version = process.adapter_version.as_str(),
+                "no version-matched config option aliases; falling back to generic ACP config pass-through"
+            );
+        }
+        let mut aliases = descriptor_aliases.unwrap_or_default();
         add_dialect_session_config_aliases(&process.agent_id, &mut aliases);
         let mut operations = process.operation_evidence(generation);
         if !discovery.options.is_empty() {
@@ -21906,6 +21993,10 @@ async fn probe_runtime_session_configs_with_config(
         .await?;
 
     let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
+    let ledger = crate::prepared_sessions::PreparedSessionLedger::beside_database(
+        client.config_service.database_path(),
+    );
+    let mut probe_native_session_id: Option<String> = None;
     let probe = async {
         let initialize = process
             .request(
@@ -21937,6 +22028,20 @@ async fn probe_runtime_session_configs_with_config(
             .then(|| initial_config_update.clone())
             .flatten();
         let session = session?;
+        if let Some(native_id) = session
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            probe_native_session_id = Some(native_id.to_string());
+            ledger.register(crate::prepared_sessions::PreparedSessionEntry {
+                native_session_id: native_id.to_string(),
+                agent_id: agent_id.as_str().to_string(),
+                transcript_path: None,
+                created_at_ms: unix_timestamp_ms(),
+            });
+        }
         let initial = runtime_session_probe_from_response(
             &process,
             &initialize,
@@ -21969,6 +22074,10 @@ async fn probe_runtime_session_configs_with_config(
 
     let probed = probe.await;
     shutdown_guard.shutdown().await;
+    if let Some(native_id) = probe_native_session_id {
+        let home = crate::prepared_sessions::user_home_dir();
+        ledger.finish_and_cleanup(&native_id, home.as_deref());
+    }
     probed
 }
 
@@ -22049,6 +22158,10 @@ async fn probe_copilot_runtime_session_once(
         .await?;
 
     let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
+    let ledger = crate::prepared_sessions::PreparedSessionLedger::beside_database(
+        client.config_service.database_path(),
+    );
+    let mut probe_native_session_id: Option<String> = None;
     let probed = async {
         let initialize = process
             .request(
@@ -22074,6 +22187,20 @@ async fn probe_copilot_runtime_session_once(
                 }
             };
         let session = session?;
+        if let Some(native_id) = session
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            probe_native_session_id = Some(native_id.to_string());
+            ledger.register(crate::prepared_sessions::PreparedSessionEntry {
+                native_session_id: native_id.to_string(),
+                agent_id: agent_id.as_str().to_string(),
+                transcript_path: None,
+                created_at_ms: unix_timestamp_ms(),
+            });
+        }
         runtime_session_probe_from_response(
             &process,
             &initialize,
@@ -22085,6 +22212,10 @@ async fn probe_copilot_runtime_session_once(
     }
     .await;
     shutdown_guard.shutdown().await;
+    if let Some(native_id) = probe_native_session_id {
+        let home = crate::prepared_sessions::user_home_dir();
+        ledger.finish_and_cleanup(&native_id, home.as_deref());
+    }
     probed
 }
 
@@ -22587,6 +22718,7 @@ impl AcpClient for AcpRuntimeClient {
                 move |process| async move { self.open_new_session_for_attachment(&process).await },
             )
             .await?;
+        self.apply_mode_ceiling_to_attachment(&attachment).await;
         if let Err(error) = self
             .apply_requested_model_to_attachment(&attachment, request.model.as_deref())
             .await

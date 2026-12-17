@@ -75,7 +75,180 @@ pub async fn complete(
             let profile = load_profile(providers, profile_id)?;
             complete_via_provider(&profile, &request).await
         }
+        HelperTarget::AgentAccount { agent_id, model } => {
+            complete_via_agent_account(providers, agent_id, model.as_deref(), &request).await
+        }
     }
+}
+
+/// Command invocation plan for a zero-config one-shot Helper AI call executed
+/// directly through a user's signed-in local Agent CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentAccountHelperCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub effective_model: String,
+}
+
+/// Builds a non-interactive, zero-session-persistence one-shot CLI invocation
+/// for `agent_id`. Returns `None` for Agents that do not support a clean
+/// one-shot text mode.
+pub(crate) fn build_agent_account_helper_command(
+    agent_id: &vibex_core::AgentId,
+    cli_path: &str,
+    model: Option<&str>,
+    prompt: &str,
+) -> Option<AgentAccountHelperCommand> {
+    let trimmed_model = model.map(str::trim).filter(|m| !m.is_empty());
+    let mut args = Vec::new();
+    match agent_id.as_str() {
+        "claude" => {
+            args.push("-p".to_string());
+            args.push("--no-session-persistence".to_string());
+            args.push("--output-format".to_string());
+            args.push("text".to_string());
+            if let Some(m) = trimmed_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push(prompt.to_string());
+        }
+        "codex" => {
+            args.push("exec".to_string());
+            if let Some(m) = trimmed_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push(prompt.to_string());
+        }
+        "gemini" => {
+            args.push("-p".to_string());
+            args.push(prompt.to_string());
+            if let Some(m) = trimmed_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+        }
+        "opencode" => {
+            args.push("run".to_string());
+            if let Some(m) = trimmed_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push(prompt.to_string());
+        }
+        _ => return None,
+    }
+    Some(AgentAccountHelperCommand {
+        program: cli_path.to_string(),
+        args,
+        effective_model: trimmed_model
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{}:default", agent_id.as_str())),
+    })
+}
+
+/// Answers a helper call using a signed-in local Agent CLI without requiring a
+/// configured Model Gateway or Provider Profile.
+pub async fn complete_via_agent_account(
+    providers: &ProviderConfigService,
+    agent_id: &vibex_core::AgentId,
+    model: Option<&str>,
+    request: &HelperCompletionRequest,
+) -> VibexResult<HelperCompletion> {
+    let _ = providers;
+    let Some(cli_path) =
+        vibex_config_switch::program_resolution::resolve_user_native_cli_path(agent_id, None)
+    else {
+        return Err(VibexError::capability(
+            HELPER_NOT_CONFIGURED,
+            format!(
+                "local {} CLI is not installed for Helper AI execution",
+                agent_id.as_str()
+            ),
+        ));
+    };
+    let combined_prompt = if request.system.trim().is_empty() {
+        request.user.clone()
+    } else {
+        format!(
+            "System instructions:\n{}\n\nRequest:\n{}",
+            request.system.trim(),
+            request.user.trim()
+        )
+    };
+    let Some(plan) =
+        build_agent_account_helper_command(agent_id, &cli_path, model, &combined_prompt)
+    else {
+        return Err(VibexError::capability(
+            HELPER_NOT_CONFIGURED,
+            format!(
+                "Agent `{}` does not support one-shot Helper AI execution",
+                agent_id.as_str()
+            ),
+        ));
+    };
+
+    let mut command = tokio::process::Command::new(&plan.program);
+    command
+        .args(&plan.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(request.timeout, command.output())
+        .await
+        .map_err(|_| {
+            VibexError::provider(
+                HELPER_TIMEOUT,
+                format!(
+                    "Helper AI CLI `{}` timed out after {}s",
+                    agent_id.as_str(),
+                    request.timeout.as_secs()
+                ),
+            )
+        })?
+        .map_err(|error| {
+            VibexError::provider(
+                HELPER_UPSTREAM,
+                format!(
+                    "failed to launch Helper AI CLI `{}`: {}",
+                    agent_id.as_str(),
+                    error
+                ),
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = bounded(&String::from_utf8_lossy(&output.stderr));
+        let detail = if stderr.is_empty() {
+            format!("exited with status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(VibexError::provider(
+            HELPER_UPSTREAM,
+            format!("Helper AI CLI `{}` failed: {detail}", agent_id.as_str()),
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err(VibexError::provider(
+            HELPER_EMPTY_REPLY,
+            format!(
+                "Helper AI CLI `{}` returned an empty reply",
+                agent_id.as_str()
+            ),
+        ));
+    }
+
+    Ok(HelperCompletion {
+        text,
+        model: plan.effective_model,
+        input_tokens: None,
+        output_tokens: None,
+    })
 }
 
 /// Sends a helper call to a running gateway at `base_url`.

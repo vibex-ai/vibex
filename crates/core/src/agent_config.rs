@@ -290,6 +290,50 @@ pub enum CliInstallMethod {
     Unknown,
 }
 
+impl CliInstallMethod {
+    /// Returns a read-only user-runnable shell command to upgrade an installed
+    /// user CLI without Vibex mutating global user package managers.
+    pub fn upgrade_command(self, agent_id: &str) -> Option<String> {
+        let (brew_pkg, npm_pkg, uv_pkg, vendor_cmd) = match agent_id {
+            "claude" => (
+                Some("claude-code"),
+                Some("@anthropic-ai/claude-code"),
+                None,
+                Some("claude update"),
+            ),
+            "codex" => (Some("codex"), Some("@openai/codex"), None, None),
+            "gemini" => (Some("gemini-cli"), Some("@google/gemini-cli"), None, None),
+            "opencode" => (
+                Some("opencode"),
+                Some("opencode-ai"),
+                None,
+                Some("opencode upgrade"),
+            ),
+            "kimi" => (None, Some("@moonshot-ai/kimi-code"), Some("kimi-cli"), None),
+            "cline" => (None, Some("cline"), None, None),
+            "copilot" => (Some("gh"), Some("@github/copilot"), None, None),
+            "cursor" => (Some("cursor-cli"), None, None, Some("cursor-agent update")),
+            "devin" => (None, Some("devin"), None, None),
+            "grok" => (None, Some("@vibe-kit/grok-cli"), None, None),
+            "hermes" => (None, None, Some("hermes-agent"), None),
+            "pi" => (None, Some("@earendil-works/pi-coding-agent"), None, None),
+            "codebuddy-code" => (None, Some("@tencent-ai/codebuddy-code"), None, None),
+            _ => (None, None, None, None),
+        };
+        match self {
+            Self::Homebrew => brew_pkg.map(|pkg| format!("brew upgrade {pkg}")),
+            Self::NpmGlobal => npm_pkg.map(|pkg| format!("npm install -g {pkg}@latest")),
+            Self::PnpmGlobal => npm_pkg.map(|pkg| format!("pnpm add -g {pkg}@latest")),
+            Self::UvTool => uv_pkg.map(|pkg| format!("uv tool upgrade {pkg}")),
+            Self::Cargo => Some(format!("cargo install {agent_id}")),
+            Self::Scoop => brew_pkg.map(|pkg| format!("scoop update {pkg}")),
+            Self::Winget => brew_pkg.map(|pkg| format!("winget upgrade {pkg}")),
+            Self::VendorScript => vendor_cmd.map(ToString::to_string),
+            Self::SystemPath | Self::VibexManaged | Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentLaunchClass {

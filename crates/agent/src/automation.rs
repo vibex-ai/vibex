@@ -399,6 +399,18 @@ impl<'a> AutomationGraphRunner<'a> {
             graph.project_id.as_ref(),
             graph.workspace_id.as_ref(),
         )?;
+        let mut runtime = runtime;
+        let automation_ceiling = vibex_core::effective_mode_ceiling(
+            vibex_core::AgentSessionCallerOrigin::AutomationGraph,
+        );
+        vibex_core::clamp_runtime_selection_for_ceiling(&mut runtime, automation_ceiling);
+        let automation_safety = vibex_core::clamp_safety_for_caller(
+            config
+                .safety
+                .clone()
+                .unwrap_or_else(AgentSessionSafety::workspace_write_ask_on_risk),
+            vibex_core::AgentSessionCallerOrigin::AutomationGraph,
+        );
         let session = match self
             .manager
             .create_session(CreateAgentSessionRequest {
@@ -408,10 +420,7 @@ impl<'a> AutomationGraphRunner<'a> {
                 workspace_root,
                 workspace_mode,
                 title: Some(format!("Automation: {} / {}", graph.title, node.title)),
-                safety: config
-                    .safety
-                    .clone()
-                    .or_else(|| Some(AgentSessionSafety::workspace_write_ask_on_risk())),
+                safety: Some(automation_safety),
                 tools: Default::default(),
             })
             .await
@@ -490,12 +499,18 @@ impl<'a> AutomationGraphRunner<'a> {
         let provider_kind = graph
             .provider_kind
             .unwrap_or(vibex_core::ProviderKind::Codex);
-        let runtime = self.manager.resolve_initial_runtime_selection(
+        let mut runtime = self.manager.resolve_initial_runtime_selection(
             graph.provider_profile_id.clone(),
             provider_kind,
             graph.project_id.as_ref(),
             graph.workspace_id.as_ref(),
         )?;
+        vibex_core::clamp_runtime_selection_for_ceiling(
+            &mut runtime,
+            vibex_core::effective_mode_ceiling(
+                vibex_core::AgentSessionCallerOrigin::AutomationGraph,
+            ),
+        );
         let session = self
             .manager
             .create_session(CreateAgentSessionRequest {

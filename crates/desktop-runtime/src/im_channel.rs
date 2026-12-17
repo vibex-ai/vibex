@@ -80,8 +80,18 @@ impl ImAgentPort for AgentManagerImPort {
 
     async fn create_session(
         &self,
-        request: CreateAgentSessionRequest,
+        mut request: CreateAgentSessionRequest,
     ) -> VibexResult<AgentSession> {
+        let origin = vibex_core::AgentSessionCallerOrigin::ImChannel;
+        let safety = request
+            .safety
+            .take()
+            .unwrap_or_else(vibex_core::AgentSessionSafety::workspace_write_ask_on_risk);
+        request.safety = Some(vibex_core::clamp_safety_for_caller(safety, origin));
+        vibex_core::clamp_runtime_selection_for_ceiling(
+            &mut request.runtime,
+            vibex_core::effective_mode_ceiling(origin),
+        );
         self.manager.create_session(request).await
     }
 

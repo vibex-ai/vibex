@@ -10886,6 +10886,7 @@ dependencies = [
  "futures-util",
  "libc",
  "mdns-sd",
+ "notify",
  "reqwest 0.13.4",
  "rusqlite",
  "rustls",

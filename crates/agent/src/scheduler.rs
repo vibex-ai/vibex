@@ -383,17 +383,27 @@ impl<'a> ScheduledTaskRunner<'a> {
                                 bypass_all_permissions: false,
                             }
                         } else {
-                            bot.safety.clone()
+                            vibex_core::clamp_safety_for_caller(
+                                bot.safety.clone(),
+                                vibex_core::AgentSessionCallerOrigin::Scheduler,
+                            )
                         };
+                        let mut routine_runtime = bot
+                            .default_runtime
+                            .clone()
+                            .unwrap_or_else(|| runtime.clone());
+                        vibex_core::clamp_runtime_selection_for_ceiling(
+                            &mut routine_runtime,
+                            vibex_core::effective_mode_ceiling(
+                                vibex_core::AgentSessionCallerOrigin::Scheduler,
+                            ),
+                        );
                         match self
                             .manager
                             .create_session(CreateAgentSessionRequest {
                                 session_id: None,
                                 defer_runtime_materialization: false,
-                                runtime: bot
-                                    .default_runtime
-                                    .clone()
-                                    .unwrap_or_else(|| runtime.clone()),
+                                runtime: routine_runtime,
                                 workspace_root: bot_workspace_root.clone(),
                                 workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
                                 title: Some(format!("Routine: {}", task.title)),
@@ -470,16 +480,27 @@ impl<'a> ScheduledTaskRunner<'a> {
                 (session, wrapped, Some(assembled.full), next_fingerprint)
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
+                let mut scheduled_runtime = runtime.clone();
+                vibex_core::clamp_runtime_selection_for_ceiling(
+                    &mut scheduled_runtime,
+                    vibex_core::effective_mode_ceiling(
+                        vibex_core::AgentSessionCallerOrigin::Scheduler,
+                    ),
+                );
+                let scheduled_safety = vibex_core::clamp_safety_for_caller(
+                    task.safety.clone(),
+                    vibex_core::AgentSessionCallerOrigin::Scheduler,
+                );
                 let session = match self
                     .manager
                     .create_session(CreateAgentSessionRequest {
                         session_id: None,
                         defer_runtime_materialization: false,
-                        runtime: runtime.clone(),
+                        runtime: scheduled_runtime,
                         workspace_root: task.workspace_root.clone(),
                         workspace_mode: task.workspace_mode,
                         title: Some(format!("Scheduled: {}", task.title)),
-                        safety: Some(task.safety.clone()),
+                        safety: Some(scheduled_safety),
                         tools: Default::default(),
                     })
                     .await

@@ -2419,6 +2419,7 @@ impl App {
             quota_tone,
             needs_sign_in,
             is_ready: !needs_sign_in,
+            upgrade_command: None,
         })
     }
 

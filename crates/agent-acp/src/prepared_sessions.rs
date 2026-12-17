@@ -1,0 +1,406 @@
+//! Anti-pollution ledger for hidden ACP discovery/probe sessions.
+//!
+//! When Vibex opens an ephemeral `session/new` solely to probe an Agent's model
+//! catalog or session configuration options, some CLIs (such as Claude Code or
+//! Codex) persist an empty session transcript on disk that would otherwise
+//! clutter the user's `claude --resume` / `codex resume` history.
+//!
+//! This ledger records each in-flight hidden probe session before use, removes
+//! its empty transcript once the probe shuts down, and sweeps any orphaned
+//! entries left behind by a crash on the next startup.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use vibex_core::unix_timestamp_ms;
+
+/// Default age after which an unclosed prepared-session entry is considered an
+/// orphan from a crashed process (10 minutes).
+pub const DEFAULT_STALE_PREPARED_SESSION_AGE_MS: i64 = 10 * 60 * 1_000;
+
+/// One hidden ACP session tracked for anti-pollution cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedSessionEntry {
+    pub native_session_id: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<PathBuf>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreparedSessionLedgerFile {
+    #[serde(default)]
+    entries: Vec<PreparedSessionEntry>,
+}
+
+/// Atomic JSON ledger for hidden ACP discovery/probe sessions.
+#[derive(Debug, Clone)]
+pub struct PreparedSessionLedger {
+    path: PathBuf,
+}
+
+impl PreparedSessionLedger {
+    /// Creates a ledger backed by `path` (for example `<vibex_home>/prepared-sessions.json`).
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Derives the standard ledger path next to a Vibex SQLite database path.
+    pub fn beside_database(database_path: &Path) -> Self {
+        let dir = database_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::new(dir.join("prepared-sessions.json"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads all currently tracked prepared-session entries. Missing or
+    /// unreadable files return an empty list so discovery never blocks.
+    pub fn entries(&self) -> Vec<PreparedSessionEntry> {
+        self.load_file().entries
+    }
+
+    /// Records a hidden probe session in the ledger so a crash still leaves a
+    /// sweepable trail for the next startup.
+    pub fn register(&self, entry: PreparedSessionEntry) {
+        if entry.native_session_id.trim().is_empty() {
+            return;
+        }
+        let mut file = self.load_file();
+        file.entries
+            .retain(|existing| existing.native_session_id != entry.native_session_id);
+        file.entries.push(entry);
+        self.save_file(&file);
+    }
+
+    /// Marks `native_session_id` finished, removes it from the ledger, and
+    /// deletes its native transcript file if one was created inside a known
+    /// Agent state directory.
+    ///
+    /// Returns `true` when a transcript file was deleted on disk.
+    pub fn finish_and_cleanup(&self, native_session_id: &str, home_dir: Option<&Path>) -> bool {
+        let mut file = self.load_file();
+        let mut removed = None;
+        file.entries.retain(|entry| {
+            if entry.native_session_id == native_session_id {
+                removed = Some(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let Some(entry) = removed else {
+            return false;
+        };
+        let deleted = cleanup_entry_transcript(&entry, home_dir);
+        self.save_file(&file);
+        deleted
+    }
+
+    /// Sweeps stale prepared-session entries older than `max_age_ms`, deleting
+    /// any safe native probe transcripts left behind by a previous crash.
+    ///
+    /// Returns the number of stale entries removed from the ledger.
+    pub fn sweep_stale(&self, max_age_ms: i64, now_ms: i64, home_dir: Option<&Path>) -> usize {
+        let mut file = self.load_file();
+        if file.entries.is_empty() {
+            return 0;
+        }
+        let mut kept = Vec::with_capacity(file.entries.len());
+        let mut swept = 0usize;
+        for entry in file.entries {
+            if now_ms.saturating_sub(entry.created_at_ms) >= max_age_ms {
+                let _ = cleanup_entry_transcript(&entry, home_dir);
+                swept += 1;
+            } else {
+                kept.push(entry);
+            }
+        }
+        if swept > 0 {
+            file.entries = kept;
+            self.save_file(&file);
+        }
+        swept
+    }
+
+    /// Convenience wrapper that sweeps stale entries using the current clock
+    /// and the user's home directory.
+    pub fn sweep_stale_default(&self) -> usize {
+        let home = user_home_dir();
+        self.sweep_stale(
+            DEFAULT_STALE_PREPARED_SESSION_AGE_MS,
+            unix_timestamp_ms(),
+            home.as_deref(),
+        )
+    }
+}
+
+/// Resolves the current user's home directory from standard OS environment variables.
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+impl PreparedSessionLedger {
+    fn load_file(&self) -> PreparedSessionLedgerFile {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return PreparedSessionLedgerFile::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save_file(&self, file: &PreparedSessionLedgerFile) {
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(file) else {
+            return;
+        };
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            self.path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("prepared-sessions.json"),
+            std::process::id()
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+        if fs::write(&tmp_path, &bytes).is_ok() {
+            let _ = fs::rename(&tmp_path, &self.path);
+        }
+    }
+}
+
+fn cleanup_entry_transcript(entry: &PreparedSessionEntry, home_dir: Option<&Path>) -> bool {
+    let candidate = entry.transcript_path.clone().or_else(|| {
+        home_dir.and_then(|home| {
+            locate_native_probe_transcript(&entry.agent_id, &entry.native_session_id, home)
+        })
+    });
+    let Some(path) = candidate else {
+        return false;
+    };
+    if !is_safe_native_session_transcript_path(&path) {
+        tracing::warn!(
+            agent_id = entry.agent_id.as_str(),
+            path = %path.display(),
+            "refusing to delete prepared-session transcript outside known native agent state directories"
+        );
+        return false;
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::debug!(
+                agent_id = entry.agent_id.as_str(),
+                path = %path.display(),
+                error = %error,
+                "failed to remove prepared-session transcript"
+            );
+            false
+        }
+    }
+}
+
+/// Validates that `path` looks like an individual transcript file inside a
+/// known native CLI state directory (never a user workspace or root path).
+pub fn is_safe_native_session_transcript_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    if !(lower_name.ends_with(".jsonl") || lower_name.ends_with(".json")) {
+        return false;
+    }
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    normalized.contains("/.claude/projects/")
+        || normalized.contains("/.codex/sessions/")
+        || normalized.contains("/.gemini/tmp/")
+        || normalized.contains("/.opencode/")
+        || normalized.contains("/.kimi/")
+        || normalized.contains("/.pi/agent/sessions/")
+        || normalized.contains("/.cursor/")
+        || normalized.contains("/.hermes/sessions/")
+}
+
+/// Searches standard native CLI session directories for a freshly-created
+/// transcript file belonging to `native_session_id` (bounded shallow scan).
+pub fn locate_native_probe_transcript(
+    agent_id: &str,
+    native_session_id: &str,
+    home_dir: &Path,
+) -> Option<PathBuf> {
+    let trimmed = native_session_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    match agent_id {
+        "claude" => {
+            let projects_dir = home_dir.join(".claude").join("projects");
+            let expected_name = format!("{trimmed}.jsonl");
+            find_named_file_bounded(&projects_dir, &expected_name, 2)
+        }
+        "codex" => {
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_dir.join(".codex"));
+            let sessions_dir = codex_home.join("sessions");
+            find_file_containing_bounded(&sessions_dir, trimmed, ".jsonl", 4)
+        }
+        _ => None,
+    }
+}
+
+fn find_named_file_bounded(dir: &Path, expected_name: &str, max_depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            if entry.file_name().to_string_lossy() == expected_name {
+                return Some(path);
+            }
+        } else if max_depth > 0
+            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && let Some(found) = find_named_file_bounded(&path, expected_name, max_depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_file_containing_bounded(
+    dir: &Path,
+    needle: &str,
+    suffix: &str,
+    max_depth: usize,
+) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(suffix) && name.contains(needle) {
+                return Some(path);
+            }
+        } else if max_depth > 0
+            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && let Some(found) = find_file_containing_bounded(&path, needle, suffix, max_depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_and_finish_removes_native_probe_transcript() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let fake_home = dir.path().join("home");
+        let transcript = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-tmp-probe")
+            .join("sess-probe-1.jsonl");
+        fs::create_dir_all(transcript.parent().expect("parent")).expect("mkdir");
+        fs::write(&transcript, "{\"type\":\"system\"}\n").expect("write transcript");
+
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-probe-1".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 1_000,
+        });
+        assert_eq!(ledger.entries().len(), 1);
+
+        let deleted = ledger.finish_and_cleanup("sess-probe-1", Some(&fake_home));
+        assert!(deleted);
+        assert!(!transcript.exists());
+        assert!(ledger.entries().is_empty());
+    }
+
+    #[test]
+    fn safety_guard_refuses_paths_outside_native_agent_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let user_file = dir.path().join("important-workspace-file.json");
+        fs::write(&user_file, "{}").expect("write");
+
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-unsafe".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: Some(user_file.clone()),
+            created_at_ms: 1_000,
+        });
+
+        let deleted = ledger.finish_and_cleanup("sess-unsafe", None);
+        assert!(!deleted);
+        assert!(user_file.exists(), "must never delete non-native files");
+        assert!(ledger.entries().is_empty());
+    }
+
+    #[test]
+    fn stale_sweep_cleans_orphans_but_keeps_recent_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let fake_home = dir.path().join("home");
+        let stale_transcript = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-proj")
+            .join("stale-1.jsonl");
+        fs::create_dir_all(stale_transcript.parent().expect("parent")).expect("mkdir");
+        fs::write(&stale_transcript, "{}\n").expect("write");
+
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "stale-1".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: Some(stale_transcript.clone()),
+            created_at_ms: 1_000,
+        });
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "fresh-2".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 950_000,
+        });
+
+        let swept = ledger.sweep_stale(600_000, 1_000_000, Some(&fake_home));
+        assert_eq!(swept, 1);
+        assert!(!stale_transcript.exists());
+        let remaining = ledger.entries();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].native_session_id, "fresh-2");
+    }
+}

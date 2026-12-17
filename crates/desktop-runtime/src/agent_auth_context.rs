@@ -154,15 +154,28 @@ impl AgentAuthContextService {
                     .current_agent_account_catalog_fingerprint(&updated)
                     .unwrap_or_else(|_| "tier0-local-fast-path".to_string());
                 let now = unix_timestamp_ms();
+                let lightweight_models = crate::native_config_watch::user_home_dir()
+                    .map(|home| {
+                        crate::lightweight_models::discover_lightweight_models(
+                            &updated.agent_id,
+                            &home,
+                        )
+                    })
+                    .unwrap_or_default();
+                let has_lightweight = !lightweight_models.is_empty();
                 let provisional = AgentAuthModelCatalogSnapshot {
                     auth_context_id: updated.id.clone(),
                     auth_context_revision: updated.revision,
                     runtime_fingerprint: fingerprint,
                     discovery_source: vibex_core::AgentModelDiscoverySource::AgentDefault,
-                    status: AgentAuthModelCatalogStatus::AgentDefaultOnly,
-                    models: Vec::new(),
+                    status: if has_lightweight {
+                        AgentAuthModelCatalogStatus::Available
+                    } else {
+                        AgentAuthModelCatalogStatus::AgentDefaultOnly
+                    },
+                    models: lightweight_models,
                     runtime_options_complete: false,
-                    model_names_complete: false,
+                    model_names_complete: has_lightweight,
                     default_reasoning_efforts: Vec::new(),
                     default_modes: Vec::new(),
                     default_features: Vec::new(),

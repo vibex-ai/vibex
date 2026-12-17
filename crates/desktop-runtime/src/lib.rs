@@ -29,8 +29,10 @@ mod home_lock;
 mod home_owner;
 mod im_channel;
 mod lan_pairing;
+mod lightweight_models;
 mod management;
 pub mod mcp_app_bridge;
+mod native_config_watch;
 pub mod network_proxy;
 mod operator;
 mod phone;
@@ -4186,6 +4188,22 @@ impl DesktopRuntime {
         startup_stage("agent_quota_refresh_spawn", || {
             runtime.spawn_agent_quota_refresh_loop()
         })?;
+        startup_stage("native_config_watch_spawn", || {
+            runtime.spawn_native_config_watch()
+        })?;
+        startup_stage("prepared_sessions_sweep", || {
+            if !cfg!(test) {
+                let ledger =
+                    vibex_agent_acp::prepared_sessions::PreparedSessionLedger::beside_database(
+                        runtime.providers.service().database_path(),
+                    );
+                let swept = ledger.sweep_stale_default();
+                if swept > 0 {
+                    tracing::info!(swept, "swept stale hidden ACP probe sessions on startup");
+                }
+            }
+            Ok(())
+        })?;
         let bootstrap_started = Instant::now();
         eprintln!("vibex-startup: stage-begin stage=managed_agent_bootstrap_spawn");
         let bootstrap = (|| {
@@ -4300,6 +4318,22 @@ impl DesktopRuntime {
                 .await;
             }
         }));
+        Ok(())
+    }
+
+    fn spawn_native_config_watch(self: &Arc<Self>) -> VibexResult<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        tasks.push(crate::native_config_watch::spawn_native_config_watcher(
+            Arc::downgrade(self),
+        ));
         Ok(())
     }
 

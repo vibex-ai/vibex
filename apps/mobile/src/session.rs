@@ -18898,6 +18898,7 @@ fn project_mobile_agent_readiness_view(
                 quota_tone,
                 needs_sign_in,
                 is_ready: !needs_sign_in,
+                upgrade_command: None,
             },
             None,
         )

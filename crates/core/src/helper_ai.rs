@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelProviderProfileId, VibexError, VibexResult};
+use crate::{AgentId, ModelProviderProfileId, VibexError, VibexResult};
 
 /// The identity a helper call presents to the Model Gateway.
 ///
@@ -52,13 +52,22 @@ pub enum HelperTarget {
         profile_id: ModelProviderProfileId,
         model: String,
     },
+    /// A locally installed, signed-in Agent CLI invoked in non-interactive
+    /// one-shot mode without requiring a saved ProviderProfile or gateway.
+    AgentAccount {
+        agent_id: AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 impl HelperTarget {
-    /// The model the call asks for.
+    /// The model the call asks for (empty when an `AgentAccount` uses its fast
+    /// default helper model).
     pub fn model(&self) -> &str {
         match self {
             Self::Gateway { model } | Self::Provider { model, .. } => model,
+            Self::AgentAccount { model, .. } => model.as_deref().unwrap_or(""),
         }
     }
 }
@@ -81,7 +90,9 @@ pub struct HelperCompletionRequest {
 impl HelperCompletionRequest {
     /// Rejects a request that cannot be sent, before any network call.
     pub fn validate(&self) -> VibexResult<()> {
-        if self.target.model().trim().is_empty() {
+        if !matches!(self.target, HelperTarget::AgentAccount { .. })
+            && self.target.model().trim().is_empty()
+        {
             return Err(VibexError::validation(
                 HELPER_NOT_CONFIGURED,
                 "choose a model for the Helper AI first",

@@ -296,6 +296,54 @@ fn only_an_unambiguous_wrapping_is_unwrapped() {
     assert_eq!(unwrap_reply("\"\""), "\"\"");
 }
 
+#[test]
+fn builds_zero_config_agent_account_helper_commands() {
+    let claude = build_agent_account_helper_command(
+        &vibex_core::AgentId::parse("claude").unwrap(),
+        "/usr/local/bin/claude",
+        Some("claude-haiku-4-5"),
+        "Summarize this",
+    )
+    .expect("claude helper command");
+    assert_eq!(claude.program, "/usr/local/bin/claude");
+    assert!(
+        claude
+            .args
+            .contains(&"--no-session-persistence".to_string())
+    );
+    assert!(claude.args.contains(&"text".to_string()));
+    assert_eq!(claude.effective_model, "claude-haiku-4-5");
+
+    let codex = build_agent_account_helper_command(
+        &vibex_core::AgentId::parse("codex").unwrap(),
+        "/usr/local/bin/codex",
+        None,
+        "Generate title",
+    )
+    .expect("codex helper command");
+    assert_eq!(codex.args, vec!["exec", "Generate title"]);
+    assert_eq!(codex.effective_model, "codex:default");
+
+    let gemini = build_agent_account_helper_command(
+        &vibex_core::AgentId::parse("gemini").unwrap(),
+        "/usr/local/bin/gemini",
+        None,
+        "Hello",
+    )
+    .expect("gemini helper command");
+    assert_eq!(gemini.args, vec!["-p", "Hello"]);
+
+    assert!(
+        build_agent_account_helper_command(
+            &vibex_core::AgentId::parse("unknown-cli").unwrap(),
+            "/bin/unknown",
+            None,
+            "Hi"
+        )
+        .is_none()
+    );
+}
+
 /// What a one-shot mock server saw.
 #[derive(Default)]
 struct Seen {

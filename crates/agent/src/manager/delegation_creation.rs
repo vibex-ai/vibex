@@ -314,18 +314,44 @@ impl AgentManager {
         let created_child = if let Some(child) = existing_child {
             Ok(child)
         } else {
+            let child_workspace_root = request
+                .workspace_root
+                .clone()
+                .unwrap_or_else(|| parent.workspace_root.clone());
+            let same_workspace = std::path::Path::new(&child_workspace_root)
+                == std::path::Path::new(&parent.workspace_root);
+            let caller_origin = if same_workspace {
+                vibex_core::AgentSessionCallerOrigin::SameProjectDelegation {
+                    parent_allows_full_access: vibex_core::AgentModeRank::from_safety(
+                        &parent.safety,
+                    ) == vibex_core::AgentModeRank::FullAccess,
+                }
+            } else {
+                vibex_core::AgentSessionCallerOrigin::CrossProjectDelegation
+            };
+            let child_safety =
+                vibex_core::clamp_safety_for_caller(parent.safety.clone(), caller_origin);
+            let mut child_runtime = selection.clone();
+            let ceiling = vibex_core::effective_mode_ceiling(caller_origin);
+            if let Some(clamped_mode) =
+                vibex_core::clamp_runtime_selection_for_ceiling(&mut child_runtime, ceiling)
+            {
+                tracing::info!(
+                    parent_session_id = parent.id.as_str(),
+                    clamped_mode = clamped_mode.as_str(),
+                    same_workspace,
+                    "clamped delegated child mode to permission ceiling"
+                );
+            }
             self.create_owned_session_with_id(
                 CreateAgentSessionRequest {
                     session_id: None,
                     defer_runtime_materialization: false,
-                    runtime: selection.clone(),
-                    workspace_root: request
-                        .workspace_root
-                        .clone()
-                        .unwrap_or_else(|| parent.workspace_root.clone()),
+                    runtime: child_runtime,
+                    workspace_root: child_workspace_root,
                     workspace_mode: request.workspace_mode.unwrap_or(parent.workspace_mode),
                     title: Some(delegation.title.clone()),
-                    safety: Some(parent.safety.clone()),
+                    safety: Some(child_safety),
                     // A delegated child is the same work in another process,
                     // so it runs with the parent session's capability answer.
                     tools: parent.tools.clone(),

@@ -23,6 +23,7 @@ fs2 = "0.4"
 flate2 = "1"
 futures-util.workspace = true
 mdns-sd.workspace = true
+notify.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
