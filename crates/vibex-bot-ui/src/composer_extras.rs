@@ -273,11 +273,11 @@ pub fn filter_slash_commands(
         items.push(BotSlashCommandItem {
             kind: BotSlashCommandKind::NewChat,
             command: "/new",
-            label: locale.tr("Start fresh chat", "开启新对话", "開啟新對話"),
+            label: locale.tr("New topic", "新建话题", "新建話題"),
             description: locale.tr(
-                "Reset conversation context while keeping long-term memory",
-                "开启全新对话上下文，保留长期记忆",
-                "開啟全新對話上下文，保留長期記憶",
+                "Start a parallel direct topic while keeping your other topics active",
+                "开启新的并行直接话题，其余话题保持活跃",
+                "開啟新的並行直接話題，其餘話題保持活躍",
             ),
         });
         items.push(BotSlashCommandItem {

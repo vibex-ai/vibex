@@ -6570,7 +6570,8 @@ impl VibexUseService {
             };
             let _ = bots.record_look_around_suggestions(&bot.id, vec![suggestion]);
         }
-        let persisted = bots.record_offer(&bot.id, card)?;
+        let persisted =
+            bots.record_offer_for_session(&bot.id, Some(actor.session_id.clone()), card)?;
         serde_json::to_value(&persisted).map_err(internal_encode_error)
     }
 

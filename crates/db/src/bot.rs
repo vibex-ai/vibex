@@ -8,15 +8,16 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
-    AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy,
-    BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotIssueRef, BotItem, BotItemId,
-    BotItemQuestion, BotItemStatus, BotLookAroundConfig, BotManagedSessionOrigin,
-    BotManagedSessionRecord, BotManagedSessionState, BotMemoryConfig, BotPrRef, BotRecord,
-    BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind, BotSessionKind,
-    BotSessionLink, BotTemplateId, BotWait, BotWaitId, BotWaitStatus, DelegationCollaborationKind,
-    DelegationWakeMode, ImBindingId, ProjectId, ScheduledTask, ScheduledTaskId,
-    ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId, SessionRuntimeSelection,
-    SessionToolSettings, VibexError, VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    AgentDelegationId, AgentSessionSafety, AgentSessionState, BotAutonomyPreset,
+    BotExecutionPolicy, BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotIssueRef,
+    BotItem, BotItemId, BotItemQuestion, BotItemStatus, BotLookAroundConfig,
+    BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState, BotMemoryConfig,
+    BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
+    BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId, BotWaitStatus,
+    DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId, ScheduledTask,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
+    SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -964,6 +965,17 @@ impl BotSessionRepository {
         conn: &Connection,
         bot_id: &BotId,
     ) -> VibexResult<Vec<BotHomeSessionSummary>> {
+        Self::list_home_session_summaries_with_options(conn, bot_id, false)
+    }
+
+    /// Lists `home` direct topics for `bot_id`, optionally including archived
+    /// sub-topics (always sorted after active topics, with the pinned `is_home`
+    /// main topic first).
+    pub fn list_home_session_summaries_with_options(
+        conn: &Connection,
+        bot_id: &BotId,
+        include_archived: bool,
+    ) -> VibexResult<Vec<BotHomeSessionSummary>> {
         let mut stmt = conn
             .prepare(
                 "WITH home_links AS (
@@ -973,13 +985,15 @@ impl BotSessionRepository {
                         bs.is_home,
                         bs.created_at_ms,
                         s.title,
-                        s.updated_at_ms
+                        s.state,
+                        s.updated_at_ms,
+                        s.archived_at_ms
                     FROM bot_sessions bs
                     JOIN agent_sessions s ON s.session_id = bs.session_id
                     WHERE bs.bot_id = ?1
                       AND bs.kind = 'home'
                       AND s.deleted_at_ms IS NULL
-                      AND s.archived_at_ms IS NULL
+                      AND (?2 != 0 OR s.archived_at_ms IS NULL)
                 ),
                 visible_messages AS (
                     SELECT
@@ -1018,7 +1032,9 @@ impl BotSessionRepository {
                     hl.is_home,
                     hl.created_at_ms,
                     hl.title,
+                    hl.state,
                     hl.updated_at_ms,
+                    hl.archived_at_ms,
                     COALESCE(st.message_count, 0) AS message_count,
                     st.last_message_at_ms,
                     json_extract(last_item.payload_json, '$.data.text') AS last_message_text
@@ -1032,14 +1048,17 @@ impl BotSessionRepository {
                 "bot_home_sessions_list_failed",
                 "failed to prepare bot home session summaries query",
             ))?;
+        let include_archived_flag: i64 = if include_archived { 1 } else { 0 };
         let rows = stmt
-            .query_map(params![bot_id.as_str()], |row| {
+            .query_map(params![bot_id.as_str(), include_archived_flag], |row| {
                 let bot_id = parse_id_sql(row.get("bot_id")?, BotId::parse)?;
                 let session_id = parse_id_sql(row.get("session_id")?, VibexSessionId::parse)?;
                 let is_home = row.get::<_, i64>("is_home")? != 0;
                 let created_at_ms: i64 = row.get("created_at_ms")?;
                 let title: String = row.get("title")?;
+                let state: AgentSessionState = enum_from_db_sql(row.get::<_, String>("state")?)?;
                 let session_updated_at_ms: i64 = row.get("updated_at_ms")?;
+                let archived_at_ms: Option<i64> = row.get("archived_at_ms")?;
                 let message_count_raw: i64 = row.get("message_count")?;
                 let last_message_at_ms: Option<i64> = row.get("last_message_at_ms")?;
                 let last_message_text: Option<String> = row.get("last_message_text")?;
@@ -1051,12 +1070,16 @@ impl BotSessionRepository {
                     session_id,
                     is_home,
                     title,
+                    state,
+                    unread_count: 0,
+                    pending_attention_count: 0,
                     message_count: usize::try_from(message_count_raw.max(0)).unwrap_or(0),
                     preview: last_message_text
                         .as_deref()
                         .and_then(normalize_home_session_preview),
                     created_at_ms,
                     updated_at_ms,
+                    archived_at_ms,
                 })
             })
             .map_err(storage_err(
@@ -1073,6 +1096,7 @@ impl BotSessionRepository {
         out.sort_by(|a, b| {
             b.is_home
                 .cmp(&a.is_home)
+                .then_with(|| a.archived_at_ms.is_some().cmp(&b.archived_at_ms.is_some()))
                 .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
                 .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
@@ -3277,8 +3301,24 @@ mod tests {
         );
         assert_eq!(summaries[1].session_id, used_newer_home.id);
         assert!(!summaries[1].is_home);
+        assert_eq!(summaries[1].state, AgentSessionState::Idle);
+        assert_eq!(summaries[1].archived_at_ms, None);
         assert_eq!(summaries[1].message_count, 1);
         assert_eq!(summaries[1].preview.as_deref(), Some("排查一下构建缓存"));
+
+        // 6b. Including archived topics places archived sub-topics after active ones
+        //     and preserves `state` and `archived_at_ms`.
+        let summaries_with_archived =
+            BotSessionRepository::list_home_session_summaries_with_options(&conn, &bot_a.id, true)
+                .unwrap();
+        assert_eq!(summaries_with_archived.len(), 3);
+        assert_eq!(summaries_with_archived[0].session_id, old_home.id);
+        assert!(summaries_with_archived[0].is_home);
+        assert_eq!(summaries_with_archived[1].session_id, used_newer_home.id);
+        assert!(summaries_with_archived[1].archived_at_ms.is_none());
+        assert_eq!(summaries_with_archived[2].session_id, archived_home.id);
+        assert!(summaries_with_archived[2].archived_at_ms.is_some());
+        assert!(!summaries_with_archived[2].is_home);
 
         // 7. Switching between two non-empty sessions preserves both sessions.
         BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &used_newer_home.id)

@@ -181,7 +181,8 @@ impl VibexUseService {
             }),
             accepted: false,
         };
-        let recorded = bots.record_offer(&bot.id, card)?;
+        let recorded =
+            bots.record_offer_for_session(&bot.id, Some(actor.session_id.clone()), card)?;
         Ok(Some(json!({
             "status": "approval_requested",
             "offerId": recorded.offer_id,

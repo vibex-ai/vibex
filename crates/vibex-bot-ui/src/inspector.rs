@@ -22,9 +22,10 @@ use crate::{
     carousel::{AvatarCarouselSignals, avatar_preset_carousel},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
     controls::{
-        badge_pill, choice_pill, format_bytes, format_message_count, format_schedule_label,
-        format_session_timestamp, gradient_button, home_session_display_label, icon_btn,
-        pill_button, section_header, segmented_tabs, toggle_switch,
+        badge_pill, choice_pill, direct_topic_display_title, format_bytes, format_message_count,
+        format_schedule_label, format_session_timestamp, gradient_button,
+        home_session_display_label, icon_btn, pill_button, section_header, segmented_tabs,
+        toggle_switch,
     },
     icons,
     runtime_picker::{
@@ -452,11 +453,16 @@ pub fn render_bot_inspector(
                 ))
                 .child(contact_action_tile(
                     icons::message_plus(),
-                    locale.tr("New chat", "新对话", "新對話"),
+                    locale.tr("New topic", "新话题", "新話題"),
                     theme.fg_secondary,
                     None,
                     theme,
-                    move || b_fresh.send(BotSpaceCommand::StartFreshChat(bid_fresh.clone())),
+                    move || {
+                        b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_fresh.clone(),
+                            title: None,
+                        })
+                    },
                 ))
                 .child(contact_action_tile(
                     icons::sparkles(),
@@ -1680,11 +1686,8 @@ fn render_bot_details_tab(
 
     let now_ms = unix_timestamp_ms();
     let pal = bot_palette(bot.avatar.tile_color, theme.dark);
-    let home_sessions: Vec<_> = snap
-        .direct_home_sessions
-        .iter()
-        .filter(|s| s.bot_id == bot.id)
-        .collect();
+    let active_session_id = snap.active_session_id_for(&bot.id);
+    let home_sessions = snap.topics_for_bot(&bot.id);
     let history_expanded = sig.history_expanded.get();
     let visible_history_limit = if history_expanded {
         home_sessions.len()
@@ -1706,7 +1709,7 @@ fn render_bot_details_tab(
                     .items_center()
                     .gap(px(6.0))
                     .child(section_header(
-                        locale.tr("Chat History", "历史会话", "歷史會話"),
+                        locale.tr("Topics", "话题列表", "話題列表"),
                         theme,
                     ))
                     .child(badge_pill(
@@ -1716,66 +1719,88 @@ fn render_bot_details_tab(
                     )),
             )
             .child(pill_button(
-                locale.tr("New chat", "新建会话", "新對話"),
+                locale.tr("New topic", "新建话题", "新建話題"),
                 Some(icons::message_plus()),
                 theme.surface_subtle,
                 theme.surface_hover,
                 theme.fg_secondary,
                 None,
-                move || b_new.send(BotSpaceCommand::StartFreshChat(bid_new.clone())),
+                move || {
+                    b_new.send(BotSpaceCommand::CreateDirectTopic {
+                        bot_id: bid_new.clone(),
+                        title: None,
+                    })
+                },
             ))
     });
 
     if home_sessions.is_empty() {
         history_card = history_card.child(
-            text(locale.tr("No chat history yet.", "暂无历史会话。", "暫無歷史會話。"))
+            text(locale.tr("No topics yet.", "暂无话题。", "暫無話題。"))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted),
         );
     } else {
         let mut list = view().w_full().gap(px(4.0));
         for summary in home_sessions.iter().take(visible_history_limit) {
-            let is_current = summary.is_home
-                || bot
-                    .home_session_id
-                    .as_ref()
-                    .is_some_and(|active| active == &summary.session_id);
-            let (primary_label, secondary_preview) =
-                home_session_display_label(summary, &bot.name, locale);
+            let is_current = active_session_id
+                .as_ref()
+                .is_some_and(|active| active == &summary.session_id);
+            let is_archived = summary.archived_at_ms.is_some();
+            let primary_label = direct_topic_display_title(summary, &bot.name, locale);
+            let (_, secondary_preview) = home_session_display_label(summary, &bot.name, locale);
             let ts_label = format_session_timestamp(summary.updated_at_ms, now_ms, locale);
             let msg_label = format_message_count(summary.message_count, locale);
             let meta_line = format!("{ts_label} · {msg_label}");
 
-            let mut content_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        text(primary_label)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(12.0))
-                            .font_weight(if is_current {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(theme.fg)
-                            .truncate(),
-                    )
-                    .child(if is_current {
-                        badge_pill(
-                            locale.tr("Current", "当前", "目前"),
-                            with_alpha(pal.accent, 0.16),
-                            pal.accent,
-                        )
-                        .into_element()
-                    } else {
-                        view().into_element()
-                    }),
-            );
+            let mut title_line = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(primary_label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(if is_current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_archived {
+                            theme.fg_muted
+                        } else {
+                            theme.fg
+                        })
+                        .truncate(),
+                );
+            if summary.is_home {
+                title_line = title_line.child(badge_pill(
+                    locale.tr("Main", "主话题", "主話題"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                ));
+            } else if is_archived {
+                title_line = title_line.child(badge_pill(
+                    locale.tr("Archived", "已归档", "已封存"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                ));
+            }
+            if is_current {
+                title_line = title_line.child(badge_pill(
+                    locale.tr("Current", "当前", "目前"),
+                    with_alpha(pal.accent, 0.16),
+                    pal.accent,
+                ));
+            }
+
+            let mut content_col = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(title_line);
             if let Some(preview) = secondary_preview {
                 content_col = content_col.child(
                     text(preview)
@@ -1809,7 +1834,7 @@ fn render_bot_details_tab(
             let mut row_btn = button()
                 .on_press(move || {
                     if !is_current {
-                        b_switch.send(BotSpaceCommand::SwitchHomeSession {
+                        b_switch.send(BotSpaceCommand::SelectBotTopic {
                             bot_id: bid_switch.clone(),
                             session_id: sid_switch.clone(),
                         });

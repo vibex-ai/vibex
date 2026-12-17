@@ -394,19 +394,47 @@ pub fn format_message_count(count: usize, locale: BotSpaceLocale) -> String {
     }
 }
 
-fn is_default_bot_home_title(title: &str, bot_name: &str) -> bool {
+pub fn is_default_bot_home_title(title: &str, bot_name: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return true;
     }
     let bot_trimmed = bot_name.trim();
     if !bot_trimmed.is_empty() {
-        let expected = format!("{bot_trimmed} Home");
-        if trimmed.eq_ignore_ascii_case(&expected) {
+        let expected_home = format!("{bot_trimmed} Home");
+        let expected_topic = format!("{bot_trimmed} Topic");
+        if trimmed.eq_ignore_ascii_case(&expected_home)
+            || trimmed.eq_ignore_ascii_case(&expected_topic)
+        {
             return true;
         }
     }
-    trimmed.eq_ignore_ascii_case("home")
+    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+}
+
+/// Resolves a concise single-line display title for a Bot direct topic in the
+/// sidebar tree and chat top bar.
+pub fn direct_topic_display_title(
+    summary: &vibex_core::BotHomeSessionSummary,
+    bot_name: &str,
+    locale: BotSpaceLocale,
+) -> String {
+    let trimmed_title = summary.title.trim();
+    if !is_default_bot_home_title(trimmed_title, bot_name) {
+        return trimmed_title.to_string();
+    }
+    if summary.is_home {
+        return locale.tr("Main", "主话题", "主話題").to_string();
+    }
+    if let Some(preview) = summary
+        .preview
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        return preview.to_string();
+    }
+    locale.tr("New topic", "新话题", "新話題").to_string()
 }
 
 /// Resolves `(primary_label, optional_secondary_preview)` for a Bot home session row.
@@ -441,10 +469,11 @@ pub fn home_session_display_label(
 
 #[cfg(test)]
 mod tests {
-    use vibex_core::{BotHomeSessionSummary, BotId, VibexSessionId};
+    use vibex_core::{AgentSessionState, BotHomeSessionSummary, BotId, VibexSessionId};
 
     use super::{
-        format_message_count, format_session_timestamp, format_time_hm, home_session_display_label,
+        direct_topic_display_title, format_message_count, format_session_timestamp, format_time_hm,
+        home_session_display_label,
     };
     use crate::bridge::BotSpaceLocale;
 
@@ -495,10 +524,14 @@ mod tests {
             session_id: VibexSessionId::new(),
             is_home: false,
             title: "Nova Home".to_string(),
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
             message_count: 5,
             preview: Some("Help me debug SQLite WAL locking".to_string()),
             created_at_ms: 1000,
             updated_at_ms: 2000,
+            archived_at_ms: None,
         };
         // Generic "{bot_name} Home" title is hidden in favor of message preview.
         assert_eq!(
@@ -523,6 +556,19 @@ mod tests {
         assert_eq!(
             home_session_display_label(&summary, "Nova", BotSpaceLocale::ZhCn),
             ("空白会话".to_string(), None)
+        );
+
+        // Topic display title localizes default Main vs sub-topic names cleanly.
+        summary.is_home = true;
+        assert_eq!(
+            direct_topic_display_title(&summary, "Nova", BotSpaceLocale::ZhCn),
+            "主话题"
+        );
+        summary.is_home = false;
+        summary.title = "Nova Topic".to_string();
+        assert_eq!(
+            direct_topic_display_title(&summary, "Nova", BotSpaceLocale::En),
+            "New topic"
         );
     }
 }

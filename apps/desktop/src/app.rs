@@ -43027,14 +43027,9 @@ impl VibexWorkbench {
         if self.bot_shell.bot_mode
             && let Some(bot_wiring::BotSpaceTarget::Bot(bot_id)) =
                 self.bot_shell.space_target.as_ref()
-            && let Some(home_sid) = self
-                .bot_shell
-                .bots
-                .iter()
-                .find(|b| &b.id == bot_id)
-                .and_then(|b| b.home_session_id.as_ref())
+            && let Some(active_sid) = self.bot_shell.active_session_id_for_bot(bot_id)
         {
-            pinned.insert(home_sid.as_str().to_string());
+            pinned.insert(active_sid.as_str().to_string());
         }
         if let Some(layout) = self
             .active_pane_host()
@@ -45377,7 +45372,23 @@ impl VibexWorkbench {
             && !self.bot_shell.bot_mode
             && let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone())
         {
-            self.select_bot_by_id(bot_id, cx);
+            let is_direct_topic = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .and_then(|b| b.home_session_id.as_ref())
+                == Some(&session_id)
+                || self
+                    .bot_shell
+                    .home_sessions_by_bot
+                    .get(&bot_id)
+                    .is_some_and(|topics| topics.iter().any(|t| t.session_id == session_id));
+            if is_direct_topic {
+                self.select_bot_space_topic(bot_id, session_id, cx);
+            } else {
+                self.select_bot_by_id(bot_id, cx);
+            }
             return;
         }
         if self.bot_shell.bot_mode && !self.is_bot_session(&session_id) {

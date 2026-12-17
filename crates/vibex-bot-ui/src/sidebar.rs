@@ -8,7 +8,8 @@ use std::{
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAvatar, BotExecutionPolicy, BotExpressionState, BotId, BotRoomRecord, BotStatusSnapshot,
+    AgentSessionState, BotAvatar, BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary,
+    BotId, BotRoomRecord, BotStatusSnapshot, VibexSessionId,
 };
 
 use crate::{
@@ -17,7 +18,10 @@ use crate::{
         BotSidebarGroup, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
         BotSpaceViewTarget, OverlayDismissScope,
     },
-    controls::{format_time_hm, icon_btn, pill_button},
+    controls::{
+        direct_topic_display_title, format_time_hm, icon_btn, is_default_bot_home_title,
+        pill_button,
+    },
     icons,
     theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha},
 };
@@ -53,6 +57,10 @@ pub enum SidebarDropTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarContextTarget {
     Bot(BotId),
+    Topic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     Room(String),
     Group(String),
     BlankArea,
@@ -85,6 +93,11 @@ pub struct BotSidebarSignals {
     pub renaming_bot_draft: Signal<String>,
     pub renaming_room_id: Signal<Option<String>>,
     pub renaming_room_draft: Signal<String>,
+    pub renaming_topic: Signal<Option<(BotId, VibexSessionId)>>,
+    pub renaming_topic_draft: Signal<String>,
+    pub expanded_bots: Signal<HashSet<BotId>>,
+    pub collapsed_bots: Signal<HashSet<BotId>>,
+    pub expanded_archived_bots: Signal<HashSet<BotId>>,
     pub multi_select_mode: Signal<bool>,
     pub selected_bot_ids: Signal<Vec<BotId>>,
     pub selection_anchor: Signal<Option<BotId>>,
@@ -120,6 +133,11 @@ impl BotSidebarSignals {
             renaming_bot_draft: signal(String::new()),
             renaming_room_id: signal(None),
             renaming_room_draft: signal(String::new()),
+            renaming_topic: signal(None),
+            renaming_topic_draft: signal(String::new()),
+            expanded_bots: signal(HashSet::new()),
+            collapsed_bots: signal(HashSet::new()),
+            expanded_archived_bots: signal(HashSet::new()),
             multi_select_mode: signal(false),
             selected_bot_ids: signal(Vec::new()),
             selection_anchor: signal(None),
@@ -144,7 +162,7 @@ impl BotSidebarSignals {
         }
     }
 
-    fn clear_renames(&self) {
+    pub(crate) fn clear_renames(&self) {
         if self.renaming_group_id.get_untracked().is_some() {
             self.renaming_group_id.set(None);
         }
@@ -154,6 +172,42 @@ impl BotSidebarSignals {
         if self.renaming_room_id.get_untracked().is_some() {
             self.renaming_room_id.set(None);
         }
+        if self.renaming_topic.get_untracked().is_some() {
+            self.renaming_topic.set(None);
+        }
+    }
+
+    fn expand_bot_topics(&self, bot_id: &BotId) {
+        let mut collapsed = self.collapsed_bots.get_untracked();
+        if collapsed.remove(bot_id) {
+            self.collapsed_bots.set(collapsed);
+        }
+        let mut expanded = self.expanded_bots.get_untracked();
+        if expanded.insert(bot_id.clone()) {
+            self.expanded_bots.set(expanded);
+        }
+    }
+
+    fn toggle_bot_topics(&self, bot_id: &BotId, currently_expanded: bool) {
+        let mut expanded = self.expanded_bots.get_untracked();
+        let mut collapsed = self.collapsed_bots.get_untracked();
+        if currently_expanded {
+            expanded.remove(bot_id);
+            collapsed.insert(bot_id.clone());
+        } else {
+            collapsed.remove(bot_id);
+            expanded.insert(bot_id.clone());
+        }
+        self.expanded_bots.set(expanded);
+        self.collapsed_bots.set(collapsed);
+    }
+
+    fn toggle_bot_archived_topics(&self, bot_id: &BotId) {
+        let mut set = self.expanded_archived_bots.get_untracked();
+        if !set.remove(bot_id) {
+            set.insert(bot_id.clone());
+        }
+        self.expanded_archived_bots.set(set);
     }
 
     fn exit_multi_select(&self) {
@@ -174,6 +228,49 @@ impl BotSidebarSignals {
             self.drop_target.set(None);
         }
     }
+}
+
+/// Splits a Bot's direct topic summaries into `(pinned_main_topic, active_subtopics, archived_subtopics)`.
+pub fn partition_bot_topics(
+    topics: &[BotHomeSessionSummary],
+) -> (
+    Option<&BotHomeSessionSummary>,
+    Vec<&BotHomeSessionSummary>,
+    Vec<&BotHomeSessionSummary>,
+) {
+    let mut main_topic: Option<&BotHomeSessionSummary> = None;
+    let mut active_subtopics: Vec<&BotHomeSessionSummary> = Vec::new();
+    let mut archived_subtopics: Vec<&BotHomeSessionSummary> = Vec::new();
+    for topic in topics {
+        if topic.is_home {
+            main_topic = Some(topic);
+        } else if topic.archived_at_ms.is_some() {
+            archived_subtopics.push(topic);
+        } else {
+            active_subtopics.push(topic);
+        }
+    }
+    (main_topic, active_subtopics, archived_subtopics)
+}
+
+/// Determines whether a Bot's direct-topic tree is expanded in the left sidebar.
+pub fn is_bot_topics_expanded(
+    bot_id: &BotId,
+    topics: &[BotHomeSessionSummary],
+    active_session_id: Option<&VibexSessionId>,
+    expanded: &HashSet<BotId>,
+    collapsed: &HashSet<BotId>,
+) -> bool {
+    if collapsed.contains(bot_id) {
+        return false;
+    }
+    if expanded.contains(bot_id) {
+        return true;
+    }
+    let active_count = topics.iter().filter(|t| t.archived_at_ms.is_none()).count();
+    active_count > 1
+        || active_session_id
+            .is_some_and(|sid| topics.iter().any(|t| &t.session_id == sid && !t.is_home))
 }
 
 /// Resolves the effective update/activity timestamp used to sort and display a Bot.
@@ -850,12 +947,31 @@ fn render_bot_row(
         String::new()
     };
     let has_ts = !ts_label.is_empty();
+    let topics = snap.topics_for_bot(&s.bot.id);
+    let active_session_id = snap.active_session_id_for(&s.bot.id);
+    let expanded_bots = signals.expanded_bots.get();
+    let collapsed_bots = signals.collapsed_bots.get();
+    let topics_expanded = !multi_select_active
+        && is_bot_topics_expanded(
+            &s.bot.id,
+            topics,
+            active_session_id.as_ref(),
+            &expanded_bots,
+            &collapsed_bots,
+        );
+    let has_subtopics = topics.iter().any(|t| !t.is_home);
+    let active_subtopic_count = topics
+        .iter()
+        .filter(|t| !t.is_home && t.archived_at_ms.is_none())
+        .count();
+
     let bot_id_press = s.bot.id.clone();
     let bot_id_down = s.bot.id.clone();
     let bot_id_ctx = s.bot.id.clone();
     let bot_id_ctx_bg = s.bot.id.clone();
     let bot_id_ctx_border = s.bot.id.clone();
     let b_ctx = bridge.clone();
+    let b_select = bridge.clone();
     let bot_name_drag = s.bot.name.clone();
     let active_target_bot_id = match &snap.target {
         BotSpaceViewTarget::Bot(id) => Some(id.clone()),
@@ -869,6 +985,77 @@ fn render_bot_row(
         .collect();
 
     let mut row = view()
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            signals.cancel_drag();
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
+            signals.filter_menu_open.set(false);
+            signals.context_menu.set(Some(SidebarContextMenuState {
+                target: SidebarContextTarget::Bot(bot_id_ctx.clone()),
+                x: ev.page_position.x.0,
+                y: ev.page_position.y.0,
+                delete_armed: false,
+            }));
+        })
+        .w_full()
+        .px(px(9.0))
+        .py(px(7.5))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Bot(id),
+                        ..
+                    }) if id == &bot_id_ctx_border
+                )
+            });
+            if is_ctx {
+                with_alpha(theme.fg, 0.16)
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Bot(id),
+                        ..
+                    }) if id == &bot_id_ctx_bg
+                )
+            });
+            if is_highlighted {
+                row_bg
+            } else if is_ctx {
+                theme.surface_hover
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .transition_all()
+        .duration(130.0)
+        .ease_out();
+
+    if is_highlighted {
+        row = row.shadow_2xs();
+    } else {
+        row = row.hover(move |s| s.bg(theme.surface_hover));
+    }
+
+    let mut main_hit = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .active(|s| s.scale(0.99))
         .on_press_down(move |ev: &PressEvent| {
             let cur_multi = signals.multi_select_mode.get_untracked();
             let cur_selected = signals.selected_bot_ids.get_untracked();
@@ -925,76 +1112,12 @@ fn render_bot_row(
                 signals.selection_anchor.set(Some(bot_id_press.clone()));
             } else {
                 signals.selection_anchor.set(Some(bot_id_press.clone()));
-                bridge.send(BotSpaceCommand::SelectBot(bot_id_press.clone()));
+                b_select.send(BotSpaceCommand::SelectBot(bot_id_press.clone()));
             }
-        })
-        .on_context_menu(move |ev: &ContextMenuEvent| {
-            signals.cancel_drag();
-            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
-            signals.filter_menu_open.set(false);
-            signals.context_menu.set(Some(SidebarContextMenuState {
-                target: SidebarContextTarget::Bot(bot_id_ctx.clone()),
-                x: ev.page_position.x.0,
-                y: ev.page_position.y.0,
-                delete_armed: false,
-            }));
-        })
-        .w_full()
-        .px(px(9.0))
-        .py(px(7.5))
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(move || {
-            let is_ctx = signals.context_menu.with(|m| {
-                matches!(
-                    m,
-                    Some(SidebarContextMenuState {
-                        target: SidebarContextTarget::Bot(id),
-                        ..
-                    }) if id == &bot_id_ctx_border
-                )
-            });
-            if is_ctx {
-                with_alpha(theme.fg, 0.16)
-            } else {
-                rgba(0x00000000).into()
-            }
-        })
-        .bg(move || {
-            let is_ctx = signals.context_menu.with(|m| {
-                matches!(
-                    m,
-                    Some(SidebarContextMenuState {
-                        target: SidebarContextTarget::Bot(id),
-                        ..
-                    }) if id == &bot_id_ctx_bg
-                )
-            });
-            if is_highlighted {
-                row_bg
-            } else if is_ctx {
-                theme.surface_hover
-            } else {
-                rgba(0x00000000).into()
-            }
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .cursor_pointer()
-        .transition_all()
-        .duration(130.0)
-        .ease_out()
-        .active(|s| s.scale(0.985));
-
-    if is_highlighted {
-        row = row.shadow_2xs();
-    } else {
-        row = row.hover(move |s| s.bg(theme.surface_hover));
-    }
+        });
 
     if multi_select_active {
-        row = row.child(
+        main_hit = main_hit.child(
             view()
                 .flex_shrink_0()
                 .size(px(18.0))
@@ -1112,14 +1235,590 @@ fn render_bot_row(
         );
     }
 
-    row.child(av_box).child(
+    main_hit = main_hit.child(av_box).child(
         view()
             .flex_1()
             .min_w(px(0.0))
             .gap(px(2.0))
             .child(title_row)
             .child(preview_row),
-    )
+    );
+    row = row.child(main_hit);
+
+    if !multi_select_active {
+        let bid_new_topic = s.bot.id.clone();
+        let b_new_topic = bridge.clone();
+        let bid_toggle = s.bot.id.clone();
+        let mut actions = view()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(icon_btn(
+                icons::plus(),
+                20.0,
+                11.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || {
+                    signals.close_menus();
+                    signals.expand_bot_topics(&bid_new_topic);
+                    b_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                        bot_id: bid_new_topic.clone(),
+                        title: None,
+                    });
+                },
+            ));
+
+        if has_subtopics || is_active_chat || topics_expanded {
+            actions = actions.child(
+                button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        signals.toggle_bot_topics(&bid_toggle, topics_expanded);
+                    })
+                    .h(px(20.0))
+                    .min_w(px(20.0))
+                    .px(px(3.5))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(theme.surface_hover))
+                    .child(when(
+                        move || !topics_expanded && active_subtopic_count > 0,
+                        move || {
+                            text(active_subtopic_count.to_string())
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted)
+                        },
+                    ))
+                    .child(
+                        svg(if topics_expanded {
+                            icons::chevron_down()
+                        } else {
+                            icons::chevron_right()
+                        })
+                        .size(px(11.0))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+        row = row.child(actions);
+    }
+
+    let mut container = view().w_full().gap(px(2.0)).child(row);
+    if topics_expanded {
+        container = container.child(render_bot_topic_sublist(
+            s,
+            topics,
+            active_session_id.as_ref(),
+            is_active_chat,
+            snap,
+            pal.accent,
+            locale,
+            theme,
+            bridge,
+            signals,
+        ));
+    }
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_topic_sublist(
+    status: &BotStatusSnapshot,
+    topics: &[BotHomeSessionSummary],
+    active_session_id: Option<&VibexSessionId>,
+    bot_is_selected: bool,
+    snap: &BotSpaceSnapshot,
+    accent_col: Hsla,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+) -> impl IntoElement {
+    let (main_topic, active_subtopics, archived_subtopics) = partition_bot_topics(topics);
+    let fallback_main = main_topic
+        .is_none()
+        .then(|| status.bot.home_session_id.clone())
+        .flatten()
+        .map(|home_session_id| BotHomeSessionSummary {
+            bot_id: status.bot.id.clone(),
+            session_id: home_session_id,
+            title: String::new(),
+            created_at_ms: status.bot.created_at_ms,
+            updated_at_ms: status.bot.updated_at_ms,
+            is_home: true,
+            state: AgentSessionState::Idle,
+            unread_count: u32::try_from(status.unread_count).unwrap_or(u32::MAX),
+            pending_attention_count: status.needs_you.len() as u32,
+            message_count: 0,
+            preview: None,
+            archived_at_ms: None,
+        });
+
+    let mut list = view()
+        .w_full()
+        .pl(px(20.0))
+        .pr(px(4.0))
+        .pb(px(3.0))
+        .gap(px(2.0));
+
+    if let Some(main) = main_topic.or(fallback_main.as_ref()) {
+        list = list.child(render_topic_row(
+            &status.bot.id,
+            main,
+            bot_is_selected && active_session_id == Some(&main.session_id),
+            snap,
+            accent_col,
+            locale,
+            theme,
+            bridge.clone(),
+            signals,
+        ));
+    }
+
+    for topic in active_subtopics {
+        list = list.child(render_topic_row(
+            &status.bot.id,
+            topic,
+            bot_is_selected && active_session_id == Some(&topic.session_id),
+            snap,
+            accent_col,
+            locale,
+            theme,
+            bridge.clone(),
+            signals,
+        ));
+    }
+
+    if !archived_subtopics.is_empty() {
+        let archived_count = archived_subtopics.len();
+        let archived_expanded = signals
+            .expanded_archived_bots
+            .get()
+            .contains(&status.bot.id);
+        let bid_arch_toggle = status.bot.id.clone();
+        list = list.child(
+            button()
+                .on_press(move || signals.toggle_bot_archived_topics(&bid_arch_toggle))
+                .w_full()
+                .h(px(24.0))
+                .px(px(7.0))
+                .rounded(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(theme.surface_hover))
+                .child(
+                    svg(if archived_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(10.0))
+                    .text_color(theme.fg_muted),
+                )
+                .child(
+                    svg(icons::archive())
+                        .size(px(10.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(locale.tr_fmt(
+                        "Archived ({count})",
+                        "已归档 ({count})",
+                        "已封存 ({count})",
+                        &[("count", archived_count.to_string())],
+                    ))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+                ),
+        );
+
+        if archived_expanded {
+            for topic in archived_subtopics {
+                list = list.child(render_topic_row(
+                    &status.bot.id,
+                    topic,
+                    bot_is_selected && active_session_id == Some(&topic.session_id),
+                    snap,
+                    accent_col,
+                    locale,
+                    theme,
+                    bridge.clone(),
+                    signals,
+                ));
+            }
+        }
+    }
+
+    list
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_topic_row(
+    bot_id: &BotId,
+    topic: &BotHomeSessionSummary,
+    is_selected: bool,
+    snap: &BotSpaceSnapshot,
+    accent_col: Hsla,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+) -> impl IntoElement {
+    let is_archived = topic.archived_at_ms.is_some();
+    let is_renaming = signals
+        .renaming_topic
+        .get()
+        .as_ref()
+        .is_some_and(|(bid, sid)| bid == bot_id && sid == &topic.session_id);
+
+    if is_renaming {
+        let bid_submit = bot_id.clone();
+        let sid_submit = topic.session_id.clone();
+        let bid_save = bot_id.clone();
+        let sid_save = topic.session_id.clone();
+        let b_submit = bridge.clone();
+        let b_save = bridge;
+        return view()
+            .w_full()
+            .px(px(6.0))
+            .py(px(3.5))
+            .rounded(px(8.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.primary)
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(theme.surface_subtle)
+                    .justify_center()
+                    .child(
+                        input()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .value(move || signals.renaming_topic_draft.get())
+                            .placeholder(locale.tr("Topic name", "话题名称", "話題名稱"))
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(theme.primary)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| {
+                                signals.renaming_topic_draft.set(v.to_string())
+                            })
+                            .on_key_press(move |key: &str| {
+                                if key == "Escape" {
+                                    signals.renaming_topic.set(None);
+                                }
+                            })
+                            .on_submit(move |v: &str| {
+                                let title = v.trim().to_string();
+                                if !title.is_empty() {
+                                    b_submit.send(BotSpaceCommand::RenameDirectTopic {
+                                        bot_id: bid_submit.clone(),
+                                        session_id: sid_submit.clone(),
+                                        title,
+                                    });
+                                }
+                                signals.renaming_topic.set(None);
+                            }),
+                    ),
+            )
+            .child(icon_btn(
+                icons::check(),
+                20.0,
+                11.0,
+                theme.primary,
+                theme.surface_hover,
+                None,
+                move || {
+                    let title = signals
+                        .renaming_topic_draft
+                        .get_untracked()
+                        .trim()
+                        .to_string();
+                    if !title.is_empty() {
+                        b_save.send(BotSpaceCommand::RenameDirectTopic {
+                            bot_id: bid_save.clone(),
+                            session_id: sid_save.clone(),
+                            title,
+                        });
+                    }
+                    signals.renaming_topic.set(None);
+                },
+            ))
+            .child(icon_btn(
+                icons::x_mark(),
+                20.0,
+                11.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || signals.renaming_topic.set(None),
+            ));
+    }
+
+    let is_running = matches!(
+        topic.state,
+        AgentSessionState::Running | AgentSessionState::Initializing
+    ) || snap.is_sending_session(&topic.session_id);
+    let has_attention =
+        topic.pending_attention_count > 0 || matches!(topic.state, AgentSessionState::NeedsInput);
+    let bot_name = snap
+        .statuses
+        .iter()
+        .find(|s| &s.bot.id == bot_id)
+        .map(|s| s.bot.name.as_str())
+        .unwrap_or("");
+    let display_title = direct_topic_display_title(topic, bot_name, locale);
+
+    let dot_color = if has_attention {
+        theme.warning
+    } else if is_running {
+        accent_col
+    } else if topic.is_home {
+        theme.primary
+    } else {
+        with_alpha(theme.fg_muted, 0.5)
+    };
+    let mut dot = view()
+        .flex_shrink_0()
+        .size(px(6.5))
+        .rounded_full()
+        .bg(dot_color);
+    if has_attention || is_running {
+        dot = dot.animate_pulse();
+    }
+
+    let bid_select = bot_id.clone();
+    let sid_select = topic.session_id.clone();
+    let b_select = bridge.clone();
+    let bid_ctx = bot_id.clone();
+    let sid_ctx = topic.session_id.clone();
+    let bid_ctx_bg = bot_id.clone();
+    let sid_ctx_bg = topic.session_id.clone();
+    let b_ctx = bridge.clone();
+
+    let mut row = view()
+        .w_full()
+        .min_h(px(28.0))
+        .px(px(7.0))
+        .py(px(3.5))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(if is_selected {
+            with_alpha(theme.primary, 0.25)
+        } else {
+            rgba(0x00000000).into()
+        })
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Topic { bot_id, session_id },
+                        ..
+                    }) if bot_id == &bid_ctx_bg && session_id == &sid_ctx_bg
+                )
+            });
+            if is_selected {
+                theme.surface_active
+            } else if is_ctx {
+                theme.surface_hover
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            signals.cancel_drag();
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
+            signals.filter_menu_open.set(false);
+            signals.context_menu.set(Some(SidebarContextMenuState {
+                target: SidebarContextTarget::Topic {
+                    bot_id: bid_ctx.clone(),
+                    session_id: sid_ctx.clone(),
+                },
+                x: ev.page_position.x.0,
+                y: ev.page_position.y.0,
+                delete_armed: false,
+            }));
+        });
+
+    if !is_selected {
+        row = row.hover(move |st| st.bg(theme.surface_hover));
+    }
+
+    let mut hit = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .on_press(move |_ev: &PressEvent| {
+            signals.close_menus();
+            b_select.send(BotSpaceCommand::SelectBotTopic {
+                bot_id: bid_select.clone(),
+                session_id: sid_select.clone(),
+            });
+        })
+        .child(dot)
+        .child(
+            text(display_title)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_archived {
+                    theme.fg_muted
+                } else if is_selected {
+                    theme.fg
+                } else {
+                    theme.fg_secondary
+                })
+                .truncate(),
+        );
+
+    if topic.is_home {
+        hit = hit.child(
+            view()
+                .flex_shrink_0()
+                .px(px(4.5))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(theme.surface_subtle)
+                .child(
+                    text(locale.tr("Main", "主话题", "主話題"))
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
+                ),
+        );
+    }
+
+    if has_attention {
+        let badge_text = if topic.pending_attention_count > 0 {
+            topic.pending_attention_count.to_string()
+        } else {
+            "!".to_string()
+        };
+        hit = hit.child(
+            view()
+                .flex_shrink_0()
+                .min_w(px(15.0))
+                .h(px(15.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(theme.warning)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(badge_text)
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(contrast_fg(theme.warning)),
+                ),
+        );
+    }
+
+    if topic.unread_count > 0 {
+        hit = hit.child(
+            view()
+                .flex_shrink_0()
+                .min_w(px(15.0))
+                .h(px(15.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(theme.success)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(topic.unread_count.to_string())
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(contrast_fg(theme.success)),
+                ),
+        );
+    }
+
+    let bid_rename = bot_id.clone();
+    let sid_rename = topic.session_id.clone();
+    let draft_init = if is_default_bot_home_title(&topic.title, bot_name) {
+        String::new()
+    } else {
+        topic.title.trim().to_string()
+    };
+    let mut actions = view()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(1.5))
+        .child(icon_btn(
+            icons::edit_pencil(),
+            18.0,
+            10.0,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || {
+                signals.clear_renames();
+                signals.renaming_topic_draft.set(draft_init.clone());
+                signals
+                    .renaming_topic
+                    .set(Some((bid_rename.clone(), sid_rename.clone())));
+            },
+        ));
+
+    if !topic.is_home {
+        let bid_arch = bot_id.clone();
+        let sid_arch = topic.session_id.clone();
+        let b_arch = bridge;
+        actions = actions.child(icon_btn(
+            if is_archived {
+                icons::undo_ccw()
+            } else {
+                icons::archive()
+            },
+            18.0,
+            10.0,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || {
+                b_arch.send(BotSpaceCommand::ArchiveDirectTopic {
+                    bot_id: bid_arch.clone(),
+                    session_id: sid_arch.clone(),
+                    archived: !is_archived,
+                });
+            },
+        ));
+    }
+
+    row.child(hit).child(actions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2108,6 +2807,7 @@ fn render_context_menu_overlay(
     let menu_w = 196.0_f32;
     let estimated_h = match &menu_state.target {
         SidebarContextTarget::Bot(_) => 252.0 + (snap.custom_groups.len() as f32) * 30.0,
+        SidebarContextTarget::Topic { .. } => 86.0,
         SidebarContextTarget::Room(_) => 128.0,
         SidebarContextTarget::Group(_) => 126.0,
         SidebarContextTarget::BlankArea => 82.0,
@@ -2382,16 +3082,20 @@ fn render_context_menu_overlay(
                     },
                 ));
 
-                let b_fresh = bridge.clone();
-                let bid_fresh = bot_id.clone();
+                let b_topic = bridge.clone();
+                let bid_topic = bot_id.clone();
                 card = card.child(render_menu_row(
-                    locale.tr("New chat", "新建对话", "新建對話"),
+                    locale.tr("New topic", "新建话题", "新建話題"),
                     Some(icons::message_plus()),
                     false,
                     false,
                     theme,
                     move || {
-                        b_fresh.send(BotSpaceCommand::StartFreshChat(bid_fresh.clone()));
+                        signals.expand_bot_topics(&bid_topic);
+                        b_topic.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_topic.clone(),
+                            title: None,
+                        });
                         signals.context_menu.set(None);
                     },
                 ));
@@ -2494,6 +3198,73 @@ fn render_context_menu_overlay(
                         }
                     },
                 ));
+            }
+        }
+        SidebarContextTarget::Topic { bot_id, session_id } => {
+            if let Some(topic) = snap
+                .topics_for_bot(bot_id)
+                .iter()
+                .find(|t| &t.session_id == session_id)
+            {
+                let is_archived = topic.archived_at_ms.is_some();
+                let bot_name = snap
+                    .statuses
+                    .iter()
+                    .find(|s| &s.bot.id == bot_id)
+                    .map(|s| s.bot.name.as_str())
+                    .unwrap_or("");
+                let draft_init = if is_default_bot_home_title(&topic.title, bot_name) {
+                    String::new()
+                } else {
+                    topic.title.trim().to_string()
+                };
+                let bid_rename = bot_id.clone();
+                let sid_rename = session_id.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Rename topic", "重命名话题", "重新命名話題"),
+                    Some(icons::edit_pencil()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.clear_renames();
+                        signals.expand_bot_topics(&bid_rename);
+                        signals.renaming_topic_draft.set(draft_init.clone());
+                        signals
+                            .renaming_topic
+                            .set(Some((bid_rename.clone(), sid_rename.clone())));
+                        signals.context_menu.set(None);
+                    },
+                ));
+
+                if !topic.is_home {
+                    let bid_arch = bot_id.clone();
+                    let sid_arch = session_id.clone();
+                    let b_arch = bridge;
+                    card = card.child(render_menu_row(
+                        if is_archived {
+                            locale.tr("Restore topic", "恢复话题", "恢復話題")
+                        } else {
+                            locale.tr("Archive topic", "归档话题", "封存話題")
+                        },
+                        Some(if is_archived {
+                            icons::undo_ccw()
+                        } else {
+                            icons::archive()
+                        }),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            b_arch.send(BotSpaceCommand::ArchiveDirectTopic {
+                                bot_id: bid_arch.clone(),
+                                session_id: sid_arch.clone(),
+                                archived: !is_archived,
+                            });
+                            signals.context_menu.set(None);
+                        },
+                    ));
+                }
             }
         }
         SidebarContextTarget::Room(room_id) => {
@@ -3742,5 +4513,99 @@ mod tests {
         let (x, y) = clamp_menu_position(250.0, 660.0, 196.0, 220.0, 260.0, 680.0);
         assert!(x >= 8.0 && x + 196.0 <= 260.0 - 8.0 + 0.01);
         assert!(y >= 8.0 && y + 220.0 <= 680.0 - 8.0 + 0.01);
+    }
+
+    fn make_topic(
+        id: &str,
+        title: &str,
+        is_home: bool,
+        archived_at_ms: Option<i64>,
+    ) -> BotHomeSessionSummary {
+        BotHomeSessionSummary {
+            bot_id: bid("alpha"),
+            session_id: VibexSessionId::parse(id).unwrap(),
+            title: title.to_string(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            is_home,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 0,
+            preview: None,
+            archived_at_ms,
+        }
+    }
+
+    #[test]
+    fn partition_bot_topics_splits_main_active_and_archived() {
+        let topics = vec![
+            make_topic("session_main", "Main", true, None),
+            make_topic("session_a", "Auth", false, None),
+            make_topic("session_old", "Old", false, Some(999)),
+        ];
+        let (main, active, archived) = partition_bot_topics(&topics);
+        assert_eq!(main.map(|t| t.session_id.as_str()), Some("session_main"));
+        assert_eq!(
+            active
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session_a"]
+        );
+        assert_eq!(
+            archived
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session_old"]
+        );
+    }
+
+    #[test]
+    fn bot_topics_expand_rules_respect_explicit_override_and_subtopics() {
+        let bot = bid("alpha");
+        let main_only = vec![make_topic("session_main", "", true, None)];
+        let with_subtopic = vec![
+            make_topic("session_main", "", true, None),
+            make_topic("session_sub", "PR review", false, None),
+        ];
+        let empty = HashSet::new();
+        let mut expanded = HashSet::new();
+        expanded.insert(bot.clone());
+        let mut collapsed = HashSet::new();
+        collapsed.insert(bot.clone());
+
+        let main_sid = VibexSessionId::parse("session_main").unwrap();
+        let sub_sid = VibexSessionId::parse("session_sub").unwrap();
+
+        assert!(!is_bot_topics_expanded(
+            &bot,
+            &main_only,
+            Some(&main_sid),
+            &empty,
+            &empty
+        ));
+        assert!(is_bot_topics_expanded(
+            &bot,
+            &main_only,
+            Some(&main_sid),
+            &expanded,
+            &empty
+        ));
+        assert!(is_bot_topics_expanded(
+            &bot,
+            &with_subtopic,
+            Some(&main_sid),
+            &empty,
+            &empty
+        ));
+        assert!(!is_bot_topics_expanded(
+            &bot,
+            &with_subtopic,
+            Some(&sub_sid),
+            &expanded,
+            &collapsed
+        ));
     }
 }
