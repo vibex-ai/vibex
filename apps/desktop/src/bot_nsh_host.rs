@@ -834,6 +834,17 @@ impl VibexWorkbench {
             None
         };
 
+        let direct_home_sessions = active_bot
+            .map(|bot| {
+                self.bot_shell
+                    .projected_home_sessions_for(&bot.id, bot.home_session_id.as_ref())
+            })
+            .unwrap_or_default();
+        let direct_undo_previous_home_session_id = active_bot.and_then(|bot| {
+            self.bot_shell
+                .active_fresh_chat_undo_target(&bot.id, bot.home_session_id.as_ref())
+        });
+
         let mut composer_queue_paused: Vec<String> = self
             .bot_shell
             .composer_queue_paused
@@ -872,6 +883,8 @@ impl VibexWorkbench {
             room_unread_counts: self.bot_shell.unread_room_counts.clone(),
             target,
             direct_timeline,
+            direct_home_sessions,
+            direct_undo_previous_home_session_id,
             direct_offers,
             direct_memory,
             direct_routines,
@@ -1140,6 +1153,14 @@ impl VibexWorkbench {
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
             }
+            BotSpaceCommand::SwitchHomeSession { bot_id, session_id } => {
+                self.switch_bot_home_session_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::DismissFreshChatUndo(bot_id) => {
+                if self.bot_shell.clear_fresh_chat_undo_target(&bot_id) {
+                    cx.notify();
+                }
+            }
             BotSpaceCommand::SendRoomMessage {
                 room_id,
                 text,
@@ -1305,6 +1326,7 @@ impl VibexWorkbench {
             BotSpaceCommand::DeleteBot(bot_id) => {
                 let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
                 self.clear_bot_composer_draft(&scope_key);
+                self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
                 self.bot_shell.nsh_subview = None;
                 self.bot_shell.nsh_file_preview = None;
                 self.delete_single_bot_from_ui(bot_id, cx);
@@ -1574,6 +1596,7 @@ impl VibexWorkbench {
             self.ask_bot_btw_from_ui(bot_id, btw_question.to_string(), cx);
             return;
         }
+        self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
         let preview_line = if !trimmed.is_empty() {
             trimmed.clone()
         } else {
@@ -4324,5 +4347,76 @@ mod tests {
             Some(stale)
         );
         assert_eq!(resolve_active_direct_bot_id(None, None), None);
+    }
+
+    #[test]
+    fn bot_shell_fresh_chat_undo_lifecycle_and_home_session_projection() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let s1 = VibexSessionId::new();
+        let s2 = VibexSessionId::new();
+        let s3 = VibexSessionId::new();
+        let sb = VibexSessionId::new();
+
+        // Recording fresh chat from s1 -> s2 exposes s1 as undo target while on s2.
+        state.record_fresh_chat_undo_target(&bot_a, Some(s1.clone()), &s2);
+        assert_eq!(
+            state.active_fresh_chat_undo_target(&bot_a, Some(&s2)),
+            Some(s1.clone())
+        );
+        // If active session already matches the undo target, it is suppressed.
+        assert_eq!(state.active_fresh_chat_undo_target(&bot_a, Some(&s1)), None);
+
+        // Starting another fresh chat s2 -> s3 updates the undo target to s2.
+        state.record_fresh_chat_undo_target(&bot_a, Some(s2.clone()), &s3);
+        assert_eq!(
+            state.active_fresh_chat_undo_target(&bot_a, Some(&s3)),
+            Some(s2.clone())
+        );
+
+        // Clearing (on switch/send/dismiss) removes the undo target.
+        assert!(state.clear_fresh_chat_undo_target(&bot_a));
+        assert!(!state.clear_fresh_chat_undo_target(&bot_a));
+        assert_eq!(state.active_fresh_chat_undo_target(&bot_a, Some(&s3)), None);
+
+        // Projected home sessions filter by bot_id and sync `is_home` to the live home_session_id.
+        state.selected_home_sessions = vec![
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_a.clone(),
+                session_id: s2.clone(),
+                is_home: true,
+                title: "Alpha Home".to_string(),
+                message_count: 3,
+                preview: Some("Second chat".to_string()),
+                created_at_ms: 200,
+                updated_at_ms: 250,
+            },
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_a.clone(),
+                session_id: s1.clone(),
+                is_home: false,
+                title: "Alpha Home".to_string(),
+                message_count: 10,
+                preview: Some("First chat".to_string()),
+                created_at_ms: 100,
+                updated_at_ms: 150,
+            },
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_b.clone(),
+                session_id: sb.clone(),
+                is_home: true,
+                title: "Beta Home".to_string(),
+                message_count: 1,
+                preview: None,
+                created_at_ms: 300,
+                updated_at_ms: 300,
+            },
+        ];
+
+        let projected = state.projected_home_sessions_for(&bot_a, Some(&s1));
+        assert_eq!(projected.len(), 2);
+        assert!(projected.iter().any(|s| s.session_id == s1 && s.is_home));
+        assert!(projected.iter().any(|s| s.session_id == s2 && !s.is_home));
     }
 }

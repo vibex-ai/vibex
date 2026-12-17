@@ -12,15 +12,16 @@ use std::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAutonomyPreset, BotAvatar,
-    BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotId, BotInboxMarkState,
-    BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotPeerMessageKind,
-    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
-    BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest, MessageAttachment,
-    PermissionResponseKind, ProjectId, ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask,
-    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
-    SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
+    BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotHomeSessionSummary,
+    BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot,
+    BotOfferCard, BotPeerMessageKind, BotReplyStyle, BotRoomMessage, BotRoomRecord,
+    BotRoomReplyMode, BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot,
+    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest,
+    MessageAttachment, PermissionResponseKind, ProjectId, ResolveElicitationRequest,
+    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
+    VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -533,6 +534,8 @@ pub struct BotSpaceSnapshot {
     pub target: BotSpaceViewTarget,
 
     pub direct_timeline: Vec<TimelineItem>,
+    pub direct_home_sessions: Vec<BotHomeSessionSummary>,
+    pub direct_undo_previous_home_session_id: Option<VibexSessionId>,
     pub direct_offers: Vec<BotOfferCard>,
     pub direct_memory: Option<BotMemorySnapshot>,
     pub direct_routines: Vec<ScheduledTask>,
@@ -705,6 +708,11 @@ pub enum BotSpaceCommand {
     },
     StopDirectBot(BotId),
     StartFreshChat(BotId),
+    SwitchHomeSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    DismissFreshChatUndo(BotId),
     SendRoomMessage {
         room_id: String,
         text: String,

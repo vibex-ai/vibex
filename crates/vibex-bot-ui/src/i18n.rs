@@ -3259,6 +3259,156 @@ const ROWS: &[TranslationRow] = &[
         "Novo chat em grupo",
         "Новый групповой чат"
     ),
+    row!(
+        "History",
+        "履歴",
+        "기록",
+        "Verlauf",
+        "Historique",
+        "Historial",
+        "Histórico",
+        "История"
+    ),
+    row!(
+        "Chat History",
+        "チャット履歴",
+        "채팅 기록",
+        "Chatverlauf",
+        "Historique des discussions",
+        "Historial de chats",
+        "Histórico de conversas",
+        "История чатов"
+    ),
+    row!(
+        "No chat history yet.",
+        "チャット履歴はまだありません。",
+        "아직 채팅 기록이 없습니다.",
+        "Noch kein Chatverlauf vorhanden.",
+        "Aucun historique de discussion pour le moment.",
+        "Aún no hay historial de chats.",
+        "Ainda não há histórico de conversas.",
+        "Истории чатов пока нет."
+    ),
+    row!(
+        "Current",
+        "現在",
+        "현재",
+        "Aktuell",
+        "Actuel",
+        "Actual",
+        "Atual",
+        "Текущий"
+    ),
+    row!(
+        "Show less",
+        "折りたたむ",
+        "접기",
+        "Weniger anzeigen",
+        "Afficher moins",
+        "Mostrar menos",
+        "Mostrar menos",
+        "Свернуть"
+    ),
+    row!(
+        "Show all ({count})",
+        "すべて表示（{count}）",
+        "모두 보기 ({count})",
+        "Alle anzeigen ({count})",
+        "Tout afficher ({count})",
+        "Mostrar todo ({count})",
+        "Mostrar tudo ({count})",
+        "Показать все ({count})"
+    ),
+    row!(
+        "Yesterday {time}",
+        "昨日 {time}",
+        "어제 {time}",
+        "Gestern {time}",
+        "Hier {time}",
+        "Ayer {time}",
+        "Ontem {time}",
+        "Вчера {time}"
+    ),
+    row!(
+        "No messages",
+        "メッセージなし",
+        "메시지 없음",
+        "Keine Nachrichten",
+        "Aucun message",
+        "Sin mensajes",
+        "Sem mensagens",
+        "Нет сообщений"
+    ),
+    row!(
+        "1 message",
+        "1件のメッセージ",
+        "메시지 1개",
+        "1 Nachricht",
+        "1 message",
+        "1 mensaje",
+        "1 mensagem",
+        "1 сообщение"
+    ),
+    row!(
+        "{count} messages",
+        "{count}件のメッセージ",
+        "메시지 {count}개",
+        "{count} Nachrichten",
+        "{count} messages",
+        "{count} mensajes",
+        "{count} mensagens",
+        "Сообщений: {count}"
+    ),
+    row!(
+        "Empty chat",
+        "空のチャット",
+        "빈 채팅",
+        "Leerer Chat",
+        "Discussion vide",
+        "Chat vacío",
+        "Conversa vazia",
+        "Пустой чат"
+    ),
+    row!(
+        "Previous chat",
+        "以前のチャット",
+        "이전 채팅",
+        "Vorheriger Chat",
+        "Discussion précédente",
+        "Chat anterior",
+        "Conversa anterior",
+        "Предыдущий чат"
+    ),
+    row!(
+        "Started a fresh chat · Previous chat ({count} messages) is still saved.",
+        "新しいチャットを開始しました・以前のチャット（{count}件）は保存されています。",
+        "새 채팅을 시작했습니다 · 이전 채팅(메시지 {count}개)은 그대로 보관됩니다.",
+        "Neuer Chat gestartet · Der vorherige Chat ({count} Nachrichten) bleibt gespeichert.",
+        "Nouvelle discussion démarrée · La discussion précédente ({count} messages) est conservée.",
+        "Nuevo chat iniciado · El chat anterior ({count} mensajes) sigue guardado.",
+        "Nova conversa iniciada · A conversa anterior ({count} mensagens) continua salva.",
+        "Начат новый чат · Предыдущий чат (сообщений: {count}) сохранён."
+    ),
+    row!(
+        "Started a fresh chat · Your previous chat is still saved.",
+        "新しいチャットを開始しました・以前のチャットは保存されています。",
+        "새 채팅을 시작했습니다 · 이전 채팅은 그대로 보관됩니다.",
+        "Neuer Chat gestartet · Dein vorheriger Chat bleibt gespeichert.",
+        "Nouvelle discussion démarrée · Votre discussion précédente est conservée.",
+        "Nuevo chat iniciado · Tu chat anterior sigue guardado.",
+        "Nova conversa iniciada · Sua conversa anterior continua salva.",
+        "Начат новый чат · Предыдущий чат сохранён."
+    ),
+    row!(
+        "Undo · Back to previous",
+        "元に戻す・前のチャットへ",
+        "실행 취소 · 이전 채팅으로",
+        "Rückgängig · Zum vorherigen Chat",
+        "Annuler · Revenir à la précédente",
+        "Deshacer · Volver al anterior",
+        "Desfazer · Voltar à anterior",
+        "Отменить · Вернуться к прошлому"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

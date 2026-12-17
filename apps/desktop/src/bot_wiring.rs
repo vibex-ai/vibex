@@ -28,16 +28,16 @@ use gpui_component::{
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
     AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar, BotBtwRequest,
-    BotBtwResponse, BotDreamReport, BotEvent, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
-    BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
-    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
-    BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
-    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId, ForgetBotMemoryRequest,
-    HandOverSessionRequest, HandOverTarget, HandOverWorkspaceRequest, MessageAttachment, ProjectId,
-    ProjectRecord, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection,
-    TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
-    WorkspaceMode, WorkspaceRecord,
+    BotBtwResponse, BotDreamReport, BotEvent, BotHomeSessionSummary, BotId, BotInboxMarkState,
+    BotItemId, BotItemStatus, BotManagedSessionOrigin, BotManagedSessionState,
+    BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard,
+    BotPeerCollaborationRequest, BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord,
+    BotRoomSenderKind, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
+    BotSuggestionStatus, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
+    ForgetBotMemoryRequest, HandOverSessionRequest, HandOverTarget, HandOverWorkspaceRequest,
+    MessageAttachment, ProjectId, ProjectRecord, ScheduledTask, ScheduledTaskId,
+    SendBotMessageRequest, SessionRuntimeSelection, TimelineLiveEvent, TimelinePayload,
+    UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
@@ -124,6 +124,10 @@ pub(super) struct BotShellState {
     pub optimistic_bot_runtimes: HashMap<BotId, SessionRuntimeSelection>,
     pub session_to_bot: HashMap<VibexSessionId, BotId>,
     pub linked_sessions: Vec<BotSessionLink>,
+    pub selected_home_sessions: Vec<BotHomeSessionSummary>,
+    /// Per-Bot previous `home_session_id` remembered when starting a fresh chat
+    /// so the user can one-click undo back to the previous conversation.
+    pub fresh_chat_undo_targets: HashMap<BotId, VibexSessionId>,
     pub export_notice: Option<String>,
     pub copy_notice: Option<String>,
     pub action_error: Option<String>,
@@ -170,6 +174,55 @@ impl BotShellState {
         let room_unread: usize = self.unread_room_counts.values().copied().sum();
         let backend_unread: usize = self.statuses.iter().map(|status| status.unread_count).sum();
         direct_unread + room_unread + backend_unread + self.needs_you.len()
+    }
+
+    pub fn record_fresh_chat_undo_target(
+        &mut self,
+        bot_id: &BotId,
+        previous_home_session_id: Option<VibexSessionId>,
+        new_home_session_id: &VibexSessionId,
+    ) {
+        if let Some(prev) = previous_home_session_id
+            && &prev != new_home_session_id
+        {
+            self.fresh_chat_undo_targets.insert(bot_id.clone(), prev);
+        } else {
+            self.fresh_chat_undo_targets.remove(bot_id);
+        }
+    }
+
+    pub fn clear_fresh_chat_undo_target(&mut self, bot_id: &BotId) -> bool {
+        self.fresh_chat_undo_targets.remove(bot_id).is_some()
+    }
+
+    pub fn active_fresh_chat_undo_target(
+        &self,
+        bot_id: &BotId,
+        active_home_session_id: Option<&VibexSessionId>,
+    ) -> Option<VibexSessionId> {
+        self.fresh_chat_undo_targets
+            .get(bot_id)
+            .filter(|prev| active_home_session_id != Some(*prev))
+            .cloned()
+    }
+
+    pub fn projected_home_sessions_for(
+        &self,
+        bot_id: &BotId,
+        active_home_session_id: Option<&VibexSessionId>,
+    ) -> Vec<BotHomeSessionSummary> {
+        let mut out: Vec<BotHomeSessionSummary> = self
+            .selected_home_sessions
+            .iter()
+            .filter(|summary| &summary.bot_id == bot_id)
+            .cloned()
+            .collect();
+        if let Some(active_sid) = active_home_session_id {
+            for summary in &mut out {
+                summary.is_home = &summary.session_id == active_sid;
+            }
+        }
+        out
     }
 }
 
@@ -251,6 +304,9 @@ impl VibexWorkbench {
             .into_iter()
             .filter(|bot| bot.archived_at_ms.is_none())
             .collect();
+        self.bot_shell
+            .fresh_chat_undo_targets
+            .retain(|bot_id, _| self.bot_shell.bots.iter().any(|bot| &bot.id == bot_id));
         self.bot_shell
             .optimistic_bot_runtimes
             .retain(|bot_id, opt| {
@@ -685,6 +741,11 @@ impl VibexWorkbench {
                 .list_bot_sessions(bot_id.clone())
                 .await
                 .unwrap_or_default();
+            let home_sessions = backend
+                .bot()
+                .list_home_sessions(bot_id.clone())
+                .await
+                .unwrap_or_default();
             let routines = backend
                 .bot()
                 .list_bot_routines(bot_id.clone())
@@ -700,10 +761,19 @@ impl VibexWorkbench {
                 .get_today_digest(Some(bot_id), Some(24))
                 .await
                 .ok();
-            (memory, sessions, routines, suggestions, today_digest)
+            (
+                memory,
+                sessions,
+                home_sessions,
+                routines,
+                suggestions,
+                today_digest,
+            )
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
-            let Ok((memory, sessions, routines, suggestions, today_digest)) = runner.await else {
+            let Ok((memory, sessions, home_sessions, routines, suggestions, today_digest)) =
+                runner.await
+            else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -712,9 +782,15 @@ impl VibexWorkbench {
                         .session_to_bot
                         .insert(link.session_id.clone(), link.bot_id.clone());
                 }
+                for summary in &home_sessions {
+                    this.bot_shell
+                        .session_to_bot
+                        .insert(summary.session_id.clone(), summary.bot_id.clone());
+                }
                 if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
                     this.bot_shell.selected_memory = memory;
                     this.bot_shell.linked_sessions = sessions;
+                    this.bot_shell.selected_home_sessions = home_sessions;
                     this.bot_shell.selected_routines = routines;
                     this.bot_shell.selected_suggestions = suggestions;
                     this.bot_shell.selected_today_digest = today_digest;
@@ -759,6 +835,8 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return false;
         };
+
+        self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
 
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
@@ -899,13 +977,29 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let previous_home_session_id = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.clone());
         let target_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().start_fresh_home_chat(bot_id).await
         });
         self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(Ok(session)) = runner.await {
-                let _ = this.update(cx, |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(session)) => {
+                    this.bot_shell.record_fresh_chat_undo_target(
+                        &target_bot_id,
+                        previous_home_session_id,
+                        &session.id,
+                    );
+                    if let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                        host.bridge.clear_active_bubble_selection();
+                    }
                     this.bot_shell
                         .bot_home_workspace_ids
                         .insert(session.workspace_id.clone());
@@ -914,14 +1008,102 @@ impl VibexWorkbench {
                         .insert(session.workspace_id.clone());
                     this.register_bot_home_session(&target_bot_id, &session.id);
                     this.bot_shell.bot_previews.remove(&target_bot_id);
-                    if !this.sessions.iter().any(|s| s.id == session.id) {
+                    if let Some(existing) = this.sessions.iter_mut().find(|s| s.id == session.id) {
+                        *existing = session.clone();
+                    } else {
                         this.sessions.insert(0, session.clone());
                     }
                     this.select_session(session.id, cx);
                     this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_detail(target_bot_id, cx);
                     this.load_agent_overview(cx);
-                });
+                }
+                Ok(Err(err)) => {
+                    this.bot_shell.action_error = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.bot_shell.action_error = Some(err.to_string());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn switch_bot_home_session_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let already_active = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.as_ref())
+            == Some(&session_id);
+        if already_active && self.view_session_id.as_ref() == Some(&session_id) {
+            if self.bot_shell.clear_fresh_chat_undo_target(&bot_id) {
+                cx.notify();
             }
+            return;
+        }
+        let target_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().switch_home_session(bot_id, session_id).await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(session)) => {
+                    this.bot_shell.clear_fresh_chat_undo_target(&target_bot_id);
+                    if let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                        host.bridge.clear_active_bubble_selection();
+                    }
+                    this.bot_shell
+                        .bot_home_workspace_ids
+                        .insert(session.workspace_id.clone());
+                    this.bot_shell
+                        .bot_owned_workspace_ids
+                        .insert(session.workspace_id.clone());
+                    this.register_bot_home_session(&target_bot_id, &session.id);
+                    if let Some(preview) = this
+                        .bot_shell
+                        .selected_home_sessions
+                        .iter()
+                        .find(|s| s.bot_id == target_bot_id && s.session_id == session.id)
+                        .and_then(|s| s.preview.clone())
+                        .filter(|p| !p.trim().is_empty())
+                    {
+                        this.bot_shell
+                            .bot_previews
+                            .insert(target_bot_id.clone(), preview);
+                    } else {
+                        this.bot_shell.bot_previews.remove(&target_bot_id);
+                    }
+                    if let Some(existing) = this.sessions.iter_mut().find(|s| s.id == session.id) {
+                        *existing = session.clone();
+                    } else {
+                        this.sessions.insert(0, session.clone());
+                    }
+                    this.select_session(session.id, cx);
+                    this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_detail(target_bot_id, cx);
+                }
+                Ok(Err(err)) => {
+                    this.bot_shell.action_error = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.bot_shell.action_error = Some(err.to_string());
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -1524,8 +1706,12 @@ impl VibexWorkbench {
         self.bot_shell.export_notice = None;
         self.bot_shell.selected_dream_report = None;
         self.bot_shell.unread_bot_counts.remove(&bot_id);
+        let switching_bot = self.bot_shell.selected_bot_id.as_ref() != Some(&bot_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot_id.clone()));
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
+        if switching_bot {
+            self.bot_shell.selected_home_sessions.clear();
+        }
         self.refresh_bot_detail(bot_id.clone(), cx);
         if let Some(session_id) = self
             .bot_shell

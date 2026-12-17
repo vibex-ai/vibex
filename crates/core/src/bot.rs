@@ -843,6 +843,23 @@ pub struct BotSessionLink {
     pub created_at_ms: i64,
 }
 
+/// Enriched summary of a Bot's active or historical `home` chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotHomeSessionSummary {
+    pub bot_id: BotId,
+    pub session_id: VibexSessionId,
+    pub is_home: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Human-facing work item status owned by a Bot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2040,7 +2057,14 @@ pub enum RemoteBotAction {
     StartFreshHomeChat {
         bot_id: BotId,
     },
+    SwitchHomeSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     ListBotSessions {
+        bot_id: BotId,
+    },
+    ListHomeSessions {
         bot_id: BotId,
     },
     SendBotMessage(Box<SendBotMessageRequest>),
@@ -2189,6 +2213,7 @@ impl RemoteBotAction {
             Self::ListBots { .. }
                 | Self::GetBot { .. }
                 | Self::ListBotSessions { .. }
+                | Self::ListHomeSessions { .. }
                 | Self::ListManagedSessions { .. }
                 | Self::GetBotStatus { .. }
                 | Self::ListBotStatuses
@@ -2442,11 +2467,34 @@ mod tests {
         );
         assert!(
             RemoteBotAction::RunDreamDistillation {
-                bot_id: b1,
+                bot_id: b1.clone(),
                 apply_immediately: true,
             }
             .is_mutation()
         );
+        let sid = VibexSessionId::new();
+        assert!(!RemoteBotAction::ListHomeSessions { bot_id: b1.clone() }.is_mutation());
+        assert!(
+            RemoteBotAction::SwitchHomeSession {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+            }
+            .is_mutation()
+        );
+
+        let summary = BotHomeSessionSummary {
+            bot_id: b1,
+            session_id: sid,
+            is_home: true,
+            title: "Alpha Home".to_string(),
+            message_count: 42,
+            preview: Some("Last discussion summary".to_string()),
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+        };
+        let decoded_summary: BotHomeSessionSummary =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        assert_eq!(decoded_summary, summary);
     }
 
     #[test]

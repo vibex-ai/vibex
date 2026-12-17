@@ -6432,6 +6432,35 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn switch_home_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .switch_home_session(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_home_sessions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotHomeSessionSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_home_sessions(&bot_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_bot_sessions(
         &self,
         bot_id: vibex_core::BotId,

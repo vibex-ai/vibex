@@ -350,9 +350,103 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a historical session timestamp relative to `now_ms` in local time.
+pub fn format_session_timestamp(ts_ms: i64, now_ms: i64, locale: BotSpaceLocale) -> String {
+    use chrono::Datelike as _;
+
+    let (Some(dt), Some(now_dt)) = (
+        chrono::DateTime::from_timestamp_millis(ts_ms).map(|u| u.with_timezone(&chrono::Local)),
+        chrono::DateTime::from_timestamp_millis(now_ms).map(|u| u.with_timezone(&chrono::Local)),
+    ) else {
+        return format_time_hm(ts_ms);
+    };
+
+    let dt_date = dt.date_naive();
+    let now_date = now_dt.date_naive();
+    if dt_date == now_date {
+        return dt.format("%H:%M").to_string();
+    }
+    if now_date.pred_opt() == Some(dt_date) {
+        return locale.tr_fmt(
+            "Yesterday {time}",
+            "昨天 {time}",
+            "昨天 {time}",
+            &[("time", dt.format("%H:%M").to_string())],
+        );
+    }
+    if dt_date.year() == now_date.year() {
+        return dt.format("%m-%d %H:%M").to_string();
+    }
+    dt.format("%Y-%m-%d").to_string()
+}
+
+/// Formats a session message count concisely for the active locale.
+pub fn format_message_count(count: usize, locale: BotSpaceLocale) -> String {
+    match count {
+        0 => locale.tr("No messages", "暂无消息", "暫無訊息").to_string(),
+        1 => locale.tr("1 message", "1 条消息", "1 則訊息").to_string(),
+        n => locale.tr_fmt(
+            "{count} messages",
+            "{count} 条消息",
+            "{count} 則訊息",
+            &[("count", n.to_string())],
+        ),
+    }
+}
+
+fn is_default_bot_home_title(title: &str, bot_name: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bot_trimmed = bot_name.trim();
+    if !bot_trimmed.is_empty() {
+        let expected = format!("{bot_trimmed} Home");
+        if trimmed.eq_ignore_ascii_case(&expected) {
+            return true;
+        }
+    }
+    trimmed.eq_ignore_ascii_case("home")
+}
+
+/// Resolves `(primary_label, optional_secondary_preview)` for a Bot home session row.
+pub fn home_session_display_label(
+    summary: &vibex_core::BotHomeSessionSummary,
+    bot_name: &str,
+    locale: BotSpaceLocale,
+) -> (String, Option<String>) {
+    let trimmed_title = summary.title.trim();
+    let custom_title =
+        (!is_default_bot_home_title(trimmed_title, bot_name)).then_some(trimmed_title);
+    let preview = summary
+        .preview
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    match (custom_title, preview) {
+        (Some(title), Some(prev)) if title != prev => (title.to_string(), Some(prev.to_string())),
+        (Some(title), _) => (title.to_string(), None),
+        (None, Some(prev)) => (prev.to_string(), None),
+        (None, None) => {
+            let fallback = if summary.message_count == 0 {
+                locale.tr("Empty chat", "空白会话", "空白會話")
+            } else {
+                locale.tr("Previous chat", "历史会话", "歷史會話")
+            };
+            (fallback.to_string(), None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_time_hm;
+    use vibex_core::{BotHomeSessionSummary, BotId, VibexSessionId};
+
+    use super::{
+        format_message_count, format_session_timestamp, format_time_hm, home_session_display_label,
+    };
+    use crate::bridge::BotSpaceLocale;
 
     #[test]
     fn format_time_hm_uses_local_timezone() {
@@ -363,5 +457,72 @@ mod tests {
             .format("%H:%M")
             .to_string();
         assert_eq!(format_time_hm(ts_ms), expected);
+    }
+
+    #[test]
+    fn format_session_timestamp_handles_same_day_yesterday_and_older() {
+        let now_ms = 1_775_802_600_000_i64;
+        let same_day = now_ms - 10 * 60 * 1000;
+        let same_day_str = format_session_timestamp(same_day, now_ms, BotSpaceLocale::En);
+        assert_eq!(same_day_str, format_time_hm(same_day));
+
+        let yesterday = now_ms - 24 * 60 * 60 * 1000;
+        let yesterday_en = format_session_timestamp(yesterday, now_ms, BotSpaceLocale::En);
+        assert!(yesterday_en.starts_with("Yesterday "));
+        let yesterday_zh = format_session_timestamp(yesterday, now_ms, BotSpaceLocale::ZhCn);
+        assert!(yesterday_zh.starts_with("昨天 "));
+
+        let older_year = now_ms - 400 * 24 * 60 * 60 * 1000;
+        let older_str = format_session_timestamp(older_year, now_ms, BotSpaceLocale::En);
+        assert_eq!(older_str.len(), 10);
+        assert_eq!(&older_str[4..5], "-");
+    }
+
+    #[test]
+    fn format_message_count_localizes_zero_one_and_many() {
+        assert_eq!(format_message_count(0, BotSpaceLocale::En), "No messages");
+        assert_eq!(format_message_count(1, BotSpaceLocale::En), "1 message");
+        assert_eq!(format_message_count(42, BotSpaceLocale::En), "42 messages");
+        assert_eq!(format_message_count(0, BotSpaceLocale::ZhCn), "暂无消息");
+        assert_eq!(format_message_count(1, BotSpaceLocale::ZhCn), "1 条消息");
+        assert_eq!(format_message_count(12, BotSpaceLocale::ZhTw), "12 則訊息");
+    }
+
+    #[test]
+    fn home_session_display_label_prefers_custom_title_and_preview_with_fallback() {
+        let mut summary = BotHomeSessionSummary {
+            bot_id: BotId::new(),
+            session_id: VibexSessionId::new(),
+            is_home: false,
+            title: "Nova Home".to_string(),
+            message_count: 5,
+            preview: Some("Help me debug SQLite WAL locking".to_string()),
+            created_at_ms: 1000,
+            updated_at_ms: 2000,
+        };
+        // Generic "{bot_name} Home" title is hidden in favor of message preview.
+        assert_eq!(
+            home_session_display_label(&summary, "Nova", BotSpaceLocale::En),
+            ("Help me debug SQLite WAL locking".to_string(), None)
+        );
+
+        // Custom title is primary and preview becomes secondary snippet.
+        summary.title = "WAL Investigation".to_string();
+        assert_eq!(
+            home_session_display_label(&summary, "Nova", BotSpaceLocale::En),
+            (
+                "WAL Investigation".to_string(),
+                Some("Help me debug SQLite WAL locking".to_string())
+            )
+        );
+
+        // Empty session with default title falls back to localized empty label.
+        summary.title = "Nova Home".to_string();
+        summary.preview = None;
+        summary.message_count = 0;
+        assert_eq!(
+            home_session_display_label(&summary, "Nova", BotSpaceLocale::ZhCn),
+            ("空白会话".to_string(), None)
+        );
     }
 }
