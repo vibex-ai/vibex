@@ -307,6 +307,11 @@ impl Harness {
 
     /// A session whose workspace is a git checkout with two files.
     fn session(&self, name: &str) -> AgentSession {
+        self.session_in(name, None)
+    }
+
+    /// A session working in `sub` (a subdirectory) of the `name` checkout.
+    fn session_in(&self, name: &str, sub: Option<&str>) -> AgentSession {
         let root = self.directory.path().join(name);
         std::fs::create_dir_all(root.join("src")).unwrap();
         assert!(
@@ -319,6 +324,7 @@ impl Harness {
         );
         std::fs::write(root.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
         std::fs::write(root.join("src/lib.rs"), b"pub fn f() {}\n").unwrap();
+        let root = sub.map_or(root.clone(), |sub| root.join(sub));
         let conn = vibex_db::open_database(self.manager.database_path()).unwrap();
         let (project, workspace) =
             WorkspaceRepository::ensure(&conn, &root, WorkspaceMode::CurrentCheckout).unwrap();
@@ -404,6 +410,42 @@ impl Harness {
             }
         }
         panic!("job {job_ref} never settled");
+    }
+
+    fn cards(&self, session: &AgentSession) -> Vec<PermissionRequest> {
+        let conn = vibex_db::open_database(self.manager.database_path()).unwrap();
+        let ids = {
+            let mut statement = conn
+                .prepare("SELECT request_id FROM permission_requests WHERE session_id = ?1")
+                .unwrap();
+            statement
+                .query_map([session.id.as_str()], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        ids.into_iter()
+            .map(|id| {
+                PermissionRepository::get_request(&conn, &RequestId::parse(&id).unwrap())
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    async fn wait_for_state(&self, session: &AgentSession, job_ref: &str, state: &str) {
+        for _ in 0..400 {
+            let view = self
+                .compute
+                .job(&session.id, &json!({ "jobRef": job_ref }))
+                .await
+                .unwrap();
+            if view["state"] == state {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("job {job_ref} never reached {state}");
     }
 
     fn audit_summaries(&self) -> Vec<String> {
@@ -510,7 +552,7 @@ async fn an_approved_job_ships_the_checkout_runs_and_returns_its_receipt() {
     assert_eq!(harness.compute.availability(&session.id), (true, true));
 
     // Ledger and per-call audit rows.
-    let jobs = harness.compute.list_jobs(10).unwrap();
+    let jobs = harness.compute.list_jobs(10).await.unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "succeeded");
     assert!(
@@ -717,4 +759,216 @@ fn the_output_mirror_pages_by_offset_and_drops_the_oldest_output() {
     mirror.push(100, 3, "end".to_string());
     assert_eq!(mirror.start, 100);
     assert_eq!(mirror.read(0, 100), ("end".to_string(), 100, 103));
+}
+
+/// A session grant ("always allow for this session") covers later runs on
+/// that worker, but not a run that ships new secret-looking files, and not
+/// after the worker was switched off and on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_grants_stop_at_new_secrets_and_at_a_re_enabled_worker() {
+    let harness = Harness::start().await;
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, true)
+        .unwrap();
+    let session = harness.session("grants");
+    let first = harness
+        .compute
+        .exec(
+            &session,
+            &json!({ "idempotencyKey": "k1", "command": "make" }),
+        )
+        .await
+        .unwrap();
+    harness
+        .answer_approval(&session, PermissionResponseKind::AlwaysAllowForSession)
+        .await;
+    harness
+        .settle(&session, first["jobRef"].as_str().unwrap())
+        .await;
+    assert_eq!(harness.cards(&session).len(), 1);
+
+    // An untracked secret-looking file appears: the grant does not cover it.
+    std::fs::write(
+        std::path::Path::new(&session.workspace_root).join(".env"),
+        b"TOKEN=x\n",
+    )
+    .unwrap();
+    let second = harness
+        .compute
+        .exec(
+            &session,
+            &json!({ "idempotencyKey": "k2", "command": "make" }),
+        )
+        .await
+        .unwrap();
+    let card = harness
+        .answer_approval(&session, PermissionResponseKind::Approve)
+        .await;
+    let findings = card
+        .details
+        .iter()
+        .find(|detail| detail.label == "Secret findings")
+        .unwrap();
+    assert!(findings.value.contains(".env"), "{}", findings.value);
+    harness
+        .settle(&session, second["jobRef"].as_str().unwrap())
+        .await;
+    std::fs::remove_file(std::path::Path::new(&session.workspace_root).join(".env")).unwrap();
+
+    // Switching the worker off revokes the grant.
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, false)
+        .unwrap();
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, true)
+        .unwrap();
+    let third = harness
+        .compute
+        .exec(
+            &session,
+            &json!({ "idempotencyKey": "k3", "command": "make" }),
+        )
+        .await
+        .unwrap();
+    harness
+        .answer_approval(&session, PermissionResponseKind::Approve)
+        .await;
+    harness
+        .settle(&session, third["jobRef"].as_str().unwrap())
+        .await;
+    assert_eq!(harness.cards(&session).len(), 3);
+    harness.stop().await;
+}
+
+/// Cancelling a job that waits for approval withdraws its card (no stale
+/// pending card is left for desktop, phone or bot), and a worker switched
+/// off while its card was open is never sent the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_or_disabled_job_leaves_no_pending_card_and_is_never_submitted() {
+    let harness = Harness::start().await;
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, true)
+        .unwrap();
+    let session = harness.session("withdraw");
+    let started = harness
+        .compute
+        .exec(
+            &session,
+            &json!({ "idempotencyKey": "k1", "command": "make" }),
+        )
+        .await
+        .unwrap();
+    let job_ref = started["jobRef"].as_str().unwrap().to_string();
+    harness
+        .wait_for_state(&session, &job_ref, "awaiting_approval")
+        .await;
+    for _ in 0..200 {
+        if !harness.cards(&session).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cancelled = harness
+        .compute
+        .cancel_for_session(&session.id, &json!({ "jobRef": job_ref }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["state"], "cancelled");
+    let cards = harness.cards(&session);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].status, PermissionRequestStatus::Expired);
+
+    // Approved, but the worker was switched off before the answer arrived.
+    let started = harness
+        .compute
+        .exec(
+            &session,
+            &json!({ "idempotencyKey": "k2", "command": "make" }),
+        )
+        .await
+        .unwrap();
+    let job_ref = started["jobRef"].as_str().unwrap().to_string();
+    harness
+        .wait_for_state(&session, &job_ref, "awaiting_approval")
+        .await;
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, false)
+        .unwrap();
+    harness
+        .answer_approval(&session, PermissionResponseKind::Approve)
+        .await;
+    let done = harness.settle(&session, &job_ref).await;
+    assert_eq!(done["state"], "denied");
+    assert_eq!(done["errorCode"], "compute_worker_disabled");
+    let methods = harness.fake.seen_methods.lock().unwrap().clone();
+    assert!(
+        !methods.iter().any(|method| method == "device.exec.submit"),
+        "{methods:?}"
+    );
+    harness.stop().await;
+}
+
+/// A session working in a subdirectory ships the whole checkout; the card
+/// says so and names the checkout actually packed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_names_the_checkout_actually_packed() {
+    let harness = Harness::start().await;
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, true)
+        .unwrap();
+    let session = harness.session_in("nested", Some("src"));
+    let started = harness
+        .compute
+        .exec(
+            &session,
+            &json!({ "idempotencyKey": "k1", "command": "ls" }),
+        )
+        .await
+        .unwrap();
+    let card = harness
+        .answer_approval(&session, PermissionResponseKind::Approve)
+        .await;
+    let shipped = card
+        .details
+        .iter()
+        .find(|detail| detail.label == "Files shipped")
+        .unwrap()
+        .value
+        .clone();
+    assert!(
+        shipped.contains("the whole checkout, although the session works in src"),
+        "{shipped}"
+    );
+    assert!(
+        !shipped.contains(&format!("from {}", session.workspace_root)),
+        "{shipped}"
+    );
+    harness
+        .settle(&session, started["jobRef"].as_str().unwrap())
+        .await;
+    harness.stop().await;
+}
+
+#[test]
+fn mirror_offsets_follow_raw_bytes_even_for_invalid_utf8() {
+    let mut mirror = OutputMirror::default();
+    // Two raw bytes that were not UTF-8 decode to two replacement characters
+    // (six bytes of text); offsets must keep counting the two raw bytes.
+    mirror.push(0, 2, "\u{FFFD}\u{FFFD}".to_string());
+    mirror.push(2, 3, "ok\n".to_string());
+    assert_eq!(mirror.end, 5);
+    let (text, start, next) = mirror.read(0, 100);
+    assert_eq!((text.as_str(), start, next), ("\u{FFFD}\u{FFFD}ok\n", 0, 5));
+    // A budget too small for the lossy chunk returns it whole rather than
+    // splitting it at a byte offset that does not exist in its text.
+    let (text, _, next) = mirror.read(0, 1);
+    assert_eq!((text.as_str(), next), ("\u{FFFD}\u{FFFD}", 2));
+    let (text, start, next) = mirror.read(2, 100);
+    assert_eq!((text.as_str(), start, next), ("ok\n", 2, 5));
 }

@@ -6803,6 +6803,45 @@ impl AgentManager {
         Ok(count)
     }
 
+    /// Withdraws a card the runtime itself raised and no longer waits on
+    /// (its job was cancelled, or its window closed): the row becomes
+    /// `Expired` and the timeline records the resolution, so every client
+    /// drops it from its pending list. Returns `false` when the card was
+    /// already answered; that answer stands.
+    pub async fn withdraw_permission_request(
+        &self,
+        request_id: &vibex_core::RequestId,
+        session_id: &VibexSessionId,
+        note: &str,
+    ) -> VibexResult<bool> {
+        let mut conn = self.open_migrated()?;
+        let now_ms = unix_timestamp_ms();
+        if !PermissionRepository::expire(&conn, request_id, session_id, now_ms)? {
+            return Ok(false);
+        }
+        let resolution = vibex_core::PermissionResolution {
+            request_id: request_id.clone(),
+            session_id: session_id.clone(),
+            response: vibex_core::PermissionResponseKind::Deny,
+            responder_device_id: None,
+            provider_resolution_id: None,
+            note: Some(note.to_string()),
+            resolved_at_ms: now_ms,
+            responder: None,
+        };
+        self.append_timeline_item(
+            &mut conn,
+            session_id,
+            TimelineSource::System,
+            TimelinePayload::PermissionResolution(resolution),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )?;
+        self.settle_after_user_input_resolution(&conn, session_id)?;
+        Ok(true)
+    }
+
     /// Best-effort answer for a card whose durable row has already expired.
     ///
     /// The attached runtime is asked to answer the native callback the card

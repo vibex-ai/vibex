@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ use vibex_db::{
     ComputeJobLedgerRecord, ComputeJobRepository, PermissionRepository, RemoteAuditRepository,
     RemoteDeviceRepository,
 };
-use vibex_remote::RemoteGateway;
+use vibex_remote::{ConnectedDeviceCapabilitySnapshot, RemoteGateway};
 
 use vibex_agent::AgentManager;
 
@@ -147,9 +148,14 @@ impl ComputeJobSummary {
 }
 
 /// Mirror of a job's output, by worker offset.
+///
+/// Offsets and sizes always count the worker's raw bytes (`len`), never the
+/// decoded text: a chunk with invalid UTF-8 decodes to more bytes of text
+/// than it covers, and mixing the two would make offsets drift.
 #[derive(Debug, Default)]
 struct OutputMirror {
-    chunks: VecDeque<(u64, String)>,
+    /// `(offset, raw byte length, text)`.
+    chunks: VecDeque<(u64, u64, String)>,
     /// Bytes the runtime has read so far (the next worker offset to ask for).
     end: u64,
     /// Output before this offset is gone (dropped by the worker or here).
@@ -167,40 +173,58 @@ impl OutputMirror {
         }
         self.end = offset + len;
         self.retained += len;
-        self.chunks.push_back((offset, text));
+        self.chunks.push_back((offset, len, text));
         while self.retained > MIRROR_BYTES {
-            let Some((_, dropped)) = self.chunks.pop_front() else {
+            let Some((_, dropped, _)) = self.chunks.pop_front() else {
                 break;
             };
-            self.retained = self.retained.saturating_sub(dropped.len() as u64);
-            self.start = self.chunks.front().map_or(self.end, |(offset, _)| *offset);
+            self.retained = self.retained.saturating_sub(dropped);
+            self.start = self
+                .chunks
+                .front()
+                .map_or(self.end, |(offset, _, _)| *offset);
         }
     }
 
     /// Text after `after`, at most `max_chars` characters; returns the text,
-    /// the offset it starts at, and the offset to read from next.
+    /// the offset it starts at, and the offset to read from next. A chunk
+    /// whose text is not byte-for-byte its raw bytes (it held invalid UTF-8)
+    /// is never split: it is returned whole or left for the next read.
     fn read(&self, after: u64, max_chars: usize) -> (String, u64, u64) {
         let begin = after.max(self.start);
         let mut out = String::new();
         let mut next = begin;
         let mut budget = max_chars;
-        for (offset, text) in &self.chunks {
-            let chunk_end = offset + text.len() as u64;
-            if chunk_end <= next || budget == 0 {
-                if budget == 0 {
-                    break;
-                }
+        for (offset, len, text) in &self.chunks {
+            let chunk_end = offset + len;
+            if chunk_end <= next {
                 continue;
             }
-            let mut skip = usize::try_from(next.saturating_sub(*offset)).unwrap_or(0);
-            while skip < text.len() && !text.is_char_boundary(skip) {
-                skip += 1;
+            if budget == 0 {
+                break;
             }
-            let rest = &text[skip.min(text.len())..];
-            let taken = rest.chars().take(budget).collect::<String>();
-            budget -= taken.chars().count();
-            next = offset + (skip + taken.len()) as u64;
-            out.push_str(&taken);
+            if text.len() as u64 == *len {
+                let mut skip = usize::try_from(next.saturating_sub(*offset)).unwrap_or(0);
+                while skip < text.len() && !text.is_char_boundary(skip) {
+                    skip += 1;
+                }
+                let rest = &text[skip.min(text.len())..];
+                let taken = rest.chars().take(budget).collect::<String>();
+                budget -= taken.chars().count();
+                next = offset + (skip + taken.len()) as u64;
+                out.push_str(&taken);
+                if next < chunk_end {
+                    break;
+                }
+            } else {
+                let chars = text.chars().count();
+                if !out.is_empty() && chars > budget {
+                    break;
+                }
+                budget = budget.saturating_sub(chars);
+                next = chunk_end;
+                out.push_str(text);
+            }
         }
         let started = if out.is_empty() { next } else { begin };
         (out, started, next.max(begin).min(self.end.max(begin)))
@@ -242,6 +266,8 @@ struct PackedJob {
     secret_findings: Vec<String>,
     /// The first few shipped paths, for the approval card.
     sample_paths: Vec<String>,
+    /// The checkout actually packed (the session root or a parent of it).
+    root_path: PathBuf,
     /// The session root's path inside the shipped checkout ("" when the
     /// session works at the checkout's top level).
     root_prefix: String,
@@ -275,6 +301,84 @@ pub struct ComputeRuntime {
     jobs: StdMutex<HashMap<String, Arc<LiveJob>>>,
     statuses: StdMutex<HashMap<String, ComputeExecStatusResponse>>,
     changed: watch::Sender<u64>,
+    /// Set once the ledger's migrations ran; every later open skips them.
+    migrated: Arc<AtomicBool>,
+}
+
+/// Opens the runtime database, applying migrations only the first time.
+fn open_database(db_path: &Path, migrated: &AtomicBool) -> VibexResult<vibex_db::DbConnection> {
+    let mut conn = vibex_db::open_database(db_path)?;
+    if !migrated.load(Ordering::Acquire) {
+        vibex_db::apply_migrations(&mut conn)?;
+        migrated.store(true, Ordering::Release);
+    }
+    Ok(conn)
+}
+
+/// Writes one per-call audit row against the worker device. The audit
+/// vocabulary is not unknown-safe on older clients, so jobs reuse the existing
+/// `mutation_*` actions with a `compute_job:<id>` target.
+fn write_audit(
+    conn: &vibex_db::DbConnection,
+    device_id: &DeviceId,
+    job_id: Option<&str>,
+    action: RemoteAuditAction,
+    outcome: RemoteAuditOutcome,
+    summary: &str,
+) {
+    let record = RemoteAuditRecord {
+        audit_id: RequestId::new(),
+        device_id: Some(device_id.clone()),
+        action,
+        target_kind: RemoteAuditTargetKind::Device,
+        target_id: Some(job_id.map_or_else(
+            || "compute_worker".to_string(),
+            |id| format!("compute_job:{id}"),
+        )),
+        outcome,
+        redacted_summary: vibex_bot::redaction::redact_secrets(summary).sanitized,
+        request_id: None,
+        correlation_id: None,
+        created_at_ms: unix_timestamp_ms(),
+        event_count: 1,
+    };
+    if let Err(error) = RemoteAuditRepository::insert(conn, &record) {
+        tracing::warn!(target: "vibex_compute", code = %error.code, "compute audit row was not written");
+    }
+}
+
+/// Paired compute workers as the ledger, the gateway and the caches see them.
+fn worker_summaries(
+    conn: &vibex_db::DbConnection,
+    connected: &[ConnectedDeviceCapabilitySnapshot],
+    enabled: &BTreeSet<String>,
+    statuses: &HashMap<String, ComputeExecStatusResponse>,
+) -> VibexResult<Vec<ComputeWorkerSummary>> {
+    Ok(RemoteDeviceRepository::list(conn)?
+        .into_iter()
+        .filter(|record| record.device_role == RemoteDeviceRole::ComputeWorker)
+        .map(|record| {
+            let device_id = record.detail.device_id.as_str().to_string();
+            let mine = connected
+                .iter()
+                .filter(|device| device.device_id == record.detail.device_id)
+                .collect::<Vec<_>>();
+            ComputeWorkerSummary {
+                display_name: record.detail.display_name.clone(),
+                active: record.detail.status == RemoteDeviceStatus::Active,
+                connected: !mine.is_empty(),
+                runs_jobs: mine.iter().any(|device| {
+                    device
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1)
+                }),
+                enabled: enabled.contains(&device_id),
+                status: statuses.get(&device_id).cloned(),
+                device_id,
+            }
+        })
+        .collect())
 }
 
 fn not_found() -> VibexError {
@@ -309,13 +413,84 @@ impl ComputeRuntime {
             jobs: StdMutex::new(HashMap::new()),
             statuses: StdMutex::new(HashMap::new()),
             changed,
+            migrated: Arc::new(AtomicBool::new(false)),
         })
     }
 
     fn open(&self) -> VibexResult<vibex_db::DbConnection> {
-        let mut conn = vibex_db::open_database(&self.db_path)?;
-        vibex_db::apply_migrations(&mut conn)?;
-        Ok(conn)
+        open_database(&self.db_path, &self.migrated)
+    }
+
+    /// Runs `work` on a blocking thread with its own connection, so SQLite
+    /// never blocks a Tokio worker.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&vibex_db::DbConnection) -> VibexResult<T> + Send + 'static,
+    ) -> VibexResult<T> {
+        let db_path = self.db_path.clone();
+        let migrated = self.migrated.clone();
+        tokio::task::spawn_blocking(move || work(&open_database(&db_path, &migrated)?))
+            .await
+            .map_err(|_| storage("a compute ledger task was interrupted"))?
+    }
+
+    /// Writes `record` to the ledger off the async thread.
+    async fn save(&self, record: ComputeJobLedgerRecord) {
+        let _ = self
+            .blocking(move |conn| ComputeJobRepository::update(conn, &record))
+            .await;
+    }
+
+    /// Writes an audit row off the async thread.
+    async fn audit_async(
+        &self,
+        device_id: &DeviceId,
+        job_id: Option<&str>,
+        action: RemoteAuditAction,
+        outcome: RemoteAuditOutcome,
+        summary: String,
+    ) {
+        let device_id = device_id.clone();
+        let job_id = job_id.map(str::to_string);
+        let _ = self
+            .blocking(move |conn| {
+                write_audit(
+                    conn,
+                    &device_id,
+                    job_id.as_deref(),
+                    action,
+                    outcome,
+                    &summary,
+                );
+                Ok(())
+            })
+            .await;
+    }
+
+    fn cached_inputs(
+        &self,
+    ) -> (
+        Vec<ConnectedDeviceCapabilitySnapshot>,
+        BTreeSet<String>,
+        HashMap<String, ComputeExecStatusResponse>,
+    ) {
+        (
+            self.gateway.connected_device_capabilities(),
+            self.enabled
+                .lock()
+                .map(|set| set.clone())
+                .unwrap_or_default(),
+            self.statuses
+                .lock()
+                .map(|map| map.clone())
+                .unwrap_or_default(),
+        )
+    }
+
+    async fn workers(&self) -> VibexResult<Vec<ComputeWorkerSummary>> {
+        let (connected, enabled, statuses) = self.cached_inputs();
+        self.blocking(move |conn| worker_summaries(conn, &connected, &enabled, &statuses))
+            .await
     }
 
     fn notify(&self) {
@@ -332,6 +507,7 @@ impl ComputeRuntime {
     /// and its receipt ledger keeps the proof. They are never resumed.
     pub fn start(self: &Arc<Self>) -> VibexResult<usize> {
         let _ = std::fs::remove_dir_all(self.home_dir.join(COMPUTE_JOBS_DIR));
+        // The only place the ledger's migrations run; later opens skip them.
         let conn = self.open()?;
         let unfinished = ComputeJobRepository::list_unfinished(&conn)?;
         let count = unfinished.len();
@@ -352,59 +528,32 @@ impl ComputeRuntime {
 
     /// Paired compute workers with their connection state.
     pub fn list_workers(&self) -> VibexResult<Vec<ComputeWorkerSummary>> {
-        let conn = self.open()?;
-        let connected = self.gateway.connected_device_capabilities();
-        let enabled = self
-            .enabled
-            .lock()
-            .map(|set| set.clone())
-            .unwrap_or_default();
-        let statuses = self
-            .statuses
-            .lock()
-            .map(|map| map.clone())
-            .unwrap_or_default();
-        Ok(RemoteDeviceRepository::list(&conn)?
-            .into_iter()
-            .filter(|record| record.device_role == RemoteDeviceRole::ComputeWorker)
-            .map(|record| {
-                let device_id = record.detail.device_id.as_str().to_string();
-                let capabilities = connected
-                    .iter()
-                    .filter(|device| device.device_id == record.detail.device_id)
-                    .flat_map(|device| device.capabilities.iter())
-                    .collect::<Vec<_>>();
-                ComputeWorkerSummary {
-                    display_name: record.detail.display_name.clone(),
-                    active: record.detail.status == RemoteDeviceStatus::Active,
-                    connected: connected
-                        .iter()
-                        .any(|device| device.device_id == record.detail.device_id),
-                    runs_jobs: capabilities
-                        .iter()
-                        .any(|capability| *capability == REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1),
-                    enabled: enabled.contains(&device_id),
-                    status: statuses.get(&device_id).cloned(),
-                    device_id,
-                }
-            })
-            .collect())
+        let (connected, enabled, statuses) = self.cached_inputs();
+        worker_summaries(&self.open()?, &connected, &enabled, &statuses)
     }
 
     /// Asks every connected worker for its status and caches the answers.
+    /// The probes run concurrently, so one slow worker does not hold up
+    /// the others.
     pub async fn refresh_worker_statuses(&self) -> VibexResult<Vec<ComputeWorkerSummary>> {
-        for worker in self.list_workers()? {
-            if !worker.connected {
-                continue;
-            }
-            if let Ok(device_id) = DeviceId::parse(&worker.device_id)
-                && let Ok(status) = self.worker_status(&device_id).await
+        let probes = self
+            .workers()
+            .await?
+            .into_iter()
+            .filter(|worker| worker.connected)
+            .filter_map(|worker| {
+                let device_id = DeviceId::parse(&worker.device_id).ok()?;
+                Some(async move { (worker.device_id, self.worker_status(&device_id).await) })
+            })
+            .collect::<Vec<_>>();
+        for (device_id, status) in futures_util::future::join_all(probes).await {
+            if let Ok(status) = status
                 && let Ok(mut statuses) = self.statuses.lock()
             {
-                statuses.insert(worker.device_id.clone(), status);
+                statuses.insert(device_id, status);
             }
         }
-        self.list_workers()
+        self.workers().await
     }
 
     async fn worker_status(&self, device_id: &DeviceId) -> VibexResult<ComputeExecStatusResponse> {
@@ -437,19 +586,24 @@ impl ComputeRuntime {
             }
             set.iter().cloned().collect::<Vec<_>>()
         };
+        if !enabled && let Ok(mut grants) = self.session_grants.lock() {
+            // A worker that is switched off and on again asks for approval
+            // again in every session.
+            grants.retain(|(_, worker)| worker != device_id);
+        }
         let encoded = serde_json::to_vec_pretty(&PersistedComputeWorkers {
             enabled_device_ids: ids,
         })
         .map_err(storage)?;
         std::fs::create_dir_all(&self.home_dir).map_err(storage)?;
         std::fs::write(self.home_dir.join(COMPUTE_WORKERS_FILE), encoded).map_err(storage)?;
-        self.audit(
+        write_audit(
             &conn,
             &parsed,
             None,
             RemoteAuditAction::MutationAllowed,
             RemoteAuditOutcome::Allowed,
-            format!(
+            &format!(
                 "Compute worker '{}' {} for agent jobs",
                 record.detail.display_name,
                 if enabled { "enabled" } else { "disabled" }
@@ -514,39 +668,6 @@ impl ComputeRuntime {
         })
     }
 
-    /// Writes one per-call audit row against the worker device. The audit
-    /// vocabulary is not unknown-safe on older clients, so jobs reuse the
-    /// existing `mutation_*` actions with a `compute_job:<id>` target.
-    fn audit(
-        &self,
-        conn: &vibex_db::DbConnection,
-        device_id: &DeviceId,
-        job_id: Option<&str>,
-        action: RemoteAuditAction,
-        outcome: RemoteAuditOutcome,
-        summary: String,
-    ) {
-        let record = RemoteAuditRecord {
-            audit_id: RequestId::new(),
-            device_id: Some(device_id.clone()),
-            action,
-            target_kind: RemoteAuditTargetKind::Device,
-            target_id: Some(job_id.map_or_else(
-                || "compute_worker".to_string(),
-                |id| format!("compute_job:{id}"),
-            )),
-            outcome,
-            redacted_summary: vibex_bot::redaction::redact_secrets(&summary).sanitized,
-            request_id: None,
-            correlation_id: None,
-            created_at_ms: unix_timestamp_ms(),
-            event_count: 1,
-        };
-        if let Err(error) = RemoteAuditRepository::insert(conn, &record) {
-            tracing::warn!(target: "vibex_compute", code = %error.code, "compute audit row was not written");
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Agent tools
     // -----------------------------------------------------------------------
@@ -582,8 +703,12 @@ impl ComputeRuntime {
             }
             hex_sha256(&vibex_core::canonical_json_vec(&request).unwrap_or_default())
         };
-        if let Some(existing) =
-            ComputeJobRepository::get_by_key(&self.open()?, session.id.as_str(), &key)?
+        let session_key = (session.id.as_str().to_string(), key.clone());
+        if let Some(existing) = self
+            .blocking(move |conn| {
+                ComputeJobRepository::get_by_key(conn, &session_key.0, &session_key.1)
+            })
+            .await?
         {
             return self.replay(existing, &fingerprint, wait_ms).await;
         }
@@ -684,7 +809,9 @@ impl ComputeRuntime {
             updated_at_ms: now,
             finished_at_ms: None,
         };
-        let (stored, inserted) = ComputeJobRepository::insert_or_get(&self.open()?, &record)?;
+        let (stored, inserted) = self
+            .blocking(move |conn| ComputeJobRepository::insert_or_get(conn, &record))
+            .await?;
         if !inserted {
             // A concurrent call with the same key won the insert.
             return self.replay(stored, &fingerprint, wait_ms).await;
@@ -751,7 +878,7 @@ impl ComputeRuntime {
 
     /// `vibex_remote_job`.
     pub async fn job(&self, session_id: &VibexSessionId, arguments: &Value) -> VibexResult<Value> {
-        let job_id = self.session_job(session_id, arguments)?;
+        let job_id = self.session_job(session_id, arguments).await?;
         let after = arguments
             .get("afterOffset")
             .and_then(Value::as_u64)
@@ -779,7 +906,7 @@ impl ComputeRuntime {
         session_id: &VibexSessionId,
         arguments: &Value,
     ) -> VibexResult<Value> {
-        let job_id = self.session_job(session_id, arguments)?;
+        let job_id = self.session_job(session_id, arguments).await?;
         let reason = arguments
             .get("reason")
             .and_then(Value::as_str)
@@ -795,7 +922,11 @@ impl ComputeRuntime {
         self.view_json(&job_id, 0, TOOL_OUTPUT_DEFAULT_CHARS, true)
     }
 
-    fn session_job(&self, session_id: &VibexSessionId, arguments: &Value) -> VibexResult<String> {
+    async fn session_job(
+        &self,
+        session_id: &VibexSessionId,
+        arguments: &Value,
+    ) -> VibexResult<String> {
         let reference = arguments
             .get("jobRef")
             .and_then(Value::as_str)
@@ -807,8 +938,10 @@ impl ComputeRuntime {
                     "jobRef must be vibex://job/<id>",
                 )
             })?;
-        let record =
-            ComputeJobRepository::get(&self.open()?, &reference.id)?.ok_or_else(not_found)?;
+        let record = self
+            .blocking(move |conn| ComputeJobRepository::get(conn, &reference.id))
+            .await?
+            .ok_or_else(not_found)?;
         if record.session_id != session_id.as_str() {
             return Err(not_found());
         }
@@ -831,7 +964,8 @@ impl ComputeRuntime {
             None => None,
         };
         let mut worker = self
-            .list_workers()?
+            .workers()
+            .await?
             .into_iter()
             .filter(|worker| wanted.as_ref().is_none_or(|id| *id == worker.device_id))
             .find(ComputeWorkerSummary::usable)
@@ -1010,15 +1144,14 @@ impl ComputeRuntime {
             .unwrap_or_else(|| device_id.to_string())
     }
 
-    /// The most recent jobs, newest first.
-    pub fn list_jobs(&self, limit: usize) -> VibexResult<Vec<ComputeJobSummary>> {
-        let records =
-            ComputeJobRepository::list_recent(&self.open()?, i64::try_from(limit).unwrap_or(50))?;
-        let names = self
-            .open()
-            .and_then(|conn| RemoteDeviceRepository::list(&conn))
-            .map(|records| {
-                records
+    /// The most recent jobs, newest first: one ledger read on a blocking
+    /// thread, live state where a job is still driven.
+    pub async fn list_jobs(&self, limit: usize) -> VibexResult<Vec<ComputeJobSummary>> {
+        let limit = i64::try_from(limit).unwrap_or(50);
+        let (records, names) = self
+            .blocking(move |conn| {
+                let records = ComputeJobRepository::list_recent(conn, limit)?;
+                let names = RemoteDeviceRepository::list(conn)?
                     .into_iter()
                     .map(|record| {
                         (
@@ -1026,19 +1159,27 @@ impl ComputeRuntime {
                             record.detail.display_name,
                         )
                     })
-                    .collect::<HashMap<_, _>>()
+                    .collect::<HashMap<_, _>>();
+                Ok((records, names))
             })
+            .await?;
+        let live = self
+            .jobs
+            .lock()
+            .map(|jobs| jobs.clone())
             .unwrap_or_default();
         Ok(records
             .into_iter()
             .map(|record| {
-                if let Ok(summary) = self.summary(&record.job_id)
-                    && self
-                        .jobs
-                        .lock()
-                        .is_ok_and(|jobs| jobs.contains_key(&record.job_id))
+                if let Some(job) = live.get(&record.job_id)
+                    && let Ok(state) = job.state.lock()
                 {
-                    return summary;
+                    return summary_of(
+                        &state.record,
+                        &state.worker_name,
+                        state.view.as_ref(),
+                        state.disconnected,
+                    );
                 }
                 let name = names
                     .get(&record.device_id)
@@ -1072,17 +1213,15 @@ impl ComputeRuntime {
             .lock()
             .ok()
             .and_then(|state| DeviceId::parse(&state.record.device_id).ok());
-        if let Some(device_id) = device_id.as_ref()
-            && let Ok(conn) = self.open()
-        {
-            self.audit(
-                &conn,
+        if let Some(device_id) = device_id.as_ref() {
+            self.audit_async(
                 device_id,
                 Some(job_id),
                 RemoteAuditAction::MutationAllowed,
                 RemoteAuditOutcome::Allowed,
                 format!("Compute job {job_id} cancel requested: {reason}"),
-            );
+            )
+            .await;
         }
         live.cancel.send_replace(true);
         let mut changes = self.changed.subscribe();
@@ -1132,8 +1271,8 @@ impl ComputeRuntime {
                 state.view.as_ref().and_then(|view| view.receipt.clone()),
             )
         };
-        if let Ok(conn) = self.open() {
-            let _ = ComputeJobRepository::update(&conn, &record);
+        self.save(record.clone()).await;
+        {
             if record.worker_job_id.is_some() {
                 let summary = match receipt.as_ref() {
                     Some(receipt) => format!(
@@ -1166,8 +1305,7 @@ impl ComputeRuntime {
                 let verified = receipt
                     .as_ref()
                     .is_some_and(|receipt| receipt.verified_absent);
-                self.audit(
-                    &conn,
+                self.audit_async(
                     &plan.device_id,
                     Some(&record.job_id),
                     if verified {
@@ -1181,7 +1319,8 @@ impl ComputeRuntime {
                         RemoteAuditOutcome::Failed
                     },
                     summary,
-                );
+                )
+                .await;
             }
         }
         if let Ok(mut state) = live.state.lock() {
@@ -1203,15 +1342,22 @@ impl ComputeRuntime {
         });
     }
 
-    fn set_state(&self, live: &LiveJob, state: &str) {
-        if let Ok(mut guard) = live.state.lock() {
+    async fn set_state(&self, live: &LiveJob, state: &str) {
+        let record = live.state.lock().ok().map(|mut guard| {
             guard.record.state = state.to_string();
             guard.record.updated_at_ms = unix_timestamp_ms();
-            if let Ok(conn) = self.open() {
-                let _ = ComputeJobRepository::update(&conn, &guard.record);
-            }
+            guard.record.clone()
+        });
+        if let Some(record) = record {
+            self.save(record).await;
         }
         self.notify();
+    }
+
+    fn worker_still_enabled(&self, device_id: &DeviceId) -> bool {
+        self.enabled
+            .lock()
+            .is_ok_and(|enabled| enabled.contains(device_id.as_str()))
     }
 
     fn cancelled(live: &LiveJob) -> bool {
@@ -1243,16 +1389,18 @@ impl ComputeRuntime {
             return cancelled_early();
         }
 
-        // 2. Approval.
-        self.set_state(live, job_states::AWAITING_APPROVAL);
+        // 2. Approval. A session grant covers runs that ship nothing that
+        // looks like a secret; a run with secret findings always asks.
+        self.set_state(live, job_states::AWAITING_APPROVAL).await;
         let grant = (
             plan.session_id.as_str().to_string(),
             plan.device_id.as_str().to_string(),
         );
-        let granted = self
-            .session_grants
-            .lock()
-            .is_ok_and(|grants| grants.contains(&grant));
+        let granted = packed.secret_findings.is_empty()
+            && self
+                .session_grants
+                .lock()
+                .is_ok_and(|grants| grants.contains(&grant));
         if !granted {
             match self.request_approval(live, plan, &packed).await {
                 Approval::Once => {}
@@ -1262,21 +1410,19 @@ impl ComputeRuntime {
                     }
                 }
                 Approval::Denied => {
-                    if let Ok(conn) = self.open() {
-                        self.audit(
-                            &conn,
-                            &plan.device_id,
-                            Some(&plan.job_id),
-                            RemoteAuditAction::MutationDenied,
-                            RemoteAuditOutcome::Denied,
-                            format!(
-                                "Compute job {} on worker '{}' was not approved: {}",
-                                plan.job_id,
-                                plan.worker_name,
-                                plan.spec.display_command(COMMAND_SUMMARY_CHARS)
-                            ),
-                        );
-                    }
+                    self.audit_async(
+                        &plan.device_id,
+                        Some(&plan.job_id),
+                        RemoteAuditAction::MutationDenied,
+                        RemoteAuditOutcome::Denied,
+                        format!(
+                            "Compute job {} on worker '{}' was not approved: {}",
+                            plan.job_id,
+                            plan.worker_name,
+                            plan.spec.display_command(COMMAND_SUMMARY_CHARS)
+                        ),
+                    )
+                    .await;
                     return Settled {
                         state: job_states::DENIED.to_string(),
                         error_code: Some("compute_job_denied".to_string()),
@@ -1287,8 +1433,31 @@ impl ComputeRuntime {
             }
         }
 
+        // A human may have switched the worker off while the card was open.
+        if !self.worker_still_enabled(&plan.device_id) {
+            self.audit_async(
+                &plan.device_id,
+                Some(&plan.job_id),
+                RemoteAuditAction::MutationDenied,
+                RemoteAuditOutcome::Denied,
+                format!(
+                    "Compute job {} was not submitted: worker '{}' is no longer enabled for agents",
+                    plan.job_id, plan.worker_name
+                ),
+            )
+            .await;
+            return Settled {
+                state: job_states::DENIED.to_string(),
+                error_code: Some("compute_worker_disabled".to_string()),
+                error_message: Some("the worker was disabled for agents".to_string()),
+            };
+        }
+        if Self::cancelled(live) {
+            return cancelled_early();
+        }
+
         // 3. Submit and upload.
-        self.set_state(live, job_states::UPLOADING);
+        self.set_state(live, job_states::UPLOADING).await;
         let mut spec = plan.spec.clone();
         if !packed.root_prefix.is_empty() {
             spec.cwd = if spec.cwd.is_empty() {
@@ -1321,12 +1490,11 @@ impl ComputeRuntime {
             state.view = Some(submitted.clone());
         }
         let worker_job_id = submitted.job_id.clone();
-        if let Ok(conn) = self.open() {
-            if let Ok(state) = live.state.lock() {
-                let _ = ComputeJobRepository::update(&conn, &state.record);
-            }
-            self.audit(
-                &conn,
+        if let Some(record) = live.state.lock().ok().map(|state| state.record.clone()) {
+            self.save(record).await;
+        }
+        {
+            self.audit_async(
                 &plan.device_id,
                 Some(&plan.job_id),
                 RemoteAuditAction::MutationAllowed,
@@ -1343,7 +1511,8 @@ impl ComputeRuntime {
                     packed.file_count,
                     packed.total_bytes,
                 ),
-            );
+            )
+            .await;
         }
         for (part, path) in &packed.parts {
             if let Err(error) = self
@@ -1359,7 +1528,8 @@ impl ComputeRuntime {
             }
         }
         // Everything is on the worker now; nothing of the checkout stays here.
-        let _ = std::fs::remove_dir_all(staging);
+        let staging = staging.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await;
 
         // 4. Follow the job until the worker settles it.
         self.follow(live, plan, &worker_job_id).await
@@ -1373,8 +1543,6 @@ impl ComputeRuntime {
         part: &ComputeSnapshotPart,
         path: &Path,
     ) -> VibexResult<()> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        let mut file = std::fs::File::open(path).map_err(storage)?;
         for index in 0..part.chunk_count {
             if Self::cancelled(live) {
                 return Err(VibexError::validation(
@@ -1384,9 +1552,19 @@ impl ComputeRuntime {
             }
             let offset = index * COMPUTE_JOB_CHUNK_BYTES;
             let len = COMPUTE_JOB_CHUNK_BYTES.min(part.size - offset.min(part.size));
-            let mut data = vec![0u8; usize::try_from(len).unwrap_or(0)];
-            file.seek(SeekFrom::Start(offset)).map_err(storage)?;
-            file.read_exact(&mut data).map_err(storage)?;
+            // File reads stay off the async thread.
+            let chunk_path = path.to_path_buf();
+            let data = tokio::task::spawn_blocking(move || {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let mut file = std::fs::File::open(chunk_path)?;
+                let mut data = vec![0u8; usize::try_from(len).unwrap_or(0)];
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut data)?;
+                Ok::<_, std::io::Error>(data)
+            })
+            .await
+            .map_err(storage)?
+            .map_err(storage)?;
             let request = ComputeExecUploadChunkRequest {
                 job_id: worker_job_id.to_string(),
                 part_id: part.part_id.clone(),
@@ -1460,10 +1638,16 @@ impl ComputeRuntime {
     async fn follow(&self, live: &LiveJob, plan: &DrivePlan, worker_job_id: &str) -> Settled {
         let mut cancel_sent = false;
         let mut unreachable_since: Option<i64> = None;
+        let mut saved: Option<(String, Option<i64>, bool)> = None;
         loop {
             if Self::cancelled(live) && !cancel_sent {
-                cancel_sent = true;
-                let _ = self.cancel_on_worker(live, plan, worker_job_id).await;
+                // Only a cancel the worker took (or a job it no longer has)
+                // counts as sent; after a dropped connection it is retried.
+                match self.cancel_on_worker(live, plan, worker_job_id).await {
+                    Ok(_) => cancel_sent = true,
+                    Err(error) if error.code == compute_codes::JOB_NOT_FOUND => cancel_sent = true,
+                    Err(_) => {}
+                }
             }
             let after = live.state.lock().map(|state| state.output.end).unwrap_or(0);
             let read: VibexResult<ComputeExecReadResponse> = self
@@ -1497,10 +1681,19 @@ impl ComputeRuntime {
                         }
                         apply_view(&mut state, &read.job);
                     }
-                    if let Ok(conn) = self.open()
-                        && let Ok(state) = live.state.lock()
-                    {
-                        let _ = ComputeJobRepository::update(&conn, &state.record);
+                    // The ledger is written when the job's state, exit or
+                    // receipt changes, not on every poll.
+                    let changed = live.state.lock().ok().and_then(|state| {
+                        let key = (
+                            state.record.state.clone(),
+                            state.record.exit_code,
+                            state.record.receipt_json.is_some(),
+                        );
+                        (saved.as_ref() != Some(&key)).then(|| (key, state.record.clone()))
+                    });
+                    if let Some((key, record)) = changed {
+                        self.save(record).await;
+                        saved = Some(key);
                     }
                     self.notify();
                     if terminal && caught_up {
@@ -1652,10 +1845,18 @@ impl ComputeRuntime {
                 PermissionActionDetail {
                     label: "Files shipped".to_string(),
                     value: format!(
-                        "{} files, {} bytes from {} (tracked and untracked; no .git, no ignored files): {}{}",
+                        "{} files, {} bytes from {}{} (tracked and untracked; no .git, no ignored files): {}{}",
                         packed.file_count,
                         packed.total_bytes,
-                        plan.workspace_root.display(),
+                        packed.root_path.display(),
+                        if packed.root_prefix.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " — the whole checkout, although the session works in {}",
+                                packed.root_prefix
+                            )
+                        },
                         packed.sample_paths.join(", "),
                         if packed.file_count > packed.sample_paths.len() {
                             format!(" and {} more", packed.file_count - packed.sample_paths.len())
@@ -1704,6 +1905,12 @@ impl ComputeRuntime {
         loop {
             tokio::time::sleep(APPROVAL_POLL).await;
             if Self::cancelled(live) {
+                // The card must not outlive the job it asks about. If it was
+                // answered meanwhile the answer stands, and the cancel wins.
+                let _ = self
+                    .manager
+                    .withdraw_permission_request(&request.id, &plan.session_id, "cancelled")
+                    .await;
                 return Approval::Cancelled;
             }
             let db_path = self.db_path.clone();
@@ -1739,6 +1946,10 @@ impl ComputeRuntime {
                 _ => {}
             }
             if unix_timestamp_ms() >= deadline {
+                let _ = self
+                    .manager
+                    .withdraw_permission_request(&request.id, &plan.session_id, "expired")
+                    .await;
                 return Approval::Denied;
             }
         }
@@ -1866,6 +2077,7 @@ fn pack_job_snapshot(workspace_root: &Path, staging: &Path) -> VibexResult<Packe
     Ok(PackedJob {
         parts,
         sample_paths,
+        root_path,
         file_count,
         total_bytes,
         secret_findings: manifest
@@ -1879,15 +2091,33 @@ fn pack_job_snapshot(workspace_root: &Path, staging: &Path) -> VibexResult<Packe
     })
 }
 
+/// Describes one part for `submit`, hashing it in 1 MiB reads so a 64 MiB
+/// blob pack is never held in memory whole.
 fn file_part(part_id: &str, path: &Path) -> VibexResult<ComputeSnapshotPart> {
-    let bytes = std::fs::read(path).map_err(storage)?;
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(storage)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(storage)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     Ok(ComputeSnapshotPart {
         part_id: part_id.to_string(),
-        size: bytes.len() as u64,
-        sha256: hex_sha256(&bytes),
-        chunk_count: (bytes.len() as u64)
-            .div_ceil(COMPUTE_JOB_CHUNK_BYTES)
-            .max(1),
+        size,
+        sha256,
+        chunk_count: size.div_ceil(COMPUTE_JOB_CHUNK_BYTES).max(1),
     })
 }
 
