@@ -13,9 +13,9 @@ use vibex_ui::visible_repo_hub_tabs;
 
 use crate::{
     bridge::{CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
-    controls::{menu_row, secondary_btn, spinning_icon_btn, tab_icon, tab_label},
+    controls::{forge_tone_color, menu_row, secondary_btn, spinning_icon_btn, tab_icon, tab_label},
     icons,
-    theme::ForgeTheme,
+    theme::{ForgeTheme, with_alpha},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,7 +149,14 @@ pub fn render_header(
         || snap.diff_loading
         || snap.jobs_loading
         || snap.release_detail_loading
-        || snap.log_loading;
+        || snap.log_loading
+        || snap.steward_loading;
+
+    let steward_capsule: AnyElement = if can_create {
+        render_steward_header_capsule(snap, theme, bridge.clone(), header_popover)
+    } else {
+        view().into_element()
+    };
 
     view()
         .relative()
@@ -223,7 +230,7 @@ pub fn render_header(
         )
         // Center: Segmented Tab Bar (pinned at horizontal center)
         .child(tab_strip)
-        // Right: "+ New" menu + fixed-slot Refresh button (quietly spins in place while syncing)
+        // Right: Steward capsule + "+ New" menu + fixed-slot Refresh button
         .child(
             view()
                 .flex_1()
@@ -232,6 +239,7 @@ pub fn render_header(
                 .items_center()
                 .justify_end()
                 .gap(px(6.0))
+                .child(steward_capsule)
                 .child(if can_create {
                     secondary_btn(
                         locale.tr("New", "新建", "新建"),
@@ -269,6 +277,147 @@ pub fn render_header(
                     },
                 )),
         )
+}
+
+fn render_steward_header_capsule(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    header_popover: Signal<HeaderPopover>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let bot_name = snap.steward_binding.as_ref().and_then(|binding| {
+        snap.steward_bots
+            .iter()
+            .find(|b| b.id == binding.bot_id)
+            .map(|b| b.name.as_str())
+    });
+    let summary = vibex_ui::project_steward_status(
+        snap.steward_binding.as_ref(),
+        bot_name,
+        &snap.steward_runs,
+        snap.now_ms,
+        locale.shared(),
+    );
+
+    if !summary.bound {
+        let b_open = bridge.clone();
+        return button()
+            .on_press(move || {
+                header_popover.set(HeaderPopover::None);
+                b_open.send(ForgeHubCommand::SelectTab(vibex_ui::RepoHubTab::Automation));
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(5.5))
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .flex_shrink_0()
+            .bg(theme.surface_subtle)
+            .border(px(1.0))
+            .border_color(theme.border_subtle)
+            .transition_all()
+            .duration(120.0)
+            .ease_out()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(svg(icons::bot()).size(px(13.5)).text_color(theme.fg_muted))
+            .child(
+                text(locale.tr("Assign Steward", "指派管家", "指派管家"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary)
+                    .truncate(),
+            )
+            .into_element();
+    }
+
+    let tone_color = forge_tone_color(summary.status_tone, theme);
+    let enabled = summary.enabled;
+    let b_open = bridge.clone();
+    let b_toggle = bridge;
+    let hover = theme.surface_hover;
+    let pause_bg = with_alpha(tone_color, if theme.dark { 0.16 } else { 0.11 });
+
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(30.0))
+        .rounded(px(8.0))
+        .flex_shrink_0()
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .overflow_hidden()
+        .child(
+            button()
+                .on_press(move || {
+                    header_popover.set(HeaderPopover::None);
+                    b_open.send(ForgeHubCommand::SelectTab(vibex_ui::RepoHubTab::Automation));
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h_full()
+                .px(px(9.0))
+                .max_w(px(230.0))
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover))
+                .child(
+                    view()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(tone_color),
+                )
+                .child(
+                    text(summary.bot_name.unwrap_or_default())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                )
+                .child(
+                    text(summary.capsule_metric)
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                ),
+        )
+        .child(view().w(px(1.0)).h(px(16.0)).bg(theme.border_subtle))
+        .child(
+            button()
+                .disabled(snap.steward_saving)
+                .on_press(move || {
+                    header_popover.set(HeaderPopover::None);
+                    b_toggle.send(ForgeHubCommand::SetRepoStewardEnabled(!enabled));
+                })
+                .h_full()
+                .px(px(8.0))
+                .items_center()
+                .justify_center()
+                .opacity(if snap.steward_saving { 0.45 } else { 1.0 })
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(pause_bg))
+                .child(
+                    svg(if enabled {
+                        icons::pause()
+                    } else {
+                        icons::play()
+                    })
+                    .size(px(11.5))
+                    .text_color(if enabled {
+                        theme.fg_secondary
+                    } else {
+                        theme.success
+                    }),
+                ),
+        )
+        .into_element()
 }
 
 /// Floating popovers anchored below the top header (Scope switcher & New menu).

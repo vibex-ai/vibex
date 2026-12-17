@@ -5,9 +5,11 @@
 //! share one authoritative projection layer.
 
 use vibex_core::{
-    BranchForgeLifecycle, BranchForgeStatus, ChangeRequestState, ChangeRequestSummary,
-    CheckRollupState, ForgeCapabilities, ForgeEntityKind, ForgeIssueSummary, ForgeUsageAttribution,
-    RedactedLogTail,
+    AutomationRuleMode, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestState,
+    ChangeRequestSummary, CheckRollupState, ForgeAutomationPolicyDecision, ForgeAutomationRun,
+    ForgeAutomationRunStatus, ForgeCapabilities, ForgeEntityKind, ForgeIssueSummary,
+    ForgeUsageAttribution, RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding,
+    ReviewStrictness,
 };
 use vibex_locale::locale::Locale;
 
@@ -19,6 +21,7 @@ pub enum RepoHubTab {
     CiRuns,
     Releases,
     Projects,
+    Automation,
 }
 
 /// Tab descriptor rendered by Desktop and Mobile Repo Hub headers.
@@ -65,6 +68,12 @@ pub fn visible_repo_hub_tabs(caps: &ForgeCapabilities) -> Vec<RepoHubTabDescript
         tabs.push(RepoHubTabDescriptor {
             tab: RepoHubTab::Projects,
             label: "Projects".to_string(),
+        });
+    }
+    if caps.pull_requests || caps.issues {
+        tabs.push(RepoHubTabDescriptor {
+            tab: RepoHubTab::Automation,
+            label: "Automation".to_string(),
         });
     }
     tabs
@@ -693,10 +702,509 @@ pub fn compute_repo_hub_corner_status_from_prs(
     compute_repo_hub_corner_status(has_failing_ci, has_review_attention)
 }
 
+// ---------------------------------------------------------------------------
+// Repo Steward Automation UI Projections (shared by Desktop & Native Mobile)
+// ---------------------------------------------------------------------------
+
+/// High-level policy presets for quick Repo Steward configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StewardPolicyPreset {
+    Conservative,
+    Balanced,
+    Autonomous,
+}
+
+impl StewardPolicyPreset {
+    pub const ALL: [Self; 3] = [Self::Conservative, Self::Balanced, Self::Autonomous];
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Conservative => locale.text("Conservative", "保守模式", "保守模式"),
+            Self::Balanced => locale.text("Balanced", "平衡模式", "平衡模式"),
+            Self::Autonomous => locale.text("Autonomous", "自主模式", "自主模式"),
+        }
+    }
+
+    pub fn description(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Conservative => locale.text(
+                "Ask before writing comments, code fixes, or reviews.",
+                "所有评论、代码修复和评审均先征求确认。",
+                "所有評論、程式碼修復與評審皆先徵求確認。",
+            ),
+            Self::Balanced => locale.text(
+                "Auto-triage issues, fix PR CI & owner feedback; ask before implementing or merging.",
+                "自动分诊议题、修复 PR CI 与维护者反馈；实现议题与合并前先确认。",
+                "自動分診議題、修復 PR CI 與維護者回饋；實作議題與合併前先確認。",
+            ),
+            Self::Autonomous => locale.text(
+                "Auto-implement labeled issues, run deep AI reviews, and keep PRs green.",
+                "自动实现带标签议题、深度 AI 评审并持续保持 PR CI 绿灯。",
+                "自動實作帶標籤議題、深度 AI 評審並持續保持 PR CI 綠燈。",
+            ),
+        }
+    }
+
+    /// Builds a fresh `RepoAutomationPolicy` matching this preset.
+    pub fn to_policy(self) -> RepoAutomationPolicy {
+        let mut policy = RepoAutomationPolicy::default();
+        self.apply_to_policy(&mut policy);
+        policy
+    }
+
+    /// Applies this preset's rule matrix onto an existing policy while
+    /// preserving custom labels, trusted logins, and safety flags.
+    pub fn apply_to_policy(self, policy: &mut RepoAutomationPolicy) {
+        match self {
+            Self::Conservative => {
+                policy.issue_triage_and_label = AutomationRuleMode::DraftOrAsk;
+                policy.issue_auto_reply = AutomationRuleMode::Off;
+                policy.issue_implement_mode = AutomationRuleMode::Off;
+                policy.pr_ai_review = AutomationRuleMode::DraftOrAsk;
+                policy.pr_review_strictness = ReviewStrictness::Standard;
+                policy.pr_address_owner_feedback = AutomationRuleMode::DraftOrAsk;
+                policy.pr_address_trusted_bot_feedback = AutomationRuleMode::Off;
+                policy.pr_address_external_feedback = AutomationRuleMode::Off;
+                policy.pr_resolve_conflicts = AutomationRuleMode::Off;
+                policy.pr_merge_when_green = AutomationRuleMode::Off;
+                policy.ci_triage_and_rerun_flake = AutomationRuleMode::DraftOrAsk;
+                policy.ci_auto_fix_pr = AutomationRuleMode::Off;
+                policy.ci_watch_default_branch = AutomationRuleMode::DraftOrAsk;
+                policy.workflow_dispatch = AutomationRuleMode::Off;
+            }
+            Self::Balanced => {
+                policy.issue_triage_and_label = AutomationRuleMode::Auto;
+                policy.issue_auto_reply = AutomationRuleMode::Auto;
+                policy.issue_implement_mode = AutomationRuleMode::DraftOrAsk;
+                policy.pr_ai_review = AutomationRuleMode::DraftOrAsk;
+                policy.pr_review_strictness = ReviewStrictness::Standard;
+                policy.pr_address_owner_feedback = AutomationRuleMode::Auto;
+                policy.pr_address_trusted_bot_feedback = AutomationRuleMode::Auto;
+                policy.pr_address_external_feedback = AutomationRuleMode::DraftOrAsk;
+                policy.pr_resolve_conflicts = AutomationRuleMode::Auto;
+                policy.pr_merge_when_green = AutomationRuleMode::DraftOrAsk;
+                policy.ci_triage_and_rerun_flake = AutomationRuleMode::Auto;
+                policy.ci_auto_fix_pr = AutomationRuleMode::Auto;
+                policy.ci_watch_default_branch = AutomationRuleMode::DraftOrAsk;
+                policy.workflow_dispatch = AutomationRuleMode::DraftOrAsk;
+            }
+            Self::Autonomous => {
+                policy.issue_triage_and_label = AutomationRuleMode::Auto;
+                policy.issue_auto_reply = AutomationRuleMode::Auto;
+                policy.issue_implement_mode = AutomationRuleMode::Auto;
+                policy.pr_ai_review = AutomationRuleMode::Auto;
+                policy.pr_review_strictness = ReviewStrictness::DeepMultiExpert;
+                policy.pr_address_owner_feedback = AutomationRuleMode::Auto;
+                policy.pr_address_trusted_bot_feedback = AutomationRuleMode::Auto;
+                policy.pr_address_external_feedback = AutomationRuleMode::DraftOrAsk;
+                policy.pr_resolve_conflicts = AutomationRuleMode::Auto;
+                policy.pr_merge_when_green = AutomationRuleMode::DraftOrAsk;
+                policy.ci_triage_and_rerun_flake = AutomationRuleMode::Auto;
+                policy.ci_auto_fix_pr = AutomationRuleMode::Auto;
+                policy.ci_watch_default_branch = AutomationRuleMode::Auto;
+                policy.workflow_dispatch = AutomationRuleMode::DraftOrAsk;
+            }
+        }
+    }
+
+    /// Infers which built-in preset matches `policy`'s core rule matrix, or
+    /// `None` if customized.
+    pub fn infer_from_policy(policy: &RepoAutomationPolicy) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| {
+            let mut probe = policy.clone();
+            preset.apply_to_policy(&mut probe);
+            probe.issue_triage_and_label == policy.issue_triage_and_label
+                && probe.issue_auto_reply == policy.issue_auto_reply
+                && probe.issue_implement_mode == policy.issue_implement_mode
+                && probe.pr_ai_review == policy.pr_ai_review
+                && probe.pr_review_strictness == policy.pr_review_strictness
+                && probe.pr_address_owner_feedback == policy.pr_address_owner_feedback
+                && probe.pr_address_trusted_bot_feedback == policy.pr_address_trusted_bot_feedback
+                && probe.pr_resolve_conflicts == policy.pr_resolve_conflicts
+                && probe.pr_merge_when_green == policy.pr_merge_when_green
+                && probe.ci_triage_and_rerun_flake == policy.ci_triage_and_rerun_flake
+                && probe.ci_auto_fix_pr == policy.ci_auto_fix_pr
+        })
+    }
+}
+
+/// Logical grouping of automation rules in the policy matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StewardRuleGroup {
+    Issues,
+    PullRequests,
+    Ci,
+}
+
+impl StewardRuleGroup {
+    pub const ALL: [Self; 3] = [Self::Issues, Self::PullRequests, Self::Ci];
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Issues => locale.text("Issues", "议题", "議題"),
+            Self::PullRequests => locale.text("Pull Requests", "拉取请求", "拉取請求"),
+            Self::Ci => locale.text("CI & Checks", "CI 与检查", "CI 與檢查"),
+        }
+    }
+}
+
+/// Canonical rule identifiers exposed in Desktop & Mobile policy editors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StewardPolicyRuleKey {
+    IssueTriageAndLabel,
+    IssueAutoReply,
+    IssueImplement,
+    PrAiReview,
+    PrAddressOwnerFeedback,
+    PrAddressTrustedBotFeedback,
+    PrResolveConflicts,
+    PrMergeWhenGreen,
+    CiTriageAndRerunFlake,
+    CiAutoFixPr,
+}
+
+impl StewardPolicyRuleKey {
+    pub const ALL: [Self; 10] = [
+        Self::IssueTriageAndLabel,
+        Self::IssueAutoReply,
+        Self::IssueImplement,
+        Self::PrAiReview,
+        Self::PrAddressOwnerFeedback,
+        Self::PrAddressTrustedBotFeedback,
+        Self::PrResolveConflicts,
+        Self::PrMergeWhenGreen,
+        Self::CiTriageAndRerunFlake,
+        Self::CiAutoFixPr,
+    ];
+
+    pub const fn group(self) -> StewardRuleGroup {
+        match self {
+            Self::IssueTriageAndLabel | Self::IssueAutoReply | Self::IssueImplement => {
+                StewardRuleGroup::Issues
+            }
+            Self::PrAiReview
+            | Self::PrAddressOwnerFeedback
+            | Self::PrAddressTrustedBotFeedback
+            | Self::PrResolveConflicts
+            | Self::PrMergeWhenGreen => StewardRuleGroup::PullRequests,
+            Self::CiTriageAndRerunFlake | Self::CiAutoFixPr => StewardRuleGroup::Ci,
+        }
+    }
+
+    pub const fn requires_local_project(self) -> bool {
+        matches!(
+            self,
+            Self::IssueImplement
+                | Self::PrAddressOwnerFeedback
+                | Self::PrAddressTrustedBotFeedback
+                | Self::PrResolveConflicts
+                | Self::CiAutoFixPr
+        )
+    }
+
+    pub const fn mode(self, policy: &RepoAutomationPolicy) -> AutomationRuleMode {
+        match self {
+            Self::IssueTriageAndLabel => policy.issue_triage_and_label,
+            Self::IssueAutoReply => policy.issue_auto_reply,
+            Self::IssueImplement => policy.issue_implement_mode,
+            Self::PrAiReview => policy.pr_ai_review,
+            Self::PrAddressOwnerFeedback => policy.pr_address_owner_feedback,
+            Self::PrAddressTrustedBotFeedback => policy.pr_address_trusted_bot_feedback,
+            Self::PrResolveConflicts => policy.pr_resolve_conflicts,
+            Self::PrMergeWhenGreen => policy.pr_merge_when_green,
+            Self::CiTriageAndRerunFlake => policy.ci_triage_and_rerun_flake,
+            Self::CiAutoFixPr => policy.ci_auto_fix_pr,
+        }
+    }
+
+    pub fn set_mode(self, policy: &mut RepoAutomationPolicy, mode: AutomationRuleMode) {
+        match self {
+            Self::IssueTriageAndLabel => policy.issue_triage_and_label = mode,
+            Self::IssueAutoReply => policy.issue_auto_reply = mode,
+            Self::IssueImplement => policy.issue_implement_mode = mode,
+            Self::PrAiReview => policy.pr_ai_review = mode,
+            Self::PrAddressOwnerFeedback => policy.pr_address_owner_feedback = mode,
+            Self::PrAddressTrustedBotFeedback => policy.pr_address_trusted_bot_feedback = mode,
+            Self::PrResolveConflicts => policy.pr_resolve_conflicts = mode,
+            Self::PrMergeWhenGreen => policy.pr_merge_when_green = mode,
+            Self::CiTriageAndRerunFlake => policy.ci_triage_and_rerun_flake = mode,
+            Self::CiAutoFixPr => policy.ci_auto_fix_pr = mode,
+        }
+    }
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::IssueTriageAndLabel => {
+                locale.text("Triage & label issues", "自动分诊与打标", "自動分診與貼標")
+            }
+            Self::IssueAutoReply => locale.text("Reply to new issues", "回复新议题", "回覆新議題"),
+            Self::IssueImplement => locale.text(
+                "Implement labeled issues",
+                "实现带标签议题",
+                "實作帶標籤議題",
+            ),
+            Self::PrAiReview => locale.text("AI code review", "AI 代码评审", "AI 程式碼評審"),
+            Self::PrAddressOwnerFeedback => {
+                locale.text("Address owner feedback", "响应维护者反馈", "回應維護者回饋")
+            }
+            Self::PrAddressTrustedBotFeedback => locale.text(
+                "Address review bots",
+                "响应评审 Bot 意见",
+                "回應評審 Bot 意見",
+            ),
+            Self::PrResolveConflicts => {
+                locale.text("Resolve merge conflicts", "解决合并冲突", "解決合併衝突")
+            }
+            Self::PrMergeWhenGreen => locale.text("Merge when green", "绿灯后合并", "綠燈後合併"),
+            Self::CiTriageAndRerunFlake => {
+                locale.text("Rerun flaky CI", "重跑偶发失败 CI", "重跑偶發失敗 CI")
+            }
+            Self::CiAutoFixPr => {
+                locale.text("Auto-fix failing PR CI", "自动修复 PR CI", "自動修復 PR CI")
+            }
+        }
+    }
+}
+
+/// Cycles an `AutomationRuleMode` (`Off -> DraftOrAsk -> Auto -> Off`).
+pub const fn next_automation_rule_mode(mode: AutomationRuleMode) -> AutomationRuleMode {
+    match mode {
+        AutomationRuleMode::Off => AutomationRuleMode::DraftOrAsk,
+        AutomationRuleMode::DraftOrAsk => AutomationRuleMode::Auto,
+        AutomationRuleMode::Auto => AutomationRuleMode::Off,
+    }
+}
+
+pub fn automation_rule_mode_label(mode: AutomationRuleMode, locale: Locale) -> &'static str {
+    match mode {
+        AutomationRuleMode::Off => locale.text("Off", "关闭", "關閉"),
+        AutomationRuleMode::DraftOrAsk => locale.text("Ask", "询问", "詢問"),
+        AutomationRuleMode::Auto => locale.text("Auto", "自动", "自動"),
+    }
+}
+
+pub fn review_strictness_label(strictness: ReviewStrictness, locale: Locale) -> &'static str {
+    match strictness {
+        ReviewStrictness::Standard => locale.text("Standard", "标准", "標準"),
+        ReviewStrictness::DeepMultiExpert => {
+            locale.text("Deep Multi-Expert", "深度多专家", "深度多專家")
+        }
+    }
+}
+
+pub fn automation_run_status_label(
+    status: ForgeAutomationRunStatus,
+    locale: Locale,
+) -> &'static str {
+    match status {
+        ForgeAutomationRunStatus::Queued => locale.text("Queued", "排队中", "排隊中"),
+        ForgeAutomationRunStatus::Running => locale.text("Running", "运行中", "執行中"),
+        ForgeAutomationRunStatus::WaitingApproval => {
+            locale.text("Needs Approval", "待审批", "待審批")
+        }
+        ForgeAutomationRunStatus::Done => locale.text("Done", "已完成", "已完成"),
+        ForgeAutomationRunStatus::Failed => locale.text("Failed", "失败", "失敗"),
+        ForgeAutomationRunStatus::Canceled => locale.text("Canceled", "已取消", "已取消"),
+    }
+}
+
+pub const fn automation_run_status_tone(status: ForgeAutomationRunStatus) -> ForgeStatusTone {
+    match status {
+        ForgeAutomationRunStatus::Queued => ForgeStatusTone::Neutral,
+        ForgeAutomationRunStatus::Running => ForgeStatusTone::Info,
+        ForgeAutomationRunStatus::WaitingApproval => ForgeStatusTone::Warning,
+        ForgeAutomationRunStatus::Done => ForgeStatusTone::Success,
+        ForgeAutomationRunStatus::Failed => ForgeStatusTone::Danger,
+        ForgeAutomationRunStatus::Canceled => ForgeStatusTone::Neutral,
+    }
+}
+
+pub fn automation_policy_decision_label(
+    decision: ForgeAutomationPolicyDecision,
+    locale: Locale,
+) -> &'static str {
+    match decision {
+        ForgeAutomationPolicyDecision::Auto => locale.text("Auto", "自动执行", "自動執行"),
+        ForgeAutomationPolicyDecision::Ask => locale.text("Ask", "需确认", "需確認"),
+        ForgeAutomationPolicyDecision::Skipped => locale.text("Skipped", "已跳过", "已跳過"),
+        ForgeAutomationPolicyDecision::BudgetBlocked => {
+            locale.text("Budget Cap", "预算受限", "預算受限")
+        }
+    }
+}
+
+pub fn automation_event_kind_label(event_kind: &str, locale: Locale) -> &'static str {
+    match event_kind {
+        "issue_opened" => locale.text("Issue opened", "新议题", "新議題"),
+        "issue_commented" => locale.text("Issue comment", "议题评论", "議題評論"),
+        "issue_labeled" => locale.text("Issue labeled", "议题打标", "議題貼標"),
+        "pr_opened_or_ready" => locale.text("PR opened", "新 PR", "新 PR"),
+        "pr_synchronized" => locale.text("PR updated", "PR 更新", "PR 更新"),
+        "pr_review_commented" => locale.text("PR review comment", "PR 评审意见", "PR 評審意見"),
+        "pr_merge_conflict_detected" => locale.text("Merge conflict", "合并冲突", "合併衝突"),
+        "ci_run_failed" => locale.text("CI failed", "CI 失败", "CI 失敗"),
+        "pr_ready_to_merge" => locale.text("PR ready to merge", "PR 可合并", "PR 可合併"),
+        "pr_merged" => locale.text("PR merged", "PR 已合并", "PR 已合併"),
+        _ => locale.text("Repo event", "仓库事件", "倉庫事件"),
+    }
+}
+
+/// Parses an automation run's `entity_kind` + `entity_ref` into `(pr_number, issue_number)`.
+pub fn parse_automation_entity_target(
+    entity_kind: &str,
+    entity_ref: &str,
+) -> (Option<u64>, Option<u64>) {
+    let trimmed = entity_ref.trim().trim_start_matches('#');
+    let number = trimmed.parse::<u64>().ok();
+    match entity_kind.trim().to_ascii_lowercase().as_str() {
+        "pr" | "pull_request" | "change_request" => (number, None),
+        "issue" => (None, number),
+        _ => (None, None),
+    }
+}
+
+/// Formats micro-USD (`1_000_000 = $1.00`) compactly for status pills and bars.
+pub fn format_micro_usd(micro_usd: u64) -> String {
+    let usd = micro_usd as f64 / 1_000_000.0;
+    if micro_usd == 0 {
+        "$0.00".to_string()
+    } else if usd >= 10.0 && micro_usd.is_multiple_of(1_000_000) {
+        format!("${:.0}", usd)
+    } else if usd < 0.01 {
+        "<$0.01".to_string()
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+/// Projected Repo Steward status & daily budget summary shared by Desktop & Mobile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StewardStatusSummary {
+    pub bound: bool,
+    pub enabled: bool,
+    pub remote_only: bool,
+    pub bot_name: Option<String>,
+    pub status_label: String,
+    pub status_tone: ForgeStatusTone,
+    pub today_run_count: usize,
+    pub today_spend_micro_usd: u64,
+    pub daily_budget_micro_usd: Option<u64>,
+    pub budget_ratio_pct: Option<u8>,
+    pub budget_label: String,
+    pub capsule_metric: String,
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Computes the compact Repo Steward status capsule & budget bar view-model.
+pub fn project_steward_status(
+    binding: Option<&RepoStewardBinding>,
+    bot_name: Option<&str>,
+    runs: &[ForgeAutomationRun],
+    now_ms: i64,
+    locale: Locale,
+) -> StewardStatusSummary {
+    let Some(binding) = binding else {
+        return StewardStatusSummary {
+            bound: false,
+            enabled: false,
+            remote_only: false,
+            bot_name: None,
+            status_label: locale.text("Unassigned", "未指派", "未指派").to_string(),
+            status_tone: ForgeStatusTone::Neutral,
+            today_run_count: 0,
+            today_spend_micro_usd: 0,
+            daily_budget_micro_usd: None,
+            budget_ratio_pct: None,
+            budget_label: "$0.00".to_string(),
+            capsule_metric: String::new(),
+        };
+    };
+
+    let cutoff_ms = if now_ms > DAY_MS { now_ms - DAY_MS } else { 0 };
+    let mut today_run_count = 0usize;
+    let mut today_spend_micro_usd = 0u64;
+    let mut has_budget_blocked = false;
+    for run in runs {
+        if run.created_at_ms >= cutoff_ms {
+            today_run_count = today_run_count.saturating_add(1);
+            today_spend_micro_usd =
+                today_spend_micro_usd.saturating_add(run.estimated_cost_micro_usd);
+            if run.policy_decision == ForgeAutomationPolicyDecision::BudgetBlocked {
+                has_budget_blocked = true;
+            }
+        }
+    }
+
+    let daily_budget = binding.daily_budget_micro_usd;
+    let budget_ratio_pct = daily_budget.and_then(|cap| {
+        if cap == 0 {
+            None
+        } else {
+            let pct = ((today_spend_micro_usd as u128).saturating_mul(100) / (cap as u128)).min(100)
+                as u8;
+            Some(pct)
+        }
+    });
+    let spend_str = format_micro_usd(today_spend_micro_usd);
+    let budget_label = match daily_budget {
+        Some(cap) => format!("{spend_str} / {}", format_micro_usd(cap)),
+        None => spend_str.clone(),
+    };
+
+    let remote_only = binding.primary_project_id.is_none();
+    let (status_label, status_tone) = if !binding.enabled {
+        (
+            locale.text("Paused", "已暂停", "已暫停").to_string(),
+            ForgeStatusTone::Warning,
+        )
+    } else if has_budget_blocked || budget_ratio_pct.is_some_and(|pct| pct >= 100) {
+        (
+            locale
+                .text("Budget Cap", "已达预算", "已達預算")
+                .to_string(),
+            ForgeStatusTone::Danger,
+        )
+    } else {
+        (
+            locale.text("Active", "运行中", "執行中").to_string(),
+            ForgeStatusTone::Success,
+        )
+    };
+
+    let runs_unit = locale.text("runs", "次", "次");
+    let runs_text = format!("{today_run_count} {runs_unit}");
+    let capsule_metric = match daily_budget {
+        Some(cap) => format!("{runs_text} · {spend_str}/{}", format_micro_usd(cap)),
+        None => format!("{runs_text} · {spend_str}"),
+    };
+
+    let resolved_name = bot_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| binding.bot_id.as_str().to_string());
+
+    StewardStatusSummary {
+        bound: true,
+        enabled: binding.enabled,
+        remote_only,
+        bot_name: Some(resolved_name),
+        status_label,
+        status_tone,
+        today_run_count,
+        today_spend_micro_usd,
+        daily_budget_micro_usd: daily_budget,
+        budget_ratio_pct,
+        budget_label,
+        capsule_metric,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibex_core::{ForgeKind, ForgeRepoRef, WorkspaceId};
+    use vibex_core::{BotId, ForgeKind, ForgeRepoRef, RepoActorTrust, WorkspaceId};
 
     #[test]
     fn visible_tabs_respect_platform_capabilities() {
@@ -704,11 +1212,124 @@ mod tests {
         assert_eq!(gh[0].label, "Pull Requests");
         assert_eq!(gh[2].label, "Actions");
         assert!(gh.iter().any(|t| t.tab == RepoHubTab::Projects));
+        assert!(gh.iter().any(|t| t.tab == RepoHubTab::Automation));
 
         let gl = visible_repo_hub_tabs(&ForgeCapabilities::gitlab());
         assert_eq!(gl[0].label, "Merge Requests");
         assert_eq!(gl[2].label, "Pipelines");
         assert!(!gl.iter().any(|t| t.tab == RepoHubTab::Projects));
+        assert!(gl.iter().any(|t| t.tab == RepoHubTab::Automation));
+    }
+
+    #[test]
+    fn steward_policy_presets_roundtrip_and_detect_custom() {
+        for preset in StewardPolicyPreset::ALL {
+            let policy = preset.to_policy();
+            assert_eq!(
+                StewardPolicyPreset::infer_from_policy(&policy),
+                Some(preset)
+            );
+        }
+
+        let mut custom = StewardPolicyPreset::Balanced.to_policy();
+        StewardPolicyRuleKey::PrMergeWhenGreen.set_mode(&mut custom, AutomationRuleMode::Auto);
+        assert_eq!(
+            StewardPolicyRuleKey::PrMergeWhenGreen.mode(&custom),
+            AutomationRuleMode::Auto
+        );
+        assert_eq!(StewardPolicyPreset::infer_from_policy(&custom), None);
+    }
+
+    #[test]
+    fn steward_status_projection_computes_today_metrics_and_budget() {
+        let now_ms = 1_700_000_000_000_i64;
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let binding = RepoStewardBinding {
+            repo_key: repo.repo_key(),
+            repo: repo.clone(),
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: Some("owner".to_string()),
+            bot_id: BotId::parse("bot_steward").unwrap(),
+            enabled: true,
+            policy: StewardPolicyPreset::Balanced.to_policy(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: Some(10_000_000),
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: now_ms - 10_000,
+            updated_at_ms: now_ms - 5_000,
+        };
+        let runs = vec![
+            ForgeAutomationRun {
+                id: "r1".to_string(),
+                repo_key: repo.repo_key(),
+                bot_id: BotId::parse("bot_steward").unwrap(),
+                event_kind: "pr_opened_or_ready".to_string(),
+                entity_kind: "pr".to_string(),
+                entity_ref: "#42".to_string(),
+                dedup_digest: "d1".to_string(),
+                actor_login: Some("alice".to_string()),
+                actor_trust: RepoActorTrust::Owner,
+                policy_decision: ForgeAutomationPolicyDecision::Auto,
+                status: ForgeAutomationRunStatus::Done,
+                summary: Some("Reviewed PR".to_string()),
+                linked_bot_item_id: None,
+                linked_session_id: None,
+                linked_offer_id: None,
+                tokens_used: 12_000,
+                estimated_cost_micro_usd: 1_840_000,
+                created_at_ms: now_ms - 3_600_000,
+                updated_at_ms: now_ms - 3_500_000,
+            },
+            ForgeAutomationRun {
+                id: "r_old".to_string(),
+                repo_key: repo.repo_key(),
+                bot_id: BotId::parse("bot_steward").unwrap(),
+                event_kind: "issue_opened".to_string(),
+                entity_kind: "issue".to_string(),
+                entity_ref: "#10".to_string(),
+                dedup_digest: "d0".to_string(),
+                actor_login: Some("bob".to_string()),
+                actor_trust: RepoActorTrust::External,
+                policy_decision: ForgeAutomationPolicyDecision::Ask,
+                status: ForgeAutomationRunStatus::Done,
+                summary: None,
+                linked_bot_item_id: None,
+                linked_session_id: None,
+                linked_offer_id: None,
+                tokens_used: 5_000,
+                estimated_cost_micro_usd: 500_000,
+                created_at_ms: now_ms - DAY_MS - 1_000,
+                updated_at_ms: now_ms - DAY_MS - 1_000,
+            },
+        ];
+
+        let summary =
+            project_steward_status(Some(&binding), Some("Steward"), &runs, now_ms, Locale::En);
+        assert!(summary.bound);
+        assert!(summary.enabled);
+        assert!(summary.remote_only);
+        assert_eq!(summary.bot_name.as_deref(), Some("Steward"));
+        assert_eq!(summary.today_run_count, 1);
+        assert_eq!(summary.today_spend_micro_usd, 1_840_000);
+        assert_eq!(summary.budget_ratio_pct, Some(18));
+        assert_eq!(summary.budget_label, "$1.84 / $10");
+        assert_eq!(summary.capsule_metric, "1 runs · $1.84/$10");
+        assert_eq!(
+            parse_automation_entity_target("pr", "#42"),
+            (Some(42), None)
+        );
+        assert_eq!(
+            parse_automation_entity_target("issue", "18"),
+            (None, Some(18))
+        );
     }
 
     #[test]

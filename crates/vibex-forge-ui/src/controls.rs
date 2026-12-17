@@ -494,6 +494,7 @@ pub fn tab_label(tab: RepoHubTab, locale: ForgeHubLocale) -> &'static str {
         RepoHubTab::CiRuns => locale.tr("CI Runs", "CI 运行", "CI 執行"),
         RepoHubTab::Releases => locale.tr("Releases", "发布版本", "發佈版本"),
         RepoHubTab::Projects => locale.tr("Projects", "项目看板", "專案看板"),
+        RepoHubTab::Automation => locale.tr("Automation", "自动化", "自動化"),
     }
 }
 
@@ -504,6 +505,18 @@ pub fn tab_icon(tab: RepoHubTab) -> ImageSrc {
         RepoHubTab::CiRuns => icons::play_circle(),
         RepoHubTab::Releases => icons::tag(),
         RepoHubTab::Projects => icons::kanban(),
+        RepoHubTab::Automation => icons::bot(),
+    }
+}
+
+pub fn forge_tone_color(tone: vibex_ui::ForgeStatusTone, theme: ForgeTheme) -> Hsla {
+    match tone {
+        vibex_ui::ForgeStatusTone::Neutral => theme.fg_muted,
+        vibex_ui::ForgeStatusTone::Info => theme.info,
+        vibex_ui::ForgeStatusTone::Success => theme.success,
+        vibex_ui::ForgeStatusTone::Warning => theme.warning,
+        vibex_ui::ForgeStatusTone::Danger => theme.danger,
+        vibex_ui::ForgeStatusTone::Merged => theme.merged,
     }
 }
 

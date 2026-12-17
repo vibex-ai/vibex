@@ -1322,6 +1322,7 @@ pub fn render_master_list(
                     }
                 }
             }
+            RepoHubTab::Automation => {}
         }
     }
 
@@ -1335,6 +1336,7 @@ fn is_active_list_empty(snap: &ForgeHubSnapshot) -> bool {
         RepoHubTab::CiRuns => snap.ci_runs.is_empty(),
         RepoHubTab::Releases => snap.releases.is_empty(),
         RepoHubTab::Projects => snap.project_boards.is_empty(),
+        RepoHubTab::Automation => snap.steward_runs.is_empty(),
     }
 }
 

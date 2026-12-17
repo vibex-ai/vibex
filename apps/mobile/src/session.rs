@@ -974,14 +974,14 @@ impl SessionService {
         let unread = signal(Vec::new());
         let alive = Rc::new(Cell::new(true));
         let bots = crate::bot::BotController::new(
-            bot_backend,
+            bot_backend.clone(),
             backend.clone(),
             alive.clone(),
             workspace_records,
             session_records,
             unread,
         );
-        let forge = crate::forge::ForgeController::new(web.clone(), alive.clone());
+        let forge = crate::forge::ForgeController::new(web.clone(), bot_backend, alive.clone());
         let service = Self {
             bundle_host_id: Rc::new(host_id),
             web,

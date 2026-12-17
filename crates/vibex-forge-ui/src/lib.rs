@@ -14,6 +14,7 @@ pub mod issue_detail;
 pub mod master_list;
 pub mod overlays;
 pub mod pr_detail;
+pub mod steward;
 pub mod theme;
 
 use std::sync::Arc;
@@ -24,9 +25,10 @@ use vibex_ui::RepoHubTab;
 
 pub use crate::bridge::{
     CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance, ForgeHubBridge,
-    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette, MAX_LIST_PANE_WIDTH,
-    MIN_DETAIL_PANE_WIDTH, MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation,
-    PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba, clamp_list_pane_width,
+    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette, ForgeStewardBotOption,
+    MAX_LIST_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_LIST_PANE_WIDTH,
+    PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
+    clamp_list_pane_width,
 };
 
 use crate::{
@@ -36,6 +38,7 @@ use crate::{
     issue_detail::IssueDetailSignals,
     master_list::CiListFilterSignals,
     pr_detail::PrDetailSignals,
+    steward::StewardDraftSignals,
     theme::ForgeTheme,
 };
 
@@ -119,6 +122,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let projects_signals = ProjectsBoardSignals::new();
     let pr_signals = PrDetailSignals::new();
     let issue_signals = IssueDetailSignals::new();
+    let steward_signals = StewardDraftSignals::new();
     let create_title_draft = signal(String::new());
     let create_body_draft = signal(String::new());
 
@@ -128,6 +132,10 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_release_tag = stored(Option::<String>::None);
     let last_board_id = stored(Option::<String>::None);
     let last_create_mode = stored(CreateComposerMode::None);
+    let last_steward_sync = stored((
+        Option::<String>::None,
+        Option::<vibex_core::RepoStewardBinding>::None,
+    ));
 
     let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
     let show_inspector_memo = computed(move || {
@@ -139,18 +147,19 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     // Reset transient per-PR, per-Issue, per-CI-run, per-release, and per-board
     // state when selection changes, and prefill PR template when Create PR modal opens.
     effect(move || {
-        let (sel_pr, sel_issue, sel_ci, sel_rel, sel_board, create_mode, pr_template) = snapshot
-            .with(|s| {
-                (
-                    s.selected_pr_number,
-                    s.selected_issue_number,
-                    s.selected_ci_run_id,
-                    s.selected_release_tag.clone(),
-                    s.selected_board_id.clone(),
-                    s.create_mode,
-                    s.conventions.pr_template.clone(),
-                )
-            });
+        let snap_ref = snapshot.get();
+        let sel_pr = snap_ref.selected_pr_number;
+        let sel_issue = snap_ref.selected_issue_number;
+        let sel_ci = snap_ref.selected_ci_run_id;
+        let sel_rel = snap_ref.selected_release_tag.clone();
+        let sel_board = snap_ref.selected_board_id.clone();
+        let create_mode = snap_ref.create_mode;
+        let pr_template = snap_ref.conventions.pr_template.clone();
+        let steward_key = (
+            snap_ref.repo.as_ref().map(|r| r.repo_key()),
+            snap_ref.steward_binding.clone(),
+        );
+
         let prev_pr = last_pr.with(|slot| std::mem::replace(slot, sel_pr));
         if prev_pr != sel_pr {
             pr_signals.reset_for_pr();
@@ -179,6 +188,14 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             } else {
                 String::new()
             });
+        }
+        let prev_steward =
+            last_steward_sync.with(|slot| std::mem::replace(slot, steward_key.clone()));
+        if prev_steward != steward_key
+            || (steward_signals.selected_bot_id.get_untracked().is_none()
+                && !snap_ref.steward_bots.is_empty())
+        {
+            steward_signals.sync_from_snapshot(&snap_ref);
         }
     });
 
@@ -217,6 +234,8 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             && !readiness.is_ready()
         {
             overlays::render_readiness_setup(readiness, &snap, theme, b_main.clone()).into_element()
+        } else if snap.active_tab == RepoHubTab::Automation {
+            steward::render_steward_console(&snap, theme, b_main.clone(), steward_signals)
         } else {
             let detail_el: AnyElement = match snap.active_tab {
                 RepoHubTab::ChangeRequests => {
@@ -305,6 +324,9 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                     b_main.clone(),
                     projects_signals,
                 ),
+                RepoHubTab::Automation => {
+                    steward::render_steward_console(&snap, theme, b_main.clone(), steward_signals)
+                }
             };
 
             let list_pane = view()

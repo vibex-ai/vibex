@@ -46,6 +46,7 @@ pub enum ForgeTabView {
     Issues,
     CiRuns,
     Releases,
+    Automation,
 }
 
 impl ForgeTabView {
@@ -55,6 +56,7 @@ impl ForgeTabView {
             Self::Issues => copy::text("Issues", "议题", "議題"),
             Self::CiRuns => copy::text("Actions", "Actions", "Actions"),
             Self::Releases => copy::text("Releases", "发布", "發布"),
+            Self::Automation => copy::text("Steward", "管家", "管家"),
         }
     }
 
@@ -212,6 +214,62 @@ pub struct ForgeWorkspaceOptionView {
     pub detail: String,
 }
 
+/// One selectable Bot option in the mobile Repo Steward assignment section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeStewardBotOptionView {
+    pub id: String,
+    pub name: String,
+    pub paused: bool,
+    pub is_steward_template: bool,
+}
+
+/// One policy rule row rendered in the mobile Repo Steward automation card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeStewardRuleRowView {
+    pub key_index: u8,
+    pub group_label: String,
+    pub label: String,
+    pub mode_label: String,
+    pub mode_tone: ForgeTone,
+}
+
+/// One recent automation run audit row rendered in the mobile Repo Steward console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeStewardRunRowView {
+    pub id: String,
+    pub event_label: String,
+    pub entity_ref: String,
+    pub status_label: String,
+    pub status_tone: ForgeTone,
+    pub decision_label: String,
+    pub cost_label: Option<String>,
+    pub time_label: String,
+    pub summary: Option<String>,
+    pub linked_pr: Option<u64>,
+    pub linked_issue: Option<u64>,
+}
+
+/// Projected Repo Steward state for the active repository on mobile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForgeStewardStateView {
+    pub revision: u64,
+    pub bound: bool,
+    pub enabled: bool,
+    pub remote_only: bool,
+    pub bot_id: Option<String>,
+    pub bot_name: Option<String>,
+    pub status_label: String,
+    pub status_tone: ForgeTone,
+    pub capsule_metric: String,
+    pub budget_label: String,
+    pub budget_ratio_pct: Option<u8>,
+    pub preset_index: Option<u8>,
+    pub rules: Vec<ForgeStewardRuleRowView>,
+    pub bots: Vec<ForgeStewardBotOptionView>,
+    pub runs: Vec<ForgeStewardRunRowView>,
+    pub saving: bool,
+}
+
 /// One timeline or review comment row inside L2 PR / Issue detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForgeCommentRowView {
@@ -335,6 +393,7 @@ pub struct ForgeHost {
     pub issues: Signal<Vec<ForgeIssueRowView>>,
     pub ci_runs: Signal<Vec<ForgeCiRowView>>,
     pub releases: Signal<Vec<ForgeReleaseRowView>>,
+    pub steward: Signal<ForgeStewardStateView>,
     pub detail: Signal<ForgeDetailKind>,
     pub failed_log_tail: Signal<Option<SharedString>>,
     pub branch_card: Signal<Option<ForgeBranchCardView>>,
@@ -376,6 +435,12 @@ pub struct ForgeHost {
     pub on_work_on_issue: Rc<dyn Fn(u64)>,
     pub on_handoff_issue_to_bot: Rc<dyn Fn(u64)>,
     pub on_branch_card_action: Rc<dyn Fn(&str)>,
+    pub on_bind_steward: Rc<dyn Fn(String)>,
+    pub on_create_and_bind_steward: Rc<dyn Fn()>,
+    pub on_unbind_steward: Rc<dyn Fn()>,
+    pub on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
+    pub on_apply_steward_preset: Rc<dyn Fn(u8)>,
+    pub on_cycle_steward_rule: Rc<dyn Fn(u8)>,
 }
 
 impl ForgeHost {
@@ -398,6 +463,7 @@ impl ForgeHost {
                 ForgeTabView::Issues,
                 ForgeTabView::CiRuns,
                 ForgeTabView::Releases,
+                ForgeTabView::Automation,
             ]),
             active_tab: signal(ForgeTabView::PullRequests),
             state_filter: signal(ForgeStateFilter::Open),
@@ -407,6 +473,7 @@ impl ForgeHost {
             issues: signal(Vec::new()),
             ci_runs: signal(Vec::new()),
             releases: signal(Vec::new()),
+            steward: signal(ForgeStewardStateView::default()),
             detail: signal(ForgeDetailKind::None),
             failed_log_tail: signal(None),
             branch_card: signal(None),
@@ -448,6 +515,12 @@ impl ForgeHost {
             on_work_on_issue: Rc::new(|_| {}),
             on_handoff_issue_to_bot: Rc::new(|_| {}),
             on_branch_card_action: Rc::new(|_| {}),
+            on_bind_steward: Rc::new(|_| {}),
+            on_create_and_bind_steward: Rc::new(|| {}),
+            on_unbind_steward: Rc::new(|| {}),
+            on_toggle_steward_enabled: Rc::new(|_| {}),
+            on_apply_steward_preset: Rc::new(|_| {}),
+            on_cycle_steward_rule: Rc::new(|_| {}),
         }
     }
 }
@@ -775,10 +848,14 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                                     let on_select_tab = on_select_tab.clone();
                                     let on_open_create_pr = on_open_create_pr.clone();
                                     let on_open_create_issue = on_open_create_issue.clone();
-                                    let viewing_releases =
-                                        active_tab.get_untracked() == ForgeTabView::Releases;
+                                    let current_tab = active_tab.get_untracked();
+                                    let viewing_releases = current_tab == ForgeTabView::Releases;
+                                    let viewing_steward = current_tab == ForgeTabView::Automation;
                                     let has_releases = available_tabs
                                         .with_untracked(|tabs| tabs.contains(&ForgeTabView::Releases));
+                                    let has_steward = available_tabs.with_untracked(|tabs| {
+                                        tabs.contains(&ForgeTabView::Automation)
+                                    });
                                     let has_issues = available_tabs
                                         .with_untracked(|tabs| tabs.contains(&ForgeTabView::Issues));
                                     let is_stale = stale.get_untracked();
@@ -790,6 +867,27 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                                                 "倉庫中心",
                                             ))
                                             .cancel("cancel", copy::text("Cancel", "取消", "取消"));
+                                        if has_steward {
+                                            if viewing_steward {
+                                                dlg = dlg.action(
+                                                    "prs",
+                                                    copy::text(
+                                                        "Pull Requests",
+                                                        "合并请求",
+                                                        "合併請求",
+                                                    ),
+                                                );
+                                            } else {
+                                                dlg = dlg.action(
+                                                    "steward",
+                                                    copy::text(
+                                                        "Repo Steward",
+                                                        "仓库管家",
+                                                        "倉庫管家",
+                                                    ),
+                                                );
+                                            }
+                                        }
                                         if has_releases {
                                             if viewing_releases {
                                                 dlg = dlg.action(
@@ -825,6 +923,9 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                                         }
                                         if let Ok(ans) = dlg.show().await {
                                             match ans.action.as_deref() {
+                                                Some("steward") => {
+                                                    on_select_tab(ForgeTabView::Automation);
+                                                }
                                                 Some("releases") => {
                                                     on_select_tab(ForgeTabView::Releases);
                                                 }
@@ -993,10 +1094,12 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
     let state_filter = host.state_filter;
     let search_query = host.search_query;
     let review_requested_only = host.review_requested_only;
+    let repo_label = host.repo_label;
     let prs = host.prs;
     let issues = host.issues;
     let ci_runs = host.ci_runs;
     let releases = host.releases;
+    let steward = host.steward;
     let stale = host.stale;
     let busy = host.busy;
     let has_more = host.has_more;
@@ -1011,12 +1114,38 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
     let on_load_failed_log = host.on_load_failed_log.clone();
     let on_rerun_ci = host.on_rerun_ci.clone();
     let on_load_more = host.on_load_more.clone();
+    let on_bind_steward = host.on_bind_steward.clone();
+    let on_create_and_bind_steward = host.on_create_and_bind_steward.clone();
+    let on_unbind_steward = host.on_unbind_steward.clone();
+    let on_toggle_steward_enabled = host.on_toggle_steward_enabled.clone();
+    let on_apply_steward_preset = host.on_apply_steward_preset.clone();
+    let on_cycle_steward_rule = host.on_cycle_steward_rule.clone();
 
     view()
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
-        // 3-segment top track (PR / Issues / Actions); Releases accessed via top overflow
+        // Compact persistent Repo Steward status strip (tap to configure; inline Pause/Resume)
+        .child(when(
+            move || {
+                repo_label.with(Option::is_some)
+                    && active_tab.get() != ForgeTabView::Automation
+                    && available_tabs.with(|tabs| tabs.contains(&ForgeTabView::Automation))
+            },
+            {
+                let on_select_tab = on_select_tab.clone();
+                let on_toggle_steward_enabled = on_toggle_steward_enabled.clone();
+                move || {
+                    steward_status_strip(
+                        steward,
+                        stale,
+                        on_select_tab.clone(),
+                        on_toggle_steward_enabled.clone(),
+                    )
+                }
+            },
+        ))
+        // 3-segment top track (PR / Issues / Actions); Releases & Steward accessed via strip / overflow
         .child(
             view()
                 .flex_shrink_0()
@@ -1070,6 +1199,33 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                     ))
             }
         }))
+        // Active Repo Steward banner
+        .child(when(
+            move || active_tab.get() == ForgeTabView::Automation,
+            {
+                let on_select_tab = on_select_tab.clone();
+                move || {
+                    let on_select_tab = on_select_tab.clone();
+                    view()
+                        .flex_shrink_0()
+                        .px(px(theme::SPACING_MD))
+                        .pb(px(theme::SPACING_SM))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(copy::text("Repo Steward", "仓库管家", "倉庫管家"))
+                                .text_size(px(theme::font_caption()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground),
+                        )
+                        .child(action::link(
+                            copy::text("Back to PR", "返回 PR", "返回 PR"),
+                            move || on_select_tab(ForgeTabView::PullRequests),
+                        ))
+                }
+            },
+        ))
         // Search bar (PRs & Issues only)
         .child(when(
             move || {
@@ -1373,9 +1529,44 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                                 ))
                         },
                     ))
+                    // Repo Steward Automation Console
+                    .child(when(
+                        move || active_tab.get() == ForgeTabView::Automation,
+                        {
+                            let on_bind_steward = on_bind_steward.clone();
+                            let on_create_and_bind_steward = on_create_and_bind_steward.clone();
+                            let on_unbind_steward = on_unbind_steward.clone();
+                            let on_toggle_steward_enabled = on_toggle_steward_enabled.clone();
+                            let on_apply_steward_preset = on_apply_steward_preset.clone();
+                            let on_cycle_steward_rule = on_cycle_steward_rule.clone();
+                            let on_open_pr = on_open_pr.clone();
+                            let on_open_issue = on_open_issue.clone();
+                            move || {
+                                steward_console_mobile(
+                                    steward,
+                                    stale,
+                                    busy,
+                                    on_bind_steward.clone(),
+                                    on_create_and_bind_steward.clone(),
+                                    on_unbind_steward.clone(),
+                                    on_toggle_steward_enabled.clone(),
+                                    on_apply_steward_preset.clone(),
+                                    on_cycle_steward_rule.clone(),
+                                    on_open_pr.clone(),
+                                    on_open_issue.clone(),
+                                )
+                            }
+                        },
+                    ))
                     // Cursor pagination Load more control
                     .child(when(
-                        move || has_more.get() && active_tab.get() != ForgeTabView::Releases,
+                        move || {
+                            has_more.get()
+                                && !matches!(
+                                    active_tab.get(),
+                                    ForgeTabView::Releases | ForgeTabView::Automation
+                                )
+                        },
                         {
                             let on_load_more = on_load_more.clone();
                             move || {
@@ -1392,6 +1583,724 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                     )),
             ),
         )
+}
+
+fn steward_status_strip(
+    steward: Signal<ForgeStewardStateView>,
+    stale: Signal<bool>,
+    on_select_tab: Rc<dyn Fn(ForgeTabView)>,
+    on_toggle_enabled: Rc<dyn Fn(bool)>,
+) -> impl IntoElement {
+    view().flex_shrink_0().child(each(
+        move || vec![steward.get()],
+        |s| s.revision,
+        move |item, _| {
+            let snapshot = item.get();
+            let tone = snapshot.status_tone;
+            let bound = snapshot.bound;
+            let enabled = snapshot.enabled;
+            let saving = snapshot.saving;
+            let title = if bound {
+                snapshot.bot_name.clone().unwrap_or_else(|| {
+                    copy::text("Repo Steward", "仓库管家", "倉庫管家").to_string()
+                })
+            } else {
+                copy::text("Repo Steward", "仓库管家", "倉庫管家").to_string()
+            };
+            let subtitle = if bound {
+                if snapshot.capsule_metric.is_empty() {
+                    snapshot.status_label.clone()
+                } else {
+                    format!("{} · {}", snapshot.status_label, snapshot.capsule_metric)
+                }
+            } else {
+                copy::text("Unassigned", "未指派", "未指派").to_string()
+            };
+
+            let on_open_steward = on_select_tab.clone();
+            let on_open_assign = on_select_tab.clone();
+            let on_toggle_enabled = on_toggle_enabled.clone();
+            view()
+                .flex_shrink_0()
+                .px(px(theme::SPACING_MD))
+                .pb(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(theme::SPACING_MD))
+                        .py(px(theme::SPACING_SM))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(theme::block_surface)
+                        .border_1()
+                        .border_color(theme::hairline)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .test_id("mobile-steward-status-strip")
+                        .child(
+                            button()
+                                .on_press(move || on_open_steward(ForgeTabView::Automation))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .size(px(8.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(move || tone.color()),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .child(
+                                            text(title)
+                                                .truncate()
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(subtitle)
+                                                .truncate()
+                                                .text_size(px(theme::font_hint()))
+                                                .text_color(theme::text_muted),
+                                        ),
+                                ),
+                        )
+                        .child(when(move || bound, {
+                            let on_toggle_enabled = on_toggle_enabled.clone();
+                            move || {
+                                let on_toggle_enabled = on_toggle_enabled.clone();
+                                let label = if enabled {
+                                    copy::text("Pause", "暂停", "暫停")
+                                } else {
+                                    copy::text("Resume", "恢复", "恢復")
+                                };
+                                action::tonal(label, move || on_toggle_enabled(!enabled))
+                                    .h(px(30.0))
+                                    .px(px(theme::SPACING_MD))
+                                    .disabled(move || saving || stale.get())
+                            }
+                        }))
+                        .child(when(move || !bound, {
+                            let on_open_assign = on_open_assign.clone();
+                            move || {
+                                let on_open_assign = on_open_assign.clone();
+                                action::link(copy::text("Assign", "指派", "指派"), move || {
+                                    on_open_assign(ForgeTabView::Automation)
+                                })
+                            }
+                        })),
+                )
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steward_console_mobile(
+    steward: Signal<ForgeStewardStateView>,
+    stale: Signal<bool>,
+    busy: Signal<bool>,
+    on_bind_steward: Rc<dyn Fn(String)>,
+    on_create_and_bind_steward: Rc<dyn Fn()>,
+    on_unbind_steward: Rc<dyn Fn()>,
+    on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
+    on_apply_steward_preset: Rc<dyn Fn(u8)>,
+    on_cycle_steward_rule: Rc<dyn Fn(u8)>,
+    on_open_pr: Rc<dyn Fn(u64)>,
+    on_open_issue: Rc<dyn Fn(u64)>,
+) -> impl IntoElement {
+    view().flex_col().child(each(
+        move || vec![steward.get()],
+        |s| s.revision,
+        move |item, _| {
+            render_steward_console_snapshot(
+                item.get(),
+                stale,
+                busy,
+                on_bind_steward.clone(),
+                on_create_and_bind_steward.clone(),
+                on_unbind_steward.clone(),
+                on_toggle_steward_enabled.clone(),
+                on_apply_steward_preset.clone(),
+                on_cycle_steward_rule.clone(),
+                on_open_pr.clone(),
+                on_open_issue.clone(),
+            )
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_steward_console_snapshot(
+    state: ForgeStewardStateView,
+    stale: Signal<bool>,
+    busy: Signal<bool>,
+    on_bind_steward: Rc<dyn Fn(String)>,
+    on_create_and_bind_steward: Rc<dyn Fn()>,
+    on_unbind_steward: Rc<dyn Fn()>,
+    on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
+    on_apply_steward_preset: Rc<dyn Fn(u8)>,
+    on_cycle_steward_rule: Rc<dyn Fn(u8)>,
+    on_open_pr: Rc<dyn Fn(u64)>,
+    on_open_issue: Rc<dyn Fn(u64)>,
+) -> impl IntoElement {
+    let bound = state.bound;
+    let enabled = state.enabled;
+    let saving = state.saving;
+    let remote_only = state.remote_only;
+    let status_tone = state.status_tone;
+    let bot_id_current = state.bot_id.clone();
+    let bot_name = state
+        .bot_name
+        .clone()
+        .unwrap_or_else(|| copy::text("Unassigned", "未指派管家", "未指派管家").to_string());
+    let status_label = if state.status_label.is_empty() {
+        copy::text("Unassigned", "未指派", "未指派").to_string()
+    } else {
+        state.status_label.clone()
+    };
+    let budget_label = state.budget_label.clone();
+    let budget_ratio_pct = state.budget_ratio_pct;
+    let preset_index = state.preset_index;
+    let rules = state.rules.clone();
+    let bots = state.bots.clone();
+    let runs = state.runs.clone();
+
+    let on_toggle_for_card = on_toggle_steward_enabled.clone();
+    let on_unbind_for_card = on_unbind_steward.clone();
+
+    view()
+        .flex_col()
+        .gap(px(theme::SPACING_MD))
+        .test_id("mobile-steward-console")
+        // 1. Status & Daily Budget Card
+        .child(
+            surface::card()
+                .p(px(theme::SPACING_MD))
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            view()
+                                .size(px(8.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(move || status_tone.color()),
+                        )
+                        .child(
+                            text(bot_name)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_detail()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground),
+                        )
+                        .child(
+                            view()
+                                .px(px(theme::SPACING_SM))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(move || theme::tint(status_tone.color()))
+                                .child(
+                                    text(status_label)
+                                        .text_size(px(theme::font_hint()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || status_tone.color()),
+                                ),
+                        ),
+                )
+                .child(when(move || bound && remote_only, move || {
+                    view()
+                        .px(px(theme::SPACING_SM))
+                        .py(px(theme::SPACING_XS))
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .bg(move || theme::tint(theme::accent_yellow()))
+                        .child(
+                            text(copy::text(
+                                "Remote-only mode: code-editing rules wait until a local project is linked.",
+                                "仅远程模式：修改代码类规则需关联本地项目后生效。",
+                                "僅遠端模式：修改程式碼類規則需關聯本地專案後生效。",
+                            ))
+                            .text_size(px(theme::font_hint()))
+                            .text_color(theme::accent_yellow),
+                        )
+                }))
+                .child(when(move || bound, {
+                    let budget_label = budget_label.clone();
+                    let capsule_metric = state.capsule_metric.clone();
+                    move || {
+                        let ratio = budget_ratio_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
+                        let over_warn = budget_ratio_pct.is_some_and(|p| p >= 80);
+                        view()
+                            .flex_col()
+                            .gap(px(theme::SPACING_XS))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        text(capsule_metric.clone())
+                                            .text_size(px(theme::font_hint()))
+                                            .text_color(theme::text_secondary),
+                                    )
+                                    .child(
+                                        text(budget_label.clone())
+                                            .text_size(px(theme::font_hint()))
+                                            .text_color(theme::text_muted),
+                                    ),
+                            )
+                            .child(when(move || ratio.is_some(), move || {
+                                let fill_ratio = ratio.unwrap_or(0.0);
+                                view()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme::fill)
+                                    .overflow_hidden()
+                                    .child(
+                                        view()
+                                            .h_full()
+                                            .w(relative(fill_ratio))
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if over_warn {
+                                                    theme::accent_yellow()
+                                                } else {
+                                                    theme::accent_success()
+                                                }
+                                            }),
+                                    )
+                            }))
+                    }
+                }))
+                .child(when(move || bound, move || {
+                    let on_toggle_for_card = on_toggle_for_card.clone();
+                    let on_unbind_for_card = on_unbind_for_card.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .pt(px(theme::SPACING_XS))
+                        .child(
+                            action::tonal(
+                                if enabled {
+                                    copy::text("Pause Steward", "暂停管家", "暫停管家")
+                                } else {
+                                    copy::text("Resume Steward", "恢复管家", "恢復管家")
+                                },
+                                move || on_toggle_for_card(!enabled),
+                            )
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .flex_1()
+                            .disabled(move || saving || stale.get()),
+                        )
+                        .child(
+                            action::tonal_danger(
+                                copy::text("Unbind", "解除绑定", "解除綁定"),
+                                move || {
+                                    let on_unbind = on_unbind_for_card.clone();
+                                    spawn(async move {
+                                        let ans = nsh_base::alert_dialog()
+                                            .title(copy::text(
+                                                "Unbind Repo Steward?",
+                                                "解除仓库管家绑定？",
+                                                "解除倉庫管家綁定？",
+                                            ))
+                                            .description(copy::text(
+                                                "Automated GitHub triage, review, and CI follow-up will stop for this repository.",
+                                                "该仓库的自动分流、PR 评审与 CI 跟进将会停止。",
+                                                "此儲存庫的自動分流、PR 評審與 CI 跟進將會停止。",
+                                            ))
+                                            .cancel(
+                                                "cancel",
+                                                copy::text("Cancel", "取消", "取消"),
+                                            )
+                                            .destructive(
+                                                "unbind",
+                                                copy::text("Unbind", "解除绑定", "解除綁定"),
+                                            )
+                                            .show()
+                                            .await;
+                                        if matches!(
+                                            ans,
+                                            Ok(a) if a.action.as_deref() == Some("unbind")
+                                        ) {
+                                            on_unbind();
+                                        }
+                                    });
+                                },
+                            )
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || saving || stale.get()),
+                        )
+                })),
+        )
+        // 2. Primary Steward Bot Selection Card
+        .child(
+            surface::card()
+                .p(px(theme::SPACING_MD))
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            text(copy::text(
+                                "Primary Steward Bot",
+                                "主仓库管家 Bot",
+                                "主倉庫管家 Bot",
+                            ))
+                            .text_size(px(theme::font_caption()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            action::link(
+                                copy::text("New Steward Bot", "新建仓库管家", "新建倉庫管家"),
+                                move || on_create_and_bind_steward(),
+                            )
+                            .disabled(move || saving || stale.get()),
+                        ),
+                )
+                .child(when(
+                    {
+                        let bots_empty = bots.is_empty();
+                        move || bots_empty
+                    },
+                    move || {
+                        text(copy::text(
+                            "No active bots found. Tap New Steward Bot to create and assign one.",
+                            "暂无可用 Bot，点击上方“新建仓库管家”即可创建并绑定。",
+                            "尚無可用 Bot，點擊上方「新建倉庫管家」即可建立並綁定。",
+                        ))
+                        .text_size(px(theme::font_hint()))
+                        .text_color(theme::text_muted)
+                    },
+                ))
+                .child(when(
+                    {
+                        let has_bots = !bots.is_empty();
+                        move || has_bots
+                    },
+                    {
+                        let bots = bots.clone();
+                        let bot_id_current = bot_id_current.clone();
+                        let on_bind_steward = on_bind_steward.clone();
+                        move || {
+                            let on_bind_steward = on_bind_steward.clone();
+                            let bot_id_current = bot_id_current.clone();
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(theme::SPACING_XS))
+                                .children(bots.clone().into_iter().map(move |bot| {
+                                    let is_selected =
+                                        bot_id_current.as_deref() == Some(bot.id.as_str());
+                                    let bot_id = bot.id.clone();
+                                    let label = if is_selected {
+                                        format!("✓ {}", bot.name)
+                                    } else if bot.is_steward_template {
+                                        format!(
+                                            "{} · {}",
+                                            bot.name,
+                                            copy::text("Steward", "管家", "管家")
+                                        )
+                                    } else {
+                                        bot.name
+                                    };
+                                    let on_bind = on_bind_steward.clone();
+                                    button()
+                                        .on_press(move || {
+                                            if !is_selected {
+                                                on_bind(bot_id.clone());
+                                            }
+                                        })
+                                        .disabled(move || saving || stale.get())
+                                        .h(px(32.0))
+                                        .px(px(theme::SPACING_MD))
+                                        .rounded_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(move || {
+                                            if is_selected {
+                                                theme::action_primary()
+                                            } else {
+                                                theme::fill()
+                                            }
+                                        })
+                                        .child(
+                                            text(label)
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if is_selected {
+                                                        theme::action_primary_label()
+                                                    } else {
+                                                        theme::foreground()
+                                                    }
+                                                }),
+                                        )
+                                }))
+                        }
+                    },
+                )),
+        )
+        // 3. Automation Policy Presets & Rules Card (when bound)
+        .child(when(move || bound, {
+            let rules = rules.clone();
+            let on_apply_steward_preset = on_apply_steward_preset.clone();
+            let on_cycle_steward_rule = on_cycle_steward_rule.clone();
+            move || {
+                let on_apply_steward_preset = on_apply_steward_preset.clone();
+                let on_cycle_steward_rule = on_cycle_steward_rule.clone();
+                let presets: [(u8, &'static str); 3] = [
+                    (0, copy::text("Conservative", "保守", "保守")),
+                    (1, copy::text("Balanced", "平衡", "平衡")),
+                    (2, copy::text("Autonomous", "全自动", "全自動")),
+                ];
+                surface::card()
+                    .p(px(theme::SPACING_MD))
+                    .gap(px(theme::SPACING_SM))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(copy::text("Automation Policy", "自动化策略", "自動化策略"))
+                                    .text_size(px(theme::font_caption()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::foreground),
+                            )
+                            .child(
+                                text(if preset_index.is_none() {
+                                    copy::text("Custom", "自定义", "自訂")
+                                } else {
+                                    copy::text("Tap rule to cycle", "点按规则切换", "點按規則切換")
+                                })
+                                .text_size(px(theme::font_hint()))
+                                .text_color(theme::text_muted),
+                            ),
+                    )
+                    .child(
+                        surface::segment_track()
+                            .w_full()
+                            .children(presets.into_iter().map(move |(idx, label)| {
+                                let on_apply = on_apply_steward_preset.clone();
+                                surface::segment(
+                                    label,
+                                    move || preset_index == Some(idx),
+                                    move || on_apply(idx),
+                                )
+                                .flex_1()
+                                .disabled(move || saving || stale.get())
+                            })),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(theme::SPACING_XS))
+                            .children(rules.clone().into_iter().map(move |rule| {
+                                let on_cycle = on_cycle_steward_rule.clone();
+                                let key_index = rule.key_index;
+                                let mode_tone = rule.mode_tone;
+                                button()
+                                    .on_press(move || on_cycle(key_index))
+                                    .disabled(move || saving || stale.get())
+                                    .w_full()
+                                    .min_h(px(38.0))
+                                    .px(px(theme::SPACING_SM))
+                                    .py(px(theme::SPACING_XS))
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .bg(theme::fill)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(theme::SPACING_SM))
+                                    .active(|style| style.opacity(0.75))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex_col()
+                                            .child(
+                                                text(rule.label)
+                                                    .truncate()
+                                                    .text_size(px(theme::font_caption()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::foreground),
+                                            )
+                                            .child(
+                                                text(rule.group_label)
+                                                    .truncate()
+                                                    .text_size(px(theme::font_hint()))
+                                                    .text_color(theme::text_muted),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .px(px(theme::SPACING_SM))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(move || theme::tint(mode_tone.color()))
+                                            .child(
+                                                text(rule.mode_label)
+                                                    .text_size(px(theme::font_hint()))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || mode_tone.color()),
+                                            ),
+                                    )
+                            })),
+                    )
+            }
+        }))
+        // 4. Recent Automation Runs Audit Card
+        .child(
+            surface::card()
+                .p(px(theme::SPACING_MD))
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    text(copy::text(
+                        "Recent Automation Runs",
+                        "近期自动化记录",
+                        "近期自動化紀錄",
+                    ))
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::foreground),
+                )
+                .child(when(
+                    {
+                        let runs_empty = runs.is_empty();
+                        move || runs_empty
+                    },
+                    move || {
+                        empty_list_state(
+                            busy,
+                            copy::text(
+                                "No automation runs recorded for this repository yet.",
+                                "该仓库暂无自动化执行记录。",
+                                "此儲存庫尚無自動化執行紀錄。",
+                            ),
+                        )
+                    },
+                ))
+                .child(when(
+                    {
+                        let has_runs = !runs.is_empty();
+                        move || has_runs
+                    },
+                    {
+                        let runs = runs.clone();
+                        let on_open_pr = on_open_pr.clone();
+                        let on_open_issue = on_open_issue.clone();
+                        move || {
+                            let on_open_pr = on_open_pr.clone();
+                            let on_open_issue = on_open_issue.clone();
+                            view()
+                                .flex_col()
+                                .gap(px(theme::SPACING_XS))
+                                .children(runs.clone().into_iter().map(move |run| {
+                                    steward_run_row_card(
+                                        run,
+                                        on_open_pr.clone(),
+                                        on_open_issue.clone(),
+                                    )
+                                }))
+                        }
+                    },
+                )),
+        )
+}
+
+fn steward_run_row_card(
+    run: ForgeStewardRunRowView,
+    on_open_pr: Rc<dyn Fn(u64)>,
+    on_open_issue: Rc<dyn Fn(u64)>,
+) -> impl IntoElement {
+    let status_tone = run.status_tone;
+    let linked_pr = run.linked_pr;
+    let linked_issue = run.linked_issue;
+    let clickable = linked_pr.is_some() || linked_issue.is_some();
+    let meta = match run.cost_label.as_deref() {
+        Some(cost) if !cost.is_empty() => {
+            format!("{} · {} · {}", run.decision_label, cost, run.time_label)
+        }
+        _ => format!("{} · {}", run.decision_label, run.time_label),
+    };
+    let summary = run.summary.clone();
+    let has_summary = summary.as_deref().is_some_and(|s| !s.is_empty());
+
+    button()
+        .on_press(move || {
+            if let Some(pr) = linked_pr {
+                on_open_pr(pr);
+            } else if let Some(issue) = linked_issue {
+                on_open_issue(issue);
+            }
+        })
+        .disabled(move || !clickable)
+        .w_full()
+        .p(px(theme::SPACING_SM))
+        .rounded(px(theme::RADIUS_CHIP))
+        .bg(theme::fill)
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACING_XS))
+                .child(
+                    view()
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(move || status_tone.color()),
+                )
+                .child(
+                    text(format!("{} · {}", run.event_label, run.entity_ref))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(theme::font_caption()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                )
+                .child(
+                    text(run.status_label)
+                        .text_size(px(theme::font_hint()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || status_tone.color()),
+                ),
+        )
+        .child(
+            text(meta)
+                .truncate()
+                .text_size(px(theme::font_hint()))
+                .text_color(theme::text_muted),
+        )
+        .child(when(
+            move || has_summary,
+            move || {
+                text(summary.clone().unwrap_or_default())
+                    .text_size(px(theme::font_hint()))
+                    .text_color(theme::text_secondary)
+            },
+        ))
 }
 
 fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {

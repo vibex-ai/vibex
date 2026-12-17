@@ -23,22 +23,23 @@ use gpui_component::{
 };
 use vibex_backend::{BackendFacade, DisconnectedBackend};
 use vibex_core::{
-    AddProjectDraftIssueInput, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail,
-    ChangeRequestListQuery, ChangeRequestState, ChangeRequestSummary, CheckRollupState,
-    CiRunListQuery, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
-    DispatchIssueToBotInput, ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind,
+    AddProjectDraftIssueInput, BindRepoStewardInput, BotId, BotTemplateId, BranchForgeLifecycle,
+    BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
+    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CloseChangeRequestInput,
+    CreateBotRequest, CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput,
+    ForgeAutomationRun, ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind,
     ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
     ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun,
     IssueListQuery, MergeChangeRequestInput, MergeCleanupStatus, MergeMethod, PostCommentInput,
-    PreviewPrInput, PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput, RerunCiInput,
-    ReviewEvent, SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput,
-    TeardownPrPreviewInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput, WorkspaceId,
-    unix_timestamp_ms,
+    PreviewPrInput, PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput,
+    RepoAutomationPolicy, RepoStewardBinding, RerunCiInput, ReviewEvent, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput, WorkspaceId, unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
-    ForgeHubRoot, ForgeHubSnapshot, ForgeHubThemePalette, PendingForkPreviewConfirmation,
-    PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
+    ForgeHubRoot, ForgeHubSnapshot, ForgeHubThemePalette, ForgeStewardBotOption,
+    PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
 };
 use vibex_ui::{
     BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, build_fix_ci_prompt,
@@ -213,6 +214,13 @@ pub(crate) struct ForgeHubView {
     project_boards: Vec<ForgeProjectBoard>,
     selected_board_id: Option<String>,
 
+    steward_binding: Option<RepoStewardBinding>,
+    steward_runs: Vec<ForgeAutomationRun>,
+    steward_bots: Vec<ForgeStewardBotOption>,
+    steward_loading: bool,
+    steward_saving: bool,
+    steward_repo_key: Option<String>,
+
     create_mode: CreateComposerMode,
     pending_merge: Option<PendingMergeConfirmation>,
     pending_fork_preview: Option<PendingForkPreviewConfirmation>,
@@ -235,12 +243,14 @@ pub(crate) struct ForgeHubView {
     diff_seq: u64,
     jobs_seq: u64,
     release_detail_seq: u64,
+    steward_seq: u64,
     _load_task: Option<Task<()>>,
     _detail_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
     _jobs_task: Option<Task<()>>,
     _release_detail_task: Option<Task<()>>,
     _conventions_task: Option<Task<()>>,
+    _steward_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
 }
 
@@ -301,6 +311,12 @@ impl ForgeHubView {
             selected_release_detail: None,
             project_boards: Vec::new(),
             selected_board_id: None,
+            steward_binding: None,
+            steward_runs: Vec::new(),
+            steward_bots: Vec::new(),
+            steward_loading: false,
+            steward_saving: false,
+            steward_repo_key: None,
             create_mode: CreateComposerMode::None,
             pending_merge: None,
             pending_fork_preview: None,
@@ -319,12 +335,14 @@ impl ForgeHubView {
             diff_seq: 0,
             jobs_seq: 0,
             release_detail_seq: 0,
+            steward_seq: 0,
             _load_task: None,
             _detail_task: None,
             _diff_task: None,
             _jobs_task: None,
             _release_detail_task: None,
             _conventions_task: None,
+            _steward_task: None,
             _action_task: None,
         }
     }
@@ -354,6 +372,8 @@ impl ForgeHubView {
         self.jobs_loading = false;
         self.release_detail_loading = false;
         self.log_loading = false;
+        self.steward_loading = false;
+        self.steward_saving = false;
         self.busy_action = false;
         self.error_message = None;
         self.notice_message = None;
@@ -363,12 +383,14 @@ impl ForgeHubView {
         self.diff_seq = self.diff_seq.saturating_add(1);
         self.jobs_seq = self.jobs_seq.saturating_add(1);
         self.release_detail_seq = self.release_detail_seq.saturating_add(1);
+        self.steward_seq = self.steward_seq.saturating_add(1);
         self._load_task = None;
         self._detail_task = None;
         self._diff_task = None;
         self._jobs_task = None;
         self._release_detail_task = None;
         self._conventions_task = None;
+        self._steward_task = None;
         self._action_task = None;
         cx.notify();
     }
@@ -409,6 +431,9 @@ impl ForgeHubView {
         self.selected_release_detail = None;
         self.project_boards.clear();
         self.selected_board_id = None;
+        self.steward_binding = None;
+        self.steward_runs.clear();
+        self.steward_repo_key = None;
         self.active_list_key = None;
     }
 
@@ -451,6 +476,7 @@ impl ForgeHubView {
                 self.project_boards.clear();
                 self.selected_board_id = None;
             }
+            RepoHubTab::Automation => {}
         }
     }
 
@@ -468,9 +494,10 @@ impl ForgeHubView {
                 self.search_query.trim().to_string(),
                 self.all_projects_scope,
             ),
-            RepoHubTab::CiRuns | RepoHubTab::Releases | RepoHubTab::Projects => {
-                (String::new(), None, String::new(), false)
-            }
+            RepoHubTab::CiRuns
+            | RepoHubTab::Releases
+            | RepoHubTab::Projects
+            | RepoHubTab::Automation => (String::new(), None, String::new(), false),
         };
         ListCacheKey {
             workspace_id: ws_id.clone(),
@@ -489,6 +516,7 @@ impl ForgeHubView {
             RepoHubTab::CiRuns => self.ci_runs.is_empty(),
             RepoHubTab::Releases => self.releases.is_empty(),
             RepoHubTab::Projects => self.project_boards.is_empty(),
+            RepoHubTab::Automation => self.steward_runs.is_empty(),
         }
     }
 
@@ -622,6 +650,7 @@ impl ForgeHubView {
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let focus_pr = self.selected_pr_number;
         self.load_active_tab(focus_pr, true, cx);
+        self.load_steward_state(true, cx);
     }
 
     /// Activates Repo Hub for a workspace, optionally jumping straight to a PR
@@ -852,6 +881,9 @@ impl ForgeHubView {
                         }
                         _ => {}
                     }
+                }
+                if self.repo.is_some() {
+                    self.load_steward_state(active_tab == RepoHubTab::Automation, cx);
                 }
                 cx.notify();
                 return;
@@ -1167,6 +1199,7 @@ impl ForgeHubView {
                             Err(err) => fetch_error = Some(err.message),
                         }
                     }
+                    RepoHubTab::Automation => {}
                 }
             }
 
@@ -1237,6 +1270,10 @@ impl ForgeHubView {
                     && err.to_ascii_lowercase().contains("not authenticated")
                 {
                     view.workspace_meta_cache.remove(&ws_id);
+                }
+                if view.repo.is_some() {
+                    let force_steward = active_tab == RepoHubTab::Automation;
+                    view.load_steward_state(force_steward, cx);
                 }
                 cx.notify();
             });
@@ -1502,6 +1539,11 @@ impl ForgeHubView {
             selected_release_detail: self.selected_release_detail.clone(),
             project_boards: self.project_boards.clone(),
             selected_board_id: self.selected_board_id.clone(),
+            steward_binding: self.steward_binding.clone(),
+            steward_runs: self.steward_runs.clone(),
+            steward_bots: self.steward_bots.clone(),
+            steward_loading: self.steward_loading,
+            steward_saving: self.steward_saving,
             create_mode: self.create_mode,
             pending_merge: self.pending_merge.clone(),
             pending_fork_preview: self.pending_fork_preview.clone(),
@@ -1721,6 +1763,42 @@ impl ForgeHubView {
                 self.dispatch_board_issue_to_bot(issue_number, cx);
             }
 
+            ForgeHubCommand::BindRepoSteward {
+                bot_id,
+                also_grant_project,
+                policy,
+                poll_interval_secs,
+                daily_budget_micro_usd,
+                max_concurrent_workers,
+            } => self.bind_repo_steward(
+                bot_id,
+                also_grant_project,
+                policy,
+                poll_interval_secs,
+                daily_budget_micro_usd,
+                max_concurrent_workers,
+                cx,
+            ),
+            ForgeHubCommand::CreateAndBindRepoSteward {
+                also_grant_project,
+                policy,
+                poll_interval_secs,
+                daily_budget_micro_usd,
+                max_concurrent_workers,
+            } => self.create_and_bind_repo_steward(
+                also_grant_project,
+                policy,
+                poll_interval_secs,
+                daily_budget_micro_usd,
+                max_concurrent_workers,
+                cx,
+            ),
+            ForgeHubCommand::UnbindRepoSteward => self.unbind_repo_steward(cx),
+            ForgeHubCommand::SetRepoStewardEnabled(enabled) => {
+                self.set_repo_steward_enabled(enabled, cx);
+            }
+            ForgeHubCommand::RefreshSteward => self.load_steward_state(true, cx),
+
             ForgeHubCommand::OpenCreateModal(mode) => {
                 self.create_mode = mode;
                 self.error_message = None;
@@ -1764,6 +1842,387 @@ impl ForgeHubView {
     // Backend Actions
     // -----------------------------------------------------------------------
 
+    fn load_steward_state(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            self.steward_binding = None;
+            self.steward_runs.clear();
+            self.steward_repo_key = None;
+            self.steward_loading = false;
+            cx.notify();
+            return;
+        };
+        let repo_key = repo.repo_key();
+        if !force
+            && self.steward_repo_key.as_deref() == Some(repo_key.as_str())
+            && !self.steward_loading
+        {
+            return;
+        }
+        self.steward_repo_key = Some(repo_key.clone());
+        self.steward_loading = true;
+        self.steward_seq = self.steward_seq.saturating_add(1);
+        let seq = self.steward_seq;
+        let backend = self.backend.clone();
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let (stewards_res, runs_res, bots_res) = future::join3(
+                backend.forge().list_repo_stewards(),
+                backend
+                    .forge()
+                    .list_automation_runs(Some(repo_key.clone()), 50),
+                backend.bot().list_bots(false),
+            )
+            .await;
+
+            let binding = stewards_res
+                .ok()
+                .and_then(|list| list.into_iter().find(|b| b.repo_key == repo_key));
+            let runs = runs_res.unwrap_or_default();
+            let mut bots: Vec<ForgeStewardBotOption> = bots_res
+                .unwrap_or_default()
+                .into_iter()
+                .map(|bot| ForgeStewardBotOption {
+                    id: bot.id,
+                    name: bot.name,
+                    slug: bot.slug,
+                    paused: bot.paused,
+                    is_repo_steward_template: bot.template_id == Some(BotTemplateId::RepoSteward),
+                })
+                .collect();
+            bots.sort_by(|a, b| {
+                b.is_repo_steward_template
+                    .cmp(&a.is_repo_steward_template)
+                    .then_with(|| a.paused.cmp(&b.paused))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            (binding, runs, bots)
+        });
+
+        self._steward_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.steward_seq != seq {
+                    return;
+                }
+                view.steward_loading = false;
+                view.snapshot_now_ms = unix_timestamp_ms();
+                if let Ok((binding, runs, bots)) = outcome {
+                    view.steward_binding = binding;
+                    view.steward_runs = runs;
+                    view.steward_bots = bots;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_repo_steward(
+        &mut self,
+        bot_id: BotId,
+        also_grant_project: bool,
+        policy: RepoAutomationPolicy,
+        poll_interval_secs: u32,
+        daily_budget_micro_usd: Option<u64>,
+        max_concurrent_workers: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let ws_id = self.workspace_id.clone();
+        let account_login = self.readiness.as_ref().and_then(|r| r.active_login.clone());
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let primary_project_id = if also_grant_project {
+                if let Some(target_ws) = ws_id.as_ref() {
+                    backend
+                        .workspace()
+                        .list_workspaces()
+                        .await
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|entry| &entry.workspace.id == target_ws)
+                                .map(|entry| entry.workspace.project_id)
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            backend
+                .forge()
+                .bind_repo_steward(BindRepoStewardInput {
+                    repo,
+                    bot_id,
+                    primary_project_id,
+                    primary_workspace_id: if also_grant_project { ws_id } else { None },
+                    account_login,
+                    also_grant_project,
+                    policy: Some(policy),
+                    poll_interval_secs: Some(poll_interval_secs),
+                    daily_budget_micro_usd,
+                    max_concurrent_workers: Some(max_concurrent_workers),
+                })
+                .await
+                .map_err(|err| err.message)
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok(res)) => {
+                        view.steward_binding = Some(res.binding);
+                        let msg = if res.remote_only_mode {
+                            locale::text(
+                                "Repo Steward saved (remote-only mode).",
+                                "仓库管家策略已保存（仅远程模式）。",
+                                "倉庫管家策略已儲存（僅遠端模式）。",
+                            )
+                            .to_string()
+                        } else {
+                            locale::text(
+                                "Repo Steward binding and policy saved.",
+                                "仓库管家绑定与策略已保存。",
+                                "倉庫管家綁定與策略已儲存。",
+                            )
+                            .to_string()
+                        };
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                        view.load_steward_state(true, cx);
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn create_and_bind_repo_steward(
+        &mut self,
+        also_grant_project: bool,
+        policy: RepoAutomationPolicy,
+        poll_interval_secs: u32,
+        daily_budget_micro_usd: Option<u64>,
+        max_concurrent_workers: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let ws_id = self.workspace_id.clone();
+        let account_login = self.readiness.as_ref().and_then(|r| r.active_login.clone());
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let primary_project_id = if also_grant_project {
+                if let Some(target_ws) = ws_id.as_ref() {
+                    backend
+                        .workspace()
+                        .list_workspaces()
+                        .await
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|entry| &entry.workspace.id == target_ws)
+                                .map(|entry| entry.workspace.project_id)
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let allowed_project_ids = primary_project_id.iter().cloned().collect();
+            let bot = backend
+                .bot()
+                .create_bot(CreateBotRequest {
+                    name: format!("{} Steward", repo.name),
+                    description: Some(format!(
+                        "Dedicated Repo Steward monitoring {}",
+                        repo.full_name()
+                    )),
+                    template_id: Some(BotTemplateId::RepoSteward),
+                    avatar: None,
+                    reply_style: None,
+                    soul: None,
+                    default_runtime: None,
+                    autonomy_preset: None,
+                    execution_policy: None,
+                    allowed_project_ids,
+                    skill_project_ids: Vec::new(),
+                    memory_config: None,
+                    look_around: None,
+                })
+                .await
+                .map_err(|err| err.message)?;
+
+            let bind_outcome = backend
+                .forge()
+                .bind_repo_steward(BindRepoStewardInput {
+                    repo,
+                    bot_id: bot.id,
+                    primary_project_id,
+                    primary_workspace_id: if also_grant_project { ws_id } else { None },
+                    account_login,
+                    also_grant_project,
+                    policy: Some(policy),
+                    poll_interval_secs: Some(poll_interval_secs),
+                    daily_budget_micro_usd,
+                    max_concurrent_workers: Some(max_concurrent_workers),
+                })
+                .await
+                .map_err(|err| err.message)?;
+            Ok::<_, String>((bot.name, bind_outcome))
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok((bot_name, res))) => {
+                        view.steward_binding = Some(res.binding);
+                        let msg = crate::locale::text_filled(
+                            "Created and assigned {name} as Repo Steward.",
+                            "已创建并指派「{name}」为仓库管家。",
+                            "已建立並指派「{name}」為倉庫管家。",
+                            &[("name", bot_name)],
+                        );
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                        view.load_steward_state(true, cx);
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn unbind_repo_steward(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .unbind_repo_steward(repo.repo_key())
+                .await
+                .map_err(|err| err.message)
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.steward_binding = None;
+                        let msg = locale::text(
+                            "Repo Steward unbound from this repository.",
+                            "已解除当前仓库的管家绑定。",
+                            "已解除目前儲存庫的管家綁定。",
+                        )
+                        .to_string();
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                        view.load_steward_state(true, cx);
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn set_repo_steward_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .set_repo_steward_enabled(repo.repo_key(), enabled)
+                .await
+                .map_err(|err| err.message)
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok(binding)) => {
+                        view.steward_binding = binding;
+                        let msg = if enabled {
+                            locale::text(
+                                "Repo Steward resumed.",
+                                "仓库管家已恢复运行。",
+                                "倉庫管家已恢復執行。",
+                            )
+                            .to_string()
+                        } else {
+                            locale::text(
+                                "Repo Steward paused.",
+                                "仓库管家已暂停运行。",
+                                "倉庫管家已暫停執行。",
+                            )
+                            .to_string()
+                        };
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn toggle_all_projects_scope(&mut self, all_projects: bool, cx: &mut Context<Self>) {
         if self.all_projects_scope == all_projects {
             return;
@@ -1784,7 +2243,12 @@ impl ForgeHubView {
         self.create_mode = CreateComposerMode::None;
         self.pending_merge = None;
         self.pending_fork_preview = None;
-        self.load_active_tab(None, false, cx);
+        if tab == RepoHubTab::Automation {
+            self.load_steward_state(true, cx);
+            cx.notify();
+        } else {
+            self.load_active_tab(None, false, cx);
+        }
     }
 
     fn select_filter(&mut self, state: &str, cx: &mut Context<Self>) {

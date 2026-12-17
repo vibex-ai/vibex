@@ -8,10 +8,11 @@ use std::sync::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestSummary, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
-    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun,
-    MergeMethod, PreviewPrOutcome, RedactedLogTail, ReviewEvent, WorkspaceId,
+    BotId, ChangeRequestDetail, ChangeRequestSummary, ForgeAutomationRun, ForgeCapabilities,
+    ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard,
+    ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
+    ForgeReviewDraft, ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail,
+    RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, WorkspaceId,
 };
 use vibex_ui::RepoHubTab;
 
@@ -228,6 +229,16 @@ pub struct PendingForkPreviewConfirmation {
     pub author_login: String,
 }
 
+/// Lightweight Bot descriptor projected into the Repo Hub Steward picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeStewardBotOption {
+    pub id: BotId,
+    pub name: String,
+    pub slug: String,
+    pub paused: bool,
+    pub is_repo_steward_template: bool,
+}
+
 /// Complete immutable snapshot projected from the GPUI desktop host into NSH.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForgeHubSnapshot {
@@ -290,6 +301,12 @@ pub struct ForgeHubSnapshot {
     pub project_boards: Vec<ForgeProjectBoard>,
     pub selected_board_id: Option<String>,
 
+    pub steward_binding: Option<RepoStewardBinding>,
+    pub steward_runs: Vec<ForgeAutomationRun>,
+    pub steward_bots: Vec<ForgeStewardBotOption>,
+    pub steward_loading: bool,
+    pub steward_saving: bool,
+
     pub create_mode: CreateComposerMode,
     pub pending_merge: Option<PendingMergeConfirmation>,
     pub pending_fork_preview: Option<PendingForkPreviewConfirmation>,
@@ -349,6 +366,11 @@ impl Default for ForgeHubSnapshot {
             selected_release_detail: None,
             project_boards: Vec::new(),
             selected_board_id: None,
+            steward_binding: None,
+            steward_runs: Vec::new(),
+            steward_bots: Vec::new(),
+            steward_loading: false,
+            steward_saving: false,
             create_mode: CreateComposerMode::None,
             pending_merge: None,
             pending_fork_preview: None,
@@ -472,6 +494,25 @@ pub enum ForgeHubCommand {
     DispatchBoardIssueToBot {
         issue_number: u64,
     },
+
+    BindRepoSteward {
+        bot_id: BotId,
+        also_grant_project: bool,
+        policy: RepoAutomationPolicy,
+        poll_interval_secs: u32,
+        daily_budget_micro_usd: Option<u64>,
+        max_concurrent_workers: u32,
+    },
+    CreateAndBindRepoSteward {
+        also_grant_project: bool,
+        policy: RepoAutomationPolicy,
+        poll_interval_secs: u32,
+        daily_budget_micro_usd: Option<u64>,
+        max_concurrent_workers: u32,
+    },
+    UnbindRepoSteward,
+    SetRepoStewardEnabled(bool),
+    RefreshSteward,
 
     OpenCreateModal(CreateComposerMode),
     CloseCreateModal,
