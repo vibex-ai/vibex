@@ -46,6 +46,7 @@ pub(crate) struct RuntimeManagerNshHost {
 pub(crate) struct TopbarNshEnv {
     pub(crate) last_dark: bool,
     pub(crate) last_theme_overrides: Option<String>,
+    pub(crate) last_ui_scale: f32,
     pub(crate) last_font_scale: f32,
     pub(crate) last_nsh_locale: Option<nsh_core::platform::Locale>,
     pub(crate) last_locale: TopbarLocale,
@@ -62,8 +63,8 @@ impl TopbarNshEnv {
         cx.text_system().all_font_names().len() != self.text_system_font_count
     }
 
-    /// Synchronize dark/light appearance, theme CSS overrides, font scale, and
-    /// locale onto an existing `nsh_platform_gpui::AppView`.
+    /// Synchronize dark/light appearance, theme CSS overrides, interface zoom,
+    /// font scale, and locale onto an existing `nsh_platform_gpui::AppView`.
     ///
     /// Returns `true` if any environment property changed and callers should
     /// push a fresh snapshot to their bridge.
@@ -76,7 +77,8 @@ impl TopbarNshEnv {
         let is_dark = cx.theme().is_dark();
         let topbar_locale = TopbarLocale::from_shared(locale::shared_locale());
         let appearance = current_topbar_appearance(reduced_motion, cx);
-        let font_scale = appearance.ui_font_scale();
+        let ui_scale = appearance.ui_scale();
+        let font_scale = appearance.font_scale();
         let nsh_locale = topbar_locale_to_nsh_locale(topbar_locale);
         let theme_overrides_json = build_topbar_nsh_theme_overrides_json(&appearance, cx);
 
@@ -100,6 +102,14 @@ impl TopbarNshEnv {
             changed = true;
             nsh_view.update(cx, |v, cx| {
                 let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+            });
+        }
+
+        if (self.last_ui_scale - ui_scale).abs() > 1e-4 {
+            self.last_ui_scale = ui_scale;
+            changed = true;
+            nsh_view.update(cx, |v, cx| {
+                v.set_ui_scale(ui_scale, cx);
             });
         }
 
@@ -156,7 +166,8 @@ where
     let is_dark = cx.theme().is_dark();
     let topbar_locale = TopbarLocale::from_shared(locale::shared_locale());
     let appearance = current_topbar_appearance(reduced_motion, cx);
-    let font_scale = appearance.ui_font_scale();
+    let ui_scale = appearance.ui_scale();
+    let font_scale = appearance.font_scale();
     let nsh_locale = topbar_locale_to_nsh_locale(topbar_locale);
     let theme_overrides_json = build_topbar_nsh_theme_overrides_json(&appearance, cx);
 
@@ -185,6 +196,7 @@ where
         }
         view.load(nsh_platform_gpui::App::Rust(root));
         let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+        view.set_ui_scale(ui_scale, cx);
         view.set_font_scale(Some(font_scale), cx);
         view.set_locale(nsh_locale, cx);
         view
@@ -193,6 +205,7 @@ where
     let env = TopbarNshEnv {
         last_dark: is_dark,
         last_theme_overrides: Some(theme_overrides_json),
+        last_ui_scale: ui_scale,
         last_font_scale: font_scale,
         last_nsh_locale: nsh_locale,
         last_locale: topbar_locale,
@@ -213,8 +226,11 @@ pub(crate) fn current_topbar_appearance<T>(
     cx: &Context<T>,
 ) -> TopbarAppearance {
     let t = cx.theme();
-    let iface_px = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
-    let mono_px = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
+    let fallback_iface = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
+    let fallback_mono = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
+    let iface_px = crate::theme::active_interface_font_size_px(fallback_iface);
+    let mono_px = crate::theme::active_code_font_size_px(fallback_mono);
+    let window_scale_percent = crate::theme::active_window_scale_percent();
     let ui_font_family = {
         let trimmed = t.font_family.as_ref().trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
@@ -234,7 +250,7 @@ pub(crate) fn current_topbar_appearance<T>(
     TopbarAppearance {
         interface_font_size_px: iface_px,
         code_font_size_px: mono_px,
-        window_scale_percent: 100,
+        window_scale_percent,
         ui_font_family,
         code_font_family,
         reduced_motion,

@@ -70,10 +70,10 @@ smallvec = "1"
 # The mobile client's nsh runtime logs through `log`, as nsh's own crates do.
 log = "0.4"
 sha2 = "0.10"
-# The desktop's open-editor watcher. `gpui-component` already resolves 8.2.0
+# The desktop's open-editor watcher. `gpui-component` already resolves 9.0.0
 # for its own asset reload, so this adds no package to the graph — only a
 # direct edge from the app that owns the watch.
-notify = "8.2.0"
+notify = "9.0.0"
 sys-locale = "0.3.2"
 sysinfo = "0.37"
 # Transcript search is a regex with smart case. It is the same crate the
@@ -125,23 +125,23 @@ reqwest = { version = "0.13.4", features = ["json", "stream", "socks"] }
 rcgen = { version = "0.14.9", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 fs2 = "0.4.3"
-gpui = { package = "gpui-fast", version = "=0.1.22" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "=0.1.23" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.23", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = "0.13.0"
-gpui-fps = "0.13.0"
-gpui-kit-assets = "0.13.0"
+gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "1.0.0", default-features = false, features = ["gpui-fast", "bundled"] }
 # The kit's motion layer, which `Plot::hover` implementations sample. Same
 # version the component crate already resolves, so the graph keeps one copy.
-gpui-base = "0.13.0"
+gpui-base = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
 # The native mobile client's UI stack (Native Shell, nsh.dev). Every nsh crate
 # in the graph must stay on one version. `svg` draws the brand mark and icons
 # natively; `nsh-base` ships unstyled behavior only, so the app's look lives in
 # `crates/vibex-mobile-ui`; `nsh-extra` carries `Share` since nsh 0.8.0.
-nsh-core = { version = "0.9.0", default-features = false, features = ["svg", "animation"] }
-nsh-base = { version = "0.9.0", default-features = false, features = ["term", "editor", "highlight"] }
-nsh-extra = { version = "0.9.0", default-features = false, features = ["share"] }
-nsh-platform-gpui = { version = "0.9.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
+nsh-core = { version = "0.10.0", default-features = false, features = ["svg", "animation"] }
+nsh-base = { version = "0.10.0", default-features = false, features = ["term", "editor", "highlight"] }
+nsh-extra = { version = "0.10.0", default-features = false, features = ["share"] }
+nsh-platform-gpui = { version = "0.10.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
 image = { version = "=0.25.10", default-features = false }
 # The Linux backend is chosen per target in the desktop crate: `ksni` on Linux
 # so the tray does not drag in the GTK 3 binding, and no default feature
@@ -158,7 +158,7 @@ pulldown-cmark = { version = "=0.13.0", default-features = false, features = ["h
 pdfium-render = { version = "=0.9.3", default-features = false, features = ["pdfium_7881", "thread_safe"] }
 quick-xml = "=0.41.0"
 qrcode = { version = "0.14.1", default-features = false }
-resvg = { version = "0.46.0", default-features = false, features = [
+resvg = { version = "0.49.0", default-features = false, features = [
   "text",
   "system-fonts",
   "memmap-fonts",

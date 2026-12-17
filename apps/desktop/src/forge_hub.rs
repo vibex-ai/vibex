@@ -151,6 +151,7 @@ struct ForgeNshHostState {
     _command_task: Task<()>,
     last_dark: bool,
     last_theme_overrides: Option<String>,
+    last_ui_scale: f32,
     last_font_scale: f32,
     last_nsh_locale: Option<nsh_core::platform::Locale>,
     text_system_font_count: usize,
@@ -1262,7 +1263,8 @@ impl ForgeHubView {
         let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
         let snapshot = self.build_snapshot(reduced_motion, cx);
-        let font_scale = snapshot.appearance.ui_font_scale();
+        let ui_scale = snapshot.appearance.ui_scale();
+        let font_scale = snapshot.appearance.font_scale();
         let nsh_locale = forge_locale_to_nsh_locale(snapshot.locale);
         let theme_overrides_json = build_forge_nsh_theme_overrides_json(&snapshot.appearance, cx);
 
@@ -1296,6 +1298,7 @@ impl ForgeHubView {
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
                 let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+                view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
                 view
@@ -1318,6 +1321,7 @@ impl ForgeHubView {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
                 text_system_font_count,
@@ -1342,6 +1346,13 @@ impl ForgeHubView {
                 host.last_theme_overrides = Some(theme_overrides_json.clone());
                 host.nsh_view.update(cx, |v, cx| {
                     let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                });
+            }
+
+            if (host.last_ui_scale - ui_scale).abs() > 1e-4 {
+                host.last_ui_scale = ui_scale;
+                host.nsh_view.update(cx, |v, cx| {
+                    v.set_ui_scale(ui_scale, cx);
                 });
             }
 
@@ -1372,8 +1383,11 @@ impl ForgeHubView {
     fn build_snapshot(&self, reduced_motion: bool, cx: &Context<Self>) -> ForgeHubSnapshot {
         let t = cx.theme();
         let is_dark = t.is_dark();
-        let iface_px = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
-        let mono_px = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
+        let fallback_iface_px = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
+        let fallback_mono_px = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
+        let iface_px = crate::theme::active_interface_font_size_px(fallback_iface_px);
+        let mono_px = crate::theme::active_code_font_size_px(fallback_mono_px);
+        let window_scale_percent = crate::theme::active_window_scale_percent();
         let code_font_family = {
             let trimmed = t.mono_font_family.as_ref().trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
@@ -1438,7 +1452,7 @@ impl ForgeHubView {
             appearance: ForgeHubAppearance {
                 interface_font_size_px: iface_px,
                 code_font_size_px: mono_px,
-                window_scale_percent: 100,
+                window_scale_percent,
                 code_font_family,
                 reduced_motion,
             },

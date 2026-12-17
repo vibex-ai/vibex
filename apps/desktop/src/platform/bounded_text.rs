@@ -34,21 +34,20 @@ use anyhow::Result;
 use futures_channel::oneshot;
 use gpui::{
     A11yCallbacks, Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, AppLifecyclePhase,
-    BackgroundExecutor, Bounds, Capslock, ClipboardItem, ClipboardReadError, ComposedScene,
-    Corners, CursorStyle, Decorations, DevicePixels, DispatchEventResult, ExternalDragPayload,
-    Font, FontFallbacks, FontId, FontMetrics, FontRun, FontStyle, FontWeight, ForegroundExecutor,
-    GlyphId, GpuSpecs, GraphicalEnvironment, Hsla, KeyDownEvent, KeybindingKeystroke, Keymap,
-    LineLayout, Menu, MenuItem, MissingGlyphSink, NativeViewId, OwnedMenu, PathPromptOptions,
-    Pixels, Platform, PlatformAtlas, PlatformCompositionSurface, PlatformDisplay, PlatformGestures,
-    PlatformInfo, PlatformInput, PlatformInputHandler, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformPopupHost, PlatformSurfaceAttachment, PlatformTextSystem,
-    PlatformWindow, Point, PowerMode, PromptButton, PromptLevel, RenderGlyphParams,
-    RequestFrameOptions, ResizeEdge, Scene, ScreenCaptureSource, Size, SystemNotification,
-    SystemNotificationResponse, SystemWindowTab, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, ThermalState, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowButtonLayout, WindowControlArea,
-    WindowControls, WindowDecorations, WindowInsets, WindowParams, WindowVisibility,
-    WindowingRequest, accesskit, layer_shell,
+    Bounds, Capslock, ClipboardItem, ClipboardReadError, ComposedScene, Corners, CursorStyle,
+    Decorations, DevicePixels, DispatchEventResult, ExternalDragPayload, Font, FontFallbacks,
+    FontId, FontMetrics, FontRun, FontStyle, FontWeight, ForegroundExecutor, GlyphId, GpuSpecs,
+    GraphicalEnvironment, Hsla, KeyDownEvent, KeybindingKeystroke, Keymap, LineLayout, Menu,
+    MenuItem, MissingGlyphSink, NativeViewId, OwnedMenu, PathPromptOptions, Pixels, Platform,
+    PlatformAtlas, PlatformCompositionSurface, PlatformDisplay, PlatformGestures, PlatformInfo,
+    PlatformInput, PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformPopupHost, PlatformSurfaceAttachment, PlatformTextSystem, PlatformWindow, Point,
+    PowerMode, PromptButton, PromptLevel, RenderGlyphParams, RequestFrameOptions, ResizeEdge,
+    Scene, Size, SystemNotification, SystemNotificationResponse, SystemWindowTab, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, ThermalState,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButtonLayout,
+    WindowControlArea, WindowControls, WindowDecorations, WindowInsets, WindowParams,
+    WindowVisibility, WindowingRequest, accesskit, layer_shell,
 };
 use gpui_wgpu::CosmicTextSystem;
 use raw_window_handle::{
@@ -846,10 +845,6 @@ impl Platform for BoundedFontPlatform {
         self.inner.platform_info()
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.inner.background_executor()
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
         self.inner.foreground_executor()
     }
@@ -918,16 +913,6 @@ impl Platform for BoundedFontPlatform {
 
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         self.inner.window_stack()
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        self.inner.is_screen_capture_supported()
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        self.inner.screen_capture_sources()
     }
 
     fn open_window(
@@ -1701,9 +1686,6 @@ mod tests {
     impl Platform for A11yHookPlatform {
         fn platform_info(&self) -> PlatformInfo {
             self.inner.platform_info()
-        }
-        fn background_executor(&self) -> BackgroundExecutor {
-            BackgroundExecutor::new(self.dispatcher.clone())
         }
         fn foreground_executor(&self) -> ForegroundExecutor {
             ForegroundExecutor::new(self.dispatcher.clone())

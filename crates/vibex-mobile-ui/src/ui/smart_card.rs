@@ -550,7 +550,14 @@ pub fn pinned_smart_cards_strip(
         .bg(theme::background_card)
         .border_b(px(1.0))
         .border_color(theme::border_default)
-        .child(scroll().horizontal().scrollbar(false).w_full().child(row))
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
+                .w_full()
+                .child(row),
+        )
 }
 
 /// Pending blocking declarative card shown above the composer.

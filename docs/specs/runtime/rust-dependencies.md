@@ -20,21 +20,21 @@ beyond one reviewed exception: the small first-party `gpui-tokio` bridge.
 ```toml
 # Cargo.toml
 [workspace.dependencies]
-gpui = { package = "gpui-fast", version = "=0.1.22" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "=0.1.23" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.23", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = "0.13.0"
-gpui-fps = "0.13.0"
-gpui-kit-assets = "0.13.0"
-gpui-base = "0.13.0"
+gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "1.0.0", default-features = false, features = ["gpui-fast", "bundled"] }
+gpui-base = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
 ```
 
 ```toml
 # Cargo.toml (workspace dependencies)
-nsh-core = { version = "0.9.0", default-features = false, features = ["svg", "animation"] }
-nsh-base = { version = "0.9.0", default-features = false, features = ["term", "editor", "highlight"] }
-nsh-extra = { version = "0.9.0", default-features = false, features = ["share"] }
-nsh-platform-gpui = { version = "0.9.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
+nsh-core = { version = "0.10.0", default-features = false, features = ["svg", "animation"] }
+nsh-base = { version = "0.10.0", default-features = false, features = ["term", "editor", "highlight"] }
+nsh-extra = { version = "0.10.0", default-features = false, features = ["share"] }
+nsh-platform-gpui = { version = "0.10.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
 ```
 
 ```text
@@ -50,11 +50,11 @@ apps/mobile/scripts/check-upgrade.mjs
 
 ### 3. Contracts
 
-- The `gpui-fast` family resolves from crates.io at the exact `=0.1.22` pins. Do not
+- The `gpui-fast` family resolves from crates.io at the exact `=0.1.23` pins. Do not
   reintroduce a `[patch.crates-io]` block that redirects it to a local fork, and do
   not rename a fork to satisfy the version constraint.
 - The mobile client's framework is the published `nsh` family on crates.io at
-  `0.9.0` (`nsh-core`, `nsh-base`, `nsh-extra`, `nsh-platform-gpui`). Every `nsh`
+  `0.10.0` (`nsh-core`, `nsh-base`, `nsh-extra`, `nsh-platform-gpui`). Every `nsh`
   crate in the graph must stay on one version. It is not a Git pin, a fork, or a
   vendored tree: a bump moves the workspace requirements and `Cargo.lock` together,
   and nothing in this repository patches it. A behaviour that only a fork provides
@@ -69,13 +69,16 @@ apps/mobile/scripts/check-upgrade.mjs
   one renames a symbol the other side exports; `scripts/check-mobile-native.mjs`
   compares the two.
 - The gpui-kit family (`gpui-component`, `gpui-base`, `gpui-fps`, `gpui-kit-assets`)
-  resolves from crates.io on caret requirements (`"0.13.0"`), so a patch
-  release is picked up by `cargo update` within the reviewed lockfile. Move a
-  pin only with a reviewed dependency-source change; do not vendor or patch the
-  family locally. `gpui-base` is a direct dependency because `Plot::hover`
-  implementations sample its motion layer (`Spring`, `spring`), which
-  `gpui-component` does not re-export; it must resolve to the same version the
-  component crate uses, or their shared types would not unify.
+  resolves from crates.io on caret requirements (`"1.0.0"`) with
+  `default-features = false` and `features = ["gpui-fast"]` (plus `"bundled"` on
+  `gpui-kit-assets`) so the graph compiles only `gpui-fast` and never pulls the
+  default upstream `gpui` engine alongside it. A patch release is picked up by
+  `cargo update` within the reviewed lockfile. Move a pin only with a reviewed
+  dependency-source change; do not vendor or patch the family locally. `gpui-base`
+  is a direct dependency because `Plot::hover` implementations sample its motion
+  layer (`Spring`, `spring`), which `gpui-component` does not re-export; it must
+  resolve to the same version the component crate uses, or their shared types
+  would not unify.
 - Reproducibility is the combination of the crates.io pins and the root
   `Cargo.lock`. A bump reviews and commits the lockfile and the regenerated
   license outputs together.
@@ -174,9 +177,9 @@ This reintroduces a renamed GPUI fork and a vendored component tree.
 #### Correct
 
 ```toml
-gpui = { package = "gpui-fast", version = "=0.1.22" }
+gpui = { package = "gpui-fast", version = "=0.1.23" }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = "0.13.0"
+gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
 ```
 
 ## Scenario: Redistributed Native Runtime With A Bounded Package Transform

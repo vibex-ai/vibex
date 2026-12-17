@@ -17874,7 +17874,10 @@ impl CodeWorkbench {
                         .min_h_0()
                         .min_w_0()
                         .p_4()
-                        .child(markdown_view),
+                        .child(markdown_view)
+                        .contain_text_selection(SharedString::from(format!(
+                            "markdown-preview-selection:{path}"
+                        ))),
                 );
 
             let body = if md_mode == MarkdownViewMode::Split
@@ -21094,6 +21097,7 @@ impl Render for CodeWorkbench {
             .when_some(self.render_conflict_diff_modal(cx), |this, modal| {
                 this.child(modal)
             })
+            .contain_text_selection("code-workbench-selection-scope")
     }
 }
 

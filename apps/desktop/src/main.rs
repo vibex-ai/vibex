@@ -492,6 +492,13 @@ fn run() {
             gpui_tokio::init(cx);
             vibex_remote_client::install_background_runtime(gpui_tokio::Tokio::handle(cx));
             gpui_component::init(cx);
+            // Linux windows suppress OS popup hosts in `platform::bounded_text`
+            // so popovers render inside the main scene without Wayland/X11
+            // surface artifacts. Tell gpui-base as well so menus and dropdowns
+            // size and flip against the window bounds instead of extending past
+            // the window edge.
+            #[cfg(target_os = "linux")]
+            gpui_base::set_popups_beyond_window(false, cx);
             hint_layer::init(cx);
             // Every window root, the workbench and its detached panels alike:
             // a drag anywhere must not leave the selection layer armed.

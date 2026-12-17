@@ -2088,6 +2088,7 @@ impl TerminalSurface {
     fn scroll_delta_lines(&self, event: &ScrollEvent) -> f32 {
         match event.delta {
             ScrollDelta::Lines(point) => point.y,
+            ScrollDelta::Pages(point) => point.y * f32::from(self.active_rows().max(1)),
             ScrollDelta::Pixels(point) => {
                 f32::from(point.y) / self.cell_metrics.cell_height.max(1.0)
             }

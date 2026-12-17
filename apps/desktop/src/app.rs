@@ -13051,6 +13051,12 @@ impl Render for TimelineSurfaceView {
         };
         let owner = cx.entity_id();
         let session_id = self.session_id.clone();
+        let containment_id: ElementId = match session_id.as_ref() {
+            Some(id) => {
+                SharedString::from(format!("timeline-selection-scope-{}", id.as_str())).into()
+            }
+            None => "timeline-selection-scope-primary".into(),
+        };
         // The element is wrapped so the view's own root is a sized container:
         // `cached` applies its style to the view, and a surface that sizes
         // itself through `flex_1` inside the pane needs the wrapper to take the
@@ -13068,6 +13074,7 @@ impl Render for TimelineSurfaceView {
                     })
                 })
             }))
+            .contain_text_selection(containment_id)
             .into_any_element()
     }
 }
@@ -89789,7 +89796,7 @@ impl VibexWorkbench {
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let y = match event.delta {
-                    ScrollDelta::Lines(point) => point.y,
+                    ScrollDelta::Lines(point) | ScrollDelta::Pages(point) => point.y,
                     ScrollDelta::Pixels(point) => f32::from(point.y),
                 };
                 if y != 0.0 {
@@ -92369,6 +92376,7 @@ impl VibexWorkbench {
                     .min_h_0()
                     .child(body),
             )
+            .contain_text_selection("child-agent-rail-selection-scope")
             .into_any_element()
     }
 
@@ -105283,7 +105291,7 @@ impl VibexWorkbench {
                     cx,
                 ));
             }
-            Some(panel)
+            Some(panel.contain_text_selection("sidebar-selection-scope"))
         } else {
             None
         };
@@ -118534,6 +118542,7 @@ struct SettingsNshHostState {
     _command_task: Task<()>,
     last_dark: bool,
     last_theme_overrides: Option<String>,
+    last_ui_scale: f32,
     last_font_scale: f32,
     last_nsh_locale: Option<nsh_core::platform::Locale>,
     text_system_font_count: usize,
@@ -122601,7 +122610,8 @@ impl FoundationSettings {
         let normalized = self.build_settings_snapshot(cx);
         let is_dark = normalized.dark_mode;
         let reduced_motion = normalized.ui_appearance.reduced_motion;
-        let font_scale = normalized.ui_appearance.ui_font_scale();
+        let ui_scale = normalized.ui_appearance.ui_scale();
+        let font_scale = normalized.ui_appearance.font_scale();
         let nsh_locale = settings_locale_to_nsh_locale(normalized.locale);
         let theme_overrides_json =
             build_settings_nsh_theme_overrides_json(&normalized.ui_appearance, cx);
@@ -122639,6 +122649,7 @@ impl FoundationSettings {
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
                 let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+                view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(locale_init, cx);
                 view
@@ -122665,6 +122676,7 @@ impl FoundationSettings {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
                 text_system_font_count,
@@ -122693,6 +122705,13 @@ impl FoundationSettings {
                 host.last_theme_overrides = Some(theme_overrides_json.clone());
                 host.nsh_view.update(cx, |v, cx| {
                     let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                });
+            }
+
+            if (host.last_ui_scale - ui_scale).abs() > 1e-4 {
+                host.last_ui_scale = ui_scale;
+                host.nsh_view.update(cx, |v, cx| {
+                    v.set_ui_scale(ui_scale, cx);
                 });
             }
 
@@ -131447,7 +131466,7 @@ mod tests {
         );
         assert_eq!(
             tabular_numerals(),
-            FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+            FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])
         );
     }
 

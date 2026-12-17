@@ -9187,7 +9187,12 @@ pub(crate) fn runtime_sheet(
                         .gap(px(theme::SPACING_SM))
                         .pb(px(theme::SPACING_SM))
                         .child(
-                            scroll().horizontal().scrollbar(false).w_full().child(
+                            scroll()
+                                .horizontal()
+                                .scrollbar(false)
+                                .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
+                                .w_full()
+                                .child(
                                 view()
                                     .flex_row()
                                     .px(px(theme::SPACING_MD))

@@ -247,6 +247,17 @@ impl SettingsUiAppearance {
     pub fn ui_font_scale(&self) -> f32 {
         (f32::from(self.interface_font_size_px) / 14.0).clamp(0.75, 1.5)
     }
+
+    /// Proportional interface zoom factor for `nsh_platform_gpui::AppView::set_ui_scale`.
+    pub fn ui_scale(&self) -> f32 {
+        (f32::from(self.window_scale_percent.clamp(75, 200)) / 100.0).clamp(0.75, 2.0)
+    }
+
+    /// Relative typography scale for `nsh_platform_gpui::AppView::set_font_scale`
+    /// when paired with [`Self::ui_scale`].
+    pub fn font_scale(&self) -> f32 {
+        self.ui_font_scale()
+    }
 }
 
 /// Compact color swatch for rendering miniature theme previews inside NSH.

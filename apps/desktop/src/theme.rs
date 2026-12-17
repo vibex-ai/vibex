@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 
 use crate::typography::{apply_code_font_weight, apply_terminal_visuals};
 use gpui::{App, Hsla, Window, WindowAppearance, px};
@@ -91,6 +91,44 @@ static ACTIVE_DARK: AtomicUsize = AtomicUsize::new(UNSET);
 /// be resolved here, so this is what keeps a card from staying opaque while the
 /// panel behind it lets the image through.
 static WALLPAPER: AtomicBool = AtomicBool::new(false);
+
+/// Active unscaled window zoom (`window_scale_percent`, 75–200) and unscaled
+/// typography sizes mirrored whenever [`apply_appearance`] runs, so embedded
+/// `nsh_platform_gpui::AppView` hosts can separate `set_ui_scale` (interface
+/// zoom) from `set_font_scale` (typography scale) without reading scaled
+/// `cx.theme().font_size` back out.
+static ACTIVE_WINDOW_SCALE_PERCENT: AtomicU16 = AtomicU16::new(100);
+static ACTIVE_INTERFACE_FONT_SIZE_PX: AtomicU16 = AtomicU16::new(0);
+static ACTIVE_CODE_FONT_SIZE_PX: AtomicU16 = AtomicU16::new(0);
+
+/// Active desktop window zoom percentage (`75..=200`), defaulting to `100`.
+pub fn active_window_scale_percent() -> u16 {
+    ACTIVE_WINDOW_SCALE_PERCENT
+        .load(Ordering::Relaxed)
+        .clamp(75, 200)
+}
+
+/// Active unscaled desktop interface font size in pixels, falling back to
+/// `fallback` before [`apply_appearance`] has run (e.g. headless unit tests).
+pub fn active_interface_font_size_px(fallback: u16) -> u16 {
+    let stored = ACTIVE_INTERFACE_FONT_SIZE_PX.load(Ordering::Relaxed);
+    if stored == 0 {
+        fallback.clamp(11, 22)
+    } else {
+        stored.clamp(11, 22)
+    }
+}
+
+/// Active unscaled desktop code font size in pixels, falling back to
+/// `fallback` before [`apply_appearance`] has run.
+pub fn active_code_font_size_px(fallback: u16) -> u16 {
+    let stored = ACTIVE_CODE_FONT_SIZE_PX.load(Ordering::Relaxed);
+    if stored == 0 {
+        fallback.clamp(10, 22)
+    } else {
+        stored.clamp(10, 22)
+    }
+}
 
 /// Point the paint-time palette at the backdrop it is drawing over.
 ///
@@ -577,6 +615,15 @@ pub fn apply_appearance(
     // window keeps animating by default.
     set_user_reduced_motion(appearance.reduced_motion, cx);
     set_pause_inactive_animation(appearance.pause_inactive_animation, cx);
+    ACTIVE_WINDOW_SCALE_PERCENT.store(
+        appearance.window_scale_percent.clamp(75, 200),
+        Ordering::Relaxed,
+    );
+    ACTIVE_INTERFACE_FONT_SIZE_PX.store(
+        appearance.interface_font.size.clamp(11, 22),
+        Ordering::Relaxed,
+    );
+    ACTIVE_CODE_FONT_SIZE_PX.store(appearance.code_font.size.clamp(10, 22), Ordering::Relaxed);
     let cursor_blink = cursor_blink_policy(appearance);
     let interface_font_family =
         resolve_interface_font_family(appearance.interface_font.family.as_deref(), cx);
