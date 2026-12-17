@@ -261,7 +261,7 @@ struct ActiveRelaySession {
     /// stopped: while it lives, the gateway's outbound pump keeps finding a
     /// receiver to hand frames to and never observes the session going away.
     forwarder: Option<tokio::task::JoinHandle<()>>,
-    /// Lanes, flow window and pause state for everything sent to this peer.
+    /// Lanes and flow window for everything sent to this peer.
     /// Frames wait here unsealed and are sealed only as they go out.
     pacing: PeerPacing,
 }
@@ -2069,8 +2069,8 @@ enum PacedFrame {
 
 /// Picks, seals and accounts the next frame for the Relay.
 ///
-/// Among the peers that are not paused and have room in their window, the
-/// most urgent lane goes first, and peers on the same lane take turns. The
+/// Among the peers whose window (or, without acknowledgements, own bucket)
+/// lets their next frame go, the most urgent lane goes first, and peers on the same lane take turns. The
 /// frame is sealed only once the peer's window and the shared bucket both let
 /// it go, so Relay frame counters leave in order and nothing sealed ever
 /// waits.

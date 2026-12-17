@@ -175,8 +175,10 @@ CredentialStore / ClientIdentityStore
   the desktop's `ServerInfo` advertised `flow_ack_v1`, sends
   `RemoteControlMessageV2::FlowAck { receivedCounter, receivedFrames,
   receivedBytes }` once 256 KiB or 16 frames are unacknowledged, or 250 ms
-  after the oldest unacknowledged frame arrived (a timer, so the last few
-  frames before a pause are acknowledged too). The first acknowledgement after
+  after the oldest unacknowledged frame arrived (a timer on a monotonic
+  clock, so the last few frames before a pause are acknowledged too, and a
+  wall clock stepped backwards cannot hold them). A frame at or below the
+  counter already acknowledged owes nothing. The first acknowledgement after
   `ServerInfo` covers the handshake. An acknowledgement goes out only on the
   writer that shares the reader's Relay session; a reconnect starts a new
   counter space. A desktop that did not advertise `flow_ack_v1` never
@@ -399,7 +401,8 @@ CredentialStore / ClientIdentityStore
 - `cargo test -p vibex-remote timeline_live_events_use_a_connection_scoped_domain_sequence
   --locked` must prove interleaved session payload sequences remain unchanged
   while their outer domain sequences are contiguous.
-- Flow acknowledgements: `flow_ack_tracker_acks_by_bytes_frames_and_time` and
+- Flow acknowledgements: `flow_ack_tracker_acks_by_bytes_frames_and_time`,
+  `flow_ack_tracker_owes_nothing_for_a_counter_it_already_acknowledged` and
   `flow_ack_round_trips_and_older_peers_see_unknown` (core),
   `relay_behind_marker_is_a_timeline_lag_naming_its_session` (client), and the
   Relay smoke's 160 heartbeats after the handshake, which only complete when
