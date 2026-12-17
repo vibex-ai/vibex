@@ -256,7 +256,19 @@ impl TimelineModel {
                 .binary_search_by_key(&event.sequence, |item| item.sequence)
             {
                 Ok(index) if self.items[index] != event.item => {
+                    // Editing the latest user message deletes `sequence >= user_sequence`
+                    // in the authority and appends a brand-new UserMessage row at that
+                    // same sequence with a new `TimelineItemId`. Drop the superseded
+                    // tail immediately so old response rows never mix with the new turn
+                    // or hold `authoritative_end_sequence` past the new live stream.
+                    let replaced_user_turn =
+                        matches!(self.items[index].payload, TimelinePayload::UserMessage(_))
+                            && matches!(event.item.payload, TimelinePayload::UserMessage(_))
+                            && self.items[index].id != event.item.id;
                     self.items[index] = event.item;
+                    if replaced_user_turn {
+                        self.items.truncate(index + 1);
+                    }
                     changed += 1;
                 }
                 Ok(_) => {}
@@ -1345,5 +1357,80 @@ mod tests {
             model.items.iter().map(|i| i.sequence).collect::<Vec<_>>(),
             vec![1, 2, 3, 5, 6]
         );
+    }
+
+    #[test]
+    fn live_replaced_user_message_truncates_superseded_tail_and_accepts_new_turn_events() {
+        let session = VibexSessionId::parse("session_edit_truncate").unwrap();
+        let user_msg = |text: &str| {
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: text.into(),
+                ..Default::default()
+            })
+        };
+        let agent_msg = |text: &str, is_final: bool| {
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: text.into(),
+                is_final,
+            })
+        };
+
+        let mut model = TimelineModel::default();
+        model.replace_authoritative(
+            session.clone(),
+            [
+                item(&session, 1, user_msg("first turn")),
+                item(&session, 2, agent_msg("first reply", true)),
+                item(&session, 3, user_msg("second turn (old)")),
+                item(&session, 4, agent_msg("stale reasoning/tool", false)),
+                item(&session, 5, agent_msg("stale final answer", true)),
+            ],
+        );
+        assert_eq!(model.authoritative_end_sequence, Some(5));
+
+        // Same-id update on an existing user message must NOT truncate following rows.
+        let mut same_id_user = item(&session, 3, user_msg("second turn (same id)"));
+        same_id_user.id = model.items[2].id.clone();
+        assert_eq!(
+            model.apply_live_batch([TimelineLiveEvent {
+                session_id: session.clone(),
+                sequence: 3,
+                item: same_id_user,
+            }]),
+            1
+        );
+        assert_eq!(model.items.len(), 5);
+        assert_eq!(model.authoritative_end_sequence, Some(5));
+
+        // Authoritative message edit deletes >= 3 and inserts a new UserMessage at seq 3
+        // with a new TimelineItemId, followed by new turn events at seq 4+.
+        let mut edited_user = item(&session, 3, user_msg("second turn (edited)"));
+        edited_user.id = TimelineItemId::parse("timeline_3_edited").unwrap();
+        let mut new_step = item(&session, 4, agent_msg("new tool step", false));
+        new_step.id = TimelineItemId::parse("timeline_4_new").unwrap();
+
+        assert_eq!(
+            model.apply_live_batch([
+                TimelineLiveEvent {
+                    session_id: session.clone(),
+                    sequence: 3,
+                    item: edited_user.clone(),
+                },
+                TimelineLiveEvent {
+                    session_id: session.clone(),
+                    sequence: 4,
+                    item: new_step.clone(),
+                },
+            ]),
+            2
+        );
+        assert!(!model.needs_authoritative_refetch);
+        assert_eq!(
+            model.items.iter().map(|i| i.sequence).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(model.authoritative_end_sequence, Some(4));
+        assert_eq!(model.items[2].id, edited_user.id);
+        assert_eq!(model.items[3].id, new_step.id);
     }
 }

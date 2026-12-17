@@ -10281,6 +10281,7 @@ impl InlineUserMessageEdit {
 struct PendingUserMessageEdit {
     source_session_id: VibexSessionId,
     user_sequence: i64,
+    replaced_item_id: Option<TimelineItemId>,
     submitted_at_ms: i64,
     text: String,
     attachments: Vec<MessageAttachment>,
@@ -10296,8 +10297,24 @@ impl PendingUserMessageEdit {
         )
     }
 
-    fn projected_items(&self, timeline: &TimelineModel) -> Option<Vec<TimelineItem>> {
+    fn is_superseded_by(&self, timeline: &TimelineModel) -> bool {
         if timeline.session_id.as_ref() != Some(&self.source_session_id) {
+            return false;
+        }
+        let Some(replaced_item_id) = self.replaced_item_id.as_ref() else {
+            return false;
+        };
+        timeline.items.iter().any(|item| {
+            item.sequence == self.user_sequence
+                && matches!(&item.payload, TimelinePayload::UserMessage(_))
+                && item.id != *replaced_item_id
+        })
+    }
+
+    fn projected_items(&self, timeline: &TimelineModel) -> Option<Vec<TimelineItem>> {
+        if timeline.session_id.as_ref() != Some(&self.source_session_id)
+            || self.is_superseded_by(timeline)
+        {
             return None;
         }
         let mut items = timeline.items.clone();
@@ -42992,6 +43009,7 @@ impl VibexWorkbench {
             this.timeline_live_gap_sequence = None;
             this.agent_loading = false;
             this.reconcile_optimistic_user_message();
+            this.reconcile_pending_user_message_edit();
             this.rebuild_timeline_sizes();
         });
     }
@@ -44408,6 +44426,53 @@ impl VibexWorkbench {
             self.invalidate_timeline_render_caches();
         }
         reconciled
+    }
+
+    pub(super) fn reconcile_pending_user_message_edit(&mut self) -> bool {
+        let superseded = self
+            .pending_user_message_edit
+            .as_ref()
+            .is_some_and(|edit| edit.is_superseded_by(&self.timeline));
+        if superseded {
+            self.pending_user_message_edit = None;
+        }
+        superseded
+    }
+
+    fn clear_pending_user_message_edit(
+        &mut self,
+        session_id: &VibexSessionId,
+        user_sequence: i64,
+        submitted_at_ms: i64,
+    ) -> bool {
+        let matches = |edit: &PendingUserMessageEdit| {
+            edit.source_session_id == *session_id
+                && edit.user_sequence == user_sequence
+                && edit.submitted_at_ms == submitted_at_ms
+        };
+        if self.view_session_id.as_ref() == Some(session_id)
+            || self.timeline.session_id.as_ref() == Some(session_id)
+        {
+            if self
+                .view
+                .pending_user_message_edit
+                .as_ref()
+                .is_some_and(matches)
+            {
+                self.view.pending_user_message_edit = None;
+                self.view.conversation_turns_cache_key = None;
+                return true;
+            }
+            return false;
+        }
+        if let Some(view) = self.session_views.get_mut(session_id.as_str())
+            && view.pending_user_message_edit.as_ref().is_some_and(matches)
+        {
+            view.pending_user_message_edit = None;
+            view.conversation_turns_cache_key = None;
+            return true;
+        }
+        false
     }
 
     fn session_view_timeline(&self, session_id: &VibexSessionId) -> Option<&TimelineModel> {
@@ -46114,7 +46179,10 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         had_view: bool,
     ) -> Option<TimelineResume> {
-        if !had_view || self.timeline.session_id.as_ref() != Some(session_id) {
+        if !had_view
+            || self.timeline.session_id.as_ref() != Some(session_id)
+            || self.pending_user_message_edit.is_some()
+        {
             return None;
         }
         if !self.timeline.needs_authoritative_refetch {
@@ -46909,11 +46977,14 @@ impl VibexWorkbench {
                     .map_or(gap_sequence, |existing| existing.min(gap_sequence)),
             );
         }
+        let previous_item_count = self.timeline.items.len();
         let changed = self.timeline.apply_live_batch(events);
         if let Some(updates) = load_updates {
             updates.borrow_mut().advance(self.timeline.revision);
         }
         let optimistic_reconciled = changed > 0 && self.reconcile_optimistic_user_message();
+        let pending_edit_reconciled = changed > 0 && self.reconcile_pending_user_message_edit();
+        let timeline_truncated = self.timeline.items.len() < previous_item_count;
         if changed > 0 {
             // A view that still owes an authoritative refetch is not the
             // session's tail — it fell behind the live stream — so its last
@@ -46946,6 +47017,7 @@ impl VibexWorkbench {
             }
             let mut streaming_cache_update = None;
             if !self.view.timeline.needs_authoritative_refetch
+                && self.view.pending_user_message_edit.is_none()
                 && let Some(updates) = streaming_updates.as_deref()
                 && let Some(update) = with_detached_conversation_turns_render_cache(
                     &mut self.view.conversation_turns_cache,
@@ -46963,6 +47035,7 @@ impl VibexWorkbench {
                     Some(self.current_conversation_turns_cache_key());
                 streaming_cache_update = Some(update);
             } else if !self.view.timeline.needs_authoritative_refetch
+                && self.view.pending_user_message_edit.is_none()
                 && let Some(updates) = reasoning_updates.as_deref()
                 && let Some(update) = with_detached_conversation_turns_render_cache(
                     &mut self.view.conversation_turns_cache,
@@ -46981,7 +47054,11 @@ impl VibexWorkbench {
                 self.conversation_turns_cache_key =
                     Some(self.current_conversation_turns_cache_key());
                 streaming_cache_update = Some(update);
-            } else if updates_existing_item || optimistic_reconciled {
+            } else if updates_existing_item
+                || optimistic_reconciled
+                || pending_edit_reconciled
+                || timeline_truncated
+            {
                 // A batch this concrete path cannot place — a tool update
                 // replacing its own row, an edit, a reconciled optimistic
                 // message — is projected from the timeline it arrived in.
@@ -47007,6 +47084,8 @@ impl VibexWorkbench {
             }
             let content_extent_changed = if let Some(update) = streaming_cache_update.as_ref() {
                 self.refresh_last_timeline_size_incrementally(update)
+            } else if pending_edit_reconciled || timeline_truncated {
+                self.rebuild_timeline_sizes()
             } else if let Some((previous_turn_count, previous_turn_id)) = text_append_tail.as_ref()
             {
                 self.streaming_row_state = None;
@@ -58444,6 +58523,15 @@ impl VibexWorkbench {
             ..
         } = message;
         let submitted_at_ms = unix_timestamp_ms();
+        let replaced_item_id = self
+            .timeline
+            .items
+            .iter()
+            .find(|item| {
+                item.sequence == user_sequence
+                    && matches!(&item.payload, TimelinePayload::UserMessage(_))
+            })
+            .map(|item| item.id.clone());
         let editing_turn_id = self
             .inline_user_message_edit
             .take()
@@ -58452,10 +58540,12 @@ impl VibexWorkbench {
             mentions: mentions.clone(),
             source_session_id: source_session_id.clone(),
             user_sequence,
+            replaced_item_id,
             submitted_at_ms,
             text: text.clone(),
             attachments: attachments.clone(),
         });
+        self.streaming_row_state = None;
         self.set_session_turn_pending(&source_session_id, true);
         let turn_generation = self.begin_session_turn_generation(&source_session_id);
         self.agent_error = None;
@@ -58531,8 +58621,15 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.pending_user_message_edit = None;
-                    this.rebuild_timeline_sizes();
+                    if this.clear_pending_user_message_edit(
+                        &selected_source_session_id,
+                        user_sequence,
+                        submitted_at_ms,
+                    ) && (this.view_session_id.as_ref() == Some(&selected_source_session_id)
+                        || this.timeline.session_id.as_ref() == Some(&selected_source_session_id))
+                    {
+                        this.rebuild_timeline_sizes();
+                    }
                     if this.session_turn_generation(&selected_source_session_id) != turn_generation
                     {
                         cx.notify();
@@ -157969,6 +158066,7 @@ Intro paragraph.
             mentions: Vec::new(),
             source_session_id: session_id,
             user_sequence: 7,
+            replaced_item_id: Some(timeline.items[0].id.clone()),
             submitted_at_ms: 20,
             text: "edited prompt".into(),
             attachments: vec![attachment.clone()],
@@ -157992,6 +158090,129 @@ Intro paragraph.
         assert_eq!(turns.len(), 1);
         assert!(!turns[0].complete);
         assert!(turns[0].conclusion_row.is_none());
+    }
+
+    #[test]
+    fn pending_user_message_edit_reconciles_when_live_replacement_truncates_old_tail() {
+        let session_id = VibexSessionId::parse("session_pending_edit_live").unwrap();
+        let timeline_item =
+            |sequence: i64, timestamp_ms: i64, source: TimelineSource, payload: TimelinePayload| {
+                let kind = payload.kind();
+                TimelineItem {
+                    id: TimelineItemId::new(),
+                    session_id: session_id.clone(),
+                    sequence,
+                    timestamp_ms,
+                    source,
+                    kind,
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                    payload,
+                }
+            };
+        let mut timeline = TimelineModel::default();
+        let original_user = timeline_item(
+            7,
+            10,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "old prompt".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        let original_user_id = original_user.id.clone();
+        timeline.replace_authoritative(
+            session_id.clone(),
+            [
+                original_user,
+                timeline_item(
+                    8,
+                    11,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: "old response".into(),
+                        is_final: true,
+                    }),
+                ),
+                timeline_item(
+                    9,
+                    12,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: "old follow-up".into(),
+                        is_final: true,
+                    }),
+                ),
+            ],
+        );
+        let pending = PendingUserMessageEdit {
+            mentions: Vec::new(),
+            source_session_id: session_id.clone(),
+            user_sequence: 7,
+            replaced_item_id: Some(original_user_id),
+            submitted_at_ms: 20,
+            text: "edited prompt".into(),
+            attachments: Vec::new(),
+        };
+
+        assert!(!pending.is_superseded_by(&timeline));
+
+        let replacement_user = timeline_item(
+            7,
+            21,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "edited prompt".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        let new_delta = timeline_item(
+            8,
+            22,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "streaming new answer".into(),
+                is_final: false,
+            }),
+        );
+        let changed = timeline.apply_live_batch([
+            TimelineLiveEvent {
+                session_id: session_id.clone(),
+                sequence: replacement_user.sequence,
+                item: replacement_user,
+            },
+            TimelineLiveEvent {
+                session_id: session_id.clone(),
+                sequence: new_delta.sequence,
+                item: new_delta,
+            },
+        ]);
+        assert_eq!(changed, 2);
+        assert!(
+            pending.is_superseded_by(&timeline),
+            "pending edit must clear once the authoritative replacement user row lands so live streaming deltas render immediately"
+        );
+        assert_eq!(
+            timeline
+                .items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>(),
+            vec![7, 8],
+            "stale tail rows after the replaced user sequence must be truncated"
+        );
+        assert!(matches!(
+            &timeline.items[1].payload,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text,
+                is_final: false,
+            }) if text == "streaming new answer"
+        ));
     }
 
     #[test]

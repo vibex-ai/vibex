@@ -76,6 +76,21 @@ impl TimelineLoadUpdates {
     pub(super) fn record(&mut self, events: &[TimelineLiveEvent], revision: u64) {
         self.invalidated |= self.revision != revision;
         for event in events {
+            let replaced_user_turn = matches!(
+                event.item.payload,
+                vibex_core::TimelinePayload::UserMessage(_)
+            ) && (self
+                .items
+                .get(&event.sequence)
+                .is_some_and(|prev| prev.id != event.item.id)
+                || self
+                    .items
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&max_seq| max_seq > event.sequence));
+            if replaced_user_turn {
+                let _ = self.items.split_off(&(event.sequence + 1));
+            }
             self.items.insert(event.sequence, event.item.clone());
         }
     }
@@ -264,6 +279,7 @@ impl VibexWorkbench {
             }
             prepared.timeline.revision = self.timeline.revision.wrapping_add(1);
             self.timeline = prepared.timeline;
+            self.reconcile_pending_user_message_edit();
             self.timeline_item_index.get_mut().invalidate();
             self.invalidate_agent_generation_output_estimate();
             self.invalidate_agent_generation_compaction_count();
@@ -287,6 +303,7 @@ impl VibexWorkbench {
             // The rows did not move, so the same leading end is described by
             // whichever read last looked at it.
             self.timeline.leading_turn_start = prepared.leading_turn_start;
+            self.reconcile_pending_user_message_edit();
         }
         self.timeline_has_older = prepared.timeline_has_older;
         self.timeline_live_gap_sequence = if self.timeline.needs_authoritative_refetch {
