@@ -6468,6 +6468,72 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn create_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .create_direct_topic(&bot_id, title)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn rename_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        title: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .rename_direct_topic(&bot_id, &session_id, title)
+                .map_err(Into::into)
+        })
+    }
+
+    fn archive_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .archive_direct_topic(&bot_id, &session_id, archived)
+                .map_err(Into::into)
+        })
+    }
+
+    fn fork_btw_to_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .fork_btw_to_topic(&bot_id, &source_session_id, question, answer)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -7753,6 +7819,85 @@ impl crate::ForgeBackend for NativeBackend {
         Box::pin(async move {
             forge
                 .list_steward_workflows(repo_key.as_deref(), active_only, limit)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_workflows(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeWorkflowDefinition>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_workflows(workspace_id.as_ref(), repo)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn dispatch_workflow(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::DispatchWorkflowInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .dispatch_workflow(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_ci_run(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CancelCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .cancel_ci_run(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_check_annotations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCheckAnnotation>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_check_annotations(workspace_id.as_ref(), repo, run_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn triage_ci_run(
+        &self,
+        input: vibex_core::TriageCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::CiTriageOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.triage_ci_run(input).await.map_err(Into::into) })
+    }
+
+    fn create_release_draft(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateReleaseDraftInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .create_release_draft(&idempotency_key, input)
+                .await
                 .map_err(Into::into)
         })
     }

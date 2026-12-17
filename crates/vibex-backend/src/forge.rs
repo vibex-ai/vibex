@@ -306,4 +306,40 @@ pub trait ForgeBackend: BackendBound {
         active_only: bool,
         limit: u32,
     ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>>;
+
+    fn list_workflows(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeWorkflowDefinition>>;
+
+    fn dispatch_workflow(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::DispatchWorkflowInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn cancel_ci_run(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CancelCiRunInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn list_check_annotations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCheckAnnotation>>;
+
+    fn triage_ci_run(
+        &self,
+        input: vibex_core::TriageCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::CiTriageOutcome>;
+
+    fn create_release_draft(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateReleaseDraftInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
 }

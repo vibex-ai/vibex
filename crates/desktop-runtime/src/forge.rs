@@ -13,24 +13,25 @@ use vibex_core::{
     AddForgeReactionInput, AddProjectDraftIssueInput, AiPrReviewOutcome, AutomationRuleMode,
     BindRepoStewardInput, BindRepoStewardOutcome, BotForgeRepoGrant, BotId, BotIssueRef, BotItem,
     BotItemStatus, BotPrWatchSignal, BotTodayForgeHighlights, BotTodayForgeItem,
-    BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery,
-    ChangeRequestPage, ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
-    CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
-    DispatchIssueToBotInput, DispatchedBotItemSummary, DraftChangeRequestInput,
+    BranchForgeLifecycle, BranchForgeStatus, CancelCiRunInput, ChangeRequestDetail,
+    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState, ChangeRequestSummary,
+    CheckRollupState, CiRunListQuery, CiRunPage, CiTriageOutcome, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, CreateReleaseDraftInput, DispatchIssueToBotInput,
+    DispatchWorkflowInput, DispatchedBotItemSummary, DraftChangeRequestInput,
     DraftChangeRequestOutcome, EffectiveBotRepoAccess, ForgeActionReceipt, ForgeActionState,
-    ForgeAutomationRun, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
-    ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
-    ForgeReactionTargetKind, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoAccessLevel, ForgeRepoConventions, ForgeRepoLabel, ForgeRepoRef, ForgeReviewDraft,
-    ForgeStewardWorkflow, ForgeWorkspaceBinding, GitWorktreeCreateRequest,
-    GitWorktreeDiscardRequest, IssueListQuery, IssuePage, LinkSessionForgeInput,
-    MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer, MergeCleanupStatus,
-    PostCommentInput, PreviewPrInput, PreviewPrOutcome, ProjectId, RedactedLogTail,
-    ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput, ReviewStrictness,
-    RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
-    UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
-    WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
+    ForgeAutomationRun, ForgeCapabilities, ForgeCheckAnnotation, ForgeDiffFile, ForgeEntityKind,
+    ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength,
+    ForgeProjectBoard, ForgeReactionTargetKind, ForgeReadiness, ForgeReleaseDetail,
+    ForgeReleaseSummary, ForgeRepoAccessLevel, ForgeRepoConventions, ForgeRepoLabel, ForgeRepoRef,
+    ForgeReviewDraft, ForgeStewardWorkflow, ForgeWorkflowDefinition, ForgeWorkspaceBinding,
+    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
+    LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
+    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, ProjectId,
+    RedactedLogTail, ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput,
+    ReviewStrictness, RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput,
+    SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    TriageCiRunInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError,
+    VibexResult, VibexSessionId, WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
@@ -1384,6 +1385,180 @@ impl ForgeHandle {
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { ci.rerun_ci(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_repo(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    ) -> VibexResult<ForgeRepoRef> {
+        let (resolved, _) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        Ok(resolved)
+    }
+
+    pub async fn list_workflows(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    ) -> VibexResult<Vec<ForgeWorkflowDefinition>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider
+            .ci_runs()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "CI not supported"))?;
+        ci.list_workflows(&repo, &ctx)
+            .await
+            .map_err(ForgeError::into_vibex_error)
+    }
+
+    pub async fn list_check_annotations(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> VibexResult<Vec<ForgeCheckAnnotation>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider
+            .ci_runs()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "CI not supported"))?;
+        ci.list_check_annotations(&repo, run_id, &ctx)
+            .await
+            .map_err(ForgeError::into_vibex_error)
+    }
+
+    pub async fn dispatch_workflow(
+        &self,
+        idempotency_key: &str,
+        input: DispatchWorkflowInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        if !input.human_confirmed {
+            let mode = self
+                .get_repo_steward(&repo.repo_key())
+                .ok()
+                .flatten()
+                .map(|b| b.policy.workflow_dispatch)
+                .unwrap_or(AutomationRuleMode::DraftOrAsk);
+            match mode {
+                AutomationRuleMode::Off => {
+                    return Err(VibexError::permission(
+                        "forge_workflow_dispatch_disabled",
+                        "workflow_dispatch is disabled by repository automation policy",
+                    ));
+                }
+                AutomationRuleMode::DraftOrAsk => {
+                    return Err(VibexError::permission(
+                        "forge_workflow_dispatch_requires_approval",
+                        "workflow_dispatch requires explicit owner confirmation under DraftOrAsk policy",
+                    ));
+                }
+                AutomationRuleMode::Auto => {}
+            }
+        }
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider.ci_runs().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "workflow dispatch not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "dispatch_workflow",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { ci.dispatch_workflow(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn cancel_ci_run(
+        &self,
+        idempotency_key: &str,
+        input: CancelCiRunInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let run_id = input.run_id;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider.ci_runs().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "CI cancel not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "cancel_ci_run",
+            &repo,
+            Some(run_id),
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { ci.cancel_ci_run(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn triage_ci_run(&self, input: TriageCiRunInput) -> VibexResult<CiTriageOutcome> {
+        crate::forge_ci::triage_failed_ci_run(self, input).await
+    }
+
+    pub async fn create_release_draft(
+        &self,
+        idempotency_key: &str,
+        mut input: CreateReleaseDraftInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        // Automated release creation always remains a draft until a human publishes it.
+        input.draft = true;
+        let repo = input.repo.clone();
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let rel = provider.releases().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "release drafts not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "create_release_draft",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { rel.create_release_draft(input_ref, &ctx).await })
             },
         )
         .await
@@ -3534,6 +3709,17 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 self.get_failed_log_tail(workspace_id.as_ref(), repo, run_id, max_bytes)
                     .await?,
             )),
+            A::ListWorkflows { workspace_id, repo } => encode(serde_json::to_value(
+                self.list_workflows(workspace_id.as_ref(), repo).await?,
+            )),
+            A::ListCheckAnnotations {
+                workspace_id,
+                repo,
+                run_id,
+            } => encode(serde_json::to_value(
+                self.list_check_annotations(workspace_id.as_ref(), repo, run_id)
+                    .await?,
+            )),
             A::ListReleases {
                 workspace_id,
                 repo,
@@ -3621,6 +3807,27 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.rerun_ci(&idempotency_key, input).await?,
+            )),
+            A::DispatchWorkflow {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.dispatch_workflow(&idempotency_key, input).await?,
+            )),
+            A::CancelCiRun {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.cancel_ci_run(&idempotency_key, input).await?,
+            )),
+            A::TriageCiRun { input } => {
+                encode(serde_json::to_value(self.triage_ci_run(input).await?))
+            }
+            A::CreateReleaseDraft {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.create_release_draft(&idempotency_key, input).await?,
             )),
             A::UpdateForgeEntity {
                 idempotency_key,

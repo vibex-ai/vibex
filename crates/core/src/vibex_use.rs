@@ -974,10 +974,16 @@ pub enum VibexUseTool {
     ForgeRerunCi,
     ForgeRunAiReview,
     ForgeDraftPrDescription,
+    ForgeListWorkflows,
+    ForgeDispatchWorkflow,
+    ForgeCancelCiRun,
+    ForgeListCheckAnnotations,
+    ForgeTriageCiRun,
+    ForgeCreateReleaseDraft,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 69] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1041,6 +1047,12 @@ impl VibexUseTool {
         Self::ForgeRerunCi,
         Self::ForgeRunAiReview,
         Self::ForgeDraftPrDescription,
+        Self::ForgeListWorkflows,
+        Self::ForgeDispatchWorkflow,
+        Self::ForgeCancelCiRun,
+        Self::ForgeListCheckAnnotations,
+        Self::ForgeTriageCiRun,
+        Self::ForgeCreateReleaseDraft,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1108,6 +1120,12 @@ impl VibexUseTool {
             Self::ForgeRerunCi => "vibex_forge_rerun_ci",
             Self::ForgeRunAiReview => "vibex_forge_run_ai_review",
             Self::ForgeDraftPrDescription => "vibex_forge_draft_pr_description",
+            Self::ForgeListWorkflows => "vibex_forge_list_workflows",
+            Self::ForgeDispatchWorkflow => "vibex_forge_dispatch_workflow",
+            Self::ForgeCancelCiRun => "vibex_forge_cancel_ci_run",
+            Self::ForgeListCheckAnnotations => "vibex_forge_list_check_annotations",
+            Self::ForgeTriageCiRun => "vibex_forge_triage_ci_run",
+            Self::ForgeCreateReleaseDraft => "vibex_forge_create_release_draft",
         }
     }
 
@@ -1159,6 +1177,12 @@ impl VibexUseTool {
                 | Self::ForgeRerunCi
                 | Self::ForgeRunAiReview
                 | Self::ForgeDraftPrDescription
+                | Self::ForgeListWorkflows
+                | Self::ForgeDispatchWorkflow
+                | Self::ForgeCancelCiRun
+                | Self::ForgeListCheckAnnotations
+                | Self::ForgeTriageCiRun
+                | Self::ForgeCreateReleaseDraft
         )
     }
 
@@ -1188,6 +1212,8 @@ impl VibexUseTool {
                 | Self::ForgeGetFailedCiLog
                 | Self::ForgeListLabels
                 | Self::ForgeDraftPrDescription
+                | Self::ForgeListWorkflows
+                | Self::ForgeListCheckAnnotations
         )
     }
 
@@ -1607,6 +1633,28 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         VibexUseTool::ForgeDraftPrDescription => {
             "Draft a structured Pull Request title, summary, and honest Change Readiness section \
              (verified tests, skipped/degraded checks, potential risks) from local commits and diffstat."
+        }
+        VibexUseTool::ForgeListWorkflows => {
+            "List CI workflow definitions (GitHub Actions workflows) configured for a repository."
+        }
+        VibexUseTool::ForgeDispatchWorkflow => {
+            "Trigger a manual CI workflow run (workflow_dispatch) on a target branch or tag. \
+             Strictly gated by repository workflow_dispatch policy (defaults to owner approval)."
+        }
+        VibexUseTool::ForgeCancelCiRun => {
+            "Cancel an in-progress or queued CI workflow run. Subject to Bot repository write policy."
+        }
+        VibexUseTool::ForgeListCheckAnnotations => {
+            "Fetch structured check-run failure annotations (file, line, level, message) for a CI run."
+        }
+        VibexUseTool::ForgeTriageCiRun => {
+            "Run two-stage CI failure triage (check annotations + redacted log tail + same-SHA \
+             history) to classify transient flakes vs code regressions vs permission errors, and \
+             optionally execute policy-authorized bounded flake reruns."
+        }
+        VibexUseTool::ForgeCreateReleaseDraft => {
+            "Create a draft GitHub release (always draft=true for automated bots) with release notes. \
+             Subject to Bot repository write policy."
         }
     }
 }
@@ -2537,6 +2585,67 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "skippedChecks": { "type": "array", "items": { "type": "string" }, "description": "List of checks skipped or degraded." }
             },
             "required": ["repo"]
+        }),
+        VibexUseTool::ForgeListWorkflows => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo').")
+            },
+            "required": ["repo"]
+        }),
+        VibexUseTool::ForgeDispatchWorkflow => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "workflowId": string("Workflow file name (e.g. 'ci.yml'), path, or numeric workflow ID."),
+                "gitRef": string("Target branch or tag ref (e.g. 'main')."),
+                "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional workflow_dispatch key/value string inputs." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "workflowId", "gitRef"]
+        }),
+        VibexUseTool::ForgeCancelCiRun => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "runId": { "type": "integer", "minimum": 1, "description": "CI workflow run ID to cancel." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "runId"]
+        }),
+        VibexUseTool::ForgeListCheckAnnotations => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "runId": { "type": "integer", "minimum": 1, "description": "CI workflow run ID whose failed check annotations to inspect." }
+            },
+            "required": ["repo", "runId"]
+        }),
+        VibexUseTool::ForgeTriageCiRun => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "runId": { "type": "integer", "minimum": 1, "description": "Failed CI workflow run ID to triage." },
+                "branch": string("Optional branch name of the failed run."),
+                "headSha": string("Optional commit SHA of the failed run."),
+                "workflowName": string("Optional workflow display name."),
+                "prNumber": { "type": "integer", "minimum": 1, "description": "Optional associated PR number if this run belongs to a PR." },
+                "autoExecute": { "type": "boolean", "description": "Whether to execute policy-authorized actions such as bounded flake reruns (default: false)." }
+            },
+            "required": ["repo", "runId"]
+        }),
+        VibexUseTool::ForgeCreateReleaseDraft => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "tagName": string("Git tag name for the release draft (e.g. 'v0.1.19')."),
+                "targetCommitish": string("Optional branch or commit SHA for the tag."),
+                "title": string("Release draft title."),
+                "notes": string("Markdown release notes body."),
+                "prerelease": { "type": "boolean", "description": "Mark release draft as pre-release (default: false)." },
+                "idempotencyKey": string("Optional deterministic idempotency key.")
+            },
+            "required": ["repo", "tagName", "title", "notes"]
         }),
     }
 }

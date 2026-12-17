@@ -16,14 +16,15 @@ use std::pin::Pin;
 use sha2::{Digest, Sha256};
 use vibex_core::{
     AutomationRuleMode, BotId, BotInputAuthority, BotOfferCard, ChangeRequestListQuery,
-    ChangeRequestState, CheckRollupState, CiRunListQuery, ForgeAutomationPolicyDecision,
-    ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor, IssueListQuery, RepoActorTrust,
-    RepoEventStreamKind, RepoStewardBinding, RepoStewardEvent, ReviewCommentAuthorKind,
-    RunAiPrReviewInput, VibexResult, classify_review_comment_author,
+    ChangeRequestState, CheckRollupState, CiRunListQuery, CiTriageAction,
+    ForgeAutomationPolicyDecision, ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor,
+    IssueListQuery, RepoActorTrust, RepoEventStreamKind, RepoStewardBinding, RepoStewardEvent,
+    ReviewCommentAuthorKind, RunAiPrReviewInput, TriageCiRunInput, VibexResult,
+    classify_review_comment_author,
 };
 use vibex_db::{BotRepository, ForgeStewardRepository, open_database};
 
-use crate::{BotHandle, ForgeHandle, forge_workflow};
+use crate::{BotHandle, ForgeHandle, forge_ci, forge_workflow};
 
 /// Summary returned by one `RepoEventWatcher` poll tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,6 +53,12 @@ pub struct StewardDispatchPayload {
 
 pub type StewardDispatchFuture<'a> = Pin<Box<dyn Future<Output = VibexResult<()>> + Send + 'a>>;
 
+enum StewardHookDisposition {
+    WakeBot,
+    WakeBotWithPrompt(String),
+    SkipWakeBot,
+}
+
 /// Executes one incremental poll pass across all enabled L3 repository stewards
 /// and wakes each repository's primary steward Bot for newly detected events.
 pub async fn poll_steward_repos_once(
@@ -74,16 +81,23 @@ pub async fn poll_steward_repos_once(
                 "waking repo steward bot for forge event"
             );
 
-            // Execute M4 real AI PR review & M5 persisted workflow state transitions
-            // directly in runtime before waking the steward Bot.
+            // Execute M4 real AI PR review, M5 persisted workflow state transitions,
+            // and M6 two-stage CI flake triage directly in runtime before waking the steward Bot.
+            let mut prompt_to_send = payload.prompt.clone();
             if let Ok(Some(binding)) = forge.get_repo_steward(&payload.repo_key) {
-                run_runtime_steward_hooks(&forge, &bots, &binding, &payload).await;
+                match run_runtime_steward_hooks(&forge, &bots, &binding, &payload).await {
+                    StewardHookDisposition::SkipWakeBot => return Ok(()),
+                    StewardHookDisposition::WakeBotWithPrompt(override_prompt) => {
+                        prompt_to_send = override_prompt;
+                    }
+                    StewardHookDisposition::WakeBot => {}
+                }
             }
 
             bots.send_bot_message(
                 &payload.bot_id,
                 None,
-                payload.prompt,
+                prompt_to_send,
                 Vec::new(),
                 &payload.sender_label,
                 "github_steward_event",
@@ -101,11 +115,12 @@ async fn run_runtime_steward_hooks(
     bots: &BotHandle,
     binding: &RepoStewardBinding,
     payload: &StewardDispatchPayload,
-) {
+) -> StewardHookDisposition {
     match &payload.event {
         RepoStewardEvent::IssueOpened { number, title, .. } => {
             let _ =
                 forge_workflow::on_issue_opened(forge, binding, *number, title, false, None).await;
+            StewardHookDisposition::WakeBot
         }
         RepoStewardEvent::PrOpenedOrReady {
             repo,
@@ -150,6 +165,7 @@ async fn run_runtime_steward_hooks(
                 };
                 let _ = bots.record_offer(&binding.bot_id, card);
             }
+            StewardHookDisposition::WakeBot
         }
         RepoStewardEvent::PrSynchronized { repo, number, .. }
             if binding.policy.pr_ai_review != AutomationRuleMode::Off =>
@@ -165,6 +181,7 @@ async fn run_runtime_steward_hooks(
                     changed_files_filter: Vec::new(),
                 })
                 .await;
+            StewardHookDisposition::WakeBot
         }
         RepoStewardEvent::PrReviewCommented {
             number,
@@ -181,12 +198,73 @@ async fn run_runtime_steward_hooks(
                 Some(thread_id.as_str()),
                 body,
             );
+            StewardHookDisposition::WakeBot
         }
         RepoStewardEvent::PrMergeConflictDetected {
             number, head_sha, ..
         } => {
             let _ =
                 forge_workflow::on_pr_conflict_detected(forge, binding, *number, "main", head_sha);
+            StewardHookDisposition::WakeBot
+        }
+        RepoStewardEvent::CiRunFailed {
+            repo,
+            run_id,
+            workflow_name,
+            branch,
+            pr_number,
+            head_sha,
+            html_url,
+        } => {
+            let Ok(outcome) = forge
+                .triage_ci_run(TriageCiRunInput {
+                    workspace_id: binding.primary_workspace_id.clone(),
+                    repo: Some(repo.clone()),
+                    run_id: *run_id,
+                    branch: Some(branch.clone()),
+                    head_sha: Some(head_sha.clone()),
+                    workflow_name: Some(workflow_name.clone()),
+                    pr_number: *pr_number,
+                    event_name: None,
+                    auto_execute: true,
+                })
+                .await
+            else {
+                return StewardHookDisposition::WakeBot;
+            };
+            match outcome.action_taken {
+                CiTriageAction::AutoReranFlake => {
+                    // Flake auto-reran cleanly; skip waking an expensive coding LLM.
+                    StewardHookDisposition::SkipWakeBot
+                }
+                CiTriageAction::OfferedFlakeRerun => {
+                    let card = forge_ci::build_flake_rerun_offer_card(repo, &outcome);
+                    let _ = bots.record_offer(&binding.bot_id, card);
+                    StewardHookDisposition::SkipWakeBot
+                }
+                CiTriageAction::OfferedDefaultBranchFix => {
+                    let card = forge_ci::build_default_branch_fix_offer_card(repo, &outcome);
+                    let _ = bots.record_offer(&binding.bot_id, card);
+                    StewardHookDisposition::SkipWakeBot
+                }
+                CiTriageAction::DispatchedDefaultBranchFix => {
+                    StewardHookDisposition::WakeBotWithPrompt(
+                        forge_ci::build_default_branch_bug_detective_prompt(
+                            binding, &outcome, html_url,
+                        ),
+                    )
+                }
+                CiTriageAction::NoAction
+                    if outcome.is_default_branch
+                        && binding.policy.ci_watch_default_branch == AutomationRuleMode::Off =>
+                {
+                    StewardHookDisposition::SkipWakeBot
+                }
+                _ => StewardHookDisposition::WakeBotWithPrompt(format!(
+                    "{}\n\n[Stage-2 CI Triage Summary]\n{}",
+                    payload.prompt, outcome.summary
+                )),
+            }
         }
         RepoStewardEvent::PrReadyToMerge {
             number, head_sha, ..
@@ -204,11 +282,13 @@ async fn run_runtime_steward_hooks(
                 let card = offer.to_card(&bot.accepted_offers);
                 let _ = bots.record_offer(&binding.bot_id, card);
             }
+            StewardHookDisposition::WakeBot
         }
         RepoStewardEvent::PrMerged { repo, number, .. } => {
             let _ = forge_workflow::complete_post_merge_closure(forge, repo, *number).await;
+            StewardHookDisposition::WakeBot
         }
-        _ => {}
+        _ => StewardHookDisposition::WakeBot,
     }
 }
 
@@ -942,7 +1022,8 @@ async fn poll_ci_stream(
 
     let seen: HashSet<&str> = cursor.last_seen_ids.iter().map(String::as_str).collect();
     let ci_enabled = binding.policy.ci_triage_and_rerun_flake != AutomationRuleMode::Off
-        || binding.policy.ci_auto_fix_pr != AutomationRuleMode::Off;
+        || binding.policy.ci_auto_fix_pr != AutomationRuleMode::Off
+        || binding.policy.ci_watch_default_branch != AutomationRuleMode::Off;
     let mut events = Vec::new();
 
     if ci_enabled {
@@ -1748,6 +1829,88 @@ mod tests {
             .resolve_bot_repo_access(&bot_id, &repo.repo_key())
             .expect("resolve denied");
         assert_eq!(denied.access_level, vibex_core::ForgeRepoAccessLevel::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_branch_ci_patrol_detects_failures_when_only_ci_watch_default_branch_enabled() {
+        let (dir, mock, forge, bot_id, repo) = setup_steward_fixture(None);
+
+        // Disable PR/flake CI rules and enable ONLY default-branch CI patrol.
+        let mut policy = vibex_core::RepoAutomationPolicy::default();
+        policy.ci_triage_and_rerun_flake = AutomationRuleMode::Off;
+        policy.ci_auto_fix_pr = AutomationRuleMode::Off;
+        policy.ci_watch_default_branch = AutomationRuleMode::DraftOrAsk;
+        forge
+            .bind_repo_steward(vibex_core::BindRepoStewardInput {
+                repo: repo.clone(),
+                bot_id,
+                primary_project_id: None,
+                primary_workspace_id: None,
+                account_login: Some("peatboy".to_string()),
+                also_grant_project: false,
+                policy: Some(policy),
+                poll_interval_secs: Some(30),
+                daily_budget_micro_usd: None,
+                max_concurrent_workers: Some(2),
+            })
+            .expect("rebind with default-branch CI watch only");
+
+        let t1 = 1_776_000_000_000_i64;
+        // Tick 1: cold seed all streams.
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json("run", "[]");
+
+        let seed = poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("seed");
+        assert_eq!(seed.cold_starts_seeded, 3);
+
+        // Tick 2: a failing CI run appears on `main`.
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json(
+            "run",
+            r#"[{"databaseId":988,"name":"CI","headBranch":"main","headSha":"deadbeef","event":"push","status":"completed","conclusion":"failure","url":"https://github.com/vibex-ai/vibex/actions/runs/988","createdAt":"2026-12-17T01:00:00Z","updatedAt":"2026-12-17T01:01:00Z"}]"#,
+        );
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<RepoStewardEvent>::new()));
+        let captured_ref = captured.clone();
+        let report = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |payload| {
+            let captured_ref = captured_ref.clone();
+            Box::pin(async move {
+                captured_ref.lock().expect("lock").push(payload.event);
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 2");
+
+        assert_eq!(report.events_detected, 1);
+        assert_eq!(report.events_dispatched, 1);
+        let events = captured.lock().expect("lock");
+        assert!(matches!(
+            &events[0],
+            RepoStewardEvent::CiRunFailed {
+                run_id: 988,
+                branch,
+                ..
+            } if branch == "main"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

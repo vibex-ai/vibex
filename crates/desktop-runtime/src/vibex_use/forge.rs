@@ -6,16 +6,19 @@
 //! approval cards, and routes `policy_auto_write` mutations through
 //! `ForgeHandle`'s idempotent action ledger.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vibex_core::{
-    AddForgeReactionInput, AutomationRuleMode, BotOfferCard, ChangeRequestListQuery,
-    CiRunListQuery, CreateChangeRequestInput, DraftChangeRequestInput, EffectiveBotRepoAccess,
-    ForgeEntityKind, ForgeLinkSource, ForgeLinkStrength, ForgeReactionEmoji,
-    ForgeReactionTargetKind, ForgeRepoRef, IssueListQuery, LinkSessionForgeInput, PostCommentInput,
-    ReplyReviewThreadInput, RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, UpdateForgeEntityInput, VibexError,
-    VibexResult, VibexSessionId, VibexUseActor, VibexUseTool, WorkspaceId,
+    AddForgeReactionInput, AutomationRuleMode, BotOfferCard, CancelCiRunInput,
+    ChangeRequestListQuery, CiRunListQuery, CreateChangeRequestInput, CreateReleaseDraftInput,
+    DispatchWorkflowInput, DraftChangeRequestInput, EffectiveBotRepoAccess, ForgeEntityKind,
+    ForgeLinkSource, ForgeLinkStrength, ForgeReactionEmoji, ForgeReactionTargetKind, ForgeRepoRef,
+    IssueListQuery, LinkSessionForgeInput, PostCommentInput, ReplyReviewThreadInput, RerunCiInput,
+    ReviewEvent, ReviewStrictness, RunAiPrReviewInput, SetReviewThreadResolvedInput,
+    SubmitReviewInput, TriageCiRunInput, UpdateForgeEntityInput, VibexError, VibexResult,
+    VibexSessionId, VibexUseActor, VibexUseTool, WorkspaceId,
 };
 use vibex_forge::{infer_forge_kind, normalize_forge_host};
 
@@ -74,6 +77,18 @@ impl VibexUseService {
             VibexUseTool::ForgeRunAiReview => self.forge_run_ai_review(actor, arguments).await,
             VibexUseTool::ForgeDraftPrDescription => {
                 self.forge_draft_pr_description(actor, arguments).await
+            }
+            VibexUseTool::ForgeListWorkflows => self.forge_list_workflows(actor, arguments).await,
+            VibexUseTool::ForgeDispatchWorkflow => {
+                self.forge_dispatch_workflow(actor, arguments).await
+            }
+            VibexUseTool::ForgeCancelCiRun => self.forge_cancel_ci_run(actor, arguments).await,
+            VibexUseTool::ForgeListCheckAnnotations => {
+                self.forge_list_check_annotations(actor, arguments).await
+            }
+            VibexUseTool::ForgeTriageCiRun => self.forge_triage_ci_run(actor, arguments).await,
+            VibexUseTool::ForgeCreateReleaseDraft => {
+                self.forge_create_release_draft(actor, arguments).await
             }
             _ => Err(VibexError::validation(
                 "forge_tool_unknown",
@@ -911,6 +926,225 @@ impl VibexUseService {
             })
             .await?;
         serde_json::to_value(outcome).map_err(internal_encode_error)
+    }
+
+    async fn forge_list_workflows(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let (forge, repo, access, _) = self.resolve_forge_access(actor, &raw_repo, false)?;
+        let workflows = forge
+            .list_workflows(access.primary_workspace_id.as_ref(), Some(repo))
+            .await?;
+        serde_json::to_value(workflows).map_err(internal_encode_error)
+    }
+
+    async fn forge_list_check_annotations(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let run_id = required_u64(arguments, "runId")?;
+        let (forge, repo, access, _) = self.resolve_forge_access(actor, &raw_repo, false)?;
+        let annotations = forge
+            .list_check_annotations(access.primary_workspace_id.as_ref(), Some(repo), run_id)
+            .await?;
+        serde_json::to_value(annotations).map_err(internal_encode_error)
+    }
+
+    async fn forge_triage_ci_run(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let run_id = required_u64(arguments, "runId")?;
+        let requested_auto_execute = optional_bool(arguments, "autoExecute", false);
+        let (forge, repo, access, _) =
+            self.resolve_forge_access(actor, &raw_repo, requested_auto_execute)?;
+        // Only bots with policy_auto_write may execute automatic flake reruns directly.
+        let effective_auto_execute = requested_auto_execute && access.access_level.can_auto_write();
+        let outcome = forge
+            .triage_ci_run(TriageCiRunInput {
+                workspace_id: access.primary_workspace_id,
+                repo: Some(repo),
+                run_id,
+                branch: optional_string(arguments, "branch", 256),
+                head_sha: optional_string(arguments, "headSha", 128),
+                workflow_name: optional_string(arguments, "workflowName", 256),
+                pr_number: arguments
+                    .get("prNumber")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0),
+                event_name: None,
+                auto_execute: effective_auto_execute,
+            })
+            .await?;
+        serde_json::to_value(outcome).map_err(internal_encode_error)
+    }
+
+    async fn forge_dispatch_workflow(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let workflow_id = required_string(arguments, "workflowId", 256)?;
+        let git_ref = required_string(arguments, "gitRef", 256)?;
+        let mut inputs = BTreeMap::new();
+        if let Some(obj) = arguments.get("inputs").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(val_str) = v.as_str() {
+                    inputs.insert(k.clone(), val_str.to_string());
+                } else {
+                    inputs.insert(k.clone(), v.to_string());
+                }
+            }
+        }
+
+        let (forge, repo, access, bot) = self.resolve_forge_access(actor, &raw_repo, true)?;
+        let policy_mode = forge
+            .get_repo_steward(&repo.repo_key())
+            .ok()
+            .flatten()
+            .map(|b| b.policy.workflow_dispatch)
+            .unwrap_or(AutomationRuleMode::DraftOrAsk);
+
+        if policy_mode == AutomationRuleMode::Off {
+            return Err(VibexError::permission(
+                "forge_workflow_dispatch_disabled",
+                "workflow_dispatch is disabled by repository automation policy",
+            ));
+        }
+
+        let input = DispatchWorkflowInput {
+            repo: repo.clone(),
+            workflow_id: workflow_id.clone(),
+            git_ref: git_ref.clone(),
+            inputs,
+            human_confirmed: false,
+        };
+
+        // Always require explicit owner approval when policy is DraftOrAsk OR access is ask_to_write.
+        if policy_mode == AutomationRuleMode::DraftOrAsk || !access.access_level.can_auto_write() {
+            let bots = self.bots.get().ok_or_else(|| {
+                VibexError::capability("bot_unavailable", "Bot service is unavailable")
+            })?;
+            let card = BotOfferCard {
+                offer_id: format!(
+                    "forge_dispatch_workflow:{}:{}:{}:{}",
+                    repo.repo_key(),
+                    workflow_id,
+                    git_ref,
+                    chrono::Utc::now().timestamp_millis()
+                ),
+                kind: "forge_dispatch_workflow".to_string(),
+                title: format!(
+                    "Run workflow '{workflow_id}' on {}/{git_ref}",
+                    repo.full_name()
+                ),
+                description: format!(
+                    "Workflow dispatch requires owner approval before triggering '{workflow_id}' on '{git_ref}'."
+                ),
+                action_label: "Run Workflow".to_string(),
+                payload: serde_json::to_value(&input).unwrap_or_default(),
+                accepted: false,
+            };
+            let recorded = bots.record_offer(&bot.id, card)?;
+            return Ok(json!({
+                "status": "approval_requested",
+                "offerId": recorded.offer_id,
+                "repoKey": access.repo_key,
+                "action": "dispatch_workflow",
+                "message": "Staged a workflow_dispatch approval card for owner confirmation.",
+            }));
+        }
+
+        let idem = resolve_idempotency_key(
+            arguments,
+            &bot.id,
+            "dispatch_workflow",
+            &format!("{}:{}:{}", repo.repo_key(), workflow_id, git_ref),
+        );
+        let receipt = forge.dispatch_workflow(&idem, input).await?;
+        serde_json::to_value(receipt).map_err(internal_encode_error)
+    }
+
+    async fn forge_cancel_ci_run(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let run_id = required_u64(arguments, "runId")?;
+        let (forge, repo, access, bot) = self.resolve_forge_access(actor, &raw_repo, true)?;
+        let input = CancelCiRunInput {
+            repo: repo.clone(),
+            run_id,
+        };
+        if let Some(offer_resp) = self.stage_write_approval_if_needed(
+            actor,
+            &access,
+            "cancel_ci_run",
+            &format!("Cancel CI run #{run_id} on {}", repo.full_name()),
+            &format!("Cancel active run #{run_id}"),
+            serde_json::to_value(&input).unwrap_or_default(),
+        )? {
+            return Ok(offer_resp);
+        }
+        let idem = resolve_idempotency_key(
+            arguments,
+            &bot.id,
+            "cancel_ci_run",
+            &format!("{}:{run_id}", repo.repo_key()),
+        );
+        let receipt = forge.cancel_ci_run(&idem, input).await?;
+        serde_json::to_value(receipt).map_err(internal_encode_error)
+    }
+
+    async fn forge_create_release_draft(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let tag_name = required_string(arguments, "tagName", 128)?;
+        let title = required_string(arguments, "title", 256)?;
+        let notes = required_string(arguments, "notes", 64_000)?;
+        let target_commitish = optional_string(arguments, "targetCommitish", 128);
+        let prerelease = optional_bool(arguments, "prerelease", false);
+
+        let (forge, repo, access, bot) = self.resolve_forge_access(actor, &raw_repo, true)?;
+        let input = CreateReleaseDraftInput {
+            repo: repo.clone(),
+            tag_name: tag_name.clone(),
+            target_commitish,
+            title: title.clone(),
+            notes,
+            prerelease,
+            draft: true,
+        };
+        if let Some(offer_resp) = self.stage_write_approval_if_needed(
+            actor,
+            &access,
+            "create_release_draft",
+            &format!("Create release draft '{tag_name}' on {}", repo.full_name()),
+            &title,
+            serde_json::to_value(&input).unwrap_or_default(),
+        )? {
+            return Ok(offer_resp);
+        }
+        let idem = resolve_idempotency_key(
+            arguments,
+            &bot.id,
+            "create_release_draft",
+            &format!("{}:{tag_name}", repo.repo_key()),
+        );
+        let receipt = forge.create_release_draft(&idem, input).await?;
+        serde_json::to_value(receipt).map_err(internal_encode_error)
     }
 }
 

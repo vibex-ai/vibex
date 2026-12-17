@@ -10,15 +10,16 @@ use chrono::DateTime;
 use semver::Version;
 use serde_json::Value;
 use vibex_core::{
-    AddForgeReactionInput, AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery,
-    ChangeRequestPage, ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
-    CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
-    ForgeCapabilities, ForgeCheckRun, ForgeCiJob, ForgeCiStep, ForgeComment, ForgeDiffFile,
+    AddForgeReactionInput, AddProjectDraftIssueInput, CancelCiRunInput, ChangeRequestDetail,
+    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState, ChangeRequestSummary,
+    CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput,
+    CreateIssueInput, CreateReleaseDraftInput, DispatchWorkflowInput, ForgeCapabilities,
+    ForgeCheckAnnotation, ForgeCheckRun, ForgeCiJob, ForgeCiStep, ForgeComment, ForgeDiffFile,
     ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind, ForgeProjectBoard,
     ForgeProjectColumn, ForgeProjectItem, ForgeReactionTargetKind, ForgeReadiness,
     ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoLabel, ForgeRepoRef,
-    ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
-    MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail,
+    ForgeReview, ForgeReviewThread, ForgeWorkflowDefinition, ForgeWorkflowRun, IssueListQuery,
+    IssuePage, MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail,
     ReplyReviewThreadInput, RerunCiInput, ReviewEvent, SetIssueStateInput,
     SetReviewThreadResolvedInput, SubmitReviewInput, UpdateForgeEntityInput,
     UpdateProjectItemStatusInput,
@@ -1904,6 +1905,230 @@ impl CiRunProvider for GhForgeProvider {
             message: Some("CI run re-triggered".to_string()),
         })
     }
+
+    async fn list_workflows(
+        &self,
+        repo: &ForgeRepoRef,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeWorkflowDefinition>> {
+        let args = vec![
+            "workflow".to_string(),
+            "list".to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(repo),
+            "--limit".to_string(),
+            "50".to_string(),
+            "--json".to_string(),
+            "id,name,path,state".to_string(),
+        ];
+        let dedup = format!("gh:workflows:{}", repo.repo_key());
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+
+        let arr: Vec<Value> = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid gh workflow list JSON: {e}")))?;
+        let items = arr
+            .iter()
+            .filter_map(|v| {
+                let id = v["id"].as_u64()?;
+                let name = v["name"].as_str().unwrap_or_default().trim().to_string();
+                let path = v["path"].as_str().unwrap_or_default().trim().to_string();
+                let state = v["state"].as_str().unwrap_or("active").to_string();
+                let file_name = path.rsplit('/').next().unwrap_or(&path);
+                let html_url = if file_name.is_empty() {
+                    format!("https://{}/{}/actions", repo.host, repo.full_name())
+                } else {
+                    format!(
+                        "https://{}/{}/actions/workflows/{file_name}",
+                        repo.host,
+                        repo.full_name()
+                    )
+                };
+                Some(ForgeWorkflowDefinition {
+                    repo: repo.clone(),
+                    id,
+                    name: if name.is_empty() { path.clone() } else { name },
+                    path,
+                    state,
+                    html_url,
+                })
+            })
+            .collect();
+        Ok(items)
+    }
+
+    async fn dispatch_workflow(
+        &self,
+        input: &DispatchWorkflowInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let workflow_id = input.workflow_id.trim();
+        let git_ref = input.git_ref.trim();
+        if workflow_id.is_empty() || git_ref.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "workflow_id and git_ref are required to dispatch a workflow".to_string(),
+            ));
+        }
+
+        let mut args = vec![
+            "workflow".to_string(),
+            "run".to_string(),
+            workflow_id.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+            "--ref".to_string(),
+            git_ref.to_string(),
+        ];
+        for (k, v) in &input.inputs {
+            let key = k.trim();
+            if !key.is_empty() {
+                args.push("-f".to_string());
+                args.push(format!("{key}={v}"));
+            }
+        }
+        self.run_gh(&input.repo.host, args, None, None, ctx, true)
+            .await?;
+
+        Ok(RemoteWriteOutcome {
+            entity_number: None,
+            html_url: Some(format!(
+                "https://{}/{}/actions/workflows/{workflow_id}",
+                input.repo.host,
+                input.repo.full_name()
+            )),
+            message: Some(format!(
+                "Dispatched workflow '{workflow_id}' on ref '{git_ref}'"
+            )),
+        })
+    }
+
+    async fn cancel_ci_run(
+        &self,
+        input: &CancelCiRunInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let args = vec![
+            "run".to_string(),
+            "cancel".to_string(),
+            input.run_id.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+        ];
+        self.run_gh(&input.repo.host, args, None, None, ctx, true)
+            .await?;
+
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.run_id),
+            html_url: Some(format!(
+                "https://{}/{}/actions/runs/{}",
+                input.repo.host,
+                input.repo.full_name(),
+                input.run_id
+            )),
+            message: Some(format!("Canceled CI run #{}", input.run_id)),
+        })
+    }
+
+    async fn list_check_annotations(
+        &self,
+        repo: &ForgeRepoRef,
+        run_id: u64,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeCheckAnnotation>> {
+        let jobs_endpoint = format!(
+            "repos/{}/{}/actions/runs/{run_id}/jobs?per_page=30",
+            repo.owner, repo.name
+        );
+        let jobs_args = vec!["api".to_string(), jobs_endpoint];
+        let dedup = format!("gh:ci_jobs_for_annotations:{}:{run_id}", repo.repo_key());
+        let jobs_out = self
+            .run_gh(&repo.host, jobs_args, None, Some(dedup), ctx, false)
+            .await?;
+        let jobs_val: Value = serde_json::from_str(&jobs_out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid actions jobs JSON: {e}")))?;
+
+        let jobs = jobs_val["jobs"].as_array().cloned().unwrap_or_default();
+        let mut target_jobs: Vec<(u64, String)> = jobs
+            .iter()
+            .filter_map(|j| {
+                let id = j["id"].as_u64()?;
+                let name = j["name"].as_str().unwrap_or_default().to_string();
+                let conclusion = j["conclusion"].as_str().unwrap_or_default();
+                let is_failed = matches!(
+                    conclusion.to_ascii_lowercase().as_str(),
+                    "failure" | "timed_out" | "cancelled" | "action_required"
+                );
+                is_failed.then_some((id, name))
+            })
+            .take(5)
+            .collect();
+
+        if target_jobs.is_empty() {
+            target_jobs = jobs
+                .iter()
+                .filter_map(|j| {
+                    let id = j["id"].as_u64()?;
+                    let name = j["name"].as_str().unwrap_or_default().to_string();
+                    Some((id, name))
+                })
+                .take(3)
+                .collect();
+        }
+
+        let mut annotations = Vec::new();
+        for (job_id, job_name) in target_jobs {
+            if annotations.len() >= 30 {
+                break;
+            }
+            let ann_endpoint = format!(
+                "repos/{}/{}/check-runs/{job_id}/annotations?per_page=20",
+                repo.owner, repo.name
+            );
+            let ann_args = vec!["api".to_string(), ann_endpoint];
+            let ann_dedup = format!("gh:check_annotations:{}:{job_id}", repo.repo_key());
+            let Ok(ann_out) = self
+                .run_gh(&repo.host, ann_args, None, Some(ann_dedup), ctx, false)
+                .await
+            else {
+                continue;
+            };
+            let Ok(arr) = serde_json::from_str::<Vec<Value>>(&ann_out.stdout) else {
+                continue;
+            };
+            for item in arr {
+                if annotations.len() >= 30 {
+                    break;
+                }
+                let raw_message = item["message"].as_str().unwrap_or_default().trim();
+                if raw_message.is_empty() {
+                    continue;
+                }
+                let path = item["path"].as_str().unwrap_or_default().to_string();
+                let start_line = item["start_line"].as_u64().unwrap_or(0) as u32;
+                let end_line = item["end_line"].as_u64().unwrap_or(start_line as u64) as u32;
+                let annotation_level = item["annotation_level"]
+                    .as_str()
+                    .unwrap_or("notice")
+                    .to_string();
+                let title = item["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(redact_text);
+                annotations.push(ForgeCheckAnnotation {
+                    path,
+                    start_line,
+                    end_line,
+                    annotation_level,
+                    title,
+                    message: redact_text(raw_message),
+                    job_name: (!job_name.is_empty()).then(|| job_name.clone()),
+                });
+            }
+        }
+        Ok(annotations)
+    }
 }
 
 #[async_trait]
@@ -1990,6 +2215,74 @@ impl ReleaseProvider for GhForgeProvider {
         let val: Value = serde_json::from_str(&out.stdout)
             .map_err(|e| ForgeError::ParseError(format!("invalid gh release view JSON: {e}")))?;
         parse_release_detail(repo, &val)
+    }
+
+    async fn create_release_draft(
+        &self,
+        input: &CreateReleaseDraftInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let tag = input.tag_name.trim();
+        let title = input.title.trim();
+        if tag.is_empty() || title.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "release tag_name and title are required".to_string(),
+            ));
+        }
+        let mut args = vec![
+            "release".to_string(),
+            "create".to_string(),
+            tag.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+            "--title".to_string(),
+            title.to_string(),
+            "--notes-file".to_string(),
+            "-".to_string(),
+        ];
+        if let Some(target) = input
+            .target_commitish
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--target".to_string());
+            args.push(target.to_string());
+        }
+        if input.draft {
+            args.push("--draft".to_string());
+        }
+        if input.prerelease {
+            args.push("--prerelease".to_string());
+        }
+        let out = self
+            .run_gh(
+                &input.repo.host,
+                args,
+                Some(input.notes.as_bytes().to_vec()),
+                None,
+                ctx,
+                true,
+            )
+            .await?;
+        let url = out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("http://") || line.starts_with("https://"))
+            .map(str::to_string)
+            .or_else(|| {
+                Some(format!(
+                    "https://{}/{}/releases/tag/{tag}",
+                    input.repo.host,
+                    input.repo.full_name()
+                ))
+            });
+        Ok(RemoteWriteOutcome {
+            entity_number: None,
+            html_url: url,
+            message: Some(format!("Created release draft '{tag}'")),
+        })
     }
 }
 
@@ -3604,5 +3897,110 @@ mod tests {
                 .contains(&"repos/vibex-ai/vibex/issues/comments/7788/reactions".to_string())
         );
         assert!(calls[2].args.contains(&"content=+1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn workflows_cancel_annotations_and_release_draft_dispatch_expected_gh_commands() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "workflow",
+            r#"[
+                {"id":101,"name":"CI","path":".github/workflows/ci.yml","state":"active"},
+                {"id":102,"name":"Release","path":".github/workflows/release.yml","state":"active"}
+            ]"#,
+        );
+        mock.push_ok_json("workflow", "");
+        mock.push_ok_json("cancel", "");
+        mock.push_ok_json(
+            "actions/runs/555/jobs",
+            r#"{"jobs":[{"id":9001,"name":"cargo test","conclusion":"failure"}]}"#,
+        );
+        mock.push_ok_json(
+            "check-runs/9001/annotations",
+            r#"[
+                {"path":"crates/forge/src/lib.rs","start_line":12,"end_line":12,"annotation_level":"failure","title":"compile error","message":"error[E0425] token=ghp_1234567890abcdefghij123456"}
+            ]"#,
+        );
+        mock.push_ok_json(
+            "release",
+            "https://github.com/vibex-ai/vibex/releases/tag/v0.1.19\n",
+        );
+
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+        let workflows = provider
+            .list_workflows(&sample_repo(), &ForgeCallContext::default())
+            .await
+            .expect("list workflows");
+        assert_eq!(workflows.len(), 2);
+        assert_eq!(workflows[0].name, "CI");
+        assert!(workflows[0].html_url.ends_with("/actions/workflows/ci.yml"));
+
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("target".to_string(), "linux".to_string());
+        let dispatched = provider
+            .dispatch_workflow(
+                &DispatchWorkflowInput {
+                    repo: sample_repo(),
+                    workflow_id: "ci.yml".to_string(),
+                    git_ref: "main".to_string(),
+                    inputs,
+                    human_confirmed: true,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("dispatch workflow");
+        assert!(dispatched.message.unwrap().contains("ci.yml"));
+
+        let canceled = provider
+            .cancel_ci_run(
+                &CancelCiRunInput {
+                    repo: sample_repo(),
+                    run_id: 555,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("cancel ci run");
+        assert_eq!(canceled.entity_number, Some(555));
+
+        let annotations = provider
+            .list_check_annotations(&sample_repo(), 555, &ForgeCallContext::default())
+            .await
+            .expect("list check annotations");
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].path, "crates/forge/src/lib.rs");
+        assert_eq!(annotations[0].job_name.as_deref(), Some("cargo test"));
+        assert!(!annotations[0].message.contains("ghp_1234567890"));
+
+        let release = provider
+            .create_release_draft(
+                &CreateReleaseDraftInput {
+                    repo: sample_repo(),
+                    tag_name: "v0.1.19".to_string(),
+                    target_commitish: Some("main".to_string()),
+                    title: "Vibex v0.1.19".to_string(),
+                    notes: "## Highlights\n- M6 CI triage".to_string(),
+                    prerelease: false,
+                    draft: true,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("create release draft");
+        assert_eq!(
+            release.html_url.as_deref(),
+            Some("https://github.com/vibex-ai/vibex/releases/tag/v0.1.19")
+        );
+
+        let calls = mock.recorded_requests();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[1].args[0], "workflow");
+        assert_eq!(calls[1].args[1], "run");
+        assert!(calls[1].args.contains(&"target=linux".to_string()));
+        assert_eq!(calls[2].args[0], "run");
+        assert_eq!(calls[2].args[1], "cancel");
+        assert!(calls[5].args.contains(&"--draft".to_string()));
+        assert!(calls[5].args.contains(&"--notes-file".to_string()));
     }
 }

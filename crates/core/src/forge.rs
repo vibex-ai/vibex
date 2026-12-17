@@ -4,6 +4,8 @@
 //! as the initial provider and `ForgeCapabilities` driving platform-specific
 //! UI terminology (`Pull Requests` vs `Merge Requests`, `Actions` vs `Pipelines`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{BotId, BotItemId, BotItemStatus, ProjectId, VibexSessionId, WorkspaceId};
@@ -1974,6 +1976,177 @@ pub struct ForgeStewardWorkflow {
     pub updated_at_ms: i64,
 }
 
+// ---------------------------------------------------------------------------
+// M6: GitHub Actions Flake Triage, Workflow Ops, Release Drafts, & Default-Branch Patrol
+// ---------------------------------------------------------------------------
+
+/// Definition of a CI workflow (e.g. a GitHub Actions `.github/workflows/*.yml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeWorkflowDefinition {
+    pub repo: ForgeRepoRef,
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub state: String,
+    #[serde(default)]
+    pub html_url: String,
+}
+
+/// Request to trigger a manual workflow run (`workflow_dispatch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchWorkflowInput {
+    pub repo: ForgeRepoRef,
+    /// Workflow file name (e.g. `ci.yml`), path, or numeric workflow ID string.
+    pub workflow_id: String,
+    /// Branch or tag ref on which to dispatch the workflow.
+    pub git_ref: String,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    /// True when triggered directly by a human operator (Desktop UI / approved offer).
+    #[serde(default)]
+    pub human_confirmed: bool,
+}
+
+/// Request to cancel an in-progress or queued CI workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelCiRunInput {
+    pub repo: ForgeRepoRef,
+    pub run_id: u64,
+}
+
+/// Structured check-run annotation extracted from GitHub Actions / Checks API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCheckAnnotation {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub annotation_level: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub job_name: Option<String>,
+}
+
+/// Request to create a release draft (automated calls always enforce `draft = true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateReleaseDraftInput {
+    pub repo: ForgeRepoRef,
+    pub tag_name: String,
+    #[serde(default)]
+    pub target_commitish: Option<String>,
+    pub title: String,
+    pub notes: String,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default = "default_true")]
+    pub draft: bool,
+}
+
+/// Stage-2 classification of a failed CI workflow run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiFailureClassification {
+    /// Transient infrastructure / runner / registry / network flake.
+    TransientFlake,
+    /// Deterministic code, compiler, lint, or test regression.
+    CodeRegression,
+    /// Permission, secret, integration token, or runner quota/billing error.
+    PermissionOrConfig,
+    /// Insufficient evidence to classify cleanly.
+    #[default]
+    Unknown,
+}
+
+/// Action taken (or recommended) by the two-stage CI flake triage engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiTriageAction {
+    /// Flake detected under `Auto` policy and within retry budget: re-ran failed jobs.
+    AutoReranFlake,
+    /// Flake detected under `DraftOrAsk` policy: offer card staged for owner confirmation.
+    OfferedFlakeRerun,
+    /// PR branch regression routed into PR worker fix loop.
+    DispatchedPrFix,
+    /// Default/release branch regression dispatched to Steward Bug Detective.
+    DispatchedDefaultBranchFix,
+    /// Default/release branch regression staged as an owner offer card.
+    OfferedDefaultBranchFix,
+    /// Permission/config error or retry budget exhausted: escalated to owner.
+    EscalatedToOwner,
+    /// Inspect-only triage or policy disabled.
+    #[default]
+    NoAction,
+}
+
+/// Request to run two-stage CI failure triage on a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageCiRunInput {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub repo: Option<ForgeRepoRef>,
+    pub run_id: u64,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub event_name: Option<String>,
+    /// When `true`, executes policy-authorized actions (auto-rerun flake, PR fix routing).
+    #[serde(default)]
+    pub auto_execute: bool,
+}
+
+/// Structured result of two-stage CI flake & failure triage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CiTriageOutcome {
+    pub repo_key: String,
+    pub run_id: u64,
+    pub workflow_name: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub is_default_branch: bool,
+    pub classification: CiFailureClassification,
+    #[serde(default)]
+    pub failure_categories: Vec<String>,
+    pub confidence_reason: String,
+    #[serde(default)]
+    pub annotations: Vec<ForgeCheckAnnotation>,
+    #[serde(default)]
+    pub log_excerpt: String,
+    pub flake_rerun_count: u32,
+    pub action_taken: CiTriageAction,
+    #[serde(default)]
+    pub rerun_url: Option<String>,
+    pub summary: String,
+}
+
+/// Returns `true` if `branch` names a default, release, or hotfix branch
+/// subject to default-branch CI patrol.
+pub fn is_default_or_release_branch(branch: &str) -> bool {
+    let b = branch.trim().trim_start_matches("refs/heads/");
+    if b.is_empty() {
+        return false;
+    }
+    let lower = b.to_ascii_lowercase();
+    matches!(lower.as_str(), "main" | "master" | "trunk" | "develop")
+        || lower.starts_with("release/")
+        || lower.starts_with("releases/")
+        || lower.starts_with("hotfix/")
+}
+
 /// Authoritative RPC action routed over LAN/Relay E2EE transport to `RemoteForgeService`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -2028,6 +2201,15 @@ pub enum RemoteForgeAction {
         repo: Option<ForgeRepoRef>,
         run_id: u64,
         max_bytes: usize,
+    },
+    ListWorkflows {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    },
+    ListCheckAnnotations {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
     },
     ListReleases {
         workspace_id: Option<WorkspaceId>,
@@ -2103,6 +2285,21 @@ pub enum RemoteForgeAction {
     RerunCi {
         idempotency_key: String,
         input: RerunCiInput,
+    },
+    DispatchWorkflow {
+        idempotency_key: String,
+        input: DispatchWorkflowInput,
+    },
+    CancelCiRun {
+        idempotency_key: String,
+        input: CancelCiRunInput,
+    },
+    TriageCiRun {
+        input: TriageCiRunInput,
+    },
+    CreateReleaseDraft {
+        idempotency_key: String,
+        input: CreateReleaseDraftInput,
     },
     AddReviewDraft {
         repo_key: String,
@@ -2199,6 +2396,8 @@ impl RemoteForgeAction {
                 | Self::ListCiRuns { .. }
                 | Self::ListCiRunJobs { .. }
                 | Self::GetFailedLogTail { .. }
+                | Self::ListWorkflows { .. }
+                | Self::ListCheckAnnotations { .. }
                 | Self::ListReleases { .. }
                 | Self::GetRelease { .. }
                 | Self::ListProjectBoards { .. }
@@ -2369,5 +2568,17 @@ mod tests {
             ),
             ReviewCommentAuthorKind::ExternalHuman
         );
+    }
+
+    #[test]
+    fn detects_default_and_release_branches() {
+        assert!(is_default_or_release_branch("main"));
+        assert!(is_default_or_release_branch("refs/heads/main"));
+        assert!(is_default_or_release_branch("master"));
+        assert!(is_default_or_release_branch("release/0.1.19"));
+        assert!(is_default_or_release_branch("hotfix/ci-fix"));
+        assert!(!is_default_or_release_branch("feat/m6-flake-triage"));
+        assert!(!is_default_or_release_branch("bot/issue-42"));
+        assert!(!is_default_or_release_branch(""));
     }
 }

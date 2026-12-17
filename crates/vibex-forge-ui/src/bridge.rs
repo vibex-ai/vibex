@@ -8,11 +8,12 @@ use std::sync::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    BotId, ChangeRequestDetail, ChangeRequestSummary, ForgeAutomationRun, ForgeCapabilities,
-    ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard,
-    ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
-    ForgeReviewDraft, ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail,
-    RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, WorkspaceId,
+    BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome, ForgeAutomationRun,
+    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowDefinition,
+    ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail, RepoAutomationPolicy,
+    RepoStewardBinding, ReviewEvent, WorkspaceId,
 };
 use vibex_ui::RepoHubTab;
 
@@ -290,9 +291,13 @@ pub struct ForgeHubSnapshot {
     pub selected_issue_detail: Option<ForgeIssueDetail>,
 
     pub ci_runs: Vec<ForgeWorkflowRun>,
+    pub ci_workflows: Vec<ForgeWorkflowDefinition>,
     pub selected_ci_run_id: Option<u64>,
     pub selected_ci_jobs: Vec<ForgeCiJob>,
     pub selected_log_tail: Option<RedactedLogTail>,
+    pub ci_triage_running: bool,
+    pub selected_ci_triage: Option<CiTriageOutcome>,
+    pub dispatch_workflow_open: bool,
 
     pub releases: Vec<ForgeReleaseSummary>,
     pub selected_release_tag: Option<String>,
@@ -361,9 +366,13 @@ impl Default for ForgeHubSnapshot {
             selected_issue_number: None,
             selected_issue_detail: None,
             ci_runs: Vec::new(),
+            ci_workflows: Vec::new(),
             selected_ci_run_id: None,
             selected_ci_jobs: Vec::new(),
             selected_log_tail: None,
+            ci_triage_running: false,
+            selected_ci_triage: None,
+            dispatch_workflow_open: false,
             releases: Vec::new(),
             selected_release_tag: None,
             selected_release_detail: None,
@@ -480,6 +489,20 @@ pub enum ForgeHubCommand {
     RerunCiRun {
         run_id: u64,
         repo: Option<ForgeRepoRef>,
+    },
+    CancelCiRun {
+        run_id: u64,
+        repo: Option<ForgeRepoRef>,
+    },
+    TriageCiRun {
+        run_id: u64,
+        repo: Option<ForgeRepoRef>,
+    },
+    OpenDispatchWorkflowModal,
+    CloseDispatchWorkflowModal,
+    DispatchWorkflow {
+        workflow_id: String,
+        git_ref: String,
     },
 
     SelectRelease(String),

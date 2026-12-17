@@ -6116,7 +6116,13 @@ impl VibexUseToolHost for VibexUseService {
                 | VibexUseTool::ForgeCreatePr
                 | VibexUseTool::ForgeRerunCi
                 | VibexUseTool::ForgeRunAiReview
-                | VibexUseTool::ForgeDraftPrDescription => {
+                | VibexUseTool::ForgeDraftPrDescription
+                | VibexUseTool::ForgeListWorkflows
+                | VibexUseTool::ForgeDispatchWorkflow
+                | VibexUseTool::ForgeCancelCiRun
+                | VibexUseTool::ForgeListCheckAnnotations
+                | VibexUseTool::ForgeTriageCiRun
+                | VibexUseTool::ForgeCreateReleaseDraft => {
                     self.dispatch_forge_tool(&actor, tool, &arguments).await
                 }
             };

@@ -864,6 +864,256 @@ pub fn render_fork_preview_modal(
     })
 }
 
+/// Modal dialog for manually triggering a GitHub Actions `workflow_dispatch` run.
+pub fn render_dispatch_workflow_modal(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    selected_workflow_id: Signal<String>,
+    git_ref_draft: Signal<String>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let b_bg = bridge.clone();
+    let b_close = bridge.clone();
+    let b_cancel = bridge.clone();
+    let b_run = bridge.clone();
+
+    let current_wf_id = {
+        let cur = selected_workflow_id.get();
+        if !cur.trim().is_empty()
+            && snap
+                .ci_workflows
+                .iter()
+                .any(|w| w.id.to_string() == cur || w.path == cur)
+        {
+            cur
+        } else {
+            snap.ci_workflows
+                .first()
+                .map(|w| w.id.to_string())
+                .unwrap_or_default()
+        }
+    };
+    let current_ref = git_ref_draft.get();
+    let can_submit =
+        !snap.busy_action && !current_wf_id.trim().is_empty() && !current_ref.trim().is_empty();
+
+    let mut wf_list = view().w_full().flex_col().gap(px(6.0));
+    for wf in &snap.ci_workflows {
+        let wf_id = wf.id.to_string();
+        let is_selected = wf_id == current_wf_id || wf.path == current_wf_id;
+        let wf_id_click = wf_id.clone();
+        let border_c = if is_selected {
+            theme.primary
+        } else {
+            theme.border_subtle
+        };
+        let bg_c = if is_selected {
+            with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.08 })
+        } else {
+            theme.surface_card
+        };
+        let hover_c = theme.surface_hover;
+
+        wf_list = wf_list.child(
+            button()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(9.0))
+                .bg(bg_c)
+                .border(px(1.0))
+                .border_color(border_c)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .hover(move |s| s.bg(if is_selected { bg_c } else { hover_c }))
+                .on_press(move || selected_workflow_id.set(wf_id_click.clone()))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text(wf.name.clone())
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(
+                            text(wf.path.clone())
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .size(px(14.0))
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_color(if is_selected {
+                            theme.primary
+                        } else {
+                            theme.border_strong
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(view().size(px(6.5)).rounded_full().bg(if is_selected {
+                            theme.primary
+                        } else {
+                            rgba(0x00000000).into()
+                        })),
+                ),
+        );
+    }
+
+    let submit_wf_id = current_wf_id.clone();
+    let modal = view()
+        .w(px(500.0))
+        .max_w(px(560.0))
+        .rounded(px(16.0))
+        .bg(theme.surface_elevated)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex_col()
+        .overflow_hidden()
+        .on_press(|_ev: &PressEvent| {})
+        .child(
+            view()
+                .w_full()
+                .px(px(20.0))
+                .py(px(15.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg(icons::play_circle())
+                                .size(px(16.0))
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(locale.tr("Run Workflow", "手动触发工作流", "手動觸發工作流"))
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        ),
+                )
+                .child(icon_btn(
+                    icons::x_mark(),
+                    26.0,
+                    14.0,
+                    theme.fg_muted,
+                    None,
+                    false,
+                    theme,
+                    move || b_close.send(ForgeHubCommand::CloseDispatchWorkflowModal),
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .p(px(20.0))
+                .flex_col()
+                .gap(px(14.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr("Workflow", "工作流", "工作流"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(scroll().max_h(px(220.0)).w_full().child(wf_list)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr("Branch or Tag", "分支或标签", "分支或標籤"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border(px(1.0))
+                                .border_color(theme.border)
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .value(current_ref)
+                                        .placeholder("main")
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.fg)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| git_ref_draft.set(v.to_string())),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .px(px(20.0))
+                .py(px(14.0))
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    snap.busy_action,
+                    theme,
+                    move || b_cancel.send(ForgeHubCommand::CloseDispatchWorkflowModal),
+                ))
+                .child(primary_btn(
+                    locale.tr("Run Workflow", "触发工作流", "觸發工作流"),
+                    Some(icons::play_circle()),
+                    !can_submit,
+                    theme,
+                    move || {
+                        let git_ref = git_ref_draft.get().trim().to_string();
+                        if !submit_wf_id.is_empty() && !git_ref.is_empty() {
+                            b_run.send(ForgeHubCommand::DispatchWorkflow {
+                                workflow_id: submit_wf_id.clone(),
+                                git_ref,
+                            });
+                        }
+                    },
+                )),
+        );
+
+    modal_scrim(theme, modal, move || {
+        b_bg.send(ForgeHubCommand::CloseDispatchWorkflowModal)
+    })
+}
+
 fn modal_scrim(theme: ForgeTheme, modal: View, on_dismiss: impl Fn() + 'static) -> View {
     use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
 

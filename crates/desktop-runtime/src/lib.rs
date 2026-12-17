@@ -20,6 +20,7 @@ mod events;
 mod first_start;
 mod fixture;
 mod forge;
+pub mod forge_ci;
 pub mod forge_review;
 mod forge_watcher;
 pub mod forge_workflow;

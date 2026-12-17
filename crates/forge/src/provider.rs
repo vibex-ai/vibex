@@ -10,14 +10,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vibex_core::{
-    AddForgeReactionInput, AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery,
-    ChangeRequestPage, ChangeRequestSummary, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
+    AddForgeReactionInput, AddProjectDraftIssueInput, CancelCiRunInput, ChangeRequestDetail,
+    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestSummary, CiRunListQuery, CiRunPage,
+    CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput, CreateReleaseDraftInput,
+    DispatchWorkflowInput, ForgeCapabilities, ForgeCheckAnnotation, ForgeCiJob, ForgeDiffFile,
     ForgeEntityKind, ForgeIssueDetail, ForgeKind, ForgeProjectBoard, ForgeReadiness,
-    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoLabel, ForgeRepoRef, IssueListQuery,
-    IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail, ReplyReviewThreadInput,
-    RerunCiInput, SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput,
-    UpdateForgeEntityInput, UpdateProjectItemStatusInput,
+    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoLabel, ForgeRepoRef, ForgeWorkflowDefinition,
+    IssueListQuery, IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail,
+    ReplyReviewThreadInput, RerunCiInput, SetIssueStateInput, SetReviewThreadResolvedInput,
+    SubmitReviewInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput,
 };
 
 use crate::error::{ForgeError, ForgeResult};
@@ -267,6 +268,43 @@ pub trait CiRunProvider: Send + Sync {
         input: &RerunCiInput,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn list_workflows(
+        &self,
+        _repo: &ForgeRepoRef,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeWorkflowDefinition>> {
+        Ok(Vec::new())
+    }
+
+    async fn dispatch_workflow(
+        &self,
+        _input: &DispatchWorkflowInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "manual workflow dispatch is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn cancel_ci_run(
+        &self,
+        _input: &CancelCiRunInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "canceling CI runs is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn list_check_annotations(
+        &self,
+        _repo: &ForgeRepoRef,
+        _run_id: u64,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeCheckAnnotation>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Release operations.
@@ -287,6 +325,16 @@ pub trait ReleaseProvider: Send + Sync {
     ) -> ForgeResult<ForgeReleaseDetail> {
         Err(ForgeError::Unsupported(
             "release detail is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn create_release_draft(
+        &self,
+        _input: &CreateReleaseDraftInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "creating release drafts is not supported by this provider".to_string(),
         ))
     }
 }

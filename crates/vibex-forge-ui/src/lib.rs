@@ -125,6 +125,8 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let steward_signals = StewardDraftSignals::new();
     let create_title_draft = signal(String::new());
     let create_body_draft = signal(String::new());
+    let dispatch_workflow_id = signal(String::new());
+    let dispatch_git_ref = signal("main".to_string());
 
     let last_pr = stored(Option::<u64>::None);
     let last_issue = stored(Option::<u64>::None);
@@ -132,6 +134,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_release_tag = stored(Option::<String>::None);
     let last_board_id = stored(Option::<String>::None);
     let last_create_mode = stored(CreateComposerMode::None);
+    let last_dispatch_open = stored(false);
     let last_drafted_pr_rev = stored(0_u64);
     let last_steward_sync = stored((
         Option::<String>::None,
@@ -207,6 +210,24 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 && !snap_ref.steward_bots.is_empty())
         {
             steward_signals.sync_from_snapshot(&snap_ref);
+        }
+        let dispatch_open = snap_ref.dispatch_workflow_open;
+        let prev_dispatch_open =
+            last_dispatch_open.with(|slot| std::mem::replace(slot, dispatch_open));
+        if dispatch_open && !prev_dispatch_open {
+            let default_wf = snap_ref
+                .ci_workflows
+                .first()
+                .map(|w| w.id.to_string())
+                .unwrap_or_default();
+            dispatch_workflow_id.set(default_wf);
+            let default_ref = snap_ref
+                .selected_ci_run_id
+                .and_then(|id| snap_ref.ci_runs.iter().find(|r| r.run_id == id))
+                .map(|r| r.head_branch.clone())
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            dispatch_git_ref.set(default_ref);
         }
     });
 
@@ -400,7 +421,8 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let has_popover = header_popover.get() != HeaderPopover::None;
         let has_modal = snap.create_mode != CreateComposerMode::None
             || snap.pending_merge.is_some()
-            || snap.pending_fork_preview.is_some();
+            || snap.pending_fork_preview.is_some()
+            || snap.dispatch_workflow_open;
 
         if !has_popover && !has_modal {
             return stack.into_element();
@@ -438,6 +460,15 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 &snap,
                 theme,
                 b_overlays.clone(),
+            ));
+        }
+        if snap.dispatch_workflow_open {
+            stack = stack.child(overlays::render_dispatch_workflow_modal(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                dispatch_workflow_id,
+                dispatch_git_ref,
             ));
         }
         stack.into_element()

@@ -1970,6 +1970,42 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn create_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn rename_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+        _title: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn archive_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+        _archived: bool,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn fork_btw_to_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _source_session_id: VibexSessionId,
+        _question: String,
+        _answer: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
     fn list_home_sessions(
         &self,
         _bot_id: vibex_core::BotId,
@@ -2696,6 +2732,54 @@ impl crate::ForgeBackend for DisconnectedBackend {
         _active_only: bool,
         _limit: u32,
     ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>> {
+        disconnected_future!()
+    }
+
+    fn list_workflows(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeWorkflowDefinition>> {
+        disconnected_future!()
+    }
+
+    fn dispatch_workflow(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::DispatchWorkflowInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn cancel_ci_run(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::CancelCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn list_check_annotations(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCheckAnnotation>> {
+        disconnected_future!()
+    }
+
+    fn triage_ci_run(
+        &self,
+        _input: vibex_core::TriageCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::CiTriageOutcome> {
+        disconnected_future!()
+    }
+
+    fn create_release_draft(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::CreateReleaseDraftInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
         disconnected_future!()
     }
 }

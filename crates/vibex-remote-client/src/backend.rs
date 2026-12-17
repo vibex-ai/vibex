@@ -9734,6 +9734,55 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::SwitchHomeSession { bot_id, session_id })
     }
 
+    fn create_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateDirectTopic { bot_id, title })
+    }
+
+    fn rename_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        title: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RenameDirectTopic {
+            bot_id,
+            session_id,
+            title,
+        })
+    }
+
+    fn archive_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ArchiveDirectTopic {
+            bot_id,
+            session_id,
+            archived,
+        })
+    }
+
+    fn fork_btw_to_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ForkBtwToTopic {
+            bot_id,
+            source_session_id,
+            question,
+            answer,
+        })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -10633,6 +10682,67 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
             repo_key,
             active_only,
             limit,
+        })
+    }
+
+    fn list_workflows(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeWorkflowDefinition>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListWorkflows { workspace_id, repo })
+    }
+
+    fn dispatch_workflow(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::DispatchWorkflowInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DispatchWorkflow {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn cancel_ci_run(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CancelCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CancelCiRun {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn list_check_annotations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCheckAnnotation>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListCheckAnnotations {
+            workspace_id,
+            repo,
+            run_id,
+        })
+    }
+
+    fn triage_ci_run(
+        &self,
+        input: vibex_core::TriageCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::CiTriageOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::TriageCiRun { input })
+    }
+
+    fn create_release_draft(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateReleaseDraftInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CreateReleaseDraft {
+            idempotency_key,
+            input,
         })
     }
 }

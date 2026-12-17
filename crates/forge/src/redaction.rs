@@ -196,11 +196,28 @@ pub fn classify_ci_failure(log_tail: &str) -> Vec<String> {
             &[
                 "failed to fetch",
                 "connection reset",
+                "econnreset",
                 "econnrefused",
+                "etimedout",
+                "socket hang up",
+                "tls handshake",
+                "unexpected eof",
+                "http 500",
+                "http 502",
+                "http 503",
+                "http 504",
+                "500 internal server error",
                 "502 bad gateway",
                 "503 service unavailable",
+                "504 gateway timeout",
                 "rate limit",
                 "could not resolve host",
+                "failed to download from",
+                "npm err! network",
+                "error downloading",
+                "runner lost communication",
+                "runner has received a shutdown signal",
+                "the operation was canceled",
             ],
         ),
         (
@@ -209,6 +226,8 @@ pub fn classify_ci_failure(log_tail: &str) -> Vec<String> {
                 "timed out",
                 "exceeded the maximum execution time",
                 "timeout waiting",
+                "deadline has elapsed",
+                "context deadline exceeded",
             ],
         ),
         (
@@ -218,6 +237,9 @@ pub fn classify_ci_failure(log_tail: &str) -> Vec<String> {
                 "403 forbidden",
                 "401 unauthorized",
                 "resource not accessible by integration",
+                "spending limit",
+                "account payments have failed",
+                "invalid credentials",
             ],
         ),
     ];
@@ -268,5 +290,23 @@ mod tests {
         assert!(!res.text.contains("ghp_1234567890abcdefghij123456"));
         assert!(!res.text.contains("abcdef1234567890"));
         assert_eq!(classify_ci_failure(&res.text), vec!["compile_error"]);
+    }
+
+    #[test]
+    fn classifies_transient_flakes_and_permissions() {
+        assert_eq!(
+            classify_ci_failure("Error: The runner lost communication with the server."),
+            vec!["dependency_or_network"]
+        );
+        assert_eq!(
+            classify_ci_failure(
+                "error: failed to download from `https://crates.io/api/v1/crates`: 504 Gateway Timeout"
+            ),
+            vec!["dependency_or_network"]
+        );
+        assert_eq!(
+            classify_ci_failure("Error: Resource not accessible by integration"),
+            vec!["permission_or_auth"]
+        );
     }
 }

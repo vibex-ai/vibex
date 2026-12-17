@@ -5,10 +5,13 @@ use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
-use vibex_core::{CheckRollupState, ForgeCiJob, ForgeEntityKind, ForgeReleaseDetail};
+use vibex_core::{
+    CheckRollupState, CiFailureClassification, CiTriageOutcome, ForgeCiJob, ForgeEntityKind,
+    ForgeReleaseDetail, ForgeRepoRef,
+};
 
 use crate::{
-    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
+    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot},
     controls::{
         check_state_color, check_state_icon, check_state_label, empty_state, format_byte_size,
         format_duration_ms, format_elapsed_ms, format_relative_time, ghost_btn, icon_btn,
@@ -156,7 +159,7 @@ pub fn render_ci_detail(
                 theme,
             );
         }
-        return empty_state(
+        let empty = empty_state(
             icons::play_circle(),
             locale.tr("No CI Run Selected", "尚未选择 CI 运行", "尚未選擇 CI 執行"),
             locale.tr(
@@ -165,15 +168,35 @@ pub fn render_ci_detail(
                 "在左側選擇一條工作流執行紀錄，即可檢視任務步驟、重跑失敗任務或查閱脫敏日誌。",
             ),
             theme,
-        )
-        .into_element();
+        );
+        if snap.ci_workflows.is_empty() {
+            return empty.into_element();
+        }
+        let b_dispatch = bridge.clone();
+        return view()
+            .flex_1()
+            .size_full()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
+            .child(empty)
+            .child(secondary_btn(
+                locale.tr("Run Workflow", "手动触发", "手動觸發"),
+                Some(icons::play_circle()),
+                snap.busy_action,
+                theme,
+                move || b_dispatch.send(ForgeHubCommand::OpenDispatchWorkflowModal),
+            ))
+            .into_element();
     };
 
     let run_id = run.run_id;
     let failed = run.status == CheckRollupState::Failing;
+    let pending = run.status == CheckRollupState::Pending;
     let short_sha: String = run.head_sha.chars().take(8).collect();
     let rel_time = format_relative_time(run.updated_at_ms, snap.now_ms, locale);
-    let run_duration = if run.status != CheckRollupState::Pending {
+    let run_duration = if !pending {
         format_duration_ms(run.created_at_ms, run.updated_at_ms)
     } else {
         None
@@ -187,14 +210,34 @@ pub fn render_ci_detail(
     let mut actions = view()
         .flex_row()
         .items_center()
+        .flex_wrap()
         .gap(px(6.0))
         .flex_shrink_0();
 
+    if pending {
+        let repo_cancel = run.repo.clone();
+        let b_cancel = bridge.clone();
+        actions = actions.child(secondary_btn(
+            locale.tr("Cancel Run", "取消运行", "取消執行"),
+            Some(icons::x_circle()),
+            snap.busy_action,
+            theme,
+            move || {
+                b_cancel.send(ForgeHubCommand::CancelCiRun {
+                    run_id,
+                    repo: Some(repo_cancel.clone()),
+                });
+            },
+        ));
+    }
+
     if failed {
         let repo_fix = run.repo.clone();
+        let repo_triage = run.repo.clone();
         let repo_log = run.repo.clone();
         let repo_rerun = run.repo.clone();
         let b_fix = bridge.clone();
+        let b_triage = bridge.clone();
         let b_log = bridge.clone();
         let b_rerun = bridge.clone();
         actions = actions
@@ -208,6 +251,18 @@ pub fn render_ci_detail(
                         run_id,
                         repo: Some(repo_fix.clone()),
                         send_to_agent: true,
+                    });
+                },
+            ))
+            .child(secondary_btn(
+                locale.tr("Triage Flake", "分诊 CI", "分診 CI"),
+                Some(icons::shield_alert()),
+                snap.busy_action || snap.ci_triage_running,
+                theme,
+                move || {
+                    b_triage.send(ForgeHubCommand::TriageCiRun {
+                        run_id,
+                        repo: Some(repo_triage.clone()),
                     });
                 },
             ))
@@ -236,6 +291,17 @@ pub fn render_ci_detail(
                     });
                 },
             ));
+    }
+
+    if !snap.ci_workflows.is_empty() {
+        let b_dispatch = bridge.clone();
+        actions = actions.child(secondary_btn(
+            locale.tr("Run Workflow", "手动触发", "手動觸發"),
+            Some(icons::play_circle()),
+            snap.busy_action,
+            theme,
+            move || b_dispatch.send(ForgeHubCommand::OpenDispatchWorkflowModal),
+        ));
     }
 
     if !run.html_url.is_empty() {
@@ -349,6 +415,47 @@ pub fn render_ci_detail(
         .py(px(20.0))
         .flex_col()
         .gap(px(16.0));
+
+    // Inline CI Flake Triage Card
+    if snap.ci_triage_running {
+        body = body.child(
+            view()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .border(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(view().size(px(7.0)).rounded_full().bg(theme.info))
+                .child(
+                    text(locale.tr(
+                        "Analyzing CI failure logs and check annotations",
+                        "正在分析 CI 失败日志与 Check 注释",
+                        "正在分析 CI 失敗日誌與 Check 註解",
+                    ))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+                ),
+        );
+    } else if let Some(triage) = snap
+        .selected_ci_triage
+        .as_ref()
+        .filter(|t| t.run_id == run_id)
+    {
+        body = body.child(render_ci_triage_card(
+            triage,
+            &run.repo,
+            snap,
+            locale,
+            theme,
+            bridge.clone(),
+        ));
+    }
 
     // Jobs & Steps Breakdown section
     if snap.jobs_loading && snap.selected_ci_jobs.is_empty() {
@@ -494,6 +601,175 @@ pub fn render_ci_detail(
                 .child(view().w_full().flex_col().items_center().child(body)),
         )
         .into_element()
+}
+
+fn render_ci_triage_card(
+    triage: &CiTriageOutcome,
+    repo: &ForgeRepoRef,
+    snap: &ForgeHubSnapshot,
+    locale: ForgeHubLocale,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let (badge_label, accent) = match triage.classification {
+        CiFailureClassification::TransientFlake => (
+            locale.tr("Transient Flake", "瞬态抖动", "瞬態抖動"),
+            theme.warning,
+        ),
+        CiFailureClassification::CodeRegression => (
+            locale.tr("Code Regression", "代码回归", "程式碼回歸"),
+            theme.danger,
+        ),
+        CiFailureClassification::PermissionOrConfig => (
+            locale.tr("Permission / Config", "权限或配置错误", "權限或設定錯誤"),
+            theme.danger,
+        ),
+        CiFailureClassification::Unknown => (
+            locale.tr("Unclassified", "未分类失败", "未分類失敗"),
+            theme.fg_muted,
+        ),
+    };
+
+    let run_id = triage.run_id;
+    let mut header_left = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(status_pill(badge_label, accent, theme.dark))
+        .child(muted_chip(
+            locale.tr_fmt(
+                "Flake reruns: {count}/2",
+                "抖动重跑：{count}/2",
+                "抖動重跑：{count}/2",
+                &[("count", triage.flake_rerun_count.to_string())],
+            ),
+            theme,
+        ));
+
+    if triage.is_default_branch {
+        header_left = header_left.child(muted_chip(
+            locale.tr("Default Branch", "默认分支", "預設分支"),
+            theme,
+        ));
+    }
+
+    let mut header_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(header_left);
+
+    match triage.classification {
+        CiFailureClassification::TransientFlake => {
+            let repo_rerun = repo.clone();
+            let b_rerun = bridge.clone();
+            header_row = header_row.child(secondary_btn(
+                locale.tr("Rerun Failed", "重跑失败", "重跑失敗"),
+                Some(icons::refresh()),
+                snap.busy_action,
+                theme,
+                move || {
+                    b_rerun.send(ForgeHubCommand::RerunCiRun {
+                        run_id,
+                        repo: Some(repo_rerun.clone()),
+                    });
+                },
+            ));
+        }
+        CiFailureClassification::CodeRegression => {
+            let repo_fix = repo.clone();
+            let b_fix = bridge.clone();
+            header_row = header_row.child(primary_btn(
+                locale.tr("Fix with Agent", "让 Agent 修复", "讓 Agent 修復"),
+                Some(icons::sparkles()),
+                snap.busy_action,
+                theme,
+                move || {
+                    b_fix.send(ForgeHubCommand::LoadFailedCiLog {
+                        run_id,
+                        repo: Some(repo_fix.clone()),
+                        send_to_agent: true,
+                    });
+                },
+            ));
+        }
+        CiFailureClassification::PermissionOrConfig | CiFailureClassification::Unknown => {}
+    }
+
+    let mut card = view()
+        .w_full()
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(with_alpha(accent, if theme.dark { 0.42 } else { 0.30 }))
+        .flex_col()
+        .gap(px(10.0))
+        .child(header_row)
+        .child(
+            text(triage.summary.clone())
+                .text_size(px(13.0))
+                .line_height(px(19.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg),
+        );
+
+    if !triage.confidence_reason.trim().is_empty() {
+        card = card.child(
+            text(triage.confidence_reason.clone())
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(theme.fg_secondary),
+        );
+    }
+
+    if !triage.annotations.is_empty() {
+        let code_px = snap.appearance.code_font_base_px().min(12.0);
+        let code_family = snap
+            .appearance
+            .code_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(|f| SharedString::from(f.to_string()));
+
+        let mut ann_list = view()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_subtle)
+            .border(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_col()
+            .gap(px(6.0));
+
+        for ann in triage.annotations.iter().take(5) {
+            let loc = if ann.start_line > 0 {
+                format!("{}:{}", ann.path, ann.start_line)
+            } else {
+                ann.path.clone()
+            };
+            let line_text = if loc.trim().is_empty() {
+                ann.message.clone()
+            } else {
+                format!("{loc} · {}", ann.message)
+            };
+            let mut row = text(line_text)
+                .text_size(px(code_px))
+                .line_height(px(code_px * 1.45))
+                .text_color(theme.fg_secondary);
+            if let Some(ref fam) = code_family {
+                row = row.font_family(fam.clone());
+            }
+            ann_list = ann_list.child(row);
+        }
+        card = card.child(ann_list);
+    }
+
+    card
 }
 
 fn render_ci_jobs_skeleton(

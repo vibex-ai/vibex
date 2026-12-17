@@ -3552,7 +3552,7 @@ impl BotService {
         Ok(item)
     }
 
-    fn accept_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+    fn accept_offer(self: &Arc<Self>, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
         let conn = self.open()?;
         let bot = BotRepository::record_accepted_offer(&conn, bot_id, offer_id)?;
         let mut accepted_takeover_session: Option<VibexSessionId> = None;
@@ -3578,6 +3578,9 @@ impl BotService {
                         "forge_approve_issue_comment"
                             | "forge_approve_pr_merge"
                             | "forge_cleanup_worktree"
+                            | "forge_rerun_ci_flake"
+                            | "forge_dispatch_workflow"
+                            | "forge_default_branch_ci_fix"
                     ) {
                         accepted_forge_action = Some((card.kind.clone(), card.payload.clone()));
                     }
@@ -3596,6 +3599,8 @@ impl BotService {
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let idempotency_key = format!("bot-offer:{offer_id}");
+            let bot_service = Arc::clone(self);
+            let accepted_bot_id = bot.id.clone();
             handle.spawn(async move {
                 match kind.as_str() {
                     "forge_approve_issue_comment" => {
@@ -3708,6 +3713,91 @@ impl BotService {
                         if let Some(input) = decision_input {
                             let _ = forge.decide_cleanup_offer(input);
                         }
+                    }
+                    "forge_rerun_ci_flake" => {
+                        let input =
+                            serde_json::from_value::<vibex_core::RerunCiInput>(payload.clone())
+                                .ok()
+                                .or_else(|| {
+                                    let repo = payload
+                                        .get("repo")
+                                        .and_then(|v| {
+                                            serde_json::from_value::<vibex_core::ForgeRepoRef>(
+                                                v.clone(),
+                                            )
+                                            .ok()
+                                            .or_else(|| {
+                                                v.as_str().and_then(parse_bot_watch_repo_ref)
+                                            })
+                                        })?;
+                                    let run_id =
+                                        payload.get("runId").and_then(serde_json::Value::as_u64)?;
+                                    let failed_only = payload
+                                        .get("failedOnly")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(true);
+                                    Some(vibex_core::RerunCiInput {
+                                        repo,
+                                        run_id,
+                                        failed_only,
+                                    })
+                                });
+                        if let Some(input) = input {
+                            let _ = forge.rerun_ci(&idempotency_key, input).await;
+                        }
+                    }
+                    "forge_dispatch_workflow" => {
+                        let input = serde_json::from_value::<vibex_core::DispatchWorkflowInput>(
+                            payload.clone(),
+                        )
+                        .ok()
+                        .map(|mut req| {
+                            req.human_confirmed = true;
+                            req
+                        });
+                        if let Some(input) = input {
+                            let _ = forge.dispatch_workflow(&idempotency_key, input).await;
+                        }
+                    }
+                    "forge_default_branch_ci_fix" => {
+                        let repo_key = payload
+                            .get("repoKey")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("repository");
+                        let branch = payload
+                            .get("branch")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("main");
+                        let run_id = payload
+                            .get("runId")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let summary = payload
+                            .get("summary")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Default-branch CI failed.");
+                        let log_excerpt = payload
+                            .get("logExcerpt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let prompt = format!(
+                            "[Owner Approved Default-Branch CI Investigation · repo=`{repo_key}` · branch=`{branch}` · run=#{run_id}]\n\
+                             Summary: {summary}\n\n\
+                             {}\n\n\
+                             Investigate the root cause in an isolated worktree (NEVER push directly to `{branch}`), add regression tests, and open a Draft PR targeting `{branch}`.",
+                            crate::forge_watcher::wrap_untrusted_github_data(log_excerpt)
+                        );
+                        let _ = bot_service
+                            .send_bot_message(
+                                &accepted_bot_id,
+                                None,
+                                prompt,
+                                Vec::new(),
+                                "Owner:CI-Patrol",
+                                "forge_default_branch_ci_fix",
+                                BotInputAuthority::Owner,
+                            )
+                            .await;
                     }
                     _ => {}
                 }
