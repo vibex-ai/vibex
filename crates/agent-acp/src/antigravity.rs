@@ -63,10 +63,13 @@ const ANTIGRAVITY_ACP_SUBDIR: &str = "antigravity-acp";
 const CONVERSATIONS_SUBDIR: &str = "conversations";
 const BRAIN_SUBDIR: &str = "brain";
 const TRANSCRIPT_RELATIVE_PATH: &[&str] = &[".system_generated", "logs", "transcript.jsonl"];
+const TRANSCRIPT_FULL_RELATIVE_PATH: &[&str] =
+    &[".system_generated", "logs", "transcript_full.jsonl"];
 
 /// SQLite `steps.step_type` values observed in Antigravity trajectories.
 const ANTIGRAVITY_STEP_TYPE_USER_INPUT: i64 = 14;
 const ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE: i64 = 15;
+const ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE: i64 = 17;
 const ANTIGRAVITY_STEP_TYPE_RUN_COMMAND: i64 = 21;
 const ANTIGRAVITY_STEP_TYPE_GENERIC: i64 = 132;
 /// SQLite `steps.status` values observed in Antigravity trajectories.
@@ -80,6 +83,7 @@ const MAX_SESSION_ID_LEN: usize = 128;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 const TRANSCRIPT_TAIL_INITIAL_BYTES: u64 = 64 * 1024;
 const TRANSCRIPT_TAIL_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const TRANSCRIPT_FULL_TAIL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const TRANSCRIPT_TAIL_SCAN_LINES: usize = 64;
 const MAX_PROMPT_ORPHANED_TASKS: usize = 5;
 const MAX_ORPHANED_TASK_DESCRIPTION_CHARS: usize = 140;
@@ -153,6 +157,49 @@ pub(crate) struct AntigravityOrphanedTaskSettlement {
     pub latest_step_idx: i64,
     pub orphaned_running_step_count: usize,
     pub outcome: AntigravityOrphanedTaskOutcome,
+}
+
+/// Final reply recovered strictly read-only from Antigravity's native
+/// trajectory store after `agy_acp_server` returned an early `end_turn` on a
+/// transient stream/API error while `localharness_external` continued running
+/// in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityBackgroundContinuationResult {
+    pub error_step_idx: i64,
+    pub final_step_idx: i64,
+    pub final_text: String,
+    pub read_from_full_transcript: bool,
+}
+
+/// Read-only trajectory classification for Antigravity background continuation
+/// after `agy_acp_server` returns an early `end_turn` with an error envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AntigravityBackgroundContinuationStatus {
+    /// The native SQLite trajectory database is absent or unreadable, so no
+    /// background continuation can be observed.
+    NoTrajectory,
+    /// The native SQLite trajectory database exists, but no in-turn
+    /// `ERROR_MESSAGE` step with subsequent continuation steps has been
+    /// observed yet.
+    NoContinuation,
+    /// An in-turn `ERROR_MESSAGE` step was observed and `localharness_external`
+    /// has created newer steps after it (or is still running / flushing
+    /// transcript output).
+    InProgress {
+        error_step_idx: i64,
+        latest_step_idx: i64,
+        active_step_count: i64,
+    },
+    /// Background continuation reached a subsequent `ERROR_MESSAGE` or failed /
+    /// canceled `PLANNER_RESPONSE` with no live steps remaining after it.
+    StalledOnError {
+        error_step_idx: i64,
+        latest_step_idx: i64,
+    },
+    /// Background continuation after `error_step_idx` finished cleanly at a
+    /// terminal `PLANNER_RESPONSE` with no tool calls and no live steps
+    /// remaining.
+    Completed(AntigravityBackgroundContinuationResult),
 }
 
 /// Resolves Antigravity's `<GEMINI_HOME>` directory using the same precedence
@@ -359,6 +406,220 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
         latest_step_idx: latest_idx,
         orphaned_running_step_count: orphaned_tasks.len(),
         outcome,
+    })
+}
+
+/// Inspects Antigravity's native SQLite trajectory database and JSONL
+/// transcripts strictly read-only to determine whether `localharness_external`
+/// auto-continued in the background after `agy_acp_server` returned an early
+/// `end_turn` error envelope (such as Google RPC 400 `INVALID_ARGUMENT`).
+///
+/// Historical `ERROR_MESSAGE` rows at or before `baseline.turn_max_step_idx`
+/// are strictly ignored. When the final `PLANNER_RESPONSE` in `transcript.jsonl`
+/// marks `"content"` in `truncated_fields`, this function reads the full
+/// untruncated content for that `step_index` from sibling `transcript_full.jsonl`.
+pub(crate) fn inspect_antigravity_background_continuation(
+    gemini_home: &Path,
+    native_session_id: &str,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityBackgroundContinuationStatus {
+    let Some(db_path) = trajectory_db_path(gemini_home, native_session_id) else {
+        return AntigravityBackgroundContinuationStatus::NoTrajectory;
+    };
+    let Ok(conn) = open_trajectory_readonly(&db_path) else {
+        return AntigravityBackgroundContinuationStatus::NoTrajectory;
+    };
+
+    let Ok(Some((latest_idx, latest_step_type, latest_status))) = conn
+        .query_row(
+            "SELECT idx, step_type, status FROM steps ORDER BY idx DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+    else {
+        return AntigravityBackgroundContinuationStatus::NoContinuation;
+    };
+
+    if latest_idx <= baseline.turn_max_step_idx {
+        return AntigravityBackgroundContinuationStatus::NoContinuation;
+    }
+
+    let (mut min_error_idx, mut max_error_idx): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT MIN(idx), MAX(idx) FROM steps WHERE idx > ?1 AND step_type = ?2",
+            rusqlite::params![
+                baseline.turn_max_step_idx,
+                ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+        .unwrap_or((None, None));
+
+    let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
+    let tail_lines = transcript_path
+        .as_deref()
+        .and_then(read_transcript_tail_lines);
+    if let Some(lines) = tail_lines.as_deref() {
+        for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(step_idx) = entry.get("step_index").and_then(Value::as_i64) else {
+                continue;
+            };
+            if step_idx <= baseline.turn_max_step_idx {
+                continue;
+            }
+            if entry.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE") {
+                min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
+                max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
+            }
+        }
+    }
+
+    let Some(error_step_idx) = max_error_idx else {
+        return AntigravityBackgroundContinuationStatus::NoContinuation;
+    };
+    let first_error_step_idx = min_error_idx.unwrap_or(error_step_idx);
+
+    if latest_idx <= error_step_idx {
+        return if error_step_idx > first_error_step_idx {
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx,
+                latest_step_idx: latest_idx,
+            }
+        } else {
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        };
+    }
+
+    let active_step_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                error_step_idx,
+                ANTIGRAVITY_STEP_STATUS_DONE,
+                ANTIGRAVITY_STEP_STATUS_CLEARED,
+                ANTIGRAVITY_STEP_STATUS_CANCELED,
+                ANTIGRAVITY_STEP_STATUS_ERROR,
+            ],
+            |row| row.get(0),
+        )
+        .ok()
+        .unwrap_or(1);
+
+    if active_step_count > 0 {
+        return AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: latest_idx,
+            active_step_count,
+        };
+    }
+
+    if latest_step_type == ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
+        && matches!(
+            latest_status,
+            ANTIGRAVITY_STEP_STATUS_ERROR | ANTIGRAVITY_STEP_STATUS_CANCELED
+        )
+    {
+        return AntigravityBackgroundContinuationStatus::StalledOnError {
+            error_step_idx,
+            latest_step_idx: latest_idx,
+        };
+    }
+
+    if latest_step_type != ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
+        || latest_status != ANTIGRAVITY_STEP_STATUS_DONE
+    {
+        return AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: latest_idx,
+            active_step_count: 0,
+        };
+    }
+
+    let Some(lines) = tail_lines.as_deref() else {
+        return AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: latest_idx,
+            active_step_count: 0,
+        };
+    };
+
+    let Some(entry) = extract_final_planner_response_from_transcript_lines(lines, latest_idx)
+    else {
+        return AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: latest_idx,
+            active_step_count: 0,
+        };
+    };
+
+    let (final_text, read_from_full_transcript) = if entry_has_truncated_field(&entry, "content") {
+        let full_path = transcript_full_jsonl_path(gemini_home, native_session_id);
+        if let Some(full_content) = full_path
+            .as_deref()
+            .and_then(|path| {
+                read_transcript_step_entry(path, latest_idx, TRANSCRIPT_FULL_TAIL_MAX_BYTES)
+            })
+            .and_then(|full_entry| {
+                full_entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .filter(|text| !text.trim().is_empty())
+        {
+            (Some(full_content), true)
+        } else if full_path.as_deref().is_some_and(Path::exists) {
+            // `transcript_full.jsonl` exists on disk but has not flushed
+            // `latest_idx` yet; keep polling briefly instead of returning a
+            // truncated excerpt.
+            return AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx,
+                latest_step_idx: latest_idx,
+                active_step_count: 0,
+            };
+        } else {
+            (
+                entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                false,
+            )
+        }
+    } else {
+        (
+            entry
+                .get("content")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            false,
+        )
+    };
+
+    let Some(final_text) = final_text.filter(|text| !text.trim().is_empty()) else {
+        return AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: latest_idx,
+            active_step_count: 0,
+        };
+    };
+
+    AntigravityBackgroundContinuationStatus::Completed(AntigravityBackgroundContinuationResult {
+        error_step_idx,
+        final_step_idx: latest_idx,
+        final_text,
+        read_from_full_transcript,
     })
 }
 
@@ -1341,6 +1602,20 @@ fn transcript_jsonl_path(gemini_home: &Path, native_session_id: &str) -> Option<
     Some(path)
 }
 
+fn transcript_full_jsonl_path(gemini_home: &Path, native_session_id: &str) -> Option<PathBuf> {
+    if !is_safe_session_id(native_session_id) {
+        return None;
+    }
+    let mut path = gemini_home
+        .join(ANTIGRAVITY_ACP_SUBDIR)
+        .join(BRAIN_SUBDIR)
+        .join(native_session_id);
+    for segment in TRANSCRIPT_FULL_RELATIVE_PATH {
+        path.push(segment);
+    }
+    Some(path)
+}
+
 fn open_trajectory_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -1357,7 +1632,16 @@ fn transcript_lines_confirm_final_planner_response(
     lines: &[String],
     expected_step_idx: i64,
 ) -> bool {
-    let mut matched = false;
+    extract_final_planner_response_from_transcript_lines(lines, expected_step_idx).is_some()
+}
+
+/// Extracts the final completed `PLANNER_RESPONSE` JSON entry for
+/// `expected_step_idx` from the compact transcript tail, confirming it has no
+/// `tool_calls` and no later `step_index` has been written after it.
+fn extract_final_planner_response_from_transcript_lines(
+    lines: &[String],
+    expected_step_idx: i64,
+) -> Option<Value> {
     for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -1366,7 +1650,7 @@ fn transcript_lines_confirm_final_planner_response(
             continue;
         };
         if step_index > expected_step_idx {
-            return false;
+            return None;
         }
         if step_index != expected_step_idx {
             continue;
@@ -1378,11 +1662,83 @@ fn transcript_lines_confirm_final_planner_response(
             Some(Value::Array(calls)) => !calls.is_empty(),
             Some(_) => true,
         };
-        matched =
-            step_type == Some("PLANNER_RESPONSE") && status == Some("DONE") && !has_tool_calls;
-        break;
+        if step_type == Some("PLANNER_RESPONSE") && status == Some("DONE") && !has_tool_calls {
+            return Some(entry);
+        }
+        return None;
     }
-    matched
+    None
+}
+
+fn entry_has_truncated_field(entry: &Value, field_name: &str) -> bool {
+    entry
+        .get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|field| field == field_name)
+        })
+}
+
+/// Reads the JSONL entry for `expected_step_idx` strictly read-only from the
+/// tail of a transcript file (such as `transcript_full.jsonl`), expanding the
+/// tail window up to `max_bytes` so very large single-line entries are never
+/// missed.
+fn read_transcript_step_entry(
+    path: &Path,
+    expected_step_idx: i64,
+    max_bytes: u64,
+) -> Option<Value> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+    let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES.min(file_len).min(max_bytes);
+    loop {
+        let offset = file_len.saturating_sub(window);
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(file_len - offset).ok()?);
+        file.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let complete_slice = if offset == 0 {
+            Some(trimmed)
+        } else {
+            trimmed.split_once('\n').map(|(_, tail)| tail)
+        };
+        if let Some(slice) = complete_slice {
+            for line in slice
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(TRANSCRIPT_TAIL_SCAN_LINES)
+            {
+                let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let Some(step_index) = entry.get("step_index").and_then(Value::as_i64) else {
+                    continue;
+                };
+                if step_index == expected_step_idx {
+                    return Some(entry);
+                }
+                if step_index < expected_step_idx {
+                    return None;
+                }
+            }
+        }
+        if offset == 0 || window >= file_len || window >= max_bytes {
+            return None;
+        }
+        window = (window.saturating_mul(4)).min(file_len).min(max_bytes);
+    }
 }
 
 fn read_transcript_tail_lines(path: &Path) -> Option<Vec<String>> {
@@ -2457,6 +2813,333 @@ mod tests {
         assert_eq!(
             read_antigravity_turn_usage_since(dir.path(), session_id, baseline.turn_max_gen_idx),
             None
+        );
+    }
+
+    #[test]
+    fn background_continuation_tracks_progress_checkpoint_and_falls_back_to_full_transcript() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "20a08959-65b7-40ae-b0f4-4613f6a59447";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    1320,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    1321,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    1322,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+                (
+                    1323,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+            ],
+            &[
+                r#"{"step_index":1320,"type":"PLANNER_RESPONSE","status":"DONE","content":"Previous turn."}"#,
+                r#"{"step_index":1323,"type":"ERROR_MESSAGE","status":"DONE","error_code":400,"content":"Error: The stream was interrupted. Please continue the task you were working on."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(1320);
+        // Before any step > 1323 appears, no continuation is active.
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        let full_transcript_path = transcript_full_jsonl_path(dir.path(), session_id).unwrap();
+
+        // Step 1324 starts running after the 400 ERROR_MESSAGE.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (1324, 15, 2)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 1323,
+                latest_step_idx: 1324,
+                active_step_count: 1,
+            }
+        );
+
+        // Step 1324 finishes with a tool call, followed by a running command and CHECKPOINT compaction.
+        conn.execute("UPDATE steps SET status = 3 WHERE idx = 1324", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (1325, 21, 3), (1326, 99, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":1324,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"run_command"}}]}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":1326,"type":"CHECKPOINT","status":"DONE","content":"Compacted history."}}"#
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 1323,
+                latest_step_idx: 1326,
+                active_step_count: 0,
+            }
+        );
+
+        // Step 1363 completes in SQLite and transcript.jsonl with `truncated_fields: ["content"]`.
+        // When transcript_full.jsonl exists but has not flushed step 1363 yet, keep waiting.
+        let full_reply = format!(
+            "Complete recovered answer after compaction.\n{}",
+            "section-detail ".repeat(6000)
+        );
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (1363, 15, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":1363,"type":"PLANNER_RESPONSE","status":"DONE","content":"Complete recovered answer... [truncated]","truncated_fields":["content"]}}"#
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            &full_transcript_path,
+            format!(
+                "{{\"step_index\":1326,\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"content\":\"{}\"}}\n",
+                "x".repeat(70_000)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 1323,
+                latest_step_idx: 1363,
+                active_step_count: 0,
+            }
+        );
+
+        // Once transcript_full.jsonl flushes step 1363 (even > 64 KiB line), recover exact full text.
+        {
+            let mut full_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&full_transcript_path)
+                .unwrap();
+            let full_line = serde_json::json!({
+                "step_index": 1363,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": full_reply,
+            });
+            writeln!(full_file, "{full_line}").unwrap();
+        }
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline),
+            AntigravityBackgroundContinuationStatus::Completed(
+                AntigravityBackgroundContinuationResult {
+                    error_step_idx: 1323,
+                    final_step_idx: 1363,
+                    final_text: full_reply,
+                    read_from_full_transcript: true,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn background_continuation_returns_no_continuation_without_steps_after_error() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "no-continuation-after-400";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+                (
+                    13,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+            ],
+            &[
+                r#"{"step_index":13,"type":"ERROR_MESSAGE","status":"DONE","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline_at(10)),
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+        assert_eq!(
+            inspect_antigravity_background_continuation(
+                dir.path(),
+                "missing-trajectory-db",
+                baseline_at(10)
+            ),
+            AntigravityBackgroundContinuationStatus::NoTrajectory
+        );
+    }
+
+    #[test]
+    fn background_continuation_ignores_historical_error_message_before_baseline() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "historical-error-ignored";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    50,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    51,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    52,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    53,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+            ],
+            &[
+                r#"{"step_index":50,"type":"ERROR_MESSAGE","status":"DONE","error_code":400}"#,
+                r#"{"step_index":51,"type":"PLANNER_RESPONSE","status":"DONE","content":"Old turn reply."}"#,
+                r#"{"step_index":53,"type":"PLANNER_RESPONSE","status":"DONE","content":"Should not be recovered from old error."}"#,
+            ],
+        );
+
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline_at(51)),
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+    }
+
+    #[test]
+    fn background_continuation_detects_stalled_error_after_progress_without_false_failing_tool_error()
+     {
+        let dir = TempDir::new().unwrap();
+        let session_id = "continuation-stalled-on-second-error";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    100,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    101,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    102,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    103,
+                    ANTIGRAVITY_STEP_TYPE_RUN_COMMAND,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":102,"type":"ERROR_MESSAGE","status":"DONE","error_code":400}"#,
+                r#"{"step_index":103,"type":"RUN_COMMAND","status":"ERROR"}"#,
+            ],
+        );
+        // A failed RUN_COMMAND tool call is normal execution, not a stalled cascade.
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline_at(100)),
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 102,
+                latest_step_idx: 103,
+                active_step_count: 0,
+            }
+        );
+
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        // A failed PLANNER_RESPONSE after the error signals a stalled continuation.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (104, 15, 7)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline_at(100)),
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx: 102,
+                latest_step_idx: 104,
+            }
+        );
+
+        // A second ERROR_MESSAGE step after earlier continuation progress also stalls.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (105, 17, 3)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_antigravity_background_continuation(dir.path(), session_id, baseline_at(100)),
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx: 105,
+                latest_step_idx: 105,
+            }
         );
     }
 }
