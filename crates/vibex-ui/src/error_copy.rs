@@ -414,14 +414,11 @@ fn formatted_error(locale: Locale, code: &str, message: &str) -> Option<String> 
         }
         "codex_http_status_error" => {
             let status = message.strip_prefix("Codex model request failed with HTTP ")?;
-            Some(format!(
-                "{}{status}{}",
-                locale.text(
-                    "Codex model request failed with HTTP ",
-                    "Codex 模型请求失败（HTTP ",
-                    "Codex 模型請求失敗（HTTP ",
-                ),
-                locale.text(")", "）", "）"),
+            Some(locale.text_filled(
+                "Codex model request failed with HTTP {status}",
+                "Codex 模型请求失败（HTTP {status}）",
+                "Codex 模型請求失敗（HTTP {status}）",
+                &[("status", status.to_string())],
             ))
         }
         "acp_turn_stopped_abnormally" => {
@@ -557,7 +554,12 @@ fn retry_exhausted(locale: Locale, message: &str, subject: &str) -> Option<Strin
             && attempt.bytes().all(|byte| byte.is_ascii_digit())
             && max_attempts.bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Some(format!("{body}（{attempt}/{max_attempts}）"));
+            return Some(match locale {
+                Locale::ZhCn | Locale::ZhTw | Locale::Ja => {
+                    format!("{body}（{attempt}/{max_attempts}）")
+                }
+                _ => format!("{body} ({attempt}/{max_attempts})"),
+            });
         }
         if let Some(attempt) = attempts.strip_prefix("attempt ")
             && attempt.bytes().all(|byte| byte.is_ascii_digit())
@@ -566,13 +568,21 @@ fn retry_exhausted(locale: Locale, message: &str, subject: &str) -> Option<Strin
                 Locale::En => unreachable!(),
                 Locale::ZhCn => format!("{body}（已尝试 {attempt} 次）"),
                 Locale::ZhTw => format!("{body}（已嘗試 {attempt} 次）"),
+                Locale::Ja => {
+                    let suffix = crate::locale_copy::fill(
+                        Locale::Ja,
+                        "(attempted {attempt} times)",
+                        &[("attempt", attempt.to_string())],
+                    );
+                    format!("{body}{suffix}")
+                }
                 other => {
                     let suffix = crate::locale_copy::fill(
                         other,
                         "(attempted {attempt} times)",
                         &[("attempt", attempt.to_string())],
                     );
-                    format!("{body}{suffix}")
+                    format!("{body} {suffix}")
                 }
             });
         }

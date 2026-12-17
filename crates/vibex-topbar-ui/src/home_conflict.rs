@@ -183,15 +183,14 @@ fn render_conflict_dialog(
 
     // Header
     let b_close = bridge.clone();
-    let owner_sentence = format!(
-        "{}{} {}",
-        snap.owner_label,
-        snap.version_suffix,
-        locale.tr(
-            "is currently using this Vibex home directory on the remote host.",
-            "正在远端主机上使用此 Vibex 数据目录。",
-            "正在遠端主機上使用此 Vibex 資料目錄。",
-        )
+    let owner_sentence = locale.tr_fmt(
+        "{owner}{version} is currently using this Vibex home directory on the remote host.",
+        "{owner}{version} 正在远端主机上使用此 Vibex 数据目录。",
+        "{owner}{version} 正在遠端主機上使用此 Vibex 資料目錄。",
+        &[
+            ("owner", snap.owner_label.clone()),
+            ("version", snap.version_suffix.clone()),
+        ],
     );
 
     let header = view()

@@ -69,6 +69,20 @@ impl TopbarLocale {
         }
     }
 
+    pub fn tr_fmt(
+        self,
+        en: &'static str,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        args: &[(&str, String)],
+    ) -> String {
+        let mut rendered = self.tr(en, zh_cn, zh_tw).to_string();
+        for (key, value) in args {
+            rendered = rendered.replace(&format!("{{{key}}}"), value);
+        }
+        rendered
+    }
+
     pub const fn bcp47(self) -> &'static str {
         match self {
             Self::En => "en-US",

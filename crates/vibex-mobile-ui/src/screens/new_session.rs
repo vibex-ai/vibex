@@ -181,7 +181,12 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                 copy::text("Temporary session", "临时会话", "暫時工作階段").to_owned()
             }
             Location::Worktree => workspace_name()
-                .map(|name| format!("{name} · Worktree"))
+                .map(|name| {
+                    format!(
+                        "{name} · {}",
+                        copy::text("Worktree", "Worktree", "Worktree")
+                    )
+                })
                 .unwrap_or_else(|| {
                     copy::text("New worktree", "新建 Worktree", "新增 Worktree").to_owned()
                 }),
@@ -908,12 +913,8 @@ fn canvas(
         )
 }
 
-fn slogan_parts() -> (&'static str, &'static str) {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => ("和", "开始新的工作"),
-        copy::Language::TraditionalChinese => ("和", "開始新的工作"),
-        _ => ("Start something new with", ""),
-    }
+fn slogan_parts() -> (&'static str, &'static str, &'static str) {
+    copy::language().locale().new_session_slogan()
 }
 
 fn slogan_word(label: &'static str) -> impl IntoElement {
@@ -932,7 +933,7 @@ fn slogan_line(
     disabled: impl Fn() -> bool + 'static,
     on_open_runtime: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let (lead, trail) = slogan_parts();
+    let (lead, connector, trail) = slogan_parts();
     let mark_button = button()
         .test_id("new-session-agent-mark")
         .accessibility_label(copy::text(
@@ -976,6 +977,10 @@ fn slogan_line(
         .gap(px(theme::SPACING_SM));
     if !lead.is_empty() {
         row = row.child(slogan_word(lead));
+    }
+    let connector = connector.trim();
+    if !connector.is_empty() {
+        row = row.child(slogan_word(connector));
     }
     row = row.child(mark_button);
     if !trail.is_empty() {

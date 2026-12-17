@@ -2732,9 +2732,14 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(outcome)) => {
-                        let msg = format!(
-                            "Preview worktree ready for PR #{} at {}",
-                            outcome.pr_number, outcome.worktree_path
+                        let msg = crate::locale::text_filled(
+                            "Preview worktree ready for PR #{number} at {path}",
+                            "PR #{number} 的预览 Worktree 已就绪：{path}",
+                            "PR #{number} 的預覽 Worktree 已就緒：{path}",
+                            &[
+                                ("number", outcome.pr_number.to_string()),
+                                ("path", outcome.worktree_path.clone()),
+                            ],
                         );
                         view.active_preview = Some(outcome);
                         view.notice_message = Some(msg.clone());
@@ -3411,12 +3416,25 @@ impl ForgeHubView {
                 match outcome {
                     Ok(Ok(item)) => {
                         let msg = if item.reused_existing {
-                            format!(
-                                "Linked to existing Bot item #{}: {}",
-                                item.number, item.title
+                            crate::locale::text_filled(
+                                "Linked to existing Bot item #{number}: {title}",
+                                "已关联到现有 Bot 条目 #{number}：{title}",
+                                "已關聯到現有 Bot 項目 #{number}：{title}",
+                                &[
+                                    ("number", item.number.to_string()),
+                                    ("title", item.title.clone()),
+                                ],
                             )
                         } else {
-                            format!("Handed off to Bot as item #{}: {}", item.number, item.title)
+                            crate::locale::text_filled(
+                                "Handed off to Bot as item #{number}: {title}",
+                                "已转交给 Bot，条目 #{number}：{title}",
+                                "已轉交給 Bot，項目 #{number}：{title}",
+                                &[
+                                    ("number", item.number.to_string()),
+                                    ("title", item.title.clone()),
+                                ],
+                            )
                         };
                         view.notice_message = Some(msg.clone());
                         cx.emit(ForgeHubEvent::StatusToast {

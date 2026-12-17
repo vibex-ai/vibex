@@ -682,7 +682,7 @@ pub fn render_annual_heatmap_chart(
                 return view().w(px(0.0)).h(px(0.0)).into_element();
             };
             let unit = match metric {
-                UsageHeatmapMetric::Tokens => "Token",
+                UsageHeatmapMetric::Tokens => locale.tr("tokens", "Token", "Token"),
                 UsageHeatmapMetric::Turns => locale.tr("turns", "轮次", "輪次"),
             };
             let value_str = entry
@@ -711,11 +711,12 @@ pub fn render_annual_heatmap_chart(
             .into_element()
         }));
 
-    let summary_label = match locale {
-        UsageLocale::ZhCn => format!("近一年活跃 {active_days} 天"),
-        UsageLocale::ZhTw => format!("近一年活躍 {active_days} 天"),
-        _ => format!("{active_days} active days in the past year"),
-    };
+    let summary_label = locale.tr_fmt(
+        "{count} active days in the past year",
+        "近一年活跃 {count} 天",
+        "近一年活躍 {count} 天",
+        &[("count", active_days.to_string())],
+    );
 
     view()
         .flex_col()

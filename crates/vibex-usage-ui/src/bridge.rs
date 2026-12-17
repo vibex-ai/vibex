@@ -82,6 +82,20 @@ impl UsageLocale {
             }
         }
     }
+
+    pub fn tr_fmt(
+        self,
+        en: &'static str,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        args: &[(&str, String)],
+    ) -> String {
+        let mut rendered = self.tr(en, zh_cn, zh_tw).to_string();
+        for (key, value) in args {
+            rendered = rendered.replace(&format!("{{{key}}}"), value);
+        }
+        rendered
+    }
 }
 
 /// Active theme palette pushed from `cx.theme()` so the embedded NSH surface

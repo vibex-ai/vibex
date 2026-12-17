@@ -727,14 +727,11 @@ impl OperatorAccessController {
                         }
                         host.notify_hint(
                             NotificationType::Success,
-                            format!(
-                                "{}: {}",
-                                locale::text(
-                                    "Updated permissions for",
-                                    "已更新权限配置",
-                                    "已更新權限設定",
-                                ),
-                                updated.display_name
+                            locale::text_filled(
+                                "Updated permissions for {name}",
+                                "已更新 {name} 的权限配置",
+                                "已更新 {name} 的權限設定",
+                                &[("name", updated.display_name)],
                             ),
                             None,
                             cx,
@@ -968,10 +965,11 @@ impl OperatorAccessController {
                             .remove(&principal.principal_id);
                         host.notify_hint(
                             NotificationType::Success,
-                            format!(
-                                "{}: {}",
-                                locale::text("Revoked principal", "已撤销主体", "已撤銷主體"),
-                                principal.display_name
+                            locale::text_filled(
+                                "Revoked principal {name}",
+                                "已撤销主体 {name}",
+                                "已撤銷主體 {name}",
+                                &[("name", principal.display_name)],
                             ),
                             None,
                             cx,
@@ -1597,20 +1595,18 @@ impl ImChannelsController {
                     Ok(report) => {
                         let bot = report.bot_name.unwrap_or_else(|| "Telegram".to_string());
                         let message = match report.chat_title {
-                            Some(title) => match locale::current_locale() {
-                                locale::ResolvedLocale::ZhCn => {
-                                    format!("已连接到 {bot}（{title}）。")
-                                }
-                                locale::ResolvedLocale::ZhTw => {
-                                    format!("已連線到 {bot}（{title}）。")
-                                }
-                                _ => format!("Connected to {bot} in {title}."),
-                            },
-                            None => match locale::current_locale() {
-                                locale::ResolvedLocale::ZhCn => format!("已连接到 {bot}。"),
-                                locale::ResolvedLocale::ZhTw => format!("已連線到 {bot}。"),
-                                _ => format!("Connected to {bot}."),
-                            },
+                            Some(title) => locale::text_filled(
+                                "Connected to {bot} in {title}.",
+                                "已连接到 {bot}（{title}）。",
+                                "已連線到 {bot}（{title}）。",
+                                &[("bot", bot), ("title", title)],
+                            ),
+                            None => locale::text_filled(
+                                "Connected to {bot}.",
+                                "已连接到 {bot}。",
+                                "已連線到 {bot}。",
+                                &[("bot", bot)],
+                            ),
                         };
                         host.im_channels_mut()
                             .test_results
@@ -1963,9 +1959,15 @@ impl ImChannelsController {
                     .as_ref()
                     .map(|e| format!("{}: {}", e.code, e.message))
                     .or_else(|| match ch.status.state {
-                        ImChannelState::Starting => Some("Starting…".to_string()),
-                        ImChannelState::Degraded => Some("Degraded".to_string()),
-                        ImChannelState::Stopped => Some("Stopped".to_string()),
+                        ImChannelState::Starting => {
+                            Some(locale::text("Starting…", "启动中…", "啟動中…").to_string())
+                        }
+                        ImChannelState::Degraded => {
+                            Some(locale::text("Degraded", "降级", "降級").to_string())
+                        }
+                        ImChannelState::Stopped => {
+                            Some(locale::text("Stopped", "已停止", "已停止").to_string())
+                        }
                         ImChannelState::Disabled | ImChannelState::Connected => None,
                     });
                 let reply_language = match ch.locale.as_deref() {

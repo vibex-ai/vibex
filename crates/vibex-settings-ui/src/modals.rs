@@ -540,11 +540,15 @@ fn render_browser_import_modal(
                                         .text_color(theme.fg),
                                     )
                                     .child(
-                                        text(format!(
-                                            "{} cookies · {} origins · {}",
-                                            src.cookie_count,
-                                            src.origin_count,
-                                            format_bytes(src.size_bytes)
+                                        text(loc.tr_fmt(
+                                            "{cookies} cookies · {origins} origins · {size}",
+                                            "{cookies} 个 Cookie · {origins} 个来源 · {size}",
+                                            "{cookies} 個 Cookie · {origins} 個來源 · {size}",
+                                            &[
+                                                ("cookies", src.cookie_count.to_string()),
+                                                ("origins", src.origin_count.to_string()),
+                                                ("size", format_bytes(src.size_bytes)),
+                                            ],
                                         ))
                                         .text_size(px(11.0))
                                         .text_color(theme.fg_muted),
@@ -1086,7 +1090,11 @@ fn render_connections_add_ssh_modal(
                 )
                 .child(text_field_interactive(
                     move || signals.conn_manual_host.get(),
-                    "devbox or ubuntu@10.0.0.12:22",
+                    loc.tr(
+                        "devbox or ubuntu@10.0.0.12:22",
+                        "devbox 或 ubuntu@10.0.0.12:22",
+                        "devbox 或 ubuntu@10.0.0.12:22",
+                    ),
                     true,
                     false,
                     true,
@@ -1709,7 +1717,11 @@ fn render_connections_pair_link_modal(
                 )
                 .child(text_field_interactive(
                     move || signals.conn_pair_entry.get(),
-                    "vibex://pair?... or ABCD-1234",
+                    loc.tr(
+                        "vibex://pair?... or ABCD-1234",
+                        "vibex://pair?... 或 ABCD-1234",
+                        "vibex://pair?... 或 ABCD-1234",
+                    ),
                     true,
                     false,
                     true,

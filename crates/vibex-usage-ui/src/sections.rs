@@ -1597,16 +1597,19 @@ pub fn render_subscription_quotas_card(
     let visible_quotas = sorted_visible_quotas(quotas, show_all);
     let cols = quota_grid_columns(viewport_width);
 
-    let active_pill_label = match locale {
-        UsageLocale::ZhCn => format!("{active_count} 个已接入"),
-        UsageLocale::ZhTw => format!("{active_count} 個已接入"),
-        _ => format!("{active_count} active"),
-    };
+    let active_pill_label = locale.tr_fmt(
+        "{count} active",
+        "{count} 个已接入",
+        "{count} 個已接入",
+        &[("count", active_count.to_string())],
+    );
     let all_label = if total_count > 0 {
-        match locale {
-            UsageLocale::ZhCn | UsageLocale::ZhTw => format!("全部 ({total_count})"),
-            _ => format!("All ({total_count})"),
-        }
+        locale.tr_fmt(
+            "All ({count})",
+            "全部 ({count})",
+            "全部 ({count})",
+            &[("count", total_count.to_string())],
+        )
     } else {
         locale.tr("All 16", "全部 16 个", "全部 16 個").to_string()
     };
@@ -1929,11 +1932,12 @@ fn render_agent_quota_card(
             bars = bars.child(render_compact_quota_bar_row(w, now_ms, locale, theme));
         }
         if let Some(tip) = hidden_tooltip {
-            let more_label = match locale {
-                UsageLocale::ZhCn => format!("+{hidden_count} 项更多配额"),
-                UsageLocale::ZhTw => format!("+{hidden_count} 項更多配額"),
-                _ => format!("+{hidden_count} more windows"),
-            };
+            let more_label = locale.tr_fmt(
+                "+{count} more windows",
+                "+{count} 项更多配额",
+                "+{count} 項更多配額",
+                &[("count", hidden_count.to_string())],
+            );
             bars = bars.child(
                 text(more_label)
                     .text_size(px(10.5))

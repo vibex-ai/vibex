@@ -1378,10 +1378,14 @@ fn render_setup_detail_pane(
 
     // Tailscale HTTPS port confirmation strip
     if let Some(port) = entry.confirm_port {
-        let port_label = entry
-            .origin_value
-            .clone()
-            .unwrap_or_else(|| format!("HTTPS port {port}"));
+        let port_label = entry.origin_value.clone().unwrap_or_else(|| {
+            locale.tr_fmt(
+                "HTTPS port {port}",
+                "HTTPS 端口 {port}",
+                "HTTPS 連接埠 {port}",
+                &[("port", port.to_string())],
+            )
+        });
         card = card.child(
             view()
                 .flex_row()
@@ -2836,17 +2840,12 @@ fn render_confirm_modal_overlay(
         PairingConfirmModal::TailscalePort(port) => {
             let port = *port;
             let b_ok = bridge;
-            let body = match locale {
-                TopbarLocale::ZhCn => format!(
-                    "Tailscale Serve 需要确认通过 HTTPS 端口 {port} 暴露当前桌面实例。确认后将立即启用该端口。"
-                ),
-                TopbarLocale::ZhTw => format!(
-                    "Tailscale Serve 需要確認透過 HTTPS 連接埠 {port} 公開目前桌面實例。確認後將立即啟用該連接埠。"
-                ),
-                _ => format!(
-                    "Tailscale Serve needs confirmation to expose this desktop on HTTPS port {port}. Confirm to continue."
-                ),
-            };
+            let body = locale.tr_fmt(
+                "Tailscale Serve needs confirmation to expose this desktop on HTTPS port {port}. Confirm to continue.",
+                "Tailscale Serve 需要确认通过 HTTPS 端口 {port} 暴露当前桌面实例。确认后将立即启用该端口。",
+                "Tailscale Serve 需要確認透過 HTTPS 連接埠 {port} 公開目前桌面實例。確認後將立即啟用該連接埠。",
+                &[("port", port.to_string())],
+            );
             tonal_card(theme)
                 .w(px(400.0))
                 .max_w(percentage(0.92))
@@ -3056,9 +3055,11 @@ fn render_confirm_modal_overlay(
                 .bg(theme.surface_elevated)
                 .shadow_lg()
                 .child(
-                    text(format!(
-                        "{} “{name}”?",
-                        locale.tr("Revoke access for", "撤销设备访问权限", "撤銷裝置存取權限")
+                    text(locale.tr_fmt(
+                        "Revoke access for “{name}”?",
+                        "确定撤销“{name}”的访问权限？",
+                        "確定撤銷「{name}」的存取權限？",
+                        &[("name", name.clone())],
                     ))
                     .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -3113,9 +3114,11 @@ fn render_confirm_modal_overlay(
                 .bg(theme.surface_elevated)
                 .shadow_lg()
                 .child(
-                    text(format!(
-                        "{} “{name}”?",
-                        locale.tr("Restore access for", "恢复设备访问权限", "恢復裝置存取權限")
+                    text(locale.tr_fmt(
+                        "Restore access for “{name}”?",
+                        "确定恢复“{name}”的访问权限？",
+                        "確定恢復「{name}」的存取權限？",
+                        &[("name", name.clone())],
                     ))
                     .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -3186,9 +3189,11 @@ fn render_confirm_modal_overlay(
                 .bg(theme.surface_elevated)
                 .shadow_lg()
                 .child(
-                    text(format!(
-                        "{} “{name}”?",
-                        locale.tr("Delete device", "删除设备", "刪除裝置")
+                    text(locale.tr_fmt(
+                        "Delete device “{name}”?",
+                        "确定删除设备“{name}”？",
+                        "確定刪除裝置「{name}」？",
+                        &[("name", name.clone())],
                     ))
                     .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)

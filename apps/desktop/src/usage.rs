@@ -270,7 +270,11 @@ impl UsageView {
             } else {
                 Err(vibex_backend::BackendError::offline(
                     "usage_no_online_backend",
-                    "no online backend available for usage statistics",
+                    locale::text(
+                        "No online backend available for usage statistics",
+                        "暂无可用于统计用量的在线后端",
+                        "暫無可用於統計用量的線上後端",
+                    ),
                 ))
             }
         });

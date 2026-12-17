@@ -1071,7 +1071,7 @@ pub fn bot_sidebar_section(
                         .justify_between()
                         .gap(px(theme::SPACING_SM))
                         .child(
-                            text("Bots")
+                            text(copy::text("Bots", "Bot", "Bot"))
                                 .truncate()
                                 .text_size(px(theme::font_caption()))
                                 .font_weight(FontWeight::MEDIUM)

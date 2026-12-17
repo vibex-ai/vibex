@@ -120,7 +120,12 @@ pub fn calendar_weekday_headers(locale: UsageLocale) -> [&'static str; 7] {
         UsageLocale::ZhCn | UsageLocale::ZhTw => ["一", "二", "三", "四", "五", "六", "日"],
         UsageLocale::Ja => ["月", "火", "水", "木", "金", "土", "日"],
         UsageLocale::Ko => ["월", "화", "수", "목", "금", "토", "일"],
-        _ => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+        UsageLocale::De => ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"],
+        UsageLocale::Fr => ["Lu", "Ma", "Me", "Je", "Ve", "Sa", "Di"],
+        UsageLocale::Es => ["Lu", "Ma", "Mi", "Ju", "Vi", "Sá", "Do"],
+        UsageLocale::PtBr => ["Se", "Te", "Qa", "Qi", "Sx", "Sá", "Do"],
+        UsageLocale::Ru => ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"],
+        UsageLocale::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
     }
 }
 
@@ -130,16 +135,11 @@ pub fn format_calendar_month_title(month_first: NaiveDate, locale: UsageLocale) 
             format!("{}年{}月", month_first.year(), month_first.month())
         }
         UsageLocale::Ko => format!("{}년 {}월", month_first.year(), month_first.month()),
-        _ => {
-            const MONTHS: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            let m = MONTHS
-                .get((month_first.month().saturating_sub(1)) as usize)
-                .copied()
-                .unwrap_or("Jan");
-            format!("{m} {}", month_first.year())
-        }
+        _ => format!(
+            "{} {}",
+            month_label(month_first.month(), locale),
+            month_first.year()
+        ),
     }
 }
 
@@ -193,18 +193,20 @@ pub fn format_custom_range_summary(
     } else {
         format!("{} ~ {}", format_iso_date(start), format_iso_date(end))
     };
-    match locale {
-        UsageLocale::ZhCn => format!("{span} · {days} 天"),
-        UsageLocale::ZhTw => format!("{span} · {days} 天"),
-        UsageLocale::Ja => format!("{span} · {days}日間"),
-        UsageLocale::Ko => format!("{span} · {days}일"),
-        _ => {
-            if days == 1 {
-                format!("{span} · 1 day")
-            } else {
-                format!("{span} · {days} days")
-            }
-        }
+    if days == 1 {
+        locale.tr_fmt(
+            "{span} · 1 day",
+            "{span} · 1 天",
+            "{span} · 1 天",
+            &[("span", span)],
+        )
+    } else {
+        locale.tr_fmt(
+            "{span} · {days} days",
+            "{span} · {days} 天",
+            "{span} · {days} 天",
+            &[("span", span), ("days", days.to_string())],
+        )
     }
 }
 
@@ -401,64 +403,46 @@ pub fn usage_metric_compact_text(metric: &AgentUsageMetricValue) -> String {
 }
 
 pub fn metric_detail(metric: &AgentUsageMetricValue, locale: UsageLocale) -> String {
-    let cov = metric_coverage_label(metric.coverage, locale);
+    let cov = metric_coverage_label(metric.coverage, locale).to_string();
     if metric.derived_requests > 0 {
-        return match locale {
-            UsageLocale::ZhCn => format!(
-                "{cov}；{} 个请求中有 {} 个已知，其中 {} 个由输入 + 输出推导",
-                metric.total_requests, metric.known_requests, metric.derived_requests
-            ),
-            UsageLocale::ZhTw => format!(
-                "{cov}；{} 個請求中有 {} 個已知，其中 {} 個由輸入 + 輸出推導",
-                metric.total_requests, metric.known_requests, metric.derived_requests
-            ),
-            _ => format!(
-                "{cov}; known for {} of {} requests, including {} derived from input + output",
-                metric.known_requests, metric.total_requests, metric.derived_requests
-            ),
-        };
+        return locale.tr_fmt(
+            "{cov}; known for {known} of {total} requests, including {derived} derived from input + output",
+            "{cov}；{total} 个请求中有 {known} 个已知，其中 {derived} 个由输入 + 输出推导",
+            "{cov}；{total} 個請求中有 {known} 個已知，其中 {derived} 個由輸入 + 輸出推導",
+            &[
+                ("cov", cov),
+                ("known", metric.known_requests.to_string()),
+                ("total", metric.total_requests.to_string()),
+                ("derived", metric.derived_requests.to_string()),
+            ],
+        );
     }
-    match locale {
-        UsageLocale::ZhCn => format!(
-            "{cov}；{} 个请求中有 {} 个上报",
-            metric.total_requests, metric.known_requests
-        ),
-        UsageLocale::ZhTw => format!(
-            "{cov}；{} 個請求中有 {} 個回報",
-            metric.total_requests, metric.known_requests
-        ),
-        _ => format!(
-            "{cov}; reported for {} of {} requests",
-            metric.known_requests, metric.total_requests
-        ),
-    }
+    locale.tr_fmt(
+        "{cov}; reported for {known} of {total} requests",
+        "{cov}；{total} 个请求中有 {known} 个上报",
+        "{cov}；{total} 個請求中有 {known} 個回報",
+        &[
+            ("cov", cov),
+            ("known", metric.known_requests.to_string()),
+            ("total", metric.total_requests.to_string()),
+        ],
+    )
 }
 
 pub fn cache_hit_detail(rate: &AgentUsageCacheHitRate, locale: UsageLocale) -> String {
-    let cov = metric_coverage_label(rate.coverage, locale);
-    match locale {
-        UsageLocale::ZhCn => format!(
-            "{cov}；{} 个请求中有 {} 个可计算；{} 缓存读取 Token / {} 输入与缓存读取 Token",
-            rate.total_requests,
-            rate.eligible_requests,
-            format_full_number(rate.cached_read_tokens),
-            format_full_number(rate.denominator_tokens)
-        ),
-        UsageLocale::ZhTw => format!(
-            "{cov}；{} 個請求中有 {} 個可計算；{} 快取讀取 Token / {} 輸入與快取讀取 Token",
-            rate.total_requests,
-            rate.eligible_requests,
-            format_full_number(rate.cached_read_tokens),
-            format_full_number(rate.denominator_tokens)
-        ),
-        _ => format!(
-            "{cov}; {} of {} requests eligible; {} cached read tokens / {} input + cached read tokens",
-            rate.eligible_requests,
-            rate.total_requests,
-            format_full_number(rate.cached_read_tokens),
-            format_full_number(rate.denominator_tokens)
-        ),
-    }
+    let cov = metric_coverage_label(rate.coverage, locale).to_string();
+    locale.tr_fmt(
+        "{cov}; {eligible} of {total} requests eligible; {cached} cached read tokens / {denominator} input + cached read tokens",
+        "{cov}；{total} 个请求中有 {eligible} 个可计算；{cached} 缓存读取 Token / {denominator} 输入与缓存读取 Token",
+        "{cov}；{total} 個請求中有 {eligible} 個可計算；{cached} 快取讀取 Token / {denominator} 輸入與快取讀取 Token",
+        &[
+            ("cov", cov),
+            ("eligible", rate.eligible_requests.to_string()),
+            ("total", rate.total_requests.to_string()),
+            ("cached", format_full_number(rate.cached_read_tokens)),
+            ("denominator", format_full_number(rate.denominator_tokens)),
+        ],
+    )
 }
 
 pub fn coverage_compact_label(coverage: &AgentUsageCoverageSummary, locale: UsageLocale) -> String {
@@ -477,32 +461,18 @@ pub fn coverage_compact_label(coverage: &AgentUsageCoverageSummary, locale: Usag
 
 pub fn coverage_detail(aggregate: &AgentUsageAggregate, locale: UsageLocale) -> String {
     let c = &aggregate.coverage;
-    let reporting = match locale {
-        UsageLocale::ZhCn => format!(
-            "上报覆盖：{} 完整，{} 部分，{} 仅基线，{} 未上报，{} 不支持",
-            c.complete_requests,
-            c.partial_requests,
-            c.baseline_only_requests,
-            c.unreported_requests,
-            c.unsupported_requests
-        ),
-        UsageLocale::ZhTw => format!(
-            "回報覆蓋：{} 完整，{} 部分，{} 僅基線，{} 未回報，{} 不支援",
-            c.complete_requests,
-            c.partial_requests,
-            c.baseline_only_requests,
-            c.unreported_requests,
-            c.unsupported_requests
-        ),
-        _ => format!(
-            "Reporting: {} complete, {} partial, {} baseline only, {} unreported, {} unsupported",
-            c.complete_requests,
-            c.partial_requests,
-            c.baseline_only_requests,
-            c.unreported_requests,
-            c.unsupported_requests
-        ),
-    };
+    let reporting = locale.tr_fmt(
+        "Reporting: {complete} complete, {partial} partial, {baseline} baseline only, {unreported} unreported, {unsupported} unsupported",
+        "上报覆盖：{complete} 完整，{partial} 部分，{baseline} 仅基线，{unreported} 未上报，{unsupported} 不支持",
+        "回報覆蓋：{complete} 完整，{partial} 部分，{baseline} 僅基線，{unreported} 未回報，{unsupported} 不支援",
+        &[
+            ("complete", c.complete_requests.to_string()),
+            ("partial", c.partial_requests.to_string()),
+            ("baseline", c.baseline_only_requests.to_string()),
+            ("unreported", c.unreported_requests.to_string()),
+            ("unsupported", c.unsupported_requests.to_string()),
+        ],
+    );
     format!(
         "{reporting}. {}: {}. {}: {}",
         locale.tr("Thought tokens", "思考 Token", "思考 Token"),
@@ -577,16 +547,34 @@ pub fn heatmap_weekday_label(row: usize, locale: UsageLocale) -> &'static str {
 }
 
 pub fn month_label(month: u32, locale: UsageLocale) -> String {
-    const ENGLISH: [&str; 12] = [
+    const EN: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    const DE: [&str; 12] = [
+        "Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez",
+    ];
+    const FR: [&str; 12] = [
+        "Jan", "Fév", "Mar", "Avr", "Mai", "Juin", "Juil", "Aoû", "Sep", "Oct", "Nov", "Déc",
+    ];
+    const ES: [&str; 12] = [
+        "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic",
+    ];
+    const PT_BR: [&str; 12] = [
+        "Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez",
+    ];
+    const RU: [&str; 12] = [
+        "Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек",
+    ];
+    let idx = month.saturating_sub(1) as usize;
     match locale {
-        UsageLocale::ZhCn | UsageLocale::ZhTw => format!("{month}月"),
-        _ => ENGLISH
-            .get(month.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or_default()
-            .to_string(),
+        UsageLocale::ZhCn | UsageLocale::ZhTw | UsageLocale::Ja => format!("{month}月"),
+        UsageLocale::Ko => format!("{month}월"),
+        UsageLocale::De => DE.get(idx).copied().unwrap_or_default().to_string(),
+        UsageLocale::Fr => FR.get(idx).copied().unwrap_or_default().to_string(),
+        UsageLocale::Es => ES.get(idx).copied().unwrap_or_default().to_string(),
+        UsageLocale::PtBr => PT_BR.get(idx).copied().unwrap_or_default().to_string(),
+        UsageLocale::Ru => RU.get(idx).copied().unwrap_or_default().to_string(),
+        UsageLocale::En => EN.get(idx).copied().unwrap_or_default().to_string(),
     }
 }
 
@@ -1028,11 +1016,12 @@ pub fn format_reset_countdown(
         format!("{mins}m")
     };
 
-    Some(match locale {
-        UsageLocale::ZhCn => format!("{span} 后重置"),
-        UsageLocale::ZhTw => format!("{span} 後重置"),
-        _ => format!("Resets in {span}"),
-    })
+    Some(locale.tr_fmt(
+        "Resets in {span}",
+        "{span} 后重置",
+        "{span} 後重置",
+        &[("span", span)],
+    ))
 }
 
 #[cfg(test)]

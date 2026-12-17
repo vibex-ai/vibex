@@ -2630,13 +2630,23 @@ pub fn text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'sta
     text_for(current_locale(), en, zh_cn, zh_tw)
 }
 
+pub fn text_filled_for(
+    locale: ResolvedLocale,
+    en: &'static str,
+    zh_cn: &'static str,
+    zh_tw: &'static str,
+    args: &[(&str, String)],
+) -> String {
+    locale.shared().text_filled(en, zh_cn, zh_tw, args)
+}
+
 pub fn text_filled(
     en: &'static str,
     zh_cn: &'static str,
     zh_tw: &'static str,
     args: &[(&str, String)],
 ) -> String {
-    shared_locale().text_filled(en, zh_cn, zh_tw, args)
+    text_filled_for(current_locale(), en, zh_cn, zh_tw, args)
 }
 
 /// The runtime's own name for an Agent account, said in the reader's language.
@@ -3518,7 +3528,14 @@ pub fn localize_error_message_for(locale: ResolvedLocale, message: &str) -> Stri
         ResolvedLocale::ZhTw if contains_han(message) => message.to_string(),
         ResolvedLocale::ZhCn => format!("操作失败（诊断信息：{message}）"),
         ResolvedLocale::ZhTw => format!("操作失敗（診斷資訊：{message}）"),
-        _ => "Operation failed".to_string(),
+        other => {
+            let prefix = text_for(other, "Operation failed", "操作失败", "操作失敗");
+            if contains_han(message) {
+                prefix.to_string()
+            } else {
+                format!("{prefix} ({message})")
+            }
+        }
     }
 }
 

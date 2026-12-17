@@ -1742,16 +1742,12 @@ fn remove_dialog(
                                     })
                                 })
                                 .unwrap_or_default();
-                            match copy::language() {
-                                crate::copy::Language::English => format!("Remove \"{name}\"?"),
-                                crate::copy::Language::SimplifiedChinese => {
-                                    format!("移除“{name}”？")
-                                }
-                                crate::copy::Language::TraditionalChinese => {
-                                    format!("移除「{name}」？")
-                                }
-                                _ => format!("Remove \"{name}\"?"),
-                            }
+                            copy::fill(
+                                "Remove \"{name}\"?",
+                                "移除“{name}”？",
+                                "移除「{name}」？",
+                                &[("name", name)],
+                            )
                         })
                         .text_size(px(theme::font_heading()))
                         .text_color(theme::foreground),

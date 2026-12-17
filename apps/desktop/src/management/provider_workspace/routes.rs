@@ -1169,7 +1169,13 @@ pub(super) fn said(locale: ResolvedLocale, en: String, zh_cn: String, zh_tw: Str
         ResolvedLocale::En => en,
         ResolvedLocale::ZhCn => zh_cn,
         ResolvedLocale::ZhTw => zh_tw,
-        _ => en,
+        other => {
+            if let Some(row) = vibex_ui::locale_copy::row_for(&en) {
+                row.get(other.shared()).to_string()
+            } else {
+                en
+            }
+        }
     }
 }
 

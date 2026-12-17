@@ -163,6 +163,13 @@ impl InterfacePreferences {
             Some("en") => Some(Locale::En),
             Some("zh-CN") => Some(Locale::ZhCn),
             Some("zh-TW") => Some(Locale::ZhTw),
+            Some("ja") => Some(Locale::Ja),
+            Some("ko") => Some(Locale::Ko),
+            Some("de") => Some(Locale::De),
+            Some("fr") => Some(Locale::Fr),
+            Some("es") => Some(Locale::Es),
+            Some("pt-BR") => Some(Locale::PtBr),
+            Some("ru") => Some(Locale::Ru),
             _ => None,
         }
     }

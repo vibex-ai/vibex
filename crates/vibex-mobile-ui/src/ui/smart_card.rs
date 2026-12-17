@@ -349,9 +349,9 @@ impl SmartCardModel {
             return self.origin_label.clone();
         }
         if self.is_mcp_app {
-            "MCP App".to_owned()
+            copy::text("MCP App", "MCP 应用", "MCP 應用").to_owned()
         } else if self.is_html {
-            "Agent Canvas".to_owned()
+            copy::text("Agent Canvas", "智能画布", "智慧畫布").to_owned()
         } else {
             copy::text("Agent UI", "智能界面", "智慧介面").to_owned()
         }
@@ -1683,7 +1683,11 @@ impl FormCollector {
         for (key, (sig, required)) in &self.texts {
             let val = sig.get_untracked();
             if *required && val.trim().is_empty() {
-                return Err("Fill in the required fields.");
+                return Err(copy::text(
+                    "Fill in the required fields.",
+                    "请填写必填项。",
+                    "請填寫必填項目。",
+                ));
             }
             out.insert(key.clone(), serde_json::Value::String(val));
         }
@@ -1692,14 +1696,24 @@ impl FormCollector {
                 Some(val) => {
                     out.insert(key.clone(), serde_json::Value::String(val));
                 }
-                None if *required => return Err("Select an option for each required field."),
+                None if *required => {
+                    return Err(copy::text(
+                        "Select an option for each required field.",
+                        "请为每个必填项选择一个选项。",
+                        "請為每個必填項目選擇一個選項。",
+                    ));
+                }
                 None => {}
             }
         }
         for (key, (sig, required)) in &self.checkboxes {
             let vals = sig.get_untracked();
             if *required && vals.is_empty() {
-                return Err("Choose at least one option for each required field.");
+                return Err(copy::text(
+                    "Choose at least one option for each required field.",
+                    "请为每个必填项至少选择一个选项。",
+                    "請為每個必填項目至少選擇一個選項。",
+                ));
             }
             out.insert(
                 key.clone(),
@@ -1718,7 +1732,11 @@ impl FormCollector {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 if *required {
-                    return Err("Fill in the required numeric fields.");
+                    return Err(copy::text(
+                        "Fill in the required numeric fields.",
+                        "请填写必填的数字项。",
+                        "請填寫必填的數字項目。",
+                    ));
                 }
                 continue;
             }
@@ -1726,16 +1744,30 @@ impl FormCollector {
                 .parse::<f64>()
                 .ok()
                 .filter(|v| v.is_finite())
-                .ok_or("Enter a valid number.")?;
+                .ok_or_else(|| {
+                    copy::text(
+                        "Enter a valid number.",
+                        "请输入有效的数字。",
+                        "請輸入有效的數字。",
+                    )
+                })?;
             if let Some(lo) = min
                 && parsed < *lo
             {
-                return Err("Value is below the allowed minimum.");
+                return Err(copy::text(
+                    "Value is below the allowed minimum.",
+                    "数值低于允许的最小值。",
+                    "數值低於允許的最小值。",
+                ));
             }
             if let Some(hi) = max
                 && parsed > *hi
             {
-                return Err("Value exceeds the allowed maximum.");
+                return Err(copy::text(
+                    "Value exceeds the allowed maximum.",
+                    "数值超过允许的最大值。",
+                    "數值超過允許的最大值。",
+                ));
             }
             out.insert(key.clone(), serde_json::json!(parsed));
         }

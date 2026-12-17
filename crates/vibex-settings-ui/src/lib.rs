@@ -399,6 +399,11 @@ pub fn SettingsRoot() -> impl IntoElement {
             }
             if snap.locale != locale_sig.get_untracked() {
                 locale_sig.set(snap.locale);
+                signals.highlighted_title.set(None);
+                signals.custom_shell_error.set(None);
+                signals.op_form_error.set(None);
+                signals.op_listener_error.set(None);
+                signals.im_create_error.set(None);
             }
             if snap.developer.im_channels_beta != im_visible_sig.get_untracked() {
                 im_visible_sig.set(snap.developer.im_channels_beta);
@@ -2020,5 +2025,31 @@ mod tests {
             prod_src.contains("suppress_page_motion_for_reopen"),
             "reopening Settings must not trigger a delayed nested page fade-in during the dialog entrance"
         );
+    }
+
+    #[test]
+    fn settings_locale_translates_all_ten_shipped_languages() {
+        for loc in [
+            SettingsLocale::ZhCn,
+            SettingsLocale::ZhTw,
+            SettingsLocale::Ja,
+            SettingsLocale::Ko,
+            SettingsLocale::De,
+            SettingsLocale::Fr,
+            SettingsLocale::Es,
+            SettingsLocale::PtBr,
+            SettingsLocale::Ru,
+        ] {
+            assert_ne!(
+                loc.tr("Settings", "设置", "設定"),
+                "Settings",
+                "SettingsLocale::{loc:?} must translate through locale_copy"
+            );
+            assert_ne!(
+                loc.tr("Cancel", "取消", "取消"),
+                "Cancel",
+                "SettingsLocale::{loc:?} must translate common labels"
+            );
+        }
     }
 }

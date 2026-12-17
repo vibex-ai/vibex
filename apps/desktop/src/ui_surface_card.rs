@@ -521,9 +521,15 @@ impl VibexWorkbench {
             title: surface.title.clone(),
             origin_label: if surface.origin_label.trim().is_empty() {
                 match surface.mode {
-                    UiSurfaceMode::McpApp => "MCP App".to_string(),
-                    UiSurfaceMode::Html => "Agent Canvas".to_string(),
-                    UiSurfaceMode::Spec => "Agent UI".to_string(),
+                    UiSurfaceMode::McpApp => {
+                        locale::text("MCP App", "MCP 应用", "MCP 應用").to_string()
+                    }
+                    UiSurfaceMode::Html => {
+                        locale::text("Agent Canvas", "Agent 画布", "Agent 畫布").to_string()
+                    }
+                    UiSurfaceMode::Spec => {
+                        locale::text("Agent UI", "Agent 界面", "Agent 介面").to_string()
+                    }
                 }
             } else {
                 surface.origin_label.clone()
@@ -1267,9 +1273,9 @@ impl VibexWorkbench {
         let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
         let origin_label = if surface.origin_label.trim().is_empty() {
             if is_mcp_app {
-                "MCP App".to_string()
+                locale::text("MCP App", "MCP 应用", "MCP 應用").to_string()
             } else {
-                "Agent Canvas".to_string()
+                locale::text("Agent Canvas", "Agent 画布", "Agent 畫布").to_string()
             }
         } else {
             surface.origin_label.clone()
@@ -1690,7 +1696,7 @@ impl VibexWorkbench {
             _ => cx.theme().muted_foreground,
         };
         let origin_label = if surface.origin_label.trim().is_empty() {
-            "Agent UI".to_string()
+            locale::text("Agent UI", "Agent 界面", "Agent 介面").to_string()
         } else {
             surface.origin_label.clone()
         };
@@ -3131,10 +3137,10 @@ impl VibexWorkbench {
                 unit,
             } => {
                 let kind_badge = match kind {
-                    UiChartKind::Bar => "Bar",
-                    UiChartKind::Line => "Line",
-                    UiChartKind::Area => "Area",
-                    UiChartKind::Pie => "Pie",
+                    UiChartKind::Bar => locale::text("Bar", "柱状图", "長條圖"),
+                    UiChartKind::Line => locale::text("Line", "折线图", "折線圖"),
+                    UiChartKind::Area => locale::text("Area", "面积图", "區域圖"),
+                    UiChartKind::Pie => locale::text("Pie", "饼图", "圓餅圖"),
                 };
                 let unit_suffix = unit.as_deref().unwrap_or("");
                 let mut container = v_flex()
@@ -3162,11 +3168,14 @@ impl VibexWorkbench {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
-                                .child(
-                                    title
-                                        .clone()
-                                        .unwrap_or_else(|| format!("{kind_badge} Chart")),
-                                ),
+                                .child(title.clone().unwrap_or_else(|| {
+                                    locale::text_filled(
+                                        "{kind} Chart",
+                                        "{kind}",
+                                        "{kind}",
+                                        &[("kind", kind_badge.to_string())],
+                                    )
+                                })),
                         )
                         .child(
                             div()
@@ -3189,7 +3198,11 @@ impl VibexWorkbench {
                                 .text_center()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("No chart data"),
+                                .child(locale::text(
+                                    "No chart data",
+                                    "暂无图表数据",
+                                    "暫無圖表資料",
+                                )),
                         )
                         .into_any_element();
                 }
@@ -3408,13 +3421,29 @@ impl VibexWorkbench {
                                     .gap_2()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "Min: {}{unit_suffix}",
-                                        UiNumber::new(min_v).unwrap()
+                                    .child(locale::text_filled(
+                                        "Min: {value}",
+                                        "最小值：{value}",
+                                        "最小值：{value}",
+                                        &[(
+                                            "value",
+                                            format!(
+                                                "{}{unit_suffix}",
+                                                UiNumber::new(min_v).unwrap()
+                                            ),
+                                        )],
                                     ))
-                                    .child(format!(
-                                        "Max: {}{unit_suffix}",
-                                        UiNumber::new(max_v).unwrap()
+                                    .child(locale::text_filled(
+                                        "Max: {value}",
+                                        "最大值：{value}",
+                                        "最大值：{value}",
+                                        &[(
+                                            "value",
+                                            format!(
+                                                "{}{unit_suffix}",
+                                                UiNumber::new(max_v).unwrap()
+                                            ),
+                                        )],
                                     )),
                             )
                             .child(h_flex().w_full().min_w_0().gap_1().children(columns));
@@ -3536,7 +3565,9 @@ impl VibexWorkbench {
                                     .text_xs()
                                     .font_medium()
                                     .text_color(cx.theme().foreground)
-                                    .child(label.clone().unwrap_or_else(|| "Progress".to_string())),
+                                    .child(label.clone().unwrap_or_else(|| {
+                                        locale::text("Progress", "进度", "進度").to_string()
+                                    })),
                             )
                             .child(
                                 div()
@@ -3600,7 +3631,7 @@ impl VibexWorkbench {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::File)
-                                .label("Open")
+                                .label(locale::text("Open", "打开", "開啟"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_code_file(target_path.clone(), window, cx);
                                 })),
@@ -3832,7 +3863,11 @@ impl VibexWorkbench {
                 let btn = Button::new(format!("ui-surface-switch:{surface_id}:{state_key}"))
                     .small()
                     .disabled(!interactive || self.agent_action_pending)
-                    .label(if checked { "On" } else { "Off" });
+                    .label(if checked {
+                        locale::text("On", "开", "開")
+                    } else {
+                        locale::text("Off", "关", "關")
+                    });
                 let btn = if checked {
                     btn.primary().icon(IconName::Check)
                 } else {
@@ -4353,9 +4388,22 @@ fn build_table_row_quote_reference(
         selected_values.insert(col.key.clone(), serde_json::Value::String(cell.to_string()));
     }
     let selected_summary = if parts.is_empty() {
-        format!("Row #{}", row_idx + 1)
+        locale::text_filled(
+            "Row #{n}",
+            "第 {n} 行",
+            "第 {n} 列",
+            &[("n", (row_idx + 1).to_string())],
+        )
     } else {
-        format!("Row #{}: {}", row_idx + 1, parts.join(", "))
+        locale::text_filled(
+            "Row #{n}: {values}",
+            "第 {n} 行：{values}",
+            "第 {n} 列：{values}",
+            &[
+                ("n", (row_idx + 1).to_string()),
+                ("values", parts.join(", ")),
+            ],
+        )
     };
     UiSurfaceQuoteReference {
         surface_id: surface.surface_id.clone(),

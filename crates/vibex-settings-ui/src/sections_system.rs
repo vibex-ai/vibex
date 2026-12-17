@@ -565,7 +565,7 @@ pub fn render_about_section(
         about.raw_version.clone()
     };
     let channel_label = if about.channel_label.is_empty() {
-        "Stable".to_string()
+        loc.tr("Stable", "稳定版", "穩定版").to_string()
     } else {
         about.channel_label.clone()
     };
@@ -861,9 +861,9 @@ pub fn render_about_section(
                 chan_title,
                 Some(ext_note.clone()),
                 text(if about.running_nightly {
-                    "Nightly"
+                    loc.tr("Nightly", "每日构建", "每日建置")
                 } else {
-                    "Stable"
+                    loc.tr("Stable", "稳定版", "穩定版")
                 })
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
@@ -941,7 +941,7 @@ pub fn render_about_section(
                     .child(segmented_control(
                         vec![
                             SegmentItem::text(loc.tr("Stable", "稳定版", "穩定版")),
-                            SegmentItem::text("Nightly"),
+                            SegmentItem::text(loc.tr("Nightly", "每日构建", "每日建置")),
                         ],
                         cur_idx,
                         true,

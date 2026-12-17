@@ -77,11 +77,7 @@ impl SettingsLocale {
     }
 
     pub fn tr(self, en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
-        match self {
-            Self::ZhCn => zh_cn,
-            Self::ZhTw => zh_tw,
-            _ => en,
-        }
+        self.shared().text(en, zh_cn, zh_tw)
     }
 
     pub fn tr_fmt(

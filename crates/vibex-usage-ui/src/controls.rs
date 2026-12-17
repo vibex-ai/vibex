@@ -776,11 +776,12 @@ pub fn filter_dropdown_popover(
         if selected_count == 0 {
             return view().h(px(0.0)).into_element();
         }
-        let count_text = match locale {
-            UsageLocale::ZhCn => format!("已选 {} 项", selected_count),
-            UsageLocale::ZhTw => format!("已選 {} 項", selected_count),
-            _ => format!("{} selected", selected_count),
-        };
+        let count_text = locale.tr_fmt(
+            "{count} selected",
+            "已选 {count} 项",
+            "已選 {count} 項",
+            &[("count", selected_count.to_string())],
+        );
         let close_done = close_done.clone();
         view()
             .flex_row()

@@ -6359,7 +6359,11 @@ fn question_card(
                     .any(|(required_id, _)| required_id == id)
                     && text.trim().is_empty()
                 {
-                    error.set(Some("Fill in the required fields."));
+                    error.set(Some(copy::text(
+                        "Fill in the required fields.",
+                        "请填写必填项。",
+                        "請填寫必填項目。",
+                    )));
                     return;
                 }
                 answers.push((id.clone(), QuestionAnswer::Text(text)));
@@ -6370,7 +6374,11 @@ fn question_card(
                         .iter()
                         .any(|(required_id, _)| required_id == id)
                     {
-                        error.set(Some("Choose an option for the required fields."));
+                        error.set(Some(copy::text(
+                            "Choose an option for the required fields.",
+                            "请为必填项选择一个选项。",
+                            "請為必填項目選擇一個選項。",
+                        )));
                         return;
                     }
                     continue;
@@ -6384,7 +6392,11 @@ fn question_card(
                     .any(|(required_id, _)| required_id == id)
                     && values.is_empty()
                 {
-                    error.set(Some("Choose at least one option for the required fields."));
+                    error.set(Some(copy::text(
+                        "Choose at least one option for the required fields.",
+                        "请为必填项至少选择一个选项。",
+                        "請為必填項目至少選擇一個選項。",
+                    )));
                     return;
                 }
                 if !values.is_empty() {
@@ -6397,7 +6409,11 @@ fn question_card(
                         .iter()
                         .any(|(required_id, _)| required_id == id)
                     {
-                        error.set(Some("Answer the required fields."));
+                        error.set(Some(copy::text(
+                            "Answer the required fields.",
+                            "请回答必填项。",
+                            "請回答必填項目。",
+                        )));
                         return;
                     }
                     continue;
@@ -12272,37 +12288,32 @@ fn folder_archive_sheet(
 /// The entry that adds a session to one group, named after the group the way
 /// the desktop names it.
 fn add_to_group_label(name: &str) -> String {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => format!("加入「{name}」"),
-        copy::Language::TraditionalChinese => format!("加入「{name}」"),
-        _ => format!("Add to {name}"),
-    }
+    copy::fill(
+        "Add to {name}",
+        "加入「{name}」",
+        "加入「{name}」",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// The entry that starts a session inside one folder, in the desktop's words.
 fn new_chat_in_folder_label(name: &str) -> String {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => {
-            format!("在「{name}」文件夹中新建会话")
-        }
-        copy::Language::TraditionalChinese => {
-            format!("在「{name}」資料夾中建立會話")
-        }
-        _ => format!("New chat in folder {name}"),
-    }
+    copy::fill(
+        "New chat in folder {name}",
+        "在「{name}」文件夹中新建会话",
+        "在「{name}」資料夾中建立會話",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// The entry that starts a session inside one group, in the desktop's words.
 fn new_chat_in_group_label(name: &str) -> String {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => {
-            format!("在「{name}」会话组中新建会话")
-        }
-        copy::Language::TraditionalChinese => {
-            format!("在「{name}」會話組中建立會話")
-        }
-        _ => format!("New chat in group {name}"),
-    }
+    copy::fill(
+        "New chat in group {name}",
+        "在「{name}」会话组中新建会话",
+        "在「{name}」會話組中建立會話",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// The window a folder archives on, said the way the desktop says it.
@@ -12310,11 +12321,15 @@ fn folder_archive_label(days: Option<u8>) -> String {
     let Some(days) = days else {
         return copy::text("Off", "关闭", "關閉").to_owned();
     };
-    match copy::language() {
-        copy::Language::SimplifiedChinese => format!("{days}天后"),
-        copy::Language::TraditionalChinese => format!("{days}天後"),
-        _ if days == 1 => "After 1 day".to_owned(),
-        _ => format!("After {days} days"),
+    if days == 1 {
+        copy::text("After 1 day", "1天后", "1天後").to_owned()
+    } else {
+        copy::fill(
+            "After {days} days",
+            "{days}天后",
+            "{days}天後",
+            &[("days", days.to_string())],
+        )
     }
 }
 

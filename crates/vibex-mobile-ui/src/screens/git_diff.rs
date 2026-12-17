@@ -546,13 +546,15 @@ pub fn commit_detail_content(detail: super::git::CommitDetailPreview) -> impl In
                     .gap(px(theme::SPACING_SM))
                     .px(px(2.0))
                     .child(
-                        text(match copy::language() {
-                            copy::Language::SimplifiedChinese => format!("{file_count} 个文件变更"),
-                            copy::Language::TraditionalChinese => {
-                                format!("{file_count} 個檔案變更")
-                            }
-                            _ if file_count == 1 => "1 file changed".to_owned(),
-                            _ => format!("{file_count} files changed"),
+                        text(if file_count == 1 {
+                            copy::text("1 file changed", "1 个文件变更", "1 個檔案變更").to_owned()
+                        } else {
+                            copy::fill(
+                                "{count} files changed",
+                                "{count} 个文件变更",
+                                "{count} 個檔案變更",
+                                &[("count", file_count.to_string())],
+                            )
                         })
                         .flex_1()
                         .min_w(px(0.0))
@@ -776,15 +778,20 @@ fn diff_code_block(
                     .active(|style| style.opacity(0.7))
                     .on_press(move || show_all.set(true))
                     .child(
-                        text(match copy::language() {
-                            copy::Language::SimplifiedChinese => {
-                                format!("还有 {remaining} 行未显示，点击展开全部")
-                            }
-                            copy::Language::TraditionalChinese => {
-                                format!("還有 {remaining} 行未顯示，點擊展開全部")
-                            }
-                            _ if remaining == 1 => "1 more line — tap to expand".to_owned(),
-                            _ => format!("{remaining} more lines — tap to expand"),
+                        text(if remaining == 1 {
+                            copy::text(
+                                "1 more line — tap to expand",
+                                "还有 1 行未显示，点击展开全部",
+                                "還有 1 行未顯示，點擊展開全部",
+                            )
+                            .to_owned()
+                        } else {
+                            copy::fill(
+                                "{count} more lines — tap to expand",
+                                "还有 {count} 行未显示，点击展开全部",
+                                "還有 {count} 行未顯示，點擊展開全部",
+                                &[("count", remaining.to_string())],
+                            )
                         })
                         .text_size(px(theme::font_micro()))
                         .font_weight(FontWeight::MEDIUM)

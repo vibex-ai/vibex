@@ -966,20 +966,17 @@ fn render_context_map_tab(
             } else {
                 locale::text_for(locale, "plenty of room", "余量充足", "餘量充足")
             };
-            match locale {
-                ResolvedLocale::ZhCn => format!(
-                    "已用 {pct:.1}% · 剩余 {} · {comfort}",
-                    format_compact_tokens(free)
-                ),
-                ResolvedLocale::ZhTw => format!(
-                    "已用 {pct:.1}% · 剩餘 {} · {comfort}",
-                    format_compact_tokens(free)
-                ),
-                _ => format!(
-                    "{pct:.1}% used · {} free · {comfort}",
-                    format_compact_tokens(free)
-                ),
-            }
+            locale::text_filled_for(
+                locale,
+                "{pct}% used · {free} free · {comfort}",
+                "已用 {pct}% · 剩余 {free} · {comfort}",
+                "已用 {pct}% · 剩餘 {free} · {comfort}",
+                &[
+                    ("pct", format!("{pct:.1}")),
+                    ("free", format_compact_tokens(free)),
+                    ("comfort", comfort.to_string()),
+                ],
+            )
         }
         _ => locale::text_for(
             locale,
@@ -1036,9 +1033,14 @@ fn render_context_map_tab(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
-                        .child(match map.window_size_tokens {
-                            Some(limit) => format!("/ {} token", format_compact_tokens(limit)),
-                            None => "token".to_string(),
+                        .child({
+                            let unit = locale::text_for(locale, "tokens", "Token", "Token");
+                            match map.window_size_tokens {
+                                Some(limit) => {
+                                    format!("/ {} {unit}", format_compact_tokens(limit))
+                                }
+                                None => unit.to_string(),
+                            }
                         }),
                 ),
         )
@@ -1067,23 +1069,16 @@ fn render_context_map_tab(
             theme.muted_foreground
         };
         let cache_sub = match (map.cache_read_tokens, map.uncached_input_tokens) {
-            (Some(cached), Some(fresh)) => match locale {
-                ResolvedLocale::ZhCn => format!(
-                    "{} 缓存 · {} 新增",
-                    format_compact_tokens(cached),
-                    format_compact_tokens(fresh)
-                ),
-                ResolvedLocale::ZhTw => format!(
-                    "{} 快取 · {} 新增",
-                    format_compact_tokens(cached),
-                    format_compact_tokens(fresh)
-                ),
-                _ => format!(
-                    "{} cached · {} fresh",
-                    format_compact_tokens(cached),
-                    format_compact_tokens(fresh)
-                ),
-            },
+            (Some(cached), Some(fresh)) => locale::text_filled_for(
+                locale,
+                "{cached} cached · {fresh} fresh",
+                "{cached} 缓存 · {fresh} 新增",
+                "{cached} 快取 · {fresh} 新增",
+                &[
+                    ("cached", format_compact_tokens(cached)),
+                    ("fresh", format_compact_tokens(fresh)),
+                ],
+            ),
             _ => String::new(),
         };
 
@@ -1446,11 +1441,13 @@ fn render_context_map_tab(
         let toggle_label = if show_all {
             locale::text_for(locale, "Show less", "收起", "收合").to_string()
         } else {
-            match locale {
-                ResolvedLocale::ZhCn => format!("显示全部 {total_ranked} 项"),
-                ResolvedLocale::ZhTw => format!("顯示全部 {total_ranked} 項"),
-                _ => format!("Show all {total_ranked} items"),
-            }
+            locale::text_filled_for(
+                locale,
+                "Show all {count} items",
+                "显示全部 {count} 项",
+                "顯示全部 {count} 項",
+                &[("count", total_ranked.to_string())],
+            )
         };
         content_card = content_card.child(
             div()
@@ -1469,20 +1466,16 @@ fn render_context_map_tab(
     }
 
     // Activity summary footer strip
-    let activity_left = match locale {
-        ResolvedLocale::ZhCn => format!(
-            "{} 轮对话 · {} 次工具操作",
-            map.turn_count, map.tool_call_count
-        ),
-        ResolvedLocale::ZhTw => format!(
-            "{} 輪對話 · {} 次工具操作",
-            map.turn_count, map.tool_call_count
-        ),
-        _ => format!(
-            "{} turns · {} tool ops",
-            map.turn_count, map.tool_call_count
-        ),
-    };
+    let activity_left = locale::text_filled_for(
+        locale,
+        "{turns} turns · {ops} tool ops",
+        "{turns} 轮对话 · {ops} 次工具操作",
+        "{turns} 輪對話 · {ops} 次工具操作",
+        &[
+            ("turns", map.turn_count.to_string()),
+            ("ops", map.tool_call_count.to_string()),
+        ],
+    );
     let activity_right = if map.compacted {
         locale::text_for(
             locale,
@@ -1866,7 +1859,7 @@ fn render_context_item_row(
                 .child(format!("×{}", item.count)),
         );
     }
-    if let Some(tag_label) = context_tag_label(item.tag) {
+    if let Some(tag_label) = context_tag_label(item.tag, locale) {
         right = right.child(
             div()
                 .px(px(5.0))
@@ -2079,11 +2072,13 @@ fn context_tile_display_title(tile: &TreemapTile, locale: ResolvedLocale) -> Str
         return locale::text_for(locale, "Free space", "剩余空间", "剩餘空間").to_string();
     }
     if tile.tag == Some(ContextItemTag::More) {
-        return match locale {
-            ResolvedLocale::ZhCn => format!("另外 {} 项", tile.count),
-            ResolvedLocale::ZhTw => format!("另外 {} 項", tile.count),
-            _ => format!("+{} more", tile.count),
-        };
+        return locale::text_filled_for(
+            locale,
+            "+{count} more",
+            "另外 {count} 项",
+            "另外 {count} 項",
+            &[("count", tile.count.to_string())],
+        );
     }
     if tile.tag.is_none()
         && let Some(cat) = tile.category
@@ -2143,33 +2138,35 @@ fn localize_known_context_name(name: &str, tag: ContextItemTag, locale: Resolved
             if tag == ContextItemTag::Turn
                 && let Some(num) = other.strip_prefix("Turn ")
             {
-                return match locale {
-                    ResolvedLocale::ZhCn => format!("第 {num} 轮"),
-                    ResolvedLocale::ZhTw => format!("第 {num} 輪"),
-                    _ => other.to_string(),
-                };
+                return locale::text_filled_for(
+                    locale,
+                    "Turn {num}",
+                    "第 {num} 轮",
+                    "第 {num} 輪",
+                    &[("num", num.to_string())],
+                );
             }
             other.to_string()
         }
     }
 }
 
-fn context_tag_label(tag: ContextItemTag) -> Option<&'static str> {
+fn context_tag_label(tag: ContextItemTag, locale: ResolvedLocale) -> Option<&'static str> {
     match tag {
-        ContextItemTag::System => Some("system"),
-        ContextItemTag::Compacted => Some("compact"),
+        ContextItemTag::System => Some(locale::text_for(locale, "system", "系统", "系統")),
+        ContextItemTag::Compacted => Some(locale::text_for(locale, "compact", "压缩", "壓縮")),
         ContextItemTag::Mcp => Some("MCP"),
         ContextItemTag::Tool => None,
-        ContextItemTag::Shell => Some("shell"),
-        ContextItemTag::Search => Some("search"),
-        ContextItemTag::Result => Some("result"),
-        ContextItemTag::Read => Some("read"),
-        ContextItemTag::Edit => Some("edit"),
-        ContextItemTag::Write => Some("write"),
-        ContextItemTag::Delete => Some("del"),
-        ContextItemTag::Image => Some("img"),
-        ContextItemTag::Attachment => Some("file"),
-        ContextItemTag::Thought => Some("thought"),
+        ContextItemTag::Shell => Some(locale::text_for(locale, "shell", "终端", "終端")),
+        ContextItemTag::Search => Some(locale::text_for(locale, "search", "搜索", "搜尋")),
+        ContextItemTag::Result => Some(locale::text_for(locale, "result", "结果", "結果")),
+        ContextItemTag::Read => Some(locale::text_for(locale, "read", "读取", "讀取")),
+        ContextItemTag::Edit => Some(locale::text_for(locale, "edit", "编辑", "編輯")),
+        ContextItemTag::Write => Some(locale::text_for(locale, "write", "写入", "寫入")),
+        ContextItemTag::Delete => Some(locale::text_for(locale, "del", "删除", "刪除")),
+        ContextItemTag::Image => Some(locale::text_for(locale, "img", "图片", "圖片")),
+        ContextItemTag::Attachment => Some(locale::text_for(locale, "file", "文件", "檔案")),
+        ContextItemTag::Thought => Some(locale::text_for(locale, "thought", "思考", "思考")),
         ContextItemTag::Turn | ContextItemTag::More => None,
     }
 }
@@ -2194,10 +2191,11 @@ fn format_tile_tooltip(
         .max(map.used_tokens)
         .max(1);
     let window_pct = ((tile.tokens as f64 / scale as f64) * 100.0).clamp(0.0, 100.0);
+    let token_unit = locale::text_for(locale, "tokens", "Token", "Token");
 
     if tile.is_free {
         return format!(
-            "{title}\n{} tokens ({window_pct:.1}%)",
+            "{title}\n{} {token_unit} ({window_pct:.1}%)",
             format_compact_tokens(tile.tokens)
         );
     }
@@ -2213,23 +2211,22 @@ fn format_tile_tooltip(
     };
 
     if map.window_size_tokens.is_some() {
-        match locale {
-            ResolvedLocale::ZhCn => format!(
-                "{title} · {cat_label}\n{} tokens（占已用 {used_pct:.1}% · 占窗口 {window_pct:.1}%）",
-                format_compact_tokens(tile.tokens)
-            ),
-            ResolvedLocale::ZhTw => format!(
-                "{title} · {cat_label}\n{} tokens（佔已用 {used_pct:.1}% · 佔視窗 {window_pct:.1}%）",
-                format_compact_tokens(tile.tokens)
-            ),
-            _ => format!(
-                "{title} · {cat_label}\n{} tokens ({used_pct:.1}% of used · {window_pct:.1}% of window)",
-                format_compact_tokens(tile.tokens)
-            ),
-        }
+        let detail = locale::text_filled_for(
+            locale,
+            "{tokens} {unit} ({used_pct}% of used · {window_pct}% of window)",
+            "{tokens} {unit}（占已用 {used_pct}% · 占窗口 {window_pct}%）",
+            "{tokens} {unit}（佔已用 {used_pct}% · 佔視窗 {window_pct}%）",
+            &[
+                ("tokens", format_compact_tokens(tile.tokens)),
+                ("unit", token_unit.to_string()),
+                ("used_pct", format!("{used_pct:.1}")),
+                ("window_pct", format!("{window_pct:.1}")),
+            ],
+        );
+        format!("{title} · {cat_label}\n{detail}")
     } else {
         format!(
-            "{title} · {cat_label}\n{} tokens ({used_pct:.1}%)",
+            "{title} · {cat_label}\n{} {token_unit} ({used_pct:.1}%)",
             format_compact_tokens(tile.tokens)
         )
     }
@@ -2816,11 +2813,13 @@ pub fn format_reset_countdown(resets_at_ms: i64, locale: ResolvedLocale) -> Opti
         format!("{mins}m")
     };
 
-    Some(match locale {
-        ResolvedLocale::ZhCn => format!("{span} 后重置"),
-        ResolvedLocale::ZhTw => format!("{span} 後重置"),
-        _ => format!("Resets in {span}"),
-    })
+    Some(locale::text_filled_for(
+        locale,
+        "Resets in {span}",
+        "{span} 后重置",
+        "{span} 後重置",
+        &[("span", span)],
+    ))
 }
 
 pub fn format_compact_tokens(tokens: u64) -> String {

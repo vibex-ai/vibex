@@ -324,9 +324,17 @@ pub fn render_ci_detail(
                                         .text_color(theme.fg),
                                 )
                                 .child(
-                                    text(format!("{} · Run #{run_id}", run.workflow_name))
-                                        .text_size(px(12.5))
-                                        .text_color(theme.fg_muted),
+                                    text(locale.tr_fmt(
+                                        "{workflow} · Run #{id}",
+                                        "{workflow} · 运行 #{id}",
+                                        "{workflow} · 執行 #{id}",
+                                        &[
+                                            ("workflow", run.workflow_name.clone()),
+                                            ("id", run_id.to_string()),
+                                        ],
+                                    ))
+                                    .text_size(px(12.5))
+                                    .text_color(theme.fg_muted),
                                 ),
                         )
                         .child(actions),
@@ -1594,15 +1602,26 @@ fn render_release_assets_card(
     }
 
     // Source archives (zip / tar.gz)
-    let source_archives: [(&str, Option<&String>); 2] = [
-        ("Source code (zip)", detail.zipball_url.as_ref()),
-        ("Source code (tar.gz)", detail.tarball_url.as_ref()),
+    let source_archives: [(&str, &str, Option<&String>); 2] = [
+        (
+            "Source code (zip)",
+            locale.tr("Source code (zip)", "源代码 (zip)", "原始碼 (zip)"),
+            detail.zipball_url.as_ref(),
+        ),
+        (
+            "Source code (tar.gz)",
+            locale.tr("Source code (tar.gz)", "源代码 (tar.gz)", "原始碼 (tar.gz)"),
+            detail.tarball_url.as_ref(),
+        ),
     ];
-    for (label, url_opt) in source_archives {
+    for (en_label, label, url_opt) in source_archives {
         let Some(url) = url_opt else {
             continue;
         };
-        if !query.is_empty() && !label.to_ascii_lowercase().contains(&query) {
+        if !query.is_empty()
+            && !label.to_ascii_lowercase().contains(&query)
+            && !en_label.to_ascii_lowercase().contains(&query)
+        {
             continue;
         }
         rendered_count += 1;

@@ -3611,10 +3611,15 @@ fn render_pr_files(
             let target_file = path.clone();
             let b_save = bridge.clone();
             let anchor_label = signals.draft_target_line.get().map(|ln| {
-                let side = signals
+                let raw_side = signals
                     .draft_target_side
                     .get()
                     .unwrap_or_else(|| "RIGHT".to_string());
+                let side = match raw_side.as_str() {
+                    "LEFT" => locale.tr("Left", "旧", "舊"),
+                    "RIGHT" => locale.tr("Right", "新", "新"),
+                    other => other,
+                };
                 format!("L{ln} · {side}")
             });
 
@@ -3701,8 +3706,17 @@ fn render_pr_files(
 
         if !viewed || is_focused {
             let max_lines = if is_expanded_full { 2500 } else { 160 };
-            let (lines, remaining_lines) =
+            let (mut lines, remaining_lines) =
                 parse_diff_lines(file.patch.as_deref().unwrap_or(""), max_lines);
+            if lines.len() == 1 && lines[0].code == "(no text diff available)" {
+                lines[0].code = locale
+                    .tr(
+                        "(no text diff available)",
+                        "（无可用文本差异）",
+                        "（無可用文字差異）",
+                    )
+                    .to_string();
+            }
 
             let mut anchored_by_line: HashMap<usize, Vec<&ForgeReviewThread>> = HashMap::new();
             let mut unanchored_threads: Vec<&ForgeReviewThread> = Vec::new();

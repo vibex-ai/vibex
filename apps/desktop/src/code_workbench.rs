@@ -19065,10 +19065,14 @@ impl CodeWorkbench {
                             .compact()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .label(format!(
-                                "Ln {}, Col {}",
-                                cursor.line.saturating_add(1),
-                                cursor.character.saturating_add(1)
+                            .label(locale::text_filled(
+                                "Ln {line}, Col {col}",
+                                "行 {line}，列 {col}",
+                                "行 {line}，欄 {col}",
+                                &[
+                                    ("line", cursor.line.saturating_add(1).to_string()),
+                                    ("col", cursor.character.saturating_add(1).to_string()),
+                                ],
                             ))
                             .tooltip(locale::text("Go to line", "跳转到行", "跳轉到行"))
                             .on_click(
@@ -19078,7 +19082,12 @@ impl CodeWorkbench {
                     .when_some(selection, |this, selection| {
                         this.child(div().child(selection))
                     })
-                    .child(format!("{} lines", line_count))
+                    .child(locale::text_filled(
+                        "{count} lines",
+                        "{count} 行",
+                        "{count} 行",
+                        &[("count", line_count.to_string())],
+                    ))
                     .when(hunk_count > 0, |this| {
                         this.child(
                             div()
@@ -19097,9 +19106,19 @@ impl CodeWorkbench {
                         let se = status_entity.clone();
                         let p = path.to_string();
                         let label = if hard_tabs {
-                            format!("Tabs: {tab_size}")
+                            locale::text_filled(
+                                "Tabs: {size}",
+                                "制表符：{size}",
+                                "定位字元：{size}",
+                                &[("size", tab_size.to_string())],
+                            )
                         } else {
-                            format!("Spaces: {tab_size}")
+                            locale::text_filled(
+                                "Spaces: {size}",
+                                "空格：{size}",
+                                "空格：{size}",
+                                &[("size", tab_size.to_string())],
+                            )
                         };
                         Button::new(format!("editor-indent:{path}"))
                             .xsmall()
@@ -19120,9 +19139,15 @@ impl CodeWorkbench {
                                 let se5 = se.clone();
                                 let p5 = p.clone();
                                 menu.item(
-                                    PopupMenuItem::new("Spaces: 2")
-                                        .checked(!hard_tabs && tab_size == 2)
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::new(locale::text_filled(
+                                        "Spaces: {size}",
+                                        "空格：{size}",
+                                        "空格：{size}",
+                                        &[("size", "2".to_string())],
+                                    ))
+                                    .checked(!hard_tabs && tab_size == 2)
+                                    .on_click(
+                                        move |_, _, cx| {
                                             let _ = se1.update(cx, |this, cx| {
                                                 this.set_editor_indentation(
                                                     p1.clone(),
@@ -19131,12 +19156,19 @@ impl CodeWorkbench {
                                                     cx,
                                                 )
                                             });
-                                        }),
+                                        },
+                                    ),
                                 )
                                 .item(
-                                    PopupMenuItem::new("Spaces: 4")
-                                        .checked(!hard_tabs && tab_size == 4)
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::new(locale::text_filled(
+                                        "Spaces: {size}",
+                                        "空格：{size}",
+                                        "空格：{size}",
+                                        &[("size", "4".to_string())],
+                                    ))
+                                    .checked(!hard_tabs && tab_size == 4)
+                                    .on_click(
+                                        move |_, _, cx| {
                                             let _ = se2.update(cx, |this, cx| {
                                                 this.set_editor_indentation(
                                                     p2.clone(),
@@ -19145,15 +19177,25 @@ impl CodeWorkbench {
                                                     cx,
                                                 )
                                             });
-                                        }),
+                                        },
+                                    ),
                                 )
-                                .item(PopupMenuItem::new("Tabs: 4").checked(hard_tabs).on_click(
-                                    move |_, _, cx| {
-                                        let _ = se3.update(cx, |this, cx| {
-                                            this.set_editor_indentation(p3.clone(), 4, true, cx)
-                                        });
-                                    },
-                                ))
+                                .item(
+                                    PopupMenuItem::new(locale::text_filled(
+                                        "Tabs: {size}",
+                                        "制表符：{size}",
+                                        "定位字元：{size}",
+                                        &[("size", "4".to_string())],
+                                    ))
+                                    .checked(hard_tabs)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = se3.update(cx, |this, cx| {
+                                                this.set_editor_indentation(p3.clone(), 4, true, cx)
+                                            });
+                                        },
+                                    ),
+                                )
                                 .separator()
                                 .item(
                                     PopupMenuItem::new(locale::text(
@@ -19321,7 +19363,7 @@ impl CodeWorkbench {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .label("Fmt")
+                            .label(locale::text("Fmt", "格式化", "格式化"))
                             .tooltip(locale::text(
                                 "Toggle format on save",
                                 "切换保存时自动格式化",
@@ -23766,7 +23808,12 @@ impl CodeRightRail {
                                 .bg(cx.theme().primary.opacity(0.12))
                                 .text_xs()
                                 .text_color(cx.theme().primary)
-                                .child(div().min_w_0().truncate().child(format!("in: {prefix}")))
+                                .child(div().min_w_0().truncate().child(locale::text_filled(
+                                    "in: {prefix}",
+                                    "范围：{prefix}",
+                                    "範圍：{prefix}",
+                                    &[("prefix", prefix.clone())],
+                                )))
                                 .child(
                                     Button::new("clear-file-search-prefix")
                                         .xsmall()
@@ -31309,9 +31356,17 @@ fn render_truncated_alert(truncated: bool, _cx: &Context<CodeWorkbench>) -> AnyE
     }
     Alert::warning(
         "git-patch-truncated",
-        "This preview shows the first bounded portion of the Git patch.",
+        locale::text(
+            "This preview shows the first bounded portion of the Git patch.",
+            "此预览仅显示 Git 补丁前部的受限片段。",
+            "此預覽僅顯示 Git 修補檔前部的受限片段。",
+        ),
     )
-    .title("Patch truncated")
+    .title(locale::text(
+        "Patch truncated",
+        "补丁已截断",
+        "修補檔已截斷",
+    ))
     .m_3()
     .into_any_element()
 }

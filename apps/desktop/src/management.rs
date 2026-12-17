@@ -37398,12 +37398,7 @@ fn management_locale_text_for(
     zh_cn: &'static str,
     zh_tw: &'static str,
 ) -> &'static str {
-    match locale {
-        ResolvedLocale::En => en,
-        ResolvedLocale::ZhCn => zh_cn,
-        ResolvedLocale::ZhTw => zh_tw,
-        _ => en,
-    }
+    locale::text_for(locale, en, zh_cn, zh_tw)
 }
 
 fn management_secondary_label(section: ManagementSection) -> &'static str {

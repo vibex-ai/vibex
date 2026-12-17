@@ -72,12 +72,12 @@ enum PdfSurfacePhase {
 impl PdfSurfacePhase {
     fn label(&self) -> &'static str {
         match self {
-            Self::Empty => "empty",
-            Self::Loading => "loading",
-            Self::Ready => "ready",
-            Self::Rendering => "rendering",
-            Self::Error { .. } => "error",
-            Self::Closed => "closed",
+            Self::Empty => locale::text("empty", "空", "空"),
+            Self::Loading => locale::text("loading", "加载中", "載入中"),
+            Self::Ready => locale::text("ready", "就绪", "就緒"),
+            Self::Rendering => locale::text("rendering", "渲染中", "渲染中"),
+            Self::Error { .. } => locale::text("error", "错误", "錯誤"),
+            Self::Closed => locale::text("closed", "已关闭", "已關閉"),
         }
     }
 }
@@ -395,10 +395,12 @@ impl PdfSurface {
         if self.picker_task.is_some() || self.worker_task.is_some() {
             return;
         }
+        let dialog_title = locale::text("Open PDF", "打开 PDF", "開啟 PDF");
+        let filter_label = locale::text("PDF documents", "PDF 文档", "PDF 文件");
         let picker = gpui_tokio::Tokio::spawn(cx, async move {
             rfd::AsyncFileDialog::new()
-                .set_title("Open PDF")
-                .add_filter("PDF documents", &["pdf"])
+                .set_title(dialog_title)
+                .add_filter(filter_label, &["pdf"])
                 .pick_file()
                 .await
         });
@@ -699,7 +701,14 @@ impl PdfSurface {
         self.document_path = None;
         self.pending_render = None;
         self.phase = PdfSurfacePhase::Closed;
-        self.note = Some("PDF document closed; active worker cancellation requested".into());
+        self.note = Some(
+            locale::text(
+                "PDF document closed; active worker cancellation requested",
+                "已关闭 PDF 文档；已请求取消当前渲染任务",
+                "已關閉 PDF 文件；已請求取消目前渲染工作",
+            )
+            .into(),
+        );
         cx.notify();
     }
 
@@ -717,11 +726,24 @@ impl PdfSurface {
                 .map_err(|_| {
                     VibexError::process(
                         "pdf_system_open_failed",
-                        "PDF document could not be opened in the system application",
+                        locale::text(
+                            "PDF document could not be opened in the system application",
+                            "无法在系统应用中打开该 PDF 文档",
+                            "無法在系統應用程式中開啟該 PDF 文件",
+                        ),
                     )
                 })
         }) {
-            Ok(()) => self.note = Some("Requested the system PDF application".into()),
+            Ok(()) => {
+                self.note = Some(
+                    locale::text(
+                        "Requested the system PDF application",
+                        "已调用系统 PDF 应用打开",
+                        "已呼叫系統 PDF 應用程式開啟",
+                    )
+                    .into(),
+                )
+            }
             Err(error) => {
                 self.phase = PdfSurfacePhase::Error {
                     code: error.code,
@@ -1044,7 +1066,12 @@ impl PdfSurface {
                                             } else {
                                                 cx.theme().muted_foreground
                                             })
-                                            .child(format!("Page {}", page.page_index + 1)),
+                                            .child(locale::text_filled(
+                                                "Page {n}",
+                                                "第 {n} 页",
+                                                "第 {n} 頁",
+                                                &[("n", (page.page_index + 1).to_string())],
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -1100,8 +1127,12 @@ impl PdfSurface {
                 .child(self.render_document(cx))
                 .into_any_element(),
             PdfSurfacePhase::Loading => loading_state(
-                "Loading PDF…",
-                "Reading metadata and rendering the visible page off the GPUI foreground thread.",
+                locale::text("Loading PDF…", "正在加载 PDF…", "正在載入 PDF…"),
+                locale::text(
+                    "Reading metadata and rendering the visible page off the GPUI foreground thread.",
+                    "正在后台读取文档元数据并渲染当前可见页面。",
+                    "正在背景讀取文件詮釋資料並渲染目前可見頁面。",
+                ),
                 cx,
             ),
             PdfSurfacePhase::Error { code, message } => v_flex()
@@ -1110,12 +1141,11 @@ impl PdfSurface {
                 .justify_center()
                 .gap_3()
                 .p_6()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_semibold()
-                        .child("PDF preview unavailable"),
-                )
+                .child(div().text_lg().font_semibold().child(locale::text(
+                    "PDF preview unavailable",
+                    "PDF 预览不可用",
+                    "PDF 預覽無法使用",
+                )))
                 .child(
                     div()
                         .max_w(px(560.0))
@@ -1131,7 +1161,7 @@ impl PdfSurface {
                             Button::new("pdf-retry")
                                 .small()
                                 .primary()
-                                .label("Retry")
+                                .label(locale::text("Retry", "重试", "重試"))
                                 .disabled(
                                     self.document_path.is_none() || self.worker_task.is_some(),
                                 )
@@ -1141,19 +1171,27 @@ impl PdfSurface {
                             Button::new("pdf-error-system-open")
                                 .small()
                                 .secondary()
-                                .label("System open")
+                                .label(locale::text("System open", "系统打开", "系統開啟"))
                                 .disabled(self.document_path.is_none())
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_system(cx))),
                         ),
                 )
                 .into_any_element(),
             PdfSurfacePhase::Closed => empty_state(
-                "PDF closed",
-                "Decoded pages and document metadata were released.",
+                locale::text("PDF closed", "PDF 已关闭", "PDF 已關閉"),
+                locale::text(
+                    "Decoded pages and document metadata were released.",
+                    "已释放解码页面和文档元数据。",
+                    "已釋放解碼頁面與文件詮釋資料。",
+                ),
             ),
             PdfSurfacePhase::Empty => empty_state(
-                "Open a PDF document",
-                "Vibex renders visible pages through the bounded native PDFium controller.",
+                locale::text("Open a PDF document", "打开 PDF 文档", "開啟 PDF 文件"),
+                locale::text(
+                    "Vibex renders visible pages through the bounded native PDFium controller.",
+                    "Vibex 通过受限的原生 PDFium 控制器按需渲染可见页面。",
+                    "Vibex 透過受限的原生 PDFium 控制器按需渲染可見頁面。",
+                ),
             ),
         }
     }
@@ -1173,7 +1211,7 @@ impl Render for PdfSurface {
             .as_ref()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
-            .unwrap_or("No document")
+            .unwrap_or_else(|| locale::text("No document", "无文档", "無文件"))
             .to_string();
         v_flex()
             .id("pdf-surface")
@@ -1193,7 +1231,11 @@ impl Render for PdfSurface {
                     .child(
                         v_flex()
                             .min_w_0()
-                            .child(div().font_semibold().child("PDF Preview"))
+                            .child(div().font_semibold().child(locale::text(
+                                "PDF Preview",
+                                "PDF 预览",
+                                "PDF 預覽",
+                            )))
                             .child(
                                 div()
                                     .truncate()
@@ -1214,15 +1256,39 @@ impl Render for PdfSurface {
             .child(
                 StatusBar::new()
                     .left(self.note.clone().unwrap_or_else(|| {
-                        "Only visible pages plus bounded overscan are decoded".into()
+                        locale::text(
+                            "Only visible pages plus bounded overscan are decoded",
+                            "仅解码当前可见页面及受限预载页",
+                            "僅解碼目前可見頁面及受限預載頁",
+                        )
+                        .into()
                     }))
                     .right(if self.worker_task.is_some() {
-                        "isolated worker active".into()
+                        locale::text(
+                            "isolated worker active",
+                            "隔离渲染进程运行中",
+                            "隔離渲染進程執行中",
+                        )
+                        .into()
                     } else {
-                        format!(
-                            "worker reaped · last peak {} pages / {:.1} MiB",
-                            self.last_worker_resources.resident_items,
-                            self.last_worker_resources.resident_bytes as f64 / (1024.0 * 1024.0)
+                        locale::text_filled(
+                            "worker reaped · last peak {pages} pages / {mib} MiB",
+                            "渲染进程已回收 · 上次峰值 {pages} 页 / {mib} MiB",
+                            "渲染進程已回收 · 上次峰值 {pages} 頁 / {mib} MiB",
+                            &[
+                                (
+                                    "pages",
+                                    self.last_worker_resources.resident_items.to_string(),
+                                ),
+                                (
+                                    "mib",
+                                    format!(
+                                        "{:.1}",
+                                        self.last_worker_resources.resident_bytes as f64
+                                            / (1024.0 * 1024.0)
+                                    ),
+                                ),
+                            ],
                         )
                     }),
             )

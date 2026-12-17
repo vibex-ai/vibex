@@ -2530,8 +2530,9 @@ pub fn kind_label(kind: TimelineRowKind, strings: Strings) -> &'static str {
         TimelineRowKind::PermissionResolution => strings.transcript_permission(),
         TimelineRowKind::ElicitationRequest => strings.transcript_elicitation(),
         TimelineRowKind::ElicitationResolution => strings.transcript_elicitation(),
-        TimelineRowKind::UiSurface => "Agent UI",
-        TimelineRowKind::UiSurfaceAction => "Agent UI",
+        TimelineRowKind::UiSurface | TimelineRowKind::UiSurfaceAction => {
+            strings.locale.text("Agent UI", "Agent 界面", "Agent 介面")
+        }
         TimelineRowKind::Retry => strings.transcript_retry(),
         TimelineRowKind::Error => strings.transcript_error(),
     }

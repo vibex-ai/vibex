@@ -62,38 +62,40 @@ use crate::locale;
 /// unknown-safe so a newer runtime's entry can still be listed.
 fn activity_kind(kind: BrowserActionKind) -> &'static str {
     match kind {
-        BrowserActionKind::Launch => "launch",
-        BrowserActionKind::Navigate => "navigate",
-        BrowserActionKind::Observe => "observe",
-        BrowserActionKind::Find => "find",
-        BrowserActionKind::Click => "click",
-        BrowserActionKind::Fill => "fill",
-        BrowserActionKind::Press => "press",
-        BrowserActionKind::Hover => "hover",
-        BrowserActionKind::Scroll => "scroll",
-        BrowserActionKind::SelectOption => "select",
-        BrowserActionKind::Drag => "drag",
-        BrowserActionKind::Upload => "upload",
-        BrowserActionKind::Extract => "extract",
-        BrowserActionKind::Screenshot => "screenshot",
-        BrowserActionKind::Evaluate => "script",
-        BrowserActionKind::WaitFor => "wait",
-        BrowserActionKind::ListTabs => "tabs",
-        BrowserActionKind::CreateTab => "new tab",
-        BrowserActionKind::SelectTab => "switch",
-        BrowserActionKind::CloseTab => "close tab",
-        BrowserActionKind::PreviewOpen => "preview",
-        BrowserActionKind::ConsoleMessages => "console",
-        BrowserActionKind::NetworkRequests => "network",
-        BrowserActionKind::HandleDialog => "dialog",
-        BrowserActionKind::RequestHelp => "help",
-        BrowserActionKind::SnapshotBaseline => "baseline",
-        BrowserActionKind::CompareBaseline => "compare",
-        BrowserActionKind::ElementToSource => "source",
-        BrowserActionKind::Download => "download",
-        BrowserActionKind::ImportLoginState => "import_login_state",
-        BrowserActionKind::ClearData => "clear_data",
-        BrowserActionKind::Unknown => "other",
+        BrowserActionKind::Launch => locale::text("launch", "启动", "啟動"),
+        BrowserActionKind::Navigate => locale::text("navigate", "导航", "導覽"),
+        BrowserActionKind::Observe => locale::text("observe", "观察", "觀察"),
+        BrowserActionKind::Find => locale::text("find", "查找", "尋找"),
+        BrowserActionKind::Click => locale::text("click", "点击", "點擊"),
+        BrowserActionKind::Fill => locale::text("fill", "输入", "輸入"),
+        BrowserActionKind::Press => locale::text("press", "按键", "按鍵"),
+        BrowserActionKind::Hover => locale::text("hover", "悬停", "懸停"),
+        BrowserActionKind::Scroll => locale::text("scroll", "滚动", "捲動"),
+        BrowserActionKind::SelectOption => locale::text("select", "选择", "選擇"),
+        BrowserActionKind::Drag => locale::text("drag", "拖拽", "拖曳"),
+        BrowserActionKind::Upload => locale::text("upload", "上传", "上傳"),
+        BrowserActionKind::Extract => locale::text("extract", "提取", "擷取"),
+        BrowserActionKind::Screenshot => locale::text("screenshot", "截图", "截圖"),
+        BrowserActionKind::Evaluate => locale::text("script", "脚本", "腳本"),
+        BrowserActionKind::WaitFor => locale::text("wait", "等待", "等待"),
+        BrowserActionKind::ListTabs => locale::text("tabs", "标签页", "分頁"),
+        BrowserActionKind::CreateTab => locale::text("new tab", "新建标签页", "新增分頁"),
+        BrowserActionKind::SelectTab => locale::text("switch", "切换", "切換"),
+        BrowserActionKind::CloseTab => locale::text("close tab", "关闭标签页", "關閉分頁"),
+        BrowserActionKind::PreviewOpen => locale::text("preview", "预览", "預覽"),
+        BrowserActionKind::ConsoleMessages => locale::text("console", "控制台", "主控台"),
+        BrowserActionKind::NetworkRequests => locale::text("network", "网络", "網路"),
+        BrowserActionKind::HandleDialog => locale::text("dialog", "弹窗", "對話框"),
+        BrowserActionKind::RequestHelp => locale::text("help", "求助", "協助"),
+        BrowserActionKind::SnapshotBaseline => locale::text("baseline", "基线", "基線"),
+        BrowserActionKind::CompareBaseline => locale::text("compare", "对比", "比對"),
+        BrowserActionKind::ElementToSource => locale::text("source", "源码", "原始碼"),
+        BrowserActionKind::Download => locale::text("download", "下载", "下載"),
+        BrowserActionKind::ImportLoginState => {
+            locale::text("import login state", "导入登录态", "匯入登入狀態")
+        }
+        BrowserActionKind::ClearData => locale::text("clear data", "清除数据", "清除資料"),
+        BrowserActionKind::Unknown => locale::text("other", "其他", "其他"),
     }
 }
 
@@ -101,10 +103,20 @@ fn activity_kind(kind: BrowserActionKind) -> &'static str {
 fn relative_time(at_ms: i64, now_ms: i64) -> String {
     let seconds = ((now_ms - at_ms).max(0) / 1_000) as u64;
     match seconds {
-        0..=9 => "now".to_string(),
-        10..=59 => format!("{seconds}s"),
-        60..=3_599 => format!("{}m", seconds / 60),
-        _ => format!("{}h", seconds / 3_600),
+        0..=9 => locale::text("now", "刚刚", "剛剛").to_string(),
+        10..=59 => locale::text_filled("{n}s", "{n}秒", "{n}秒", &[("n", seconds.to_string())]),
+        60..=3_599 => locale::text_filled(
+            "{n}m",
+            "{n}分",
+            "{n}分",
+            &[("n", (seconds / 60).to_string())],
+        ),
+        _ => locale::text_filled(
+            "{n}h",
+            "{n}小时",
+            "{n}小時",
+            &[("n", (seconds / 3_600).to_string())],
+        ),
     }
 }
 
@@ -314,12 +326,12 @@ impl BrowserSurface {
         let address_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .submit_on_enter(true)
-                .placeholder("Enter a URL")
+                .placeholder(locale::text("Enter a URL", "输入网址", "輸入網址"))
         });
         let find_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .submit_on_enter(true)
-                .placeholder("Find in page")
+                .placeholder(locale::text("Find in page", "在页面中查找", "在頁面中尋找"))
         });
         let prompt_input_state = cx.new(|cx| {
             InputState::new(window, cx)
@@ -722,8 +734,12 @@ impl BrowserSurface {
                             None => {
                                 surface.source_notice =
                                     Some(source.detail.clone().unwrap_or_else(|| {
-                                        "this element could not be mapped to a source file"
-                                            .to_string()
+                                        locale::text(
+                                            "This element could not be mapped to a source file",
+                                            "无法将该元素映射到源文件",
+                                            "無法將該元素對應到原始碼檔案",
+                                        )
+                                        .to_string()
                                     }));
                             }
                         }

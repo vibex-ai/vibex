@@ -54242,9 +54242,10 @@ impl VibexWorkbench {
             return;
         }
         let suggested_name = safe_attachment_file_name(&label, &source);
+        let dialog_title = locale::text("Save image", "保存图片", "儲存圖片");
         let save_task = gpui_tokio::Tokio::spawn(cx, async move {
             let destination = rfd::AsyncFileDialog::new()
-                .set_title("Save image")
+                .set_title(dialog_title)
                 .set_file_name(&suggested_name)
                 .save_file()
                 .await;
@@ -69071,6 +69072,10 @@ impl VibexWorkbench {
             .update(cx, |right_rail, cx| right_rail.sync_locale(window, cx));
         self.management_view
             .update(cx, |management, cx| management.sync_locale(window, cx));
+        self.settings_view
+            .update(cx, |settings, cx| settings.notify_settings_changed(cx));
+        self.usage_view.update(cx, |_, cx| cx.notify());
+        self.forge_hub_view.update(cx, |_, cx| cx.notify());
     }
 
     fn set_window_scale_percent(
@@ -91815,7 +91820,12 @@ impl VibexWorkbench {
                     .min_w_0()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("+{hidden_count} more...")),
+                    .child(locale::text_filled(
+                        "+{count} more...",
+                        "还有 {count} 项…",
+                        "還有 {count} 項…",
+                        &[("count", hidden_count.to_string())],
+                    )),
             );
         }
         details = details.child(match group_pane {
@@ -91971,7 +91981,7 @@ impl VibexWorkbench {
                                 .py(px(1.0))
                                 .text_xs()
                                 .text_color(cx.theme().warning)
-                                .child("Input required"),
+                                .child(locale::text("Input required", "需要输入", "需要輸入")),
                         )
                     }),
             )
@@ -92009,7 +92019,11 @@ impl VibexWorkbench {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(Spinner::new().xsmall())
-                .child("Loading timeline")
+                .child(locale::text(
+                    "Loading timeline",
+                    "正在加载时间线",
+                    "正在載入時間線",
+                ))
                 .into_any_element();
         }
         if let Some(error) = snapshot.error {
@@ -92037,9 +92051,13 @@ impl VibexWorkbench {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(if snapshot.loaded {
-                    "No timeline activity"
+                    locale::text("No timeline activity", "暂无时间线活动", "暫無時間線活動")
                 } else {
-                    "Waiting for child Agent"
+                    locale::text(
+                        "Waiting for child Agent",
+                        "正在等待子 Agent",
+                        "正在等待子 Agent",
+                    )
                 })
                 .into_any_element();
         }
@@ -92279,7 +92297,11 @@ impl VibexWorkbench {
                 .px_0()
                 .py_4()
                 .header(EmptyHeader::new().items_start().max_w_full().description(
-                    EmptyDescription::new().child("Open a child Agent from the timeline"),
+                    EmptyDescription::new().child(locale::text(
+                        "Open a child Agent from the timeline",
+                        "从时间线中打开一个子 Agent",
+                        "從時間線中開啟一個子 Agent",
+                    )),
                 ))
                 .into_any_element()
         };
@@ -92311,7 +92333,7 @@ impl VibexWorkbench {
                             .truncate()
                             .text_sm()
                             .font_medium()
-                            .child("Child Agents"),
+                            .child(locale::text("Child Agents", "子 Agent", "子 Agent")),
                     )
                     .child(
                         Button::new("close-child-agent-right-rail")
@@ -99553,7 +99575,12 @@ impl VibexWorkbench {
                 .text_sm()
                 .text_color(cx.theme().warning)
                 .child(Icon::new(IconName::TriangleAlert).size(px(14.0)))
-                .child(format!("Unavailable: {schema_type}"))
+                .child(locale::text_filled(
+                    "Unavailable: {schema_type}",
+                    "不可用：{schema_type}",
+                    "不可用：{schema_type}",
+                    &[("schema_type", schema_type.clone())],
+                ))
                 .into_any_element(),
         };
         v_flex()
@@ -110940,11 +110967,8 @@ fn new_session_worktree_unavailable_reason(
     probe_error: Option<&str>,
     mutation_supported: bool,
 ) -> Option<String> {
-    let localized = |en: &str, zh_cn: &str, zh_tw: &str| match locale {
-        locale::ResolvedLocale::En => en.to_string(),
-        locale::ResolvedLocale::ZhCn => zh_cn.to_string(),
-        locale::ResolvedLocale::ZhTw => zh_tw.to_string(),
-        _ => en.to_string(),
+    let localized = |en: &'static str, zh_cn: &'static str, zh_tw: &'static str| {
+        locale::text_for(locale, en, zh_cn, zh_tw).to_string()
     };
     if !mutation_supported {
         return Some(localized(
@@ -118040,13 +118064,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
 }
 
 fn settings_locale_from_strings(strings: &'static Strings) -> SettingsLocale {
-    if std::ptr::eq(strings, locale::strings(locale::ResolvedLocale::ZhCn)) {
-        SettingsLocale::ZhCn
-    } else if std::ptr::eq(strings, locale::strings(locale::ResolvedLocale::ZhTw)) {
-        SettingsLocale::ZhTw
-    } else {
-        SettingsLocale::En
-    }
+    SettingsLocale::from_shared(strings.locale.shared())
 }
 
 #[cfg(test)]
@@ -121777,11 +121795,29 @@ impl FoundationSettings {
             env!("CARGO_PKG_VERSION"),
         );
         let channel = match (build_channel, active_update_channel) {
-            (ReleaseChannel::Stable, UpdateChannel::Nightly) => "Nightly".to_string(),
-            (ReleaseChannel::Stable, UpdateChannel::Stable) if running_nightly => {
-                "Nightly (returning to Stable)".to_string()
+            (ReleaseChannel::Stable, UpdateChannel::Nightly) => {
+                locale::text_for(resolved_locale, "Nightly", "每夜版", "每夜版").to_string()
             }
-            _ => format!("{build_channel:?}"),
+            (ReleaseChannel::Stable, UpdateChannel::Stable) if running_nightly => locale::text_for(
+                resolved_locale,
+                "Nightly (returning to Stable)",
+                "每夜版（即将切回稳定版）",
+                "每夜版（即將切回穩定版）",
+            )
+            .to_string(),
+            (ReleaseChannel::Stable, _) => {
+                locale::text_for(resolved_locale, "Stable", "稳定版", "穩定版").to_string()
+            }
+            (ReleaseChannel::Preview, _) => {
+                locale::text_for(resolved_locale, "Preview", "预览版", "預覽版").to_string()
+            }
+            (ReleaseChannel::ReleaseCandidate, _) => locale::text_for(
+                resolved_locale,
+                "Release Candidate",
+                "候选发布版",
+                "候選發布版",
+            )
+            .to_string(),
         };
         let release = update_snapshot.state.release().cloned();
         let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));

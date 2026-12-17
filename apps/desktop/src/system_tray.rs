@@ -73,7 +73,12 @@ impl SystemTray {
             settings: MenuItem::with_id(SETTINGS_ID, strings.settings, true, None),
             // The panel lives one click away from anywhere: it is the only
             // place a reader can watch a desktop Agent and stop it.
-            computer_use: MenuItem::with_id(COMPUTER_USE_ID, "Computer use", true, None),
+            computer_use: MenuItem::with_id(
+                COMPUTER_USE_ID,
+                locale::text_for(locale, "Computer use", "电脑操作", "電腦操作"),
+                true,
+                None,
+            ),
             quit: MenuItem::with_id(QUIT_ID, strings.tray_quit_vibex, true, None),
         };
         let separator = PredefinedMenuItem::separator();
@@ -121,6 +126,12 @@ impl SystemTray {
         self.items.new_session.set_text(strings.sidebar_new_session);
         self.items.config_center.set_text(strings.sidebar_providers);
         self.items.settings.set_text(strings.settings);
+        self.items.computer_use.set_text(locale::text_for(
+            locale,
+            "Computer use",
+            "电脑操作",
+            "電腦操作",
+        ));
         self.items.quit.set_text(strings.tray_quit_vibex);
         self.locale = locale;
     }

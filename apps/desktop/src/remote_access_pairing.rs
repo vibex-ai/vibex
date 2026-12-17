@@ -3508,9 +3508,11 @@ fn method_description(method: RemoteConnectivityMethod) -> &'static str {
 
 fn method_short_label(method: RemoteConnectivityMethod) -> &'static str {
     match method {
-        RemoteConnectivityMethod::TailscaleServe => "Tailnet",
-        RemoteConnectivityMethod::Direct => "Direct",
-        RemoteConnectivityMethod::SelfHostedRelay => "Relay",
+        RemoteConnectivityMethod::TailscaleServe => {
+            locale::text("Tailnet", "Tailnet 专线", "Tailnet 專線")
+        }
+        RemoteConnectivityMethod::Direct => locale::text("Direct", "直连", "直連"),
+        RemoteConnectivityMethod::SelfHostedRelay => locale::text("Relay", "中继", "中繼"),
     }
 }
 

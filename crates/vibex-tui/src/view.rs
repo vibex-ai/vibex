@@ -10647,10 +10647,11 @@ fn render_overlay(
         } => render_text_view(frame, area, app, title, body, *scroll, theme),
         Overlay::InlineTokens { tokens, selected } => {
             let tier = app.glyph_tier();
-            let title = match strings.locale {
-                crate::locale::Locale::ZhCn | crate::locale::Locale::ZhTw => "引用与占位块",
-                _ => "References & Placeholders",
-            };
+            let title = strings.locale.text(
+                "References & Placeholders",
+                "引用与占位块",
+                "引用與佔位區塊",
+            );
             let hints = vec![
                 ModalHint::new("↑↓", strings.hint_nav()),
                 ModalHint::new("Enter", strings.hint_open()),
@@ -10827,12 +10828,17 @@ fn render_ui_surface_modal(
         return;
     };
     let strings = app.strings;
+    let locale = strings.locale;
     if matches!(
         resolved.payload.mode,
         vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
     ) {
         let origin = if resolved.payload.origin_label.trim().is_empty() {
-            "Agent Canvas"
+            if resolved.payload.mode == vibex_core::UiSurfaceMode::McpApp {
+                locale.text("MCP App", "MCP 应用", "MCP 應用")
+            } else {
+                locale.text("Agent Canvas", "Agent 画布", "Agent 畫布")
+            }
         } else {
             resolved.payload.origin_label.trim()
         };
@@ -10881,15 +10887,27 @@ fn render_ui_surface_modal(
                         .saturating_sub(img_height.saturating_add(1)),
                 );
             } else if !app.terminal_images.supports_pixels() {
-                status_note = Some("Terminal image protocol unavailable — showing text summary.");
+                status_note = Some(locale.text(
+                    "Terminal image protocol unavailable — showing text summary.",
+                    "终端不支持图片协议，已显示文本摘要。",
+                    "終端機不支援圖片協定，已顯示文字摘要。",
+                ));
             }
         } else if matches!(
             snapshot_state,
             Some(crate::ui_surface::UiSurfaceSnapshotState::Loading)
         ) {
-            status_note = Some("Loading PNG snapshot…");
+            status_note = Some(locale.text(
+                "Loading PNG snapshot…",
+                "正在加载 PNG 快照…",
+                "正在載入 PNG 快照…",
+            ));
         } else if !has_snapshot_artifact {
-            status_note = Some("No PNG snapshot attached — showing text summary.");
+            status_note = Some(locale.text(
+                "No PNG snapshot attached — showing text summary.",
+                "未附带 PNG 快照，已显示文本摘要。",
+                "未附帶 PNG 快照，已顯示文字摘要。",
+            ));
         }
 
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -10908,7 +10926,11 @@ fn render_ui_surface_modal(
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled(
-            "Open on Desktop or Mobile for the full interactive canvas.",
+            locale.text(
+                "Open on Desktop or Mobile for the full interactive canvas.",
+                "请在桌面端或移动端打开以体验完整交互画布。",
+                "請在桌面端或行動端開啟以體驗完整互動畫布。",
+            ),
             theme.accent(),
         )));
 
@@ -10939,12 +10961,19 @@ fn render_ui_surface_modal(
         active_step,
         Some(crate::ui_surface::UiSurfaceStep::Slider { .. })
     ) {
-        hints.push(ModalHint::new("←→ / -+", "adjust"));
+        hints.push(ModalHint::new(
+            "←→ / -+",
+            locale.text("adjust", "调整", "調整"),
+        ));
     }
     hints.push(ModalHint::new("Enter", strings.confirm()));
     hints.push(ModalHint::new("Esc", strings.hint_back()));
 
-    let header_title = format!("Agent UI · {}", resolved.payload.title);
+    let header_title = format!(
+        "{} · {}",
+        locale.text("Agent UI", "Agent 界面", "Agent 介面"),
+        resolved.payload.title
+    );
     let chrome = modal_chrome(app, &header_title, ModalSizing::picker(), hints);
     let Some(layout) = render_modal(frame, area, &chrome, theme, app) else {
         return;
@@ -10973,7 +11002,13 @@ fn render_ui_surface_modal(
             .iter()
             .enumerate()
             .map(|(i, step)| {
-                let label = format!(" {}. {} ", i + 1, step.title());
+                let step_title = match step {
+                    crate::ui_surface::UiSurfaceStep::Actions { .. } => {
+                        locale.text("Action", "操作", "操作")
+                    }
+                    _ => step.title(),
+                };
+                let label = format!(" {}. {} ", i + 1, step_title);
                 if i == step_idx {
                     Span::styled(label, theme.accent().add_modifier(Modifier::BOLD))
                 } else {
@@ -11051,9 +11086,13 @@ fn render_ui_surface_modal(
                     .map(|form| form.string_value(state_key))
                     .unwrap_or_default();
                 if val.is_empty() {
-                    let hint = placeholder
-                        .as_deref()
-                        .unwrap_or("Type your answer and press Enter");
+                    let hint = placeholder.as_deref().unwrap_or_else(|| {
+                        locale.text(
+                            "Type your answer and press Enter",
+                            "输入回答后按 Enter",
+                            "輸入回答後按 Enter",
+                        )
+                    });
                     lines.push(Line::from(Span::styled(format!("> {hint}"), theme.muted())));
                 } else {
                     lines.push(Line::from(Span::styled(
@@ -11158,9 +11197,16 @@ fn render_ui_surface_modal(
                 let checked = form_state
                     .map(|form| form.bool_value(state_key, *default))
                     .unwrap_or(*default);
-                let state = if checked { "[x] ON" } else { "[ ] OFF" };
+                let state = if checked {
+                    format!("[x] {}", locale.text("On", "开", "開"))
+                } else {
+                    format!("[ ] {}", locale.text("Off", "关", "關"))
+                };
                 lines.push(Line::from(Span::styled(
-                    format!("▸ {state}  (Space to toggle)"),
+                    format!(
+                        "▸ {state}  ({})",
+                        locale.text("Space to toggle", "按空格切换", "按空白鍵切換")
+                    ),
                     theme.accent().add_modifier(Modifier::BOLD),
                 )));
             }
@@ -11208,7 +11254,9 @@ fn render_ui_surface_modal(
                     (None, None) => String::new(),
                 };
                 if val.is_empty() {
-                    let hint = placeholder.as_deref().unwrap_or("Enter a number");
+                    let hint = placeholder
+                        .as_deref()
+                        .unwrap_or_else(|| locale.text("Enter a number", "输入数字", "輸入數字"));
                     lines.push(Line::from(Span::styled(
                         format!("> {hint}{bounds}"),
                         theme.muted(),
@@ -11224,7 +11272,10 @@ fn render_ui_surface_modal(
                 }
             }
             crate::ui_surface::UiSurfaceStep::Actions { buttons } => {
-                lines.push(Line::from(Span::styled("Actions", theme.strong())));
+                lines.push(Line::from(Span::styled(
+                    locale.text("Actions", "操作", "操作"),
+                    theme.strong(),
+                )));
                 if let Some(form) = form_state
                     && !form.field_errors.is_empty()
                 {

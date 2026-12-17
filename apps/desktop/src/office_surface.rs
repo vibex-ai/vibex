@@ -205,7 +205,12 @@ impl OfficeSurface {
                 )
                 .into()
             }
-            Err(error) => format!("System open failed: {error}"),
+            Err(error) => locale::text_filled(
+                "System open failed: {error}",
+                "系统打开失败：{error}",
+                "系統開啟失敗：{error}",
+                &[("error", error.to_string())],
+            ),
         });
         cx.notify();
     }
@@ -237,14 +242,11 @@ impl OfficeSurface {
         v_flex()
             .gap_3()
             .p_4()
-            .child(
-                div().text_lg().font_semibold().child(
-                    document
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "DOCX document".into()),
-                ),
-            )
+            .child(div().text_lg().font_semibold().child(
+                document.title.clone().unwrap_or_else(|| {
+                    locale::text("DOCX document", "DOCX 文档", "DOCX 文件").into()
+                }),
+            ))
             .children(document.paragraphs.iter().cloned().map(|paragraph| {
                 div()
                     .text_sm()
@@ -418,11 +420,12 @@ impl OfficeSurface {
                     .border_1()
                     .border_color(cx.theme().border)
                     .p_3()
-                    .child(
-                        div()
-                            .font_semibold()
-                            .child(format!("Slide {}", slide.slide_index + 1)),
-                    )
+                    .child(div().font_semibold().child(locale::text_filled(
+                        "Slide {n}",
+                        "第 {n} 页",
+                        "第 {n} 頁",
+                        &[("n", (slide.slide_index + 1).to_string())],
+                    )))
                     .children(
                         slide
                             .text
@@ -583,7 +586,12 @@ fn load_office_document(
                     controller,
                     OfficeSurfacePhase::Error {
                         code: "office_source_read_failed".into(),
-                        message: format!("Office document could not be read: {error}"),
+                        message: locale::text_filled(
+                            "Office document could not be read: {error}",
+                            "无法读取 Office 文档：{error}",
+                            "無法讀取 Office 文件：{error}",
+                            &[("error", error.to_string())],
+                        ),
                     },
                 );
             }

@@ -606,7 +606,12 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                                     copy::text("Repo Hub", "仓库中心", "倉庫中心").to_string()
                                 }
                                 ForgeDetailKind::Pr(pr) => format!("PR #{}", pr.number),
-                                ForgeDetailKind::Issue(issue) => format!("Issue #{}", issue.number),
+                                ForgeDetailKind::Issue(issue) => copy::fill(
+                                    "Issue #{number}",
+                                    "议题 #{number}",
+                                    "議題 #{number}",
+                                    &[("number", issue.number.to_string())],
+                                ),
                                 ForgeDetailKind::CreatePr => copy::text(
                                     "Create Pull Request",
                                     "创建合并请求",
@@ -2554,9 +2559,14 @@ fn issue_row_card(issue: ForgeIssueRowView, on_open: Rc<dyn Fn(u64)>) -> impl In
                 ),
         )
         .child(
-            text(format!(
-                "{} · {} comments",
-                issue.author, issue.comments_count
+            text(copy::fill(
+                "{author} · {count} comments",
+                "{author} · {count} 条评论",
+                "{author} · {count} 則評論",
+                &[
+                    ("author", issue.author),
+                    ("count", issue.comments_count.to_string()),
+                ],
             ))
             .text_size(px(theme::font_hint()))
             .text_color(theme::text_muted),
@@ -2642,7 +2652,11 @@ fn release_row_card(release: ForgeReleaseRowView) -> impl IntoElement {
         )
         .child(
             text(if release.is_prerelease {
-                format!("{} · Pre-release", release.published_at)
+                format!(
+                    "{} · {}",
+                    release.published_at,
+                    copy::text("Pre-release", "预发布", "預發行")
+                )
             } else {
                 release.published_at
             })

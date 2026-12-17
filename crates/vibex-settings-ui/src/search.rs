@@ -820,19 +820,42 @@ pub fn search_candidates_for_query(
         return Vec::new();
     }
     let tokens: Vec<&str> = q.split_whitespace().collect();
+    let en_candidates = if locale == SettingsLocale::En {
+        None
+    } else {
+        Some(settings_search_candidates(
+            SettingsLocale::En,
+            im_channels_visible,
+        ))
+    };
     settings_search_candidates(locale, im_channels_visible)
         .into_iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(idx, c)| {
             let section_label = c.section.label(locale).to_lowercase();
             let title_l = c.title.to_lowercase();
             let desc_l = c.description.to_lowercase();
+            let en_fallback = en_candidates
+                .as_ref()
+                .and_then(|list| list.get(*idx))
+                .map(|en_c| {
+                    (
+                        en_c.section.label(SettingsLocale::En).to_lowercase(),
+                        en_c.title.to_lowercase(),
+                        en_c.description.to_lowercase(),
+                    )
+                });
             tokens.iter().all(|tok| {
                 title_l.contains(tok)
                     || desc_l.contains(tok)
                     || section_label.contains(tok)
                     || c.keywords.iter().any(|kw| kw.to_lowercase().contains(tok))
+                    || en_fallback.as_ref().is_some_and(|(sec, title, desc)| {
+                        sec.contains(tok) || title.contains(tok) || desc.contains(tok)
+                    })
             })
         })
+        .map(|(_, c)| c)
         .take(SETTINGS_SEARCH_MAX_RESULTS)
         .collect()
 }

@@ -40,52 +40,58 @@ fn format_relative_ts(ts_ms: i64, now_ms: i64, locale: SettingsLocale) -> String
         }
         let mins = ahead / 60;
         if mins < 60 {
-            return match locale {
-                SettingsLocale::ZhCn => format!("{mins} 分钟后"),
-                SettingsLocale::ZhTw => format!("{mins} 分鐘後"),
-                _ => format!("in {mins}m"),
-            };
+            return locale.tr_fmt(
+                "in {n}m",
+                "{n} 分钟后",
+                "{n} 分鐘後",
+                &[("n", mins.to_string())],
+            );
         }
         let hours = mins / 60;
         if hours < 48 {
-            return match locale {
-                SettingsLocale::ZhCn => format!("{hours} 小时后"),
-                SettingsLocale::ZhTw => format!("{hours} 小時後"),
-                _ => format!("in {hours}h"),
-            };
+            return locale.tr_fmt(
+                "in {n}h",
+                "{n} 小时后",
+                "{n} 小時後",
+                &[("n", hours.to_string())],
+            );
         }
         let days = hours / 24;
-        return match locale {
-            SettingsLocale::ZhCn => format!("{days} 天后"),
-            SettingsLocale::ZhTw => format!("{days} 天後"),
-            _ => format!("in {days}d"),
-        };
+        return locale.tr_fmt(
+            "in {n}d",
+            "{n} 天后",
+            "{n} 天後",
+            &[("n", days.to_string())],
+        );
     }
     if delta_secs < 60 {
         return locale.tr("just now", "刚刚", "剛剛").to_string();
     }
     let mins = delta_secs / 60;
     if mins < 60 {
-        return match locale {
-            SettingsLocale::ZhCn => format!("{mins} 分钟前"),
-            SettingsLocale::ZhTw => format!("{mins} 分鐘前"),
-            _ => format!("{mins}m ago"),
-        };
+        return locale.tr_fmt(
+            "{n}m ago",
+            "{n} 分钟前",
+            "{n} 分鐘前",
+            &[("n", mins.to_string())],
+        );
     }
     let hours = mins / 60;
     if hours < 48 {
-        return match locale {
-            SettingsLocale::ZhCn => format!("{hours} 小时前"),
-            SettingsLocale::ZhTw => format!("{hours} 小時前"),
-            _ => format!("{hours}h ago"),
-        };
+        return locale.tr_fmt(
+            "{n}h ago",
+            "{n} 小时前",
+            "{n} 小時前",
+            &[("n", hours.to_string())],
+        );
     }
     let days = hours / 24;
-    match locale {
-        SettingsLocale::ZhCn => format!("{days} 天前"),
-        SettingsLocale::ZhTw => format!("{days} 天前"),
-        _ => format!("{days}d ago"),
-    }
+    locale.tr_fmt(
+        "{n}d ago",
+        "{n} 天前",
+        "{n} 天前",
+        &[("n", days.to_string())],
+    )
 }
 
 // ===========================================================================
@@ -1504,19 +1510,36 @@ pub fn render_operator_access_section(
                             "denied" | "error" | "failed" | "rate_limited" => theme.danger,
                             _ => theme.fg_muted,
                         };
+                        let outcome_label = match entry.outcome.as_str() {
+                            "ok" => loc.tr("OK", "成功", "成功").to_string(),
+                            "allowed" => loc.tr("Allowed", "已允许", "已允許").to_string(),
+                            "success" => loc.tr("Success", "成功", "成功").to_string(),
+                            "denied" => loc.tr("Denied", "已拒绝", "已拒絕").to_string(),
+                            "error" => loc.tr("Error", "错误", "錯誤").to_string(),
+                            "failed" => loc.tr("Failed", "失败", "失敗").to_string(),
+                            "rate_limited" => {
+                                loc.tr("Rate limited", "已限流", "已限流").to_string()
+                            }
+                            other => other.to_string(),
+                        };
+                        let principal_display = if entry.principal_name == "system" {
+                            loc.tr("System", "系统", "系統").to_string()
+                        } else {
+                            entry.principal_name.clone()
+                        };
                         let mut badge_row = view()
                             .flex_row()
                             .items_center()
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(
-                                text(entry.principal_name.clone())
+                                text(principal_display)
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.fg),
                             )
                             .child(muted_pill(entry.action.clone(), true, theme))
-                            .child(status_badge(entry.outcome.clone(), outcome_color));
+                            .child(status_badge(outcome_label, outcome_color));
                         if entry.duration_ms > 0 {
                             badge_row =
                                 badge_row.child(muted_pill(format!("{}ms", entry.duration_ms), true, theme));

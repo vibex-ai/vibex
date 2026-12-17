@@ -692,14 +692,25 @@ impl App {
                 current: self.notify.transport_preference() == Some(transport),
             }))
             .collect(),
-            SettingRow::Language => [Locale::En, Locale::ZhCn, Locale::ZhTw]
-                .into_iter()
-                .map(|locale| SettingChoice {
-                    value: locale.tag().to_string(),
-                    label: locale.tag().to_string(),
-                    current: locale == self.settings.locale,
-                })
-                .collect(),
+            SettingRow::Language => [
+                Locale::En,
+                Locale::ZhCn,
+                Locale::ZhTw,
+                Locale::Ja,
+                Locale::Ko,
+                Locale::De,
+                Locale::Fr,
+                Locale::Es,
+                Locale::PtBr,
+                Locale::Ru,
+            ]
+            .into_iter()
+            .map(|locale| SettingChoice {
+                value: locale.tag().to_string(),
+                label: locale.tag().to_string(),
+                current: locale == self.settings.locale,
+            })
+            .collect(),
             _ => Vec::new(),
         }
     }
@@ -1045,10 +1056,20 @@ impl App {
                 true
             }
             SettingRow::Language => {
-                let Some(locale) = [Locale::En, Locale::ZhCn, Locale::ZhTw]
-                    .into_iter()
-                    .find(|locale| locale.tag() == value)
-                else {
+                let Some(locale) = [
+                    Locale::En,
+                    Locale::ZhCn,
+                    Locale::ZhTw,
+                    Locale::Ja,
+                    Locale::Ko,
+                    Locale::De,
+                    Locale::Fr,
+                    Locale::Es,
+                    Locale::PtBr,
+                    Locale::Ru,
+                ]
+                .into_iter()
+                .find(|locale| locale.tag() == value) else {
                     return false;
                 };
                 if locale == self.settings.locale {

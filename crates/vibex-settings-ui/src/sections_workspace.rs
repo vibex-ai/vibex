@@ -960,7 +960,7 @@ fn render_archived_session_row(
     let id_del = item.id.clone();
     let display_title = if item.title.trim().is_empty() {
         locale
-            .tr("Untitled session", "未命名会话", "未命名會話")
+            .tr("Untitled session", "未命名会话", "未命名工作階段")
             .to_string()
     } else {
         item.title.clone()
@@ -1801,10 +1801,10 @@ pub fn render_archived_page(
                 segmented_control(
                     vec![
                         SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
-                        SegmentItem::text("7d"),
-                        SegmentItem::text("14d"),
-                        SegmentItem::text("30d"),
-                        SegmentItem::text("90d"),
+                        SegmentItem::text(locale.tr("7d", "7 天", "7 天")),
+                        SegmentItem::text(locale.tr("14d", "14 天", "14 天")),
+                        SegmentItem::text(locale.tr("30d", "30 天", "30 天")),
+                        SegmentItem::text(locale.tr("90d", "90 天", "90 天")),
                     ],
                     active_idx,
                     true,
