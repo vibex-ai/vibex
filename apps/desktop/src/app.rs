@@ -28,12 +28,12 @@ mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
+#[path = "project_port/mod.rs"]
+mod project_port;
 #[path = "remote_read_pacing.rs"]
 mod remote_read_pacing;
 #[path = "session_clone.rs"]
 mod session_clone;
-#[path = "project_port/mod.rs"]
-mod project_port;
 #[path = "session_images.rs"]
 mod session_images;
 use remote_read_pacing::{
