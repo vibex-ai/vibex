@@ -712,6 +712,7 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         session_id: VibexSessionId,
     },
+    RefreshHomeSessions(BotId),
     DismissFreshChatUndo(BotId),
     SendRoomMessage {
         room_id: String,

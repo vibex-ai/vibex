@@ -2960,6 +2960,7 @@ pub fn render_direct_chat_stage(
                 bridge.clear_active_bubble_selection();
                 history_menu_open.set(false);
                 quick_menu_open.set(false);
+                runtime_menu_open.set(false);
                 auto_scroll.scroll_to_end_on_send();
             }
         });
@@ -3393,183 +3394,191 @@ pub fn render_direct_chat_stage(
                 .into_element()
         }));
 
-    let top_right_controls = view()
-        .absolute()
-        .top(px(14.0))
-        .right(px(16.0))
-        .z_index(4)
-        .pointer_events(PointerEvents::None)
-        .child(dynamic(move || {
-            let Some(hdr) = header_memo.get() else {
-                return view().into_element();
-            };
-            let theme = hdr.theme;
-            let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
-            let mut row = view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .pointer_events(PointerEvents::None);
+    let top_right_controls = {
+        let bridge_top_right = bridge.clone();
+        let bid_top_right = bot_id.clone();
+        view()
+            .absolute()
+            .top(px(14.0))
+            .right(px(16.0))
+            .z_index(4)
+            .pointer_events(PointerEvents::None)
+            .child(dynamic(move || {
+                let Some(hdr) = header_memo.get() else {
+                    return view().into_element();
+                };
+                let theme = hdr.theme;
+                let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+                let mut row = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pointer_events(PointerEvents::None);
 
-            if hdr.managed_count > 0 {
-                let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
-                let dot_color = if hdr.managed_controlled_count > 0 {
-                    pal.accent
-                } else {
-                    theme.warning
-                };
-                let label = if hdr.managed_count == 1 {
-                    hdr.locale.tr_fmt(
-                        "{count} managed session",
-                        "{count} 个托管会话",
-                        "{count} 個託管會話",
-                        &[("count", hdr.managed_count.to_string())],
-                    )
-                } else {
-                    hdr.locale.tr_fmt(
-                        "{count} managed sessions",
-                        "{count} 个托管会话",
-                        "{count} 個託管會話",
-                        &[("count", hdr.managed_count.to_string())],
-                    )
-                };
-                let pill_bg = if is_active_drawer {
+                if hdr.managed_count > 0 {
+                    let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
+                    let dot_color = if hdr.managed_controlled_count > 0 {
+                        pal.accent
+                    } else {
+                        theme.warning
+                    };
+                    let label = if hdr.managed_count == 1 {
+                        hdr.locale.tr_fmt(
+                            "{count} managed session",
+                            "{count} 个托管会话",
+                            "{count} 個託管會話",
+                            &[("count", hdr.managed_count.to_string())],
+                        )
+                    } else {
+                        hdr.locale.tr_fmt(
+                            "{count} managed sessions",
+                            "{count} 个托管会话",
+                            "{count} 個託管會話",
+                            &[("count", hdr.managed_count.to_string())],
+                        )
+                    };
+                    let pill_bg = if is_active_drawer {
+                        pal.soft_tint
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let pill_border = if is_active_drawer {
+                        with_alpha(pal.accent, 0.32)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let pill_fg = if is_active_drawer {
+                        pal.accent
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let mut dot = view().size(px(6.0)).rounded_full().bg(dot_color);
+                    if hdr.managed_controlled_count > 0 {
+                        dot = dot.animate_pulse();
+                    }
+                    row = row.child(
+                        button()
+                            .pointer_events(PointerEvents::Auto)
+                            .on_press(move || {
+                                history_menu_open.set(false);
+                                if inspector_open.get() && inspector_tab.get() == 2 {
+                                    inspector_open.set(false);
+                                } else {
+                                    inspector_tab.set(2);
+                                    inspector_open.set(true);
+                                }
+                            })
+                            .h(px(28.0))
+                            .px(px(11.0))
+                            .rounded_full()
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(pill_border)
+                            .shadow_sm()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(130.0)
+                            .hover(move |s| {
+                                s.bg(if is_active_drawer {
+                                    pal.soft_tint
+                                } else {
+                                    theme.surface_hover
+                                })
+                            })
+                            .active(|s| s.scale(0.97))
+                            .child(dot)
+                            .child(svg(icons::layers()).size(px(12.5)).text_color(pill_fg))
+                            .child(
+                                text(label)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_fg),
+                            ),
+                    );
+                }
+
+                let is_history_open = history_menu_open.get();
+                let history_bg = if is_history_open {
                     pal.soft_tint
                 } else {
                     with_alpha(theme.surface_elevated, 0.94)
                 };
-                let pill_border = if is_active_drawer {
-                    with_alpha(pal.accent, 0.32)
+                let history_border = if is_history_open {
+                    with_alpha(pal.accent, 0.34)
                 } else {
                     theme.border_subtle
                 };
-                let pill_fg = if is_active_drawer {
+                let history_fg = if is_history_open {
                     pal.accent
                 } else {
                     theme.fg_secondary
                 };
-                let mut dot = view().size(px(6.0)).rounded_full().bg(dot_color);
-                if hdr.managed_controlled_count > 0 {
-                    dot = dot.animate_pulse();
-                }
-                row = row.child(
-                    button()
-                        .pointer_events(PointerEvents::Auto)
-                        .on_press(move || {
-                            history_menu_open.set(false);
-                            if inspector_open.get() && inspector_tab.get() == 2 {
-                                inspector_open.set(false);
-                            } else {
-                                inspector_tab.set(2);
-                                inspector_open.set(true);
-                            }
-                        })
-                        .h(px(28.0))
-                        .px(px(11.0))
-                        .rounded_full()
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(pill_border)
-                        .shadow_sm()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .transition_all()
-                        .duration(130.0)
-                        .hover(move |s| {
-                            s.bg(if is_active_drawer {
-                                pal.soft_tint
-                            } else {
-                                theme.surface_hover
-                            })
-                        })
-                        .active(|s| s.scale(0.97))
-                        .child(dot)
-                        .child(svg(icons::layers()).size(px(12.5)).text_color(pill_fg))
-                        .child(
-                            text(label)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pill_fg),
-                        ),
-                );
-            }
-
-            let is_history_open = history_menu_open.get();
-            let history_bg = if is_history_open {
-                pal.soft_tint
-            } else {
-                with_alpha(theme.surface_elevated, 0.94)
-            };
-            let history_border = if is_history_open {
-                with_alpha(pal.accent, 0.34)
-            } else {
-                theme.border_subtle
-            };
-            let history_fg = if is_history_open {
-                pal.accent
-            } else {
-                theme.fg_secondary
-            };
-            let mut history_btn = button()
-                .pointer_events(PointerEvents::Auto)
-                .on_press(move || {
-                    let next = !history_menu_open.get();
-                    if next {
-                        quick_menu_open.set(false);
-                        runtime_menu_open.set(false);
-                    }
-                    history_menu_open.set(next);
-                })
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded_full()
-                .bg(history_bg)
-                .border_1()
-                .border_color(history_border)
-                .shadow_sm()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .transition_all()
-                .duration(130.0)
-                .hover(move |s| {
-                    s.bg(if is_history_open {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_hover
+                let bridge_hist = bridge_top_right.clone();
+                let bid_hist = bid_top_right.clone();
+                let mut history_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        let next = !history_menu_open.get();
+                        if next {
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_hist
+                                .send(BotSpaceCommand::RefreshHomeSessions(bid_hist.clone()));
+                        }
+                        history_menu_open.set(next);
                     })
-                })
-                .active(|s| s.scale(0.97))
-                .child(svg(icons::clock()).size(px(12.5)).text_color(history_fg))
-                .child(
-                    text(hdr.locale.tr("History", "历史会话", "歷史會話"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(history_bg)
+                    .border_1()
+                    .border_color(history_border)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| {
+                        s.bg(if is_history_open {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .active(|s| s.scale(0.97))
+                    .child(svg(icons::clock()).size(px(12.5)).text_color(history_fg))
+                    .child(
+                        text(hdr.locale.tr("History", "历史会话", "歷史會話"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(history_fg),
+                    );
+                if hdr.home_session_count > 1 {
+                    history_btn = history_btn.child(badge_pill(
+                        hdr.home_session_count.to_string(),
+                        if is_history_open {
+                            with_alpha(pal.accent, 0.18)
+                        } else {
+                            theme.surface_subtle
+                        },
+                        history_fg,
+                    ));
+                }
+                history_btn = history_btn.child(
+                    svg(icons::chevron_down())
+                        .size(px(11.0))
                         .text_color(history_fg),
                 );
-            if hdr.home_session_count > 1 {
-                history_btn = history_btn.child(badge_pill(
-                    hdr.home_session_count.to_string(),
-                    if is_history_open {
-                        with_alpha(pal.accent, 0.18)
-                    } else {
-                        theme.surface_subtle
-                    },
-                    history_fg,
-                ));
-            }
-            history_btn = history_btn.child(
-                svg(icons::chevron_down())
-                    .size(px(11.0))
-                    .text_color(history_fg),
-            );
-            row = row.child(history_btn);
+                row = row.child(history_btn);
 
-            row.into_element()
-        }));
+                row.into_element()
+            }))
+    };
 
     let history_popover_overlay = {
         let bot_id = bot_id.clone();

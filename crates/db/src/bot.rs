@@ -790,8 +790,12 @@ impl BotSessionRepository {
     /// Atomically activates an existing `home` session owned by `bot_id`,
     /// clearing any previous `is_home = 1` flag and updating `bots.home_session_id`.
     ///
-    /// Rejects sessions that do not belong to `bot_id`, sessions whose kind is
-    /// not `BotSessionKind::Home`, or sessions that have been deleted.
+    /// Rejects archived bots, sessions that do not belong to `bot_id`, sessions
+    /// whose kind is not `BotSessionKind::Home`, or sessions that have been
+    /// deleted/archived. If the previous active home session was completely
+    /// unused (no visible messages, tool activity, streaming, or pending waits),
+    /// it is atomically soft-deleted so accidental fresh-chat + undo leaves no
+    /// orphan empty chat in history.
     pub fn switch_home_session(
         conn: &mut Connection,
         bot_id: &BotId,
@@ -803,8 +807,14 @@ impl BotSessionRepository {
                 "bot_session_switch_tx_failed",
                 "failed to start bot home session switch transaction",
             ))?;
-        let _bot = BotRepository::get(&tx, bot_id)?
+        let bot = BotRepository::get(&tx, bot_id)?
             .ok_or_else(|| VibexError::storage("bot_not_found", "bot not found"))?;
+        if bot.archived_at_ms.is_some() {
+            return Err(VibexError::validation(
+                "bot_archived",
+                "archived bots cannot switch home sessions",
+            ));
+        }
         let link = Self::get_by_session(&tx, session_id)?
             .filter(|existing| &existing.bot_id == bot_id)
             .ok_or_else(|| {
@@ -819,18 +829,18 @@ impl BotSessionRepository {
                 "only home chat sessions can be activated as the active home session",
             ));
         }
-        let deleted_at_ms: Option<Option<i64>> = tx
+        let target_lifecycle: Option<(Option<i64>, Option<i64>)> = tx
             .query_row(
-                "SELECT deleted_at_ms FROM agent_sessions WHERE session_id = ?1",
+                "SELECT deleted_at_ms, archived_at_ms FROM agent_sessions WHERE session_id = ?1",
                 params![session_id.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(storage_err(
                 "bot_session_lookup_failed",
                 "failed to verify target agent session",
             ))?;
-        if !matches!(deleted_at_ms, Some(None)) {
+        if !matches!(target_lifecycle, Some((None, None))) {
             return Err(VibexError::validation(
                 "bot_session_not_found",
                 "target home session no longer exists",
@@ -868,6 +878,75 @@ impl BotSessionRepository {
             "bot_home_session_update_failed",
             "failed to update bot home session",
         ))?;
+
+        if let Some(prev_sid) = bot.home_session_id.as_ref()
+            && prev_sid != session_id
+        {
+            let should_prune_empty = tx
+                .query_row(
+                    "SELECT 1
+                     FROM bot_sessions bs
+                     JOIN agent_sessions s ON s.session_id = bs.session_id
+                     WHERE bs.bot_id = ?1
+                       AND bs.session_id = ?2
+                       AND bs.kind = 'home'
+                       AND s.deleted_at_ms IS NULL
+                       AND s.archived_at_ms IS NULL
+                       AND s.state != 'running'
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM bot_waits w
+                           WHERE w.session_id = bs.session_id
+                             AND w.status = 'waiting'
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM agent_timeline_items t
+                           WHERE t.session_id = bs.session_id
+                             AND (
+                                 (
+                                     t.kind = 'user_message'
+                                     AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
+                                     AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
+                                 )
+                                 OR (
+                                     t.kind = 'agent_message'
+                                     AND TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) != ''
+                                     AND UPPER(TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), ''))) != '[[QUIET]]'
+                                 )
+                                 OR t.kind IN (
+                                     'agent_message_delta',
+                                     'tool_call',
+                                     'command',
+                                     'file_operation',
+                                     'web_search',
+                                     'image_generation',
+                                     'elicitation_request',
+                                     'ui_surface'
+                                 )
+                             )
+                       )",
+                    params![bot_id.as_str(), prev_sid.as_str()],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(storage_err(
+                    "bot_session_empty_check_failed",
+                    "failed to check whether previous home session is empty",
+                ))?
+                .is_some();
+            if should_prune_empty {
+                tx.execute(
+                    "UPDATE agent_sessions SET deleted_at_ms = ?2, updated_at_ms = ?2 WHERE session_id = ?1 AND deleted_at_ms IS NULL",
+                    params![prev_sid.as_str(), now],
+                )
+                .map_err(storage_err(
+                    "bot_session_prune_empty_failed",
+                    "failed to prune abandoned empty home session",
+                ))?;
+            }
+        }
+
         let updated = BotRepository::get(&tx, bot_id)?
             .ok_or_else(|| VibexError::storage("bot_not_found", "bot not found"))?;
         tx.commit().map_err(storage_err(
@@ -877,83 +956,77 @@ impl BotSessionRepository {
         Ok(updated)
     }
 
-    /// Lists all non-deleted `home` sessions for `bot_id` with aggregated
-    /// message counts and latest message previews in a single SQLite query,
-    /// ordered by most recent activity / creation descending.
+    /// Lists all active/historical non-deleted `home` sessions for `bot_id` with
+    /// aggregated message counts and latest message previews in a single-pass
+    /// SQLite CTE, ordered with the active `is_home` session first and then by
+    /// most recent activity / creation descending.
     pub fn list_home_session_summaries(
         conn: &Connection,
         bot_id: &BotId,
     ) -> VibexResult<Vec<BotHomeSessionSummary>> {
         let mut stmt = conn
             .prepare(
-                "SELECT
-                    bs.bot_id,
-                    bs.session_id,
-                    bs.is_home,
-                    bs.created_at_ms,
-                    s.title,
-                    s.updated_at_ms,
-                    (
-                        SELECT COUNT(*)
-                        FROM agent_timeline_items t
-                        WHERE t.session_id = bs.session_id
-                          AND (
-                              (
-                                  t.kind = 'user_message'
-                                  AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
-                                  AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
-                              )
-                              OR (
-                                  t.kind = 'agent_message'
-                                  AND COALESCE(json_extract(t.payload_json, '$.data.isFinal'), 1) != 0
-                                  AND TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) != ''
-                                  AND UPPER(TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), ''))) != '[[QUIET]]'
-                              )
-                          )
-                    ) AS message_count,
-                    (
-                        SELECT MAX(t.timestamp_ms)
-                        FROM agent_timeline_items t
-                        WHERE t.session_id = bs.session_id
-                          AND (
-                              (
-                                  t.kind = 'user_message'
-                                  AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
-                                  AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
-                              )
-                              OR (
-                                  t.kind = 'agent_message'
-                                  AND COALESCE(json_extract(t.payload_json, '$.data.isFinal'), 1) != 0
-                                  AND TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) != ''
-                                  AND UPPER(TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), ''))) != '[[QUIET]]'
-                              )
-                          )
-                    ) AS last_message_at_ms,
-                    (
-                        SELECT json_extract(t.payload_json, '$.data.text')
-                        FROM agent_timeline_items t
-                        WHERE t.session_id = bs.session_id
-                          AND (
-                              (
-                                  t.kind = 'user_message'
-                                  AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
-                                  AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
-                              )
-                              OR (
-                                  t.kind = 'agent_message'
-                                  AND COALESCE(json_extract(t.payload_json, '$.data.isFinal'), 1) != 0
-                              )
-                          )
-                          AND TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) != ''
-                          AND UPPER(TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), ''))) != '[[QUIET]]'
-                        ORDER BY t.sequence DESC
-                        LIMIT 1
-                    ) AS last_message_text
-                FROM bot_sessions bs
-                JOIN agent_sessions s ON s.session_id = bs.session_id
-                WHERE bs.bot_id = ?1
-                  AND bs.kind = 'home'
-                  AND s.deleted_at_ms IS NULL",
+                "WITH home_links AS (
+                    SELECT
+                        bs.bot_id,
+                        bs.session_id,
+                        bs.is_home,
+                        bs.created_at_ms,
+                        s.title,
+                        s.updated_at_ms
+                    FROM bot_sessions bs
+                    JOIN agent_sessions s ON s.session_id = bs.session_id
+                    WHERE bs.bot_id = ?1
+                      AND bs.kind = 'home'
+                      AND s.deleted_at_ms IS NULL
+                      AND s.archived_at_ms IS NULL
+                ),
+                visible_messages AS (
+                    SELECT
+                        t.session_id,
+                        t.sequence,
+                        t.timestamp_ms,
+                        TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) AS trimmed_text
+                    FROM agent_timeline_items t
+                    JOIN home_links hl ON hl.session_id = t.session_id
+                    WHERE (
+                        t.kind = 'user_message'
+                        AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
+                        AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
+                    ) OR (
+                        t.kind = 'agent_message'
+                        AND COALESCE(json_extract(t.payload_json, '$.data.isFinal'), 1) != 0
+                        AND TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) != ''
+                        AND UPPER(TRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), ''))) != '[[QUIET]]'
+                    )
+                ),
+                session_stats AS (
+                    SELECT
+                        session_id,
+                        COUNT(*) AS message_count,
+                        MAX(timestamp_ms) AS last_message_at_ms,
+                        MAX(CASE
+                            WHEN trimmed_text != '' AND UPPER(trimmed_text) != '[[QUIET]]'
+                            THEN sequence
+                        END) AS last_preview_seq
+                    FROM visible_messages
+                    GROUP BY session_id
+                )
+                SELECT
+                    hl.bot_id,
+                    hl.session_id,
+                    hl.is_home,
+                    hl.created_at_ms,
+                    hl.title,
+                    hl.updated_at_ms,
+                    COALESCE(st.message_count, 0) AS message_count,
+                    st.last_message_at_ms,
+                    json_extract(last_item.payload_json, '$.data.text') AS last_message_text
+                FROM home_links hl
+                LEFT JOIN session_stats st ON st.session_id = hl.session_id
+                LEFT JOIN agent_timeline_items last_item
+                    ON last_item.session_id = hl.session_id
+                   AND last_item.sequence = st.last_preview_seq",
             )
             .map_err(storage_err(
                 "bot_home_sessions_list_failed",
@@ -998,10 +1071,10 @@ impl BotSessionRepository {
             ))?);
         }
         out.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
+            b.is_home
+                .cmp(&a.is_home)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-                .then_with(|| b.is_home.cmp(&a.is_home))
                 .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
         });
         Ok(out)
@@ -2911,7 +2984,23 @@ mod tests {
         BotRepository::insert(&conn, &bot_b).unwrap();
 
         let old_home = make_session(&conn, &ws, "Alpha Home", now - 20_000, now - 15_000, None);
-        let new_home = make_session(&conn, &ws, "Alpha Home", now - 5_000, now - 5_000, None);
+        let used_newer_home =
+            make_session(&conn, &ws, "Alpha Home", now - 8_000, now + 60_000, None);
+        let empty_fresh_home =
+            make_session(&conn, &ws, "Alpha Home", now - 2_000, now + 120_000, None);
+        let archived_home = make_session(
+            &conn,
+            &ws,
+            "Archived Home",
+            now - 25_000,
+            now - 25_000,
+            None,
+        );
+        conn.execute(
+            "UPDATE agent_sessions SET archived_at_ms = ?2 WHERE session_id = ?1",
+            params![archived_home.id.as_str(), now - 10_000],
+        )
+        .unwrap();
         let deleted_home = make_session(
             &conn,
             &ws,
@@ -2942,11 +3031,35 @@ mod tests {
             &conn,
             &BotSessionLink {
                 bot_id: bot_a.id.clone(),
-                session_id: new_home.id.clone(),
+                session_id: used_newer_home.id.clone(),
                 kind: BotSessionKind::Home,
                 external_ref: None,
                 is_home: true,
-                created_at_ms: now - 5_000,
+                created_at_ms: now - 8_000,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot_a.id.clone(),
+                session_id: empty_fresh_home.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now - 2_000,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot_a.id.clone(),
+                session_id: archived_home.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: now - 25_000,
             },
         )
         .unwrap();
@@ -2998,7 +3111,7 @@ mod tests {
             },
         )
         .unwrap();
-        BotRepository::set_home_session(&conn, &bot_a.id, Some(&new_home.id)).unwrap();
+        BotRepository::set_home_session(&conn, &bot_a.id, Some(&empty_fresh_home.id)).unwrap();
         BotRepository::set_home_session(&conn, &bot_b.id, Some(&other_bot_home.id)).unwrap();
 
         // Populate messages in old_home (including internal continuation and [[QUIET]] that must be ignored).
@@ -3063,8 +3176,32 @@ mod tests {
             TimelineRedactionState::None,
         )
         .unwrap();
+        // Give used_newer_home a real message so it stays in history and has a newer updated_at_ms.
+        TimelineRepository::append(
+            &mut conn,
+            &used_newer_home.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "排查一下构建缓存".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: MessageProvenance::HumanInput,
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        // Keep used_newer_home strictly newer than old_home to verify `is_home` always pins first.
+        conn.execute(
+            "UPDATE agent_sessions SET updated_at_ms = ?2 WHERE session_id = ?1",
+            params![used_newer_home.id.as_str(), now + 60_000],
+        )
+        .unwrap();
 
-        // 1. Switch back to old_home atomically updates bot_sessions.is_home and bots.home_session_id.
+        // 1. Switch back from unused empty_fresh_home -> old_home atomically updates
+        //    bot_sessions.is_home + bots.home_session_id AND soft-deletes the abandoned empty session.
         let updated =
             BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &old_home.id).unwrap();
         assert_eq!(updated.home_session_id.as_ref(), Some(&old_home.id));
@@ -3077,7 +3214,18 @@ mod tests {
         assert!(
             links
                 .iter()
-                .any(|l| l.session_id == new_home.id && !l.is_home)
+                .any(|l| l.session_id == empty_fresh_home.id && !l.is_home)
+        );
+        let pruned_deleted_at: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at_ms FROM agent_sessions WHERE session_id = ?1",
+                params![empty_fresh_home.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            pruned_deleted_at.is_some(),
+            "abandoned empty home session should be soft-deleted on undo/switch"
         );
 
         // 2. Idempotent switch to the currently active home session succeeds cleanly.
@@ -3101,7 +3249,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.code, "bot_session_not_home");
 
-        // 5. Rejects unknown and soft-deleted sessions.
+        // 5. Rejects unknown, soft-deleted, and archived sessions.
         let err =
             BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &VibexSessionId::new())
                 .unwrap_err();
@@ -3109,13 +3257,17 @@ mod tests {
         let err = BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &deleted_home.id)
             .unwrap_err();
         assert_eq!(err.code, "bot_session_not_found");
+        let err =
+            BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &archived_home.id)
+                .unwrap_err();
+        assert_eq!(err.code, "bot_session_not_found");
 
-        // 6. Home session summaries include only non-deleted Home sessions, count visible
-        //    messages accurately, clean preview text, and order by latest activity descending.
+        // 6. Home session summaries exclude deleted/archived/pruned-empty sessions,
+        //    count visible messages accurately, clean preview text, and pin `is_home`
+        //    first even when another historical session has a newer `updated_at_ms`.
         let summaries =
             BotSessionRepository::list_home_session_summaries(&conn, &bot_a.id).unwrap();
         assert_eq!(summaries.len(), 2);
-        // old_home just had messages appended with current timestamp, so it sorts first.
         assert_eq!(summaries[0].session_id, old_home.id);
         assert!(summaries[0].is_home);
         assert_eq!(summaries[0].message_count, 2);
@@ -3123,10 +3275,32 @@ mod tests {
             summaries[0].preview.as_deref(),
             Some("好的！ 已经整理完毕，共 3 项待确认")
         );
-        assert_eq!(summaries[1].session_id, new_home.id);
+        assert_eq!(summaries[1].session_id, used_newer_home.id);
         assert!(!summaries[1].is_home);
-        assert_eq!(summaries[1].message_count, 0);
-        assert_eq!(summaries[1].preview, None);
+        assert_eq!(summaries[1].message_count, 1);
+        assert_eq!(summaries[1].preview.as_deref(), Some("排查一下构建缓存"));
+
+        // 7. Switching between two non-empty sessions preserves both sessions.
+        BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &used_newer_home.id)
+            .unwrap();
+        let after_switch =
+            BotSessionRepository::list_home_session_summaries(&conn, &bot_a.id).unwrap();
+        assert_eq!(after_switch.len(), 2);
+        assert_eq!(after_switch[0].session_id, used_newer_home.id);
+        assert!(after_switch[0].is_home);
+        assert_eq!(after_switch[1].session_id, old_home.id);
+        assert!(!after_switch[1].is_home);
+
+        // 8. Rejects switching home session on an archived Bot.
+        conn.execute(
+            "UPDATE bots SET archived_at_ms = ?2 WHERE id = ?1",
+            params![bot_a.id.as_str(), now],
+        )
+        .unwrap();
+        let archived_err =
+            BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &old_home.id)
+                .unwrap_err();
+        assert_eq!(archived_err.code, "bot_archived");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1156,6 +1156,9 @@ impl VibexWorkbench {
             BotSpaceCommand::SwitchHomeSession { bot_id, session_id } => {
                 self.switch_bot_home_session_from_ui(bot_id, session_id, cx);
             }
+            BotSpaceCommand::RefreshHomeSessions(bot_id) => {
+                self.refresh_bot_home_sessions(bot_id, cx);
+            }
             BotSpaceCommand::DismissFreshChatUndo(bot_id) => {
                 if self.bot_shell.clear_fresh_chat_undo_target(&bot_id) {
                     cx.notify();
@@ -4416,7 +4419,10 @@ mod tests {
 
         let projected = state.projected_home_sessions_for(&bot_a, Some(&s1));
         assert_eq!(projected.len(), 2);
-        assert!(projected.iter().any(|s| s.session_id == s1 && s.is_home));
-        assert!(projected.iter().any(|s| s.session_id == s2 && !s.is_home));
+        // Active home session must be pinned first even when another session has a newer updated_at_ms.
+        assert_eq!(projected[0].session_id, s1);
+        assert!(projected[0].is_home);
+        assert_eq!(projected[1].session_id, s2);
+        assert!(!projected[1].is_home);
     }
 }

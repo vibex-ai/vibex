@@ -2277,6 +2277,12 @@ impl BotService {
 
     async fn start_fresh_home_chat(&self, bot_id: &BotId) -> VibexResult<AgentSession> {
         let bot = self.get_bot(bot_id)?;
+        if bot.archived_at_ms.is_some() {
+            return Err(VibexError::validation(
+                "bot_archived",
+                "archived bots cannot start a fresh home chat",
+            ));
+        }
         let paths = self.home_fs.paths_for_slug(&bot.slug);
         let runtime = self
             .resolve_runtime_selection(bot.default_runtime.clone())
@@ -11474,12 +11480,53 @@ mod tests {
             }
         };
 
-        // Start a fresh home chat for bot A.
+        // 1. Accidental empty fresh chat followed by undo prunes the unused empty session.
+        let accidental_empty = bots
+            .start_fresh_home_chat(&bot_a.id)
+            .await
+            .expect("start accidental empty fresh chat");
+        assert_ne!(accidental_empty.id, home_a1);
+        let undone = bots
+            .switch_home_session(&bot_a.id, &home_a1)
+            .expect("undo accidental fresh chat");
+        assert_eq!(undone.id, home_a1);
+        let after_undo_summaries = bots
+            .list_home_sessions(&bot_a.id)
+            .expect("list home sessions after undo");
+        assert_eq!(after_undo_summaries.len(), 1);
+        assert_eq!(after_undo_summaries[0].session_id, home_a1);
+        assert!(after_undo_summaries[0].is_home);
+
+        // 2. Start a real fresh home chat with messages so both sessions stay in history.
         let home_a2_session = bots
             .start_fresh_home_chat(&bot_a.id)
             .await
             .expect("start fresh chat");
         assert_ne!(home_a2_session.id, home_a1);
+        {
+            let mut conn = bots.service.open().expect("open bot db");
+            for (sid, text) in [
+                (&home_a1, "First home conversation"),
+                (&home_a2_session.id, "Second home conversation"),
+            ] {
+                vibex_db::TimelineRepository::append(
+                    &mut conn,
+                    sid,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: text.to_string(),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                        delivery: UserMessageDelivery::Prompt,
+                        provenance: MessageProvenance::HumanInput,
+                    }),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )
+                .expect("append user message");
+            }
+        }
         assert_eq!(
             bots.get_bot(&bot_a.id)
                 .expect("get bot A")
@@ -11514,17 +11561,15 @@ mod tests {
             other => panic!("expected BotEvent::BotUpdated, got {other:?}"),
         }
 
-        // Summaries reflect both home sessions with only home_a1 marked active.
+        // Summaries reflect both home sessions with active home_a1 pinned first.
         let summaries = bots
             .list_home_sessions(&bot_a.id)
             .expect("list home sessions");
         assert_eq!(summaries.len(), 2);
-        let active_ids: Vec<_> = summaries
-            .iter()
-            .filter(|s| s.is_home)
-            .map(|s| &s.session_id)
-            .collect();
-        assert_eq!(active_ids, vec![&home_a1]);
+        assert_eq!(summaries[0].session_id, home_a1);
+        assert!(summaries[0].is_home);
+        assert_eq!(summaries[1].session_id, home_a2_session.id);
+        assert!(!summaries[1].is_home);
 
         // Idempotent switch to already active home_a1 succeeds and emits BotUpdated.
         let again = bots
@@ -11563,11 +11608,9 @@ mod tests {
             .expect("rpc list_home_sessions"),
         )
         .expect("decode home summaries");
-        assert!(
-            rpc_summaries
-                .iter()
-                .any(|s| s.session_id == home_a2_session.id && s.is_home)
-        );
+        assert_eq!(rpc_summaries.len(), 2);
+        assert_eq!(rpc_summaries[0].session_id, home_a2_session.id);
+        assert!(rpc_summaries[0].is_home);
 
         // Reject switching bot A to bot B's session.
         let cross_err = bots

@@ -162,6 +162,10 @@ pub(super) struct BotShellState {
     pub attachment_picker_task: Option<Task<()>>,
     pub mutation_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
+    /// Dedicated per-Bot task slot for `start_fresh_home_chat` / `switch_home_session`
+    /// so unrelated Bot actions cannot cancel them and rapid double-clicks are ignored.
+    pub home_session_tasks: HashMap<BotId, Task<()>>,
+    pub home_sessions_refresh_task: Option<Task<()>>,
 }
 
 impl BotShellState {
@@ -222,6 +226,13 @@ impl BotShellState {
                 summary.is_home = &summary.session_id == active_sid;
             }
         }
+        out.sort_by(|a, b| {
+            b.is_home
+                .cmp(&a.is_home)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+        });
         out
     }
 }
@@ -800,6 +811,34 @@ impl VibexWorkbench {
         }));
     }
 
+    pub(super) fn refresh_bot_home_sessions(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let requested_id = bot_id.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().list_home_sessions(bot_id).await },
+            );
+        self.bot_shell.home_sessions_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(home_sessions)) = runner.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                for summary in &home_sessions {
+                    this.bot_shell
+                        .session_to_bot
+                        .insert(summary.session_id.clone(), summary.bot_id.clone());
+                }
+                if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
+                    this.bot_shell.selected_home_sessions = home_sessions;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Whether a sidebar workspace should be hidden because it is a Bot home
     /// workspace or a Bot-created worktree while `hide_bot_created_worktrees`
     /// is enabled.
@@ -977,6 +1016,9 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        if self.bot_shell.home_session_tasks.contains_key(&bot_id) {
+            return;
+        }
         let previous_home_session_id = self
             .bot_shell
             .bots
@@ -984,50 +1026,64 @@ impl VibexWorkbench {
             .find(|b| b.id == bot_id)
             .and_then(|b| b.home_session_id.clone());
         let target_bot_id = bot_id.clone();
+        let task_bot_id = bot_id.clone();
         self.bot_shell.action_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().start_fresh_home_chat(bot_id).await
         });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(session)) => {
-                    this.bot_shell.record_fresh_chat_undo_target(
-                        &target_bot_id,
-                        previous_home_session_id,
-                        &session.id,
-                    );
-                    if let Some(host) = this.bot_shell.nsh_host.as_ref() {
-                        host.bridge.clear_active_bubble_selection();
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.home_session_tasks.remove(&target_bot_id);
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell.record_fresh_chat_undo_target(
+                            &target_bot_id,
+                            previous_home_session_id,
+                            &session.id,
+                        );
+                        let viewing_target_bot = this.bot_shell.bot_mode
+                            && this.bot_shell.space_target.as_ref()
+                                == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                        if viewing_target_bot && let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                            host.bridge.clear_active_bubble_selection();
+                        }
+                        this.bot_shell
+                            .bot_home_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell
+                            .bot_owned_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.register_bot_home_session(&target_bot_id, &session.id);
+                        this.bot_shell.bot_previews.remove(&target_bot_id);
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        } else {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        if viewing_target_bot {
+                            this.select_session(session.id, cx);
+                        }
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
+                        this.load_agent_overview(cx);
                     }
-                    this.bot_shell
-                        .bot_home_workspace_ids
-                        .insert(session.workspace_id.clone());
-                    this.bot_shell
-                        .bot_owned_workspace_ids
-                        .insert(session.workspace_id.clone());
-                    this.register_bot_home_session(&target_bot_id, &session.id);
-                    this.bot_shell.bot_previews.remove(&target_bot_id);
-                    if let Some(existing) = this.sessions.iter_mut().find(|s| s.id == session.id) {
-                        *existing = session.clone();
-                    } else {
-                        this.sessions.insert(0, session.clone());
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
                     }
-                    this.select_session(session.id, cx);
-                    this.refresh_bots_snapshot(cx);
-                    this.refresh_bot_detail(target_bot_id, cx);
-                    this.load_agent_overview(cx);
-                }
-                Ok(Err(err)) => {
-                    this.bot_shell.action_error = Some(err.message);
-                    cx.notify();
-                }
-                Err(err) => {
-                    this.bot_shell.action_error = Some(err.to_string());
-                    cx.notify();
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
                 }
             });
-        }));
+        });
+        self.bot_shell.home_session_tasks.insert(task_bot_id, task);
     }
 
     pub(super) fn switch_bot_home_session_from_ui(
@@ -1039,6 +1095,9 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        if self.bot_shell.home_session_tasks.contains_key(&bot_id) {
+            return;
+        }
         let already_active = self
             .bot_shell
             .bots
@@ -1053,58 +1112,72 @@ impl VibexWorkbench {
             return;
         }
         let target_bot_id = bot_id.clone();
+        let task_bot_id = bot_id.clone();
         self.bot_shell.action_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().switch_home_session(bot_id, session_id).await
         });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(session)) => {
-                    this.bot_shell.clear_fresh_chat_undo_target(&target_bot_id);
-                    if let Some(host) = this.bot_shell.nsh_host.as_ref() {
-                        host.bridge.clear_active_bubble_selection();
-                    }
-                    this.bot_shell
-                        .bot_home_workspace_ids
-                        .insert(session.workspace_id.clone());
-                    this.bot_shell
-                        .bot_owned_workspace_ids
-                        .insert(session.workspace_id.clone());
-                    this.register_bot_home_session(&target_bot_id, &session.id);
-                    if let Some(preview) = this
-                        .bot_shell
-                        .selected_home_sessions
-                        .iter()
-                        .find(|s| s.bot_id == target_bot_id && s.session_id == session.id)
-                        .and_then(|s| s.preview.clone())
-                        .filter(|p| !p.trim().is_empty())
-                    {
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.home_session_tasks.remove(&target_bot_id);
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell.clear_fresh_chat_undo_target(&target_bot_id);
+                        let viewing_target_bot = this.bot_shell.bot_mode
+                            && this.bot_shell.space_target.as_ref()
+                                == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                        if viewing_target_bot && let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                            host.bridge.clear_active_bubble_selection();
+                        }
                         this.bot_shell
-                            .bot_previews
-                            .insert(target_bot_id.clone(), preview);
-                    } else {
-                        this.bot_shell.bot_previews.remove(&target_bot_id);
+                            .bot_home_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell
+                            .bot_owned_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.register_bot_home_session(&target_bot_id, &session.id);
+                        if let Some(preview) = this
+                            .bot_shell
+                            .selected_home_sessions
+                            .iter()
+                            .find(|s| s.bot_id == target_bot_id && s.session_id == session.id)
+                            .and_then(|s| s.preview.clone())
+                            .filter(|p| !p.trim().is_empty())
+                        {
+                            this.bot_shell
+                                .bot_previews
+                                .insert(target_bot_id.clone(), preview);
+                        } else {
+                            this.bot_shell.bot_previews.remove(&target_bot_id);
+                        }
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        } else {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        if viewing_target_bot {
+                            this.select_session(session.id, cx);
+                        }
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
                     }
-                    if let Some(existing) = this.sessions.iter_mut().find(|s| s.id == session.id) {
-                        *existing = session.clone();
-                    } else {
-                        this.sessions.insert(0, session.clone());
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
                     }
-                    this.select_session(session.id, cx);
-                    this.refresh_bots_snapshot(cx);
-                    this.refresh_bot_detail(target_bot_id, cx);
-                }
-                Ok(Err(err)) => {
-                    this.bot_shell.action_error = Some(err.message);
-                    cx.notify();
-                }
-                Err(err) => {
-                    this.bot_shell.action_error = Some(err.to_string());
-                    cx.notify();
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
                 }
             });
-        }));
+        });
+        self.bot_shell.home_session_tasks.insert(task_bot_id, task);
     }
 
     pub(super) fn set_bot_paused_from_ui(
@@ -1711,6 +1784,7 @@ impl VibexWorkbench {
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
         if switching_bot {
             self.bot_shell.selected_home_sessions.clear();
+            self.bot_shell.home_sessions_refresh_task = None;
         }
         self.refresh_bot_detail(bot_id.clone(), cx);
         if let Some(session_id) = self
