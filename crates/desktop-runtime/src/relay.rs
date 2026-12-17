@@ -33,6 +33,10 @@ use crate::relay_pacer::{self, PeerPacing, RelayAdvertisedLimits, RelayPacing, T
 /// Most frames the writer hands the socket before it looks at the reader
 /// and the timers again.
 const RELAY_SEND_BATCH: usize = 16;
+/// Bulk frames (background RPC responses, binary streams) the gateway may
+/// have waiting for a session's forwarder; past them its producers wait. See
+/// `relay_pacer::PeerIntake`.
+const RELAY_BULK_CHANNEL_CAPACITY: usize = 4;
 
 const RELAY_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -224,8 +228,8 @@ struct RelayClientRuntimeInner {
     refusal_backoff: RelayRefusalBackoff,
     /// What the Relay's advertised limits allow; see `relay_pacer`.
     pacing: std::sync::Mutex<RelayPacing>,
-    /// Test-only source of outbound frames for a session paired without a
-    /// gateway, standing in for the gateway's outbound pump.
+    /// Test-only source of bulk frames for a session paired without a
+    /// gateway, standing in for the gateway's bulk outbound.
     #[cfg(test)]
     test_outbound: std::sync::Mutex<Option<mpsc::Receiver<RelayRemoteOutbound>>>,
 }
@@ -239,6 +243,10 @@ struct ActiveRelaySession {
     attachment_tasks: RelayAttachmentTasks,
     outbound_sender: Option<mpsc::Sender<RelayRemoteOutbound>>,
     outbound: Option<mpsc::Receiver<RelayRemoteOutbound>>,
+    /// The session's bulk traffic (background RPC responses and binary
+    /// streams), which the gateway sends apart from `outbound` so that it can
+    /// be throttled without holding anything else back.
+    bulk_outbound: Option<mpsc::Receiver<RelayRemoteOutbound>>,
     /// Owns the agent event pumps feeding this device.
     ///
     /// Held so the pumps stop when the session is dropped. `relay_outbound`
@@ -276,6 +284,7 @@ impl Drop for ActiveRelaySession {
         // `event_tasks` aborts its pumps through its own `Drop`.
         self.event_tasks.take();
         self.outbound.take();
+        self.bulk_outbound.take();
         self.outbound_sender.take();
     }
 }
@@ -283,6 +292,9 @@ impl Drop for ActiveRelaySession {
 struct SessionOutbound {
     session_id: RelaySessionId,
     message: RelayRemoteOutbound,
+    /// `Some` for a frame from the bulk outbound: what the forwarder counted
+    /// for it in the peer's intake.
+    bulk_bytes: Option<usize>,
 }
 
 impl RelayClientRuntime {
@@ -871,7 +883,12 @@ impl RelayClientRuntime {
                     // Queued unsealed; `next_paced_frame` seals it when its
                     // lane, the peer's window and the bucket let it go.
                     if let Some(session) = sessions.get_mut(&outbound.session_id) {
-                        session.pacing.enqueue(outbound.message);
+                        match outbound.bulk_bytes {
+                            Some(bytes) => session.pacing.enqueue_bulk(outbound.message, bytes),
+                            None => {
+                                session.pacing.enqueue(outbound.message);
+                            }
+                        }
                     }
                 }
                 message = reader.next() => {
@@ -1506,39 +1523,24 @@ impl RelayClientRuntime {
         sender: &mpsc::Sender<SessionOutbound>,
     ) {
         for (session_id, session) in sessions.iter_mut() {
-            let Some(mut receiver) = session.outbound.take() else {
+            let priority = session.outbound.take();
+            let bulk = session.bulk_outbound.take();
+            if priority.is_none() && bulk.is_none() {
                 continue;
-            };
-            let session_id = session_id.clone();
-            let intake = session.pacing.intake();
-            let sender = sender.clone();
+            }
             // Replacing a forwarder aborts the previous one: it was still
-            // holding the old receiver, and two forwarders for one session
+            // holding the old receivers, and two forwarders for one session
             // would duplicate every frame.
             if let Some(previous) = session.forwarder.take() {
                 previous.abort();
             }
-            session.forwarder = Some(tokio::spawn(async move {
-                loop {
-                    // While the peer's non-collapsible lanes are full, the
-                    // gateway's bounded channel holds the rest, and its own
-                    // backpressure and lag notices take over from there.
-                    intake.admit().await;
-                    let Some(message) = receiver.recv().await else {
-                        break;
-                    };
-                    if sender
-                        .send(SessionOutbound {
-                            session_id: session_id.clone(),
-                            message,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+            session.forwarder = Some(tokio::spawn(forward_session_outbound(
+                session_id.clone(),
+                priority,
+                bulk,
+                session.pacing.intake(),
+                sender.clone(),
+            )));
         }
     }
 
@@ -1683,7 +1685,8 @@ impl RelayClientRuntime {
                 binary_sequences: HashMap::new(),
                 attachment_tasks: RelayAttachmentTasks::default(),
                 outbound_sender: None,
-                outbound: test_outbound,
+                outbound: None,
+                bulk_outbound: test_outbound,
                 event_tasks: None,
                 forwarder: None,
                 pacing: PeerPacing::new(acknowledges, &self.current_pacing(), Instant::now()),
@@ -1715,8 +1718,12 @@ impl RelayClientRuntime {
                         if let Ok((sender, receiver, event_tasks)) =
                             gateway.relay_outbound(&context, session.subscriptions.clone())
                         {
+                            let (bulk_sender, bulk_receiver) =
+                                mpsc::channel(RELAY_BULK_CHANNEL_CAPACITY);
+                            session.attachment_tasks.set_bulk_outbound(bulk_sender);
                             session.outbound_sender = Some(sender);
                             session.outbound = Some(receiver);
+                            session.bulk_outbound = Some(bulk_receiver);
                             session.event_tasks = Some(event_tasks);
                         }
                     }
@@ -1941,6 +1948,67 @@ fn plan_refusal_retry(
                     describe_delay(delay)
                 ),
             }
+        }
+    }
+}
+
+/// Moves one session's gateway frames to the Relay writer.
+///
+/// `priority` (interactive responses, events, keepalives, `Close`) is always
+/// read. `bulk` (background responses, binary streams) is read only while
+/// the peer's queued bulk frames are under `PeerIntake`'s limit, and each
+/// bulk frame is counted there before it is handed on, so a burst cannot
+/// slip past the limit while it is in transit. Nothing on `priority` ever
+/// waits behind bulk traffic.
+async fn forward_session_outbound(
+    session_id: RelaySessionId,
+    mut priority: Option<mpsc::Receiver<RelayRemoteOutbound>>,
+    mut bulk: Option<mpsc::Receiver<RelayRemoteOutbound>>,
+    intake: Arc<relay_pacer::PeerIntake>,
+    sender: mpsc::Sender<SessionOutbound>,
+) {
+    async fn next(
+        receiver: Option<&mut mpsc::Receiver<RelayRemoteOutbound>>,
+    ) -> Option<RelayRemoteOutbound> {
+        match receiver {
+            Some(receiver) => receiver.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+    let has_priority = priority.is_some();
+    let has_bulk = bulk.is_some();
+    loop {
+        let outbound = tokio::select! {
+            biased;
+            message = next(priority.as_mut()), if has_priority => {
+                let Some(message) = message else {
+                    break;
+                };
+                SessionOutbound {
+                    session_id: session_id.clone(),
+                    message,
+                    bulk_bytes: None,
+                }
+            }
+            message = async {
+                intake.admit().await;
+                next(bulk.as_mut()).await
+            }, if has_bulk => {
+                let Some(message) = message else {
+                    break;
+                };
+                let bytes = relay_pacer::estimate_sealed_bytes(&message);
+                intake.reserve(bytes);
+                SessionOutbound {
+                    session_id: session_id.clone(),
+                    message,
+                    bulk_bytes: Some(bytes),
+                }
+            }
+            else => break,
+        };
+        if sender.send(outbound).await.is_err() {
+            break;
         }
     }
 }
@@ -3625,6 +3693,7 @@ mod tests {
                         attachment_tasks: RelayAttachmentTasks::default(),
                         outbound_sender: None,
                         outbound: None,
+                        bulk_outbound: None,
                         event_tasks: None,
                         forwarder,
                         pacing: PeerPacing::new(false, &RelayPacing::default(), Instant::now()),
@@ -3874,6 +3943,7 @@ mod tests {
                         attachment_tasks: RelayAttachmentTasks::default(),
                         outbound_sender: None,
                         outbound: None,
+                        bulk_outbound: None,
                         event_tasks: None,
                         forwarder,
                         pacing: PeerPacing::new(false, &RelayPacing::default(), Instant::now()),
@@ -3958,6 +4028,86 @@ mod tests {
             .await
             .expect("evicted peer forwarder should be aborted promptly")
             .expect_err("aborted forwarder drops its oneshot sender");
+    }
+
+    /// The bulk outbound stops being read while the peer's bulk frames back
+    /// up, and its producers wait; the session outbound is read regardless,
+    /// so a pong (or an interactive response, or `Close`) never waits behind
+    /// them. A bulk frame is counted in the intake before it is handed on.
+    #[tokio::test]
+    async fn bulk_backlog_never_holds_back_the_session_outbound() {
+        let (priority_tx, priority_rx) = mpsc::channel(8);
+        let (bulk_tx, bulk_rx) = mpsc::channel(2);
+        let (sender, mut received) = mpsc::channel(8);
+        let mut pacing = PeerPacing::new(true, &RelayPacing::default(), Instant::now());
+        let intake = pacing.intake();
+        // The lanes already hold the limit's worth of bulk frames.
+        let backlog = RelayRemoteOutbound::Binary(vec![0; relay_pacer::PEER_INTAKE_LIMIT_BYTES]);
+        let backlog_bytes = relay_pacer::estimate_sealed_bytes(&backlog);
+        intake.reserve(backlog_bytes);
+        pacing.enqueue_bulk(backlog, backlog_bytes);
+        let forwarder = tokio::spawn(forward_session_outbound(
+            RelaySessionId::new(),
+            Some(priority_rx),
+            Some(bulk_rx),
+            intake.clone(),
+            sender,
+        ));
+        for _ in 0..2 {
+            bulk_tx
+                .send(RelayRemoteOutbound::Binary(vec![1; 1024]))
+                .await
+                .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                bulk_tx.send(RelayRemoteOutbound::Binary(vec![1; 1024]))
+            )
+            .await
+            .is_err(),
+            "the bulk producer waits while the backlog stands"
+        );
+        priority_tx
+            .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                vibex_core::RemoteControlMessageV2::Pong(vibex_core::RemotePing {
+                    nonce: 1,
+                    sent_at_ms: 0,
+                }),
+            )))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), received.recv())
+            .await
+            .expect("the pong is forwarded past the bulk backlog")
+            .unwrap();
+        assert!(first.bulk_bytes.is_none());
+        assert!(matches!(
+            first.message,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                vibex_core::RemoteControlMessageV2::Pong(_)
+            ))
+        ));
+        assert!(
+            received.try_recv().is_err(),
+            "no bulk frame went past the limit"
+        );
+
+        // The backlog leaves: bulk frames flow again, each counted first.
+        pacing.pop_next();
+        let bulk = tokio::time::timeout(Duration::from_secs(1), received.recv())
+            .await
+            .expect("bulk frames resume once the backlog drains")
+            .unwrap();
+        let bytes = bulk
+            .bulk_bytes
+            .expect("a bulk frame carries its intake count");
+        assert_eq!(
+            bytes,
+            relay_pacer::estimate_sealed_bytes(&RelayRemoteOutbound::Binary(vec![1; 1024]))
+        );
+        assert!(intake.buffered() >= bytes);
+        forwarder.abort();
     }
 
     struct SlowDeviceRun {

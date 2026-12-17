@@ -71,9 +71,9 @@ pub(crate) const LIVE_COLLAPSE_BYTES: usize = 2 * MIB as usize;
 /// one per channel.
 pub(crate) const BACKGROUND_COLLAPSE_FRAMES: usize = 32;
 pub(crate) const BACKGROUND_COLLAPSE_BYTES: usize = 256 * KIB as usize;
-/// Frames that never collapse (control, RPC responses, binary streams) a peer
-/// may have queued before its gateway outbound stops being read; see
-/// [`PeerIntake`].
+/// Bulk frames (background RPC responses and binary streams, which never
+/// collapse) a peer may have queued before its bulk outbound stops being
+/// read; see [`PeerIntake`].
 pub(crate) const PEER_INTAKE_LIMIT_BYTES: usize = 4 * MIB as usize;
 /// Requests whose lane is remembered until their response is queued.
 const REQUEST_LANES_CAPACITY: usize = 512;
@@ -274,12 +274,6 @@ impl Lane {
     fn index(self) -> usize {
         self as usize
     }
-
-    /// Lanes whose frames are never collapsed, so their growth has to be
-    /// bounded at intake instead.
-    fn counts_toward_intake(self) -> bool {
-        matches!(self, Lane::Control | Lane::Interactive | Lane::Background)
-    }
 }
 
 /// Channels whose events only say "re-read this projection": missing several
@@ -309,7 +303,7 @@ impl std::io::Write for ByteCounter {
 /// What a message is likely to weigh once sealed (base64 of the ciphertext
 /// plus the envelope). Used for lane thresholds and intake only; the flow
 /// window and the buckets charge the exact sealed size.
-fn estimate_sealed_bytes(message: &RelayRemoteOutbound) -> usize {
+pub(crate) fn estimate_sealed_bytes(message: &RelayRemoteOutbound) -> usize {
     let plain = match message {
         RelayRemoteOutbound::Binary(bytes) => bytes.len().div_ceil(3) * 4,
         RelayRemoteOutbound::Json(message) => {
@@ -324,6 +318,9 @@ fn estimate_sealed_bytes(message: &RelayRemoteOutbound) -> usize {
 struct Queued {
     message: RelayRemoteOutbound,
     bytes: usize,
+    /// Came through the bulk outbound and is counted in [`PeerIntake`]
+    /// until it leaves.
+    intake: bool,
 }
 
 /// Why a peer cannot send its next frame now.
@@ -335,10 +332,18 @@ pub(crate) enum Blocked {
     Until(Instant),
 }
 
-/// How a peer's gateway outbound is throttled when its non-collapsible lanes
-/// back up. The forwarder that moves gateway frames into the lanes waits here
-/// while they hold [`PEER_INTAKE_LIMIT_BYTES`]; the gateway's bounded channel
-/// then fills and its own backpressure (and lag notices) take over.
+/// How a peer's bulk traffic is throttled when it backs up.
+///
+/// The gateway sends a Relay session's bulk traffic (background RPC
+/// responses and binary streams) on its own channel
+/// (`RelayAttachmentTasks::set_bulk_outbound`). The forwarder reads that
+/// channel only while the bulk frames waiting in the lanes weigh less than
+/// [`PEER_INTAKE_LIMIT_BYTES`], and counts each frame here before it hands it
+/// on, so frames in transit to the lanes count too. Past the limit the bulk
+/// channel fills and its producers wait (a background RPC keeps its pending
+/// slot meanwhile, which bounds how many can wait). The session's other
+/// outbound, with interactive responses, events, keepalives and `Close`, is
+/// always read, so none of it ever waits behind bulk traffic.
 #[derive(Debug, Default)]
 pub(crate) struct PeerIntake {
     buffered: AtomicUsize,
@@ -346,7 +351,8 @@ pub(crate) struct PeerIntake {
 }
 
 impl PeerIntake {
-    fn add(&self, bytes: usize) {
+    /// Counts a bulk frame on its way to the lanes.
+    pub(crate) fn reserve(&self, bytes: usize) {
         self.buffered.fetch_add(bytes, Ordering::AcqRel);
     }
 
@@ -370,7 +376,7 @@ impl PeerIntake {
         self.buffered.load(Ordering::Acquire)
     }
 
-    /// Resolves once the peer's non-collapsible lanes are below the limit.
+    /// Resolves once the peer's queued bulk frames are below the limit.
     pub(crate) async fn admit(&self) {
         loop {
             let drained = self.drained.notified();
@@ -548,7 +554,8 @@ impl PeerPacing {
     /// they back up.
     pub(crate) fn enqueue(&mut self, message: RelayRemoteOutbound) -> Lane {
         let lane = self.classify(&message);
-        self.push(lane, message);
+        let bytes = estimate_sealed_bytes(&message);
+        self.push(lane, message, bytes, false);
         match lane {
             Lane::Live
                 if self.lanes[lane.index()].len() > LIVE_COLLAPSE_FRAMES
@@ -567,13 +574,19 @@ impl PeerPacing {
         lane
     }
 
-    fn push(&mut self, lane: Lane, message: RelayRemoteOutbound) {
-        let bytes = estimate_sealed_bytes(&message);
+    /// Queues a frame from the bulk outbound, which the forwarder already
+    /// counted in [`PeerIntake`] as `bytes`.
+    pub(crate) fn enqueue_bulk(&mut self, message: RelayRemoteOutbound, bytes: usize) {
+        self.push(Lane::Background, message, bytes, true);
+    }
+
+    fn push(&mut self, lane: Lane, message: RelayRemoteOutbound, bytes: usize, intake: bool) {
         self.lane_bytes[lane.index()] += bytes;
-        if lane.counts_toward_intake() {
-            self.intake.add(bytes);
-        }
-        self.lanes[lane.index()].push_back(Queued { message, bytes });
+        self.lanes[lane.index()].push_back(Queued {
+            message,
+            bytes,
+            intake,
+        });
     }
 
     fn take_lane(&mut self, lane: Lane) -> VecDeque<Queued> {
@@ -668,6 +681,7 @@ impl PeerPacing {
                     emitted_at_ms: unix_timestamp_ms(),
                 })),
                 bytes: 0,
+                intake: false,
             });
         }
         self.restore_lane(Lane::Live, kept);
@@ -737,6 +751,7 @@ impl PeerPacing {
             kept.push_back(Queued {
                 message: RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)),
                 bytes: 0,
+                intake: false,
             });
         }
         self.restore_lane(Lane::BackgroundEvents, kept);
@@ -777,7 +792,7 @@ impl PeerPacing {
             .find(|lane| !self.lanes[lane.index()].is_empty())?;
         let queued = self.lanes[lane.index()].pop_front()?;
         self.lane_bytes[lane.index()] = self.lane_bytes[lane.index()].saturating_sub(queued.bytes);
-        if lane.counts_toward_intake() {
+        if queued.intake {
             self.intake.remove(queued.bytes);
         }
         Some((lane, queued.message))
@@ -1418,12 +1433,23 @@ mod tests {
         assert_eq!(bucket.rate(), (FALLBACK_RATE_BYTES_PER_SEC / 2) as f64);
     }
 
+    /// What the forwarder does with a frame from the bulk outbound.
+    fn enqueue_bulk(peer: &mut PeerPacing, message: RelayRemoteOutbound) {
+        let bytes = estimate_sealed_bytes(&message);
+        peer.intake().reserve(bytes);
+        peer.enqueue_bulk(message, bytes);
+    }
+
     #[tokio::test]
-    async fn intake_waits_while_non_collapsible_lanes_are_full() {
+    async fn intake_waits_while_bulk_frames_back_up() {
         let mut peer = acked_peer(MIB);
         let intake = peer.intake();
+        // Frames from the session outbound never count.
+        peer.enqueue(binary(8 * MIB as usize));
+        assert_eq!(intake.buffered(), 0);
+        peer.pop_next();
         for _ in 0..8 {
-            peer.enqueue(binary(MIB as usize / 2));
+            enqueue_bulk(&mut peer, binary(MIB as usize / 2));
         }
         assert!(intake.buffered() >= PEER_INTAKE_LIMIT_BYTES);
         let waiter = tokio::spawn({
@@ -1496,7 +1522,7 @@ mod tests {
             // The gateway's channel stops at the intake limit, like the
             // forwarder does.
             if tick % 200 == 0 && peer.intake().buffered() < PEER_INTAKE_LIMIT_BYTES {
-                peer.enqueue(binary(512 * KIB as usize));
+                enqueue_bulk(&mut peer, binary(512 * KIB as usize));
             }
             if tick % 2_000 == 0 {
                 let request = RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None);
