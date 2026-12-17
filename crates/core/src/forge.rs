@@ -1656,6 +1656,324 @@ pub enum StewardRevokeAction {
     UnbindSteward,
 }
 
+// ---------------------------------------------------------------------------
+// M4: Human vs Bot Review Comment Classification, Deep AI PR Review,
+//     & AI PR Description Drafting + Change Readiness
+// ---------------------------------------------------------------------------
+
+/// Classification of the author of a PR or Issue comment for policy routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCommentAuthorKind {
+    /// Repository owner or bound Vibex account login.
+    Owner,
+    /// Explicitly allowlisted trusted collaborator.
+    Collaborator,
+    /// Recognized automated PR review bot (e.g. coderabbitai[bot], chatgpt-codex-connector[bot]).
+    KnownReviewBot,
+    /// Other GitHub App / `[bot]` account not in the trusted review bot list.
+    GenericBot,
+    /// Unrecognized external human contributor.
+    ExternalHuman,
+}
+
+impl ReviewCommentAuthorKind {
+    pub const fn is_bot(self) -> bool {
+        matches!(self, Self::KnownReviewBot | Self::GenericBot)
+    }
+
+    pub const fn is_trusted_for_auto_fix(self) -> bool {
+        matches!(
+            self,
+            Self::Owner | Self::Collaborator | Self::KnownReviewBot
+        )
+    }
+}
+
+/// Returns `true` when `login` matches a well-known automated PR review bot
+/// (either the built-in default catalog or a custom policy allowlist).
+pub fn is_known_review_bot_login(login: &str, extra_trusted_bots: &[String]) -> bool {
+    let trimmed = login.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    extra_trusted_bots
+        .iter()
+        .any(|b| b.trim().eq_ignore_ascii_case(trimmed))
+        || default_trusted_review_bot_logins()
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(trimmed))
+}
+
+/// Returns `true` when `login` follows GitHub's `[bot]` app account convention.
+pub fn is_generic_bot_login(login: &str) -> bool {
+    let lower = login.trim().to_ascii_lowercase();
+    lower.ends_with("[bot]") || lower.ends_with("-bot")
+}
+
+/// Classifies a PR/Issue comment author into Owner, Collaborator, KnownReviewBot,
+/// GenericBot, or ExternalHuman.
+pub fn classify_review_comment_author(
+    author_login: &str,
+    repo_owner: Option<&str>,
+    bound_account_login: Option<&str>,
+    trusted_collaborators: &[String],
+    trusted_bots: &[String],
+) -> ReviewCommentAuthorKind {
+    let trimmed = author_login.trim();
+    if trimmed.is_empty() {
+        return ReviewCommentAuthorKind::ExternalHuman;
+    }
+    if repo_owner.is_some_and(|o| !o.trim().is_empty() && o.trim().eq_ignore_ascii_case(trimmed))
+        || bound_account_login
+            .is_some_and(|a| !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return ReviewCommentAuthorKind::Owner;
+    }
+    if trusted_collaborators
+        .iter()
+        .any(|c| c.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return ReviewCommentAuthorKind::Collaborator;
+    }
+    if is_known_review_bot_login(trimmed, trusted_bots) {
+        return ReviewCommentAuthorKind::KnownReviewBot;
+    }
+    if is_generic_bot_login(trimmed) {
+        return ReviewCommentAuthorKind::GenericBot;
+    }
+    ReviewCommentAuthorKind::ExternalHuman
+}
+
+/// Severity level assigned to an AI PR review finding.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AiReviewSeverity {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl AiReviewSeverity {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+}
+
+/// One structured, line-anchored finding produced by the read-only AI PR reviewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPrReviewFinding {
+    pub file_path: String,
+    #[serde(default)]
+    pub line_number: Option<u32>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub severity: AiReviewSeverity,
+    #[serde(default)]
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub suggestion: Option<String>,
+    #[serde(default)]
+    pub expert_focus: Option<String>,
+}
+
+/// Request to run a read-only AI code review on a Pull Request (Standard or
+/// DeepMultiExpert mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAiPrReviewInput {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub repo: Option<ForgeRepoRef>,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub strictness: Option<ReviewStrictness>,
+    /// Bypass `head_sha` cache and draft PR skip (used for explicit user clicks).
+    #[serde(default)]
+    pub force_re_review: bool,
+    /// Override output routing (`Off` = inspect only, `DraftOrAsk` = local drafts,
+    /// `Auto` = post `COMMENT` review). Falls back to steward policy or `DraftOrAsk`.
+    #[serde(default)]
+    pub publish_mode: Option<AutomationRuleMode>,
+    /// Optional subset of changed file paths (for incremental `PrSynchronized` review).
+    #[serde(default)]
+    pub changed_files_filter: Vec<String>,
+}
+
+/// Structured outcome returned by [`RunAiPrReviewInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPrReviewOutcome {
+    pub repo_key: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub strictness: ReviewStrictness,
+    #[serde(default)]
+    pub skipped_reason: Option<String>,
+    pub summary: String,
+    pub verdict: String,
+    #[serde(default)]
+    pub findings: Vec<AiPrReviewFinding>,
+    #[serde(default)]
+    pub staged_draft_ids: Vec<String>,
+    #[serde(default)]
+    pub published_review_url: Option<String>,
+    pub judge_invoked: bool,
+    #[serde(default)]
+    pub used_ai_model: Option<String>,
+    pub tokens_used: u64,
+}
+
+/// Durable `head_sha` cache entry preventing redundant AI reviews of the same commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgePrReviewCacheEntry {
+    pub repo_key: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub strictness: ReviewStrictness,
+    pub summary: String,
+    pub findings_count: u32,
+    #[serde(default)]
+    pub used_model: Option<String>,
+    pub publish_mode: AutomationRuleMode,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub reviewed_at_ms: i64,
+}
+
+/// Request to draft a PR title, structured body, and Change Readiness summary
+/// from local commits & diffstat relative to the base branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftChangeRequestInput {
+    pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub head_ref: Option<String>,
+    #[serde(default)]
+    pub linked_issue_number: Option<u64>,
+    #[serde(default)]
+    pub verified_tests: Vec<String>,
+    #[serde(default)]
+    pub skipped_checks: Vec<String>,
+}
+
+/// Honest Change Readiness breakdown included in drafted PR descriptions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReadinessSummary {
+    #[serde(default)]
+    pub verified_tests: Vec<String>,
+    #[serde(default)]
+    pub skipped_or_degraded: Vec<String>,
+    #[serde(default)]
+    pub potential_risks: Vec<String>,
+}
+
+/// Output of AI / structural PR title & description drafting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftChangeRequestOutcome {
+    pub title: String,
+    pub body: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub commits_analyzed: usize,
+    pub files_changed: usize,
+    pub readiness: ChangeReadinessSummary,
+    #[serde(default)]
+    pub used_ai_model: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// M5: Issue -> Worker -> PR -> Review -> CI -> Merge End-to-End State Machine
+// ---------------------------------------------------------------------------
+
+/// Lifecycle stage for an end-to-end Repo Steward workflow (`M5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StewardWorkflowStage {
+    #[default]
+    NewIssue,
+    Triage,
+    WaitingInfo,
+    Planned,
+    Implementing,
+    PrOpen,
+    CiTriage,
+    ConflictFix,
+    ReviewFix,
+    ReadyToMerge,
+    Merged,
+    Done,
+    Escalated,
+}
+
+impl StewardWorkflowStage {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    pub const fn is_active_coding(self) -> bool {
+        matches!(
+            self,
+            Self::Implementing | Self::CiTriage | Self::ConflictFix | Self::ReviewFix
+        )
+    }
+}
+
+/// Persisted state machine record tying together Issue, Worker session,
+/// isolated worktree, PR, `head_sha` merge lock, and bounded retry counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeStewardWorkflow {
+    pub id: String,
+    pub repo_key: String,
+    pub bot_id: BotId,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub worker_session_id: Option<VibexSessionId>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub bot_item_id: Option<BotItemId>,
+    pub stage: StewardWorkflowStage,
+    pub ci_retry_count: u32,
+    pub review_retry_count: u32,
+    pub conflict_retry_count: u32,
+    #[serde(default)]
+    pub last_feedback_digest: Option<String>,
+    #[serde(default)]
+    pub approval_offer_id: Option<String>,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Authoritative RPC action routed over LAN/Relay E2EE transport to `RemoteForgeService`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -1853,6 +2171,17 @@ pub enum RemoteForgeAction {
         repo_key: Option<String>,
         limit: u32,
     },
+    RunAiPrReview {
+        input: RunAiPrReviewInput,
+    },
+    DraftChangeRequestDescription {
+        input: DraftChangeRequestInput,
+    },
+    ListStewardWorkflows {
+        repo_key: Option<String>,
+        active_only: bool,
+        limit: u32,
+    },
 }
 
 impl RemoteForgeAction {
@@ -1880,6 +2209,8 @@ impl RemoteForgeAction {
                 | Self::ListRepoStewards
                 | Self::ListBotRepoGrants { .. }
                 | Self::ListAutomationRuns { .. }
+                | Self::DraftChangeRequestDescription { .. }
+                | Self::ListStewardWorkflows { .. }
         )
     }
 }
@@ -1953,5 +2284,90 @@ mod tests {
         let gl = ForgeCapabilities::gitlab();
         assert_eq!(gl.change_request_plural, "Merge Requests");
         assert_eq!(gl.ci_label, "Pipelines");
+    }
+
+    #[test]
+    fn review_comment_author_classification_separates_humans_and_known_bots() {
+        let collab = vec!["alice-dev".to_string()];
+        let bots = default_trusted_review_bot_logins();
+
+        assert_eq!(
+            classify_review_comment_author("PeatBoy", Some("peatboy"), None, &collab, &bots),
+            ReviewCommentAuthorKind::Owner
+        );
+        assert_eq!(
+            classify_review_comment_author("alice-dev", Some("peatboy"), None, &collab, &bots),
+            ReviewCommentAuthorKind::Collaborator
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "coderabbitai[bot]",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::KnownReviewBot
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "chatgpt-codex-connector[bot]",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::KnownReviewBot
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "qodo-merge-pro[bot]",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::KnownReviewBot
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "greptile-apps[bot]",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::KnownReviewBot
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "sourcery-ai[bot]",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::KnownReviewBot
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "some-random-app[bot]",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::GenericBot
+        );
+        assert_eq!(
+            classify_review_comment_author(
+                "external-contributor",
+                Some("peatboy"),
+                None,
+                &collab,
+                &bots
+            ),
+            ReviewCommentAuthorKind::ExternalHuman
+        );
     }
 }

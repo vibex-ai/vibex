@@ -132,6 +132,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_release_tag = stored(Option::<String>::None);
     let last_board_id = stored(Option::<String>::None);
     let last_create_mode = stored(CreateComposerMode::None);
+    let last_drafted_pr_rev = stored(0_u64);
     let last_steward_sync = stored((
         Option::<String>::None,
         Option::<vibex_core::RepoStewardBinding>::None,
@@ -155,6 +156,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let sel_board = snap_ref.selected_board_id.clone();
         let create_mode = snap_ref.create_mode;
         let pr_template = snap_ref.conventions.pr_template.clone();
+        let drafted_proposal = snap_ref.drafted_pr_proposal.clone();
         let steward_key = (
             snap_ref.repo.as_ref().map(|r| r.repo_key()),
             snap_ref.steward_binding.clone(),
@@ -188,6 +190,15 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             } else {
                 String::new()
             });
+        }
+        if create_mode == CreateComposerMode::CreatePr
+            && let Some((rev, title, body)) = drafted_proposal
+        {
+            let prev_rev = last_drafted_pr_rev.with(|slot| std::mem::replace(slot, rev));
+            if prev_rev != rev {
+                create_title_draft.set(title);
+                create_body_draft.set(body);
+            }
         }
         let prev_steward =
             last_steward_sync.with(|slot| std::mem::replace(slot, steward_key.clone()));

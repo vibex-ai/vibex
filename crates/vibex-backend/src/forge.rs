@@ -289,4 +289,21 @@ pub trait ForgeBackend: BackendBound {
         repo_key: Option<String>,
         limit: u32,
     ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>>;
+
+    fn run_ai_pr_review(
+        &self,
+        input: vibex_core::RunAiPrReviewInput,
+    ) -> BackendFuture<'_, vibex_core::AiPrReviewOutcome>;
+
+    fn draft_change_request_description(
+        &self,
+        input: vibex_core::DraftChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::DraftChangeRequestOutcome>;
+
+    fn list_steward_workflows(
+        &self,
+        repo_key: Option<String>,
+        active_only: bool,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>>;
 }

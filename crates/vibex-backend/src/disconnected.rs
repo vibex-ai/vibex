@@ -2675,6 +2675,29 @@ impl crate::ForgeBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>> {
         disconnected_future!()
     }
+
+    fn run_ai_pr_review(
+        &self,
+        _input: vibex_core::RunAiPrReviewInput,
+    ) -> BackendFuture<'_, vibex_core::AiPrReviewOutcome> {
+        disconnected_future!()
+    }
+
+    fn draft_change_request_description(
+        &self,
+        _input: vibex_core::DraftChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::DraftChangeRequestOutcome> {
+        disconnected_future!()
+    }
+
+    fn list_steward_workflows(
+        &self,
+        _repo_key: Option<String>,
+        _active_only: bool,
+        _limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>> {
+        disconnected_future!()
+    }
 }
 
 #[cfg(test)]

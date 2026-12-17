@@ -972,10 +972,12 @@ pub enum VibexUseTool {
     ForgeSubmitReview,
     ForgeCreatePr,
     ForgeRerunCi,
+    ForgeRunAiReview,
+    ForgeDraftPrDescription,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 63] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1037,6 +1039,8 @@ impl VibexUseTool {
         Self::ForgeSubmitReview,
         Self::ForgeCreatePr,
         Self::ForgeRerunCi,
+        Self::ForgeRunAiReview,
+        Self::ForgeDraftPrDescription,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1102,6 +1106,8 @@ impl VibexUseTool {
             Self::ForgeSubmitReview => "vibex_forge_submit_review",
             Self::ForgeCreatePr => "vibex_forge_create_pr",
             Self::ForgeRerunCi => "vibex_forge_rerun_ci",
+            Self::ForgeRunAiReview => "vibex_forge_run_ai_review",
+            Self::ForgeDraftPrDescription => "vibex_forge_draft_pr_description",
         }
     }
 
@@ -1151,6 +1157,8 @@ impl VibexUseTool {
                 | Self::ForgeSubmitReview
                 | Self::ForgeCreatePr
                 | Self::ForgeRerunCi
+                | Self::ForgeRunAiReview
+                | Self::ForgeDraftPrDescription
         )
     }
 
@@ -1179,6 +1187,7 @@ impl VibexUseTool {
                 | Self::ForgeListCiRuns
                 | Self::ForgeGetFailedCiLog
                 | Self::ForgeListLabels
+                | Self::ForgeDraftPrDescription
         )
     }
 
@@ -1589,6 +1598,15 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         VibexUseTool::ForgeRerunCi => {
             "Re-run a failed CI workflow run (failed jobs only by default). Subject to Bot \
              repository write policy."
+        }
+        VibexUseTool::ForgeRunAiReview => {
+            "Run a read-only AI code review (Standard or DeepMultiExpert) on a Pull Request \
+             with head_sha deduplication. Routes findings into local review drafts or COMMENT \
+             reviews according to repository policy (never APPROVE)."
+        }
+        VibexUseTool::ForgeDraftPrDescription => {
+            "Draft a structured Pull Request title, summary, and honest Change Readiness section \
+             (verified tests, skipped/degraded checks, potential risks) from local commits and diffstat."
         }
     }
 }
@@ -2495,6 +2513,30 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "idempotencyKey": string("Optional deterministic idempotency key.")
             },
             "required": ["repo", "runId"]
+        }),
+        VibexUseTool::ForgeRunAiReview => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "prNumber": { "type": "integer", "minimum": 1, "description": "Pull Request number to review." },
+                "strictness": { "type": "string", "enum": ["standard", "deep_multi_expert"], "description": "Review depth mode." },
+                "publishMode": { "type": "string", "enum": ["off", "draft_or_ask", "auto"], "description": "Output routing (never approves)." },
+                "forceReReview": { "type": "boolean", "description": "Bypass head_sha deduplication cache and draft skip." },
+                "changedFiles": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of changed files for incremental review." }
+            },
+            "required": ["repo", "prNumber"]
+        }),
+        VibexUseTool::ForgeDraftPrDescription => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository key ('github.com/owner/repo' or 'owner/repo')."),
+                "baseBranch": string("Optional target base branch (defaults to repository default branch)."),
+                "headBranch": string("Optional source head branch (defaults to current HEAD branch)."),
+                "closesIssue": { "type": "integer", "minimum": 1, "description": "Optional issue number to link via Closes #N." },
+                "verifiedTests": { "type": "array", "items": { "type": "string" }, "description": "List of tests that were actually run and passed." },
+                "skippedChecks": { "type": "array", "items": { "type": "string" }, "description": "List of checks skipped or degraded." }
+            },
+            "required": ["repo"]
         }),
     }
 }

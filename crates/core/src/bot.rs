@@ -1605,6 +1605,8 @@ pub struct BotPrWatchTrigger {
     pub delegation_id: Option<AgentDelegationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_bot_logins: Vec<String>,
 }
 
 /// Event signal delivered to a `watch_pr` wait (`P2-T04`).

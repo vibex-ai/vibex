@@ -7721,6 +7721,41 @@ impl crate::ForgeBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn run_ai_pr_review(
+        &self,
+        input: vibex_core::RunAiPrReviewInput,
+    ) -> BackendFuture<'_, vibex_core::AiPrReviewOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.run_ai_pr_review(input).await.map_err(Into::into) })
+    }
+
+    fn draft_change_request_description(
+        &self,
+        input: vibex_core::DraftChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::DraftChangeRequestOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .draft_change_request_description(input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_steward_workflows(
+        &self,
+        repo_key: Option<String>,
+        active_only: bool,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_steward_workflows(repo_key.as_deref(), active_only, limit)
+                .map_err(Into::into)
+        })
+    }
 }
 
 #[cfg(test)]

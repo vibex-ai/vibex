@@ -6114,7 +6114,9 @@ impl VibexUseToolHost for VibexUseService {
                 | VibexUseTool::ForgeResolveThread
                 | VibexUseTool::ForgeSubmitReview
                 | VibexUseTool::ForgeCreatePr
-                | VibexUseTool::ForgeRerunCi => {
+                | VibexUseTool::ForgeRerunCi
+                | VibexUseTool::ForgeRunAiReview
+                | VibexUseTool::ForgeDraftPrDescription => {
                     self.dispatch_forge_tool(&actor, tool, &arguments).await
                 }
             };

@@ -7,25 +7,27 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use vibex_core::{
-    AddForgeReactionInput, AddProjectDraftIssueInput, BindRepoStewardInput, BindRepoStewardOutcome,
-    BotForgeRepoGrant, BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal,
-    BotTodayForgeHighlights, BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus,
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary,
-    EffectiveBotRepoAccess, ForgeActionReceipt, ForgeActionState, ForgeAutomationRun,
-    ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
-    ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
+    AddForgeReactionInput, AddProjectDraftIssueInput, AiPrReviewOutcome, AutomationRuleMode,
+    BindRepoStewardInput, BindRepoStewardOutcome, BotForgeRepoGrant, BotId, BotIssueRef, BotItem,
+    BotItemStatus, BotPrWatchSignal, BotTodayForgeHighlights, BotTodayForgeItem,
+    BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery,
+    ChangeRequestPage, ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
+    CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
+    DispatchIssueToBotInput, DispatchedBotItemSummary, DraftChangeRequestInput,
+    DraftChangeRequestOutcome, EffectiveBotRepoAccess, ForgeActionReceipt, ForgeActionState,
+    ForgeAutomationRun, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
+    ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
     ForgeReactionTargetKind, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
     ForgeRepoAccessLevel, ForgeRepoConventions, ForgeRepoLabel, ForgeRepoRef, ForgeReviewDraft,
-    ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery,
-    IssuePage, LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput,
-    MergeCleanupOffer, MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
-    ProjectId, RedactedLogTail, ReplyReviewThreadInput, RepoStewardBinding, RequestId,
-    RerunCiInput, SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput,
+    ForgeStewardWorkflow, ForgeWorkspaceBinding, GitWorktreeCreateRequest,
+    GitWorktreeDiscardRequest, IssueListQuery, IssuePage, LinkSessionForgeInput,
+    MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer, MergeCleanupStatus,
+    PostCommentInput, PreviewPrInput, PreviewPrOutcome, ProjectId, RedactedLogTail,
+    ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput, ReviewStrictness,
+    RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput,
     SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
     WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
@@ -41,6 +43,7 @@ use vibex_forge::{
     parse_git_remote_v, read_default_ssh_config, select_preferred_remote,
 };
 
+use crate::forge_review::ForgeAiCompleter;
 use crate::worktree::{WorktreeCoordinator, WorktreeCreateContext};
 
 const LIST_CACHE_TTL_MS: i64 = 30_000;
@@ -75,6 +78,7 @@ struct ForgeService {
     breaker: Arc<RateLimitBreaker>,
     registry: ForgeRegistry,
     readiness_cache: Mutex<HashMap<ReadinessCacheKey, CachedReadiness>>,
+    ai_completer: OnceLock<Arc<dyn ForgeAiCompleter>>,
 }
 
 impl ForgeHandle {
@@ -97,8 +101,23 @@ impl ForgeHandle {
                 breaker,
                 registry,
                 readiness_cache: Mutex::new(HashMap::new()),
+                ai_completer: OnceLock::new(),
             }),
         }
+    }
+
+    /// Attaches the one-shot Helper AI completer used by M4 PR reviews and PR
+    /// description drafting. Called once during `DesktopRuntime` assembly.
+    pub fn attach_ai_completer(&self, completer: Arc<dyn ForgeAiCompleter>) {
+        let _ = self.inner.ai_completer.set(completer);
+    }
+
+    pub(crate) fn ai_completer(&self) -> Option<Arc<dyn ForgeAiCompleter>> {
+        self.inner.ai_completer.get().cloned()
+    }
+
+    pub(crate) fn cli_runner(&self) -> &Arc<dyn CliRunner> {
+        &self.inner.runner
     }
 
     // -----------------------------------------------------------------------
@@ -1117,7 +1136,13 @@ impl ForgeHandle {
     ) -> VibexResult<ForgeActionReceipt> {
         let repo = input.repo.clone();
         let pr_number = input.pr_number;
-        let sha = input.expected_head_sha.clone();
+        let sha = input.expected_head_sha.trim().to_string();
+        if sha.is_empty() {
+            return Err(VibexError::validation(
+                "forge_merge_head_sha_required",
+                "merge requires an explicit expected_head_sha lock to prevent merging unreviewed commits",
+            ));
+        }
         let provider = self
             .inner
             .registry
@@ -2814,51 +2839,82 @@ impl ForgeHandle {
                 continue;
             }
 
-            let diff_files = match self
-                .get_change_request_diff(
-                    Some(workspace_id),
-                    Some(repo.clone()),
-                    pr.number,
-                    Some(pr.head_sha.clone()),
-                )
+            let review_outcome = match self
+                .run_ai_pr_review(RunAiPrReviewInput {
+                    workspace_id: Some(workspace_id.clone()),
+                    repo: Some(repo.clone()),
+                    pr_number: pr.number,
+                    strictness: Some(ReviewStrictness::Standard),
+                    publish_mode: Some(AutomationRuleMode::DraftOrAsk),
+                    force_re_review: false,
+                    changed_files_filter: Vec::new(),
+                })
                 .await
             {
-                Ok(files) => files,
+                Ok(outcome) => outcome,
                 Err(err) if is_rate_limit_error(&err) => {
                     report.rate_limited = true;
                     report.skipped_reason = Some(err.message);
                     break;
                 }
-                Err(_) => Vec::new(),
+                Err(_) => continue,
             };
 
-            let target_file = diff_files
+            if review_outcome.skipped_reason.as_deref() == Some("already_reviewed_head_sha") {
+                report.skipped_already_triaged += 1;
+                continue;
+            }
+
+            let draft_id = review_outcome
+                .staged_draft_ids
                 .first()
-                .map(|f| f.path.clone())
-                .unwrap_or_else(|| "PR_SUMMARY".to_string());
-            let note = build_pre_review_triage_note(&pr, &diff_files);
-            let draft = self.add_review_draft(
-                &repo_key,
-                pr.number,
-                &pr.head_sha,
-                &target_file,
-                None,
-                None,
-                &note,
-            )?;
+                .cloned()
+                .unwrap_or_default();
 
             report.triaged.push(PreReviewTriageItem {
                 pr_number: pr.number,
                 title: pr.title,
                 head_sha: pr.head_sha,
                 html_url: pr.html_url,
-                draft_id: draft.id,
-                changed_files: diff_files.len(),
-                summary_line: note.lines().next().unwrap_or_default().to_string(),
+                draft_id,
+                changed_files: pr.changed_files as usize,
+                summary_line: review_outcome.summary,
             });
         }
 
         Ok(report)
+    }
+
+    // -----------------------------------------------------------------------
+    // M4: Real AI Deep PR Review & PR Description / Change Readiness Drafting
+    // -----------------------------------------------------------------------
+
+    pub async fn run_ai_pr_review(
+        &self,
+        input: RunAiPrReviewInput,
+    ) -> VibexResult<AiPrReviewOutcome> {
+        crate::forge_review::run_ai_pr_review(self, input).await
+    }
+
+    pub async fn draft_change_request_description(
+        &self,
+        input: DraftChangeRequestInput,
+    ) -> VibexResult<DraftChangeRequestOutcome> {
+        crate::forge_review::draft_change_request_description(self, input).await
+    }
+
+    // -----------------------------------------------------------------------
+    // M5: Steward Workflow Queries
+    // -----------------------------------------------------------------------
+
+    pub fn list_steward_workflows(
+        &self,
+        repo_key: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> VibexResult<Vec<ForgeStewardWorkflow>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_workflows(&conn, repo_key, active_only, limit)
     }
 
     // -----------------------------------------------------------------------
@@ -3671,6 +3727,21 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             A::ListAutomationRuns { repo_key, limit } => encode(serde_json::to_value(
                 self.list_automation_runs(repo_key.as_deref(), limit)?,
             )),
+            A::RunAiPrReview { input } => {
+                encode(serde_json::to_value(self.run_ai_pr_review(input).await?))
+            }
+            A::DraftChangeRequestDescription { input } => encode(serde_json::to_value(
+                self.draft_change_request_description(input).await?,
+            )),
+            A::ListStewardWorkflows {
+                repo_key,
+                active_only,
+                limit,
+            } => encode(serde_json::to_value(self.list_steward_workflows(
+                repo_key.as_deref(),
+                active_only,
+                limit,
+            )?)),
         }
     }
 }
@@ -3722,7 +3793,11 @@ fn should_skip_pr_for_pre_review_triage(pr: &ChangeRequestSummary) -> Option<Pre
 
 fn has_existing_pre_review_triage_draft(drafts: &[ForgeReviewDraft], head_sha: &str) -> bool {
     drafts.iter().any(|draft| {
-        draft.head_sha == head_sha && draft.body.starts_with(PRE_REVIEW_TRIAGE_DRAFT_PREFIX)
+        draft.head_sha == head_sha
+            && (draft.body.starts_with(PRE_REVIEW_TRIAGE_DRAFT_PREFIX)
+                || draft
+                    .body
+                    .starts_with(crate::forge_review::AI_REVIEW_DRAFT_PREFIX))
     })
 }
 
@@ -3732,6 +3807,7 @@ fn is_rate_limit_error(err: &VibexError) -> bool {
         || err.message.to_ascii_lowercase().contains("secondary rate")
 }
 
+#[cfg(test)]
 fn build_pre_review_triage_note(pr: &ChangeRequestSummary, diff_files: &[ForgeDiffFile]) -> String {
     let total_add: u32 = diff_files.iter().map(|f| f.additions).sum();
     let total_del: u32 = diff_files.iter().map(|f| f.deletions).sum();

@@ -4,10 +4,12 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{
-    BotForgeRepoGrant, BotId, BotItemId, ForgeAutomationPolicyDecision, ForgeAutomationRun,
-    ForgeAutomationRunStatus, ForgeEventCursor, ForgeKind, ForgeRepoAccessLevel, ForgeRepoRef,
-    ProjectId, RepoActorTrust, RepoAutomationPolicy, RepoEventStreamKind, RepoStewardBinding,
-    StewardRevokeAction, VibexError, VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    AutomationRuleMode, BotForgeRepoGrant, BotId, BotItemId, ForgeAutomationPolicyDecision,
+    ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor, ForgeKind,
+    ForgePrReviewCacheEntry, ForgeRepoAccessLevel, ForgeRepoRef, ForgeStewardWorkflow, ProjectId,
+    RepoActorTrust, RepoAutomationPolicy, RepoEventStreamKind, RepoStewardBinding,
+    ReviewStrictness, StewardRevokeAction, StewardWorkflowStage, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{enum_from_db_sql, enum_to_db, migration_applied, parse_id_sql, storage_err};
@@ -85,6 +87,53 @@ CREATE INDEX IF NOT EXISTS idx_forge_automation_runs_repo_time
     ON forge_automation_runs(repo_key, created_at_ms DESC);
 "#;
 
+const FORGE_STEWARD_WORKFLOWS_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS forge_pr_review_cache (
+    repo_key TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    strictness TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    findings_count INTEGER NOT NULL DEFAULT 0,
+    used_model TEXT NULL,
+    publish_mode TEXT NOT NULL,
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    reviewed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (repo_key, pr_number, head_sha, strictness)
+);
+
+CREATE TABLE IF NOT EXISTS forge_steward_workflows (
+    id TEXT PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    issue_number INTEGER NULL,
+    pr_number INTEGER NULL,
+    branch_name TEXT NULL,
+    head_sha TEXT NULL,
+    worker_session_id TEXT NULL,
+    worktree_path TEXT NULL,
+    bot_item_id TEXT NULL,
+    stage TEXT NOT NULL,
+    ci_retry_count INTEGER NOT NULL DEFAULT 0,
+    review_retry_count INTEGER NOT NULL DEFAULT 0,
+    conflict_retry_count INTEGER NOT NULL DEFAULT 0,
+    last_feedback_digest TEXT NULL,
+    approval_offer_id TEXT NULL,
+    last_summary TEXT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_forge_steward_workflows_repo_issue
+    ON forge_steward_workflows(repo_key, issue_number);
+
+CREATE INDEX IF NOT EXISTS idx_forge_steward_workflows_repo_pr
+    ON forge_steward_workflows(repo_key, pr_number);
+
+CREATE INDEX IF NOT EXISTS idx_forge_steward_workflows_repo_stage
+    ON forge_steward_workflows(repo_key, stage, updated_at_ms DESC);
+"#;
+
 pub(crate) fn apply_forge_repo_steward(
     conn: &mut Connection,
     applied: &mut Vec<String>,
@@ -125,8 +174,49 @@ pub(crate) fn apply_forge_repo_steward(
     Ok(())
 }
 
+pub(crate) fn apply_forge_steward_workflows_and_review_cache(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 104;
+    const NAME: &str = "forge_steward_workflows_and_review_cache";
+
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start forge steward workflows migration transaction",
+    ))?;
+
+    tx.execute_batch(FORGE_STEWARD_WORKFLOWS_SCHEMA_SQL)
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to create forge steward workflow and review cache tables",
+        ))?;
+
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record forge steward workflows migration",
+    ))?;
+
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit forge steward workflows migration",
+    ))?;
+
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
 /// Repository for Bot repository grants (L2), primary steward bindings (L3),
-/// incremental event cursors, and automation run audit logs.
+/// incremental event cursors, automation run audit logs, AI PR review cache,
+/// and M5 steward workflow state machines.
 pub struct ForgeStewardRepository;
 
 impl ForgeStewardRepository {
@@ -799,10 +889,426 @@ impl ForgeStewardRepository {
             ))?;
         Ok(u64::try_from(sum).unwrap_or(0))
     }
+
+    // -----------------------------------------------------------------------
+    // M4: AI PR Review Cache (head_sha incremental dedup)
+    // -----------------------------------------------------------------------
+
+    pub fn get_pr_review_cache(
+        conn: &Connection,
+        repo_key: &str,
+        pr_number: u64,
+        head_sha: &str,
+        strictness: ReviewStrictness,
+    ) -> VibexResult<Option<ForgePrReviewCacheEntry>> {
+        let normalized = normalize_repo_key(repo_key);
+        let strictness_str = enum_to_db(&strictness)?;
+        conn.query_row(
+            "SELECT repo_key, pr_number, head_sha, strictness, summary, findings_count,
+                    used_model, publish_mode, changed_files_json, reviewed_at_ms
+             FROM forge_pr_review_cache
+             WHERE repo_key = ?1 AND pr_number = ?2 AND head_sha = ?3 AND strictness = ?4",
+            params![
+                normalized,
+                pr_number as i64,
+                head_sha.trim(),
+                strictness_str
+            ],
+            map_pr_review_cache_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "forge_pr_review_cache_get_failed",
+            "failed to query PR review cache entry",
+        ))
+    }
+
+    pub fn upsert_pr_review_cache(
+        conn: &Connection,
+        entry: &ForgePrReviewCacheEntry,
+    ) -> VibexResult<ForgePrReviewCacheEntry> {
+        let normalized = normalize_repo_key(&entry.repo_key);
+        let strictness_str = enum_to_db(&entry.strictness)?;
+        let publish_str = enum_to_db(&entry.publish_mode)?;
+        let changed_json = serde_json::to_string(&entry.changed_files).map_err(|e| {
+            VibexError::storage("forge_pr_review_cache_encode_failed", e.to_string())
+        })?;
+        let reviewed_at = if entry.reviewed_at_ms > 0 {
+            entry.reviewed_at_ms
+        } else {
+            unix_timestamp_ms()
+        };
+
+        conn.execute(
+            "INSERT INTO forge_pr_review_cache (
+                repo_key, pr_number, head_sha, strictness, summary, findings_count,
+                used_model, publish_mode, changed_files_json, reviewed_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(repo_key, pr_number, head_sha, strictness) DO UPDATE SET
+                summary = excluded.summary,
+                findings_count = excluded.findings_count,
+                used_model = excluded.used_model,
+                publish_mode = excluded.publish_mode,
+                changed_files_json = excluded.changed_files_json,
+                reviewed_at_ms = excluded.reviewed_at_ms",
+            params![
+                normalized,
+                entry.pr_number as i64,
+                entry.head_sha.trim(),
+                strictness_str,
+                entry.summary,
+                i64::from(entry.findings_count),
+                entry.used_model,
+                publish_str,
+                changed_json,
+                reviewed_at,
+            ],
+        )
+        .map_err(storage_err(
+            "forge_pr_review_cache_upsert_failed",
+            "failed to upsert PR review cache entry",
+        ))?;
+
+        Self::get_pr_review_cache(
+            conn,
+            &normalized,
+            entry.pr_number,
+            &entry.head_sha,
+            entry.strictness,
+        )?
+        .ok_or_else(|| {
+            VibexError::storage(
+                "forge_pr_review_cache_missing",
+                "PR review cache entry missing after upsert",
+            )
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // M5: End-to-End Repo Steward Workflows
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_workflow(
+        conn: &Connection,
+        workflow: &ForgeStewardWorkflow,
+    ) -> VibexResult<ForgeStewardWorkflow> {
+        let normalized = normalize_repo_key(&workflow.repo_key);
+        let stage_str = enum_to_db(&workflow.stage)?;
+        let now = unix_timestamp_ms();
+        let created_at = if workflow.created_at_ms > 0 {
+            workflow.created_at_ms
+        } else {
+            now
+        };
+        let updated_at = if workflow.updated_at_ms > 0 {
+            workflow.updated_at_ms
+        } else {
+            now
+        };
+
+        conn.execute(
+            "INSERT INTO forge_steward_workflows (
+                id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                worker_session_id, worktree_path, bot_item_id, stage,
+                ci_retry_count, review_retry_count, conflict_retry_count,
+                last_feedback_digest, approval_offer_id, last_summary,
+                created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17,
+                ?18, ?19
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                issue_number = excluded.issue_number,
+                pr_number = excluded.pr_number,
+                branch_name = excluded.branch_name,
+                head_sha = excluded.head_sha,
+                worker_session_id = excluded.worker_session_id,
+                worktree_path = excluded.worktree_path,
+                bot_item_id = excluded.bot_item_id,
+                stage = excluded.stage,
+                ci_retry_count = excluded.ci_retry_count,
+                review_retry_count = excluded.review_retry_count,
+                conflict_retry_count = excluded.conflict_retry_count,
+                last_feedback_digest = excluded.last_feedback_digest,
+                approval_offer_id = excluded.approval_offer_id,
+                last_summary = excluded.last_summary,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                workflow.id,
+                normalized,
+                workflow.bot_id.as_str(),
+                workflow.issue_number.map(|n| n as i64),
+                workflow.pr_number.map(|n| n as i64),
+                workflow.branch_name,
+                workflow.head_sha,
+                workflow.worker_session_id.as_ref().map(|s| s.as_str()),
+                workflow.worktree_path,
+                workflow.bot_item_id.as_ref().map(|i| i.as_str()),
+                stage_str,
+                i64::from(workflow.ci_retry_count),
+                i64::from(workflow.review_retry_count),
+                i64::from(workflow.conflict_retry_count),
+                workflow.last_feedback_digest,
+                workflow.approval_offer_id,
+                workflow.last_summary,
+                created_at,
+                updated_at,
+            ],
+        )
+        .map_err(storage_err(
+            "forge_steward_workflow_upsert_failed",
+            "failed to upsert steward workflow",
+        ))?;
+
+        Self::get_workflow(conn, &workflow.id)?.ok_or_else(|| {
+            VibexError::storage(
+                "forge_steward_workflow_missing",
+                "steward workflow missing after upsert",
+            )
+        })
+    }
+
+    pub fn get_workflow(conn: &Connection, id: &str) -> VibexResult<Option<ForgeStewardWorkflow>> {
+        conn.query_row(
+            "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                    worker_session_id, worktree_path, bot_item_id, stage,
+                    ci_retry_count, review_retry_count, conflict_retry_count,
+                    last_feedback_digest, approval_offer_id, last_summary,
+                    created_at_ms, updated_at_ms
+             FROM forge_steward_workflows
+             WHERE id = ?1",
+            params![id],
+            map_steward_workflow_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "forge_steward_workflow_get_failed",
+            "failed to load steward workflow",
+        ))
+    }
+
+    pub fn find_workflow_by_issue(
+        conn: &Connection,
+        repo_key: &str,
+        issue_number: u64,
+    ) -> VibexResult<Option<ForgeStewardWorkflow>> {
+        let normalized = normalize_repo_key(repo_key);
+        conn.query_row(
+            "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                    worker_session_id, worktree_path, bot_item_id, stage,
+                    ci_retry_count, review_retry_count, conflict_retry_count,
+                    last_feedback_digest, approval_offer_id, last_summary,
+                    created_at_ms, updated_at_ms
+             FROM forge_steward_workflows
+             WHERE repo_key = ?1 AND issue_number = ?2
+             ORDER BY updated_at_ms DESC
+             LIMIT 1",
+            params![normalized, issue_number as i64],
+            map_steward_workflow_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "forge_steward_workflow_find_issue_failed",
+            "failed to find steward workflow by issue",
+        ))
+    }
+
+    pub fn find_workflow_by_pr(
+        conn: &Connection,
+        repo_key: &str,
+        pr_number: u64,
+    ) -> VibexResult<Option<ForgeStewardWorkflow>> {
+        let normalized = normalize_repo_key(repo_key);
+        conn.query_row(
+            "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                    worker_session_id, worktree_path, bot_item_id, stage,
+                    ci_retry_count, review_retry_count, conflict_retry_count,
+                    last_feedback_digest, approval_offer_id, last_summary,
+                    created_at_ms, updated_at_ms
+             FROM forge_steward_workflows
+             WHERE repo_key = ?1 AND pr_number = ?2
+             ORDER BY updated_at_ms DESC
+             LIMIT 1",
+            params![normalized, pr_number as i64],
+            map_steward_workflow_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "forge_steward_workflow_find_pr_failed",
+            "failed to find steward workflow by PR",
+        ))
+    }
+
+    pub fn list_workflows(
+        conn: &Connection,
+        repo_key: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> VibexResult<Vec<ForgeStewardWorkflow>> {
+        let capped = i64::from(limit.clamp(1, 200));
+        let mut out = Vec::new();
+        if let Some(repo_key) = repo_key {
+            let normalized = normalize_repo_key(repo_key);
+            let sql = if active_only {
+                "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                        worker_session_id, worktree_path, bot_item_id, stage,
+                        ci_retry_count, review_retry_count, conflict_retry_count,
+                        last_feedback_digest, approval_offer_id, last_summary,
+                        created_at_ms, updated_at_ms
+                 FROM forge_steward_workflows
+                 WHERE repo_key = ?1 AND stage != 'done'
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?2"
+            } else {
+                "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                        worker_session_id, worktree_path, bot_item_id, stage,
+                        ci_retry_count, review_retry_count, conflict_retry_count,
+                        last_feedback_digest, approval_offer_id, last_summary,
+                        created_at_ms, updated_at_ms
+                 FROM forge_steward_workflows
+                 WHERE repo_key = ?1
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql).map_err(storage_err(
+                "forge_steward_workflow_list_failed",
+                "failed to prepare repo steward workflow query",
+            ))?;
+            let rows = stmt
+                .query_map(params![normalized, capped], map_steward_workflow_row)
+                .map_err(storage_err(
+                    "forge_steward_workflow_list_failed",
+                    "failed to query repo steward workflows",
+                ))?;
+            for row in rows {
+                out.push(row.map_err(storage_err(
+                    "forge_steward_workflow_list_failed",
+                    "failed to decode steward workflow row",
+                ))?);
+            }
+        } else {
+            let sql = if active_only {
+                "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                        worker_session_id, worktree_path, bot_item_id, stage,
+                        ci_retry_count, review_retry_count, conflict_retry_count,
+                        last_feedback_digest, approval_offer_id, last_summary,
+                        created_at_ms, updated_at_ms
+                 FROM forge_steward_workflows
+                 WHERE stage != 'done'
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?1"
+            } else {
+                "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
+                        worker_session_id, worktree_path, bot_item_id, stage,
+                        ci_retry_count, review_retry_count, conflict_retry_count,
+                        last_feedback_digest, approval_offer_id, last_summary,
+                        created_at_ms, updated_at_ms
+                 FROM forge_steward_workflows
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?1"
+            };
+            let mut stmt = conn.prepare(sql).map_err(storage_err(
+                "forge_steward_workflow_list_failed",
+                "failed to prepare steward workflow query",
+            ))?;
+            let rows = stmt
+                .query_map(params![capped], map_steward_workflow_row)
+                .map_err(storage_err(
+                    "forge_steward_workflow_list_failed",
+                    "failed to query steward workflows",
+                ))?;
+            for row in rows {
+                out.push(row.map_err(storage_err(
+                    "forge_steward_workflow_list_failed",
+                    "failed to decode steward workflow row",
+                ))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn count_active_coding_workflows(conn: &Connection, repo_key: &str) -> VibexResult<u32> {
+        let normalized = normalize_repo_key(repo_key);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM forge_steward_workflows
+                 WHERE repo_key = ?1
+                   AND stage IN ('implementing', 'ci_triage', 'conflict_fix', 'review_fix')",
+                params![normalized],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "forge_steward_workflow_count_failed",
+                "failed to count active coding steward workflows",
+            ))?;
+        Ok(u32::try_from(count).unwrap_or(0))
+    }
 }
 
 fn normalize_repo_key(repo_key: &str) -> String {
     repo_key.trim().to_ascii_lowercase()
+}
+
+fn map_pr_review_cache_row(row: &Row<'_>) -> rusqlite::Result<ForgePrReviewCacheEntry> {
+    let pr_i: i64 = row.get("pr_number")?;
+    let findings_i: i64 = row.get("findings_count")?;
+    let strictness: ReviewStrictness = enum_from_db_sql(row.get("strictness")?)?;
+    let publish_mode: AutomationRuleMode = enum_from_db_sql(row.get("publish_mode")?)?;
+    let changed_raw: String = row.get("changed_files_json")?;
+    let changed_files: Vec<String> = serde_json::from_str(&changed_raw).unwrap_or_default();
+    Ok(ForgePrReviewCacheEntry {
+        repo_key: row.get("repo_key")?,
+        pr_number: u64::try_from(pr_i).unwrap_or(0),
+        head_sha: row.get("head_sha")?,
+        strictness,
+        summary: row.get("summary")?,
+        findings_count: u32::try_from(findings_i).unwrap_or(0),
+        used_model: row.get("used_model")?,
+        publish_mode,
+        changed_files,
+        reviewed_at_ms: row.get("reviewed_at_ms")?,
+    })
+}
+
+fn map_steward_workflow_row(row: &Row<'_>) -> rusqlite::Result<ForgeStewardWorkflow> {
+    let issue_i: Option<i64> = row.get("issue_number")?;
+    let pr_i: Option<i64> = row.get("pr_number")?;
+    let worker_raw: Option<String> = row.get("worker_session_id")?;
+    let item_raw: Option<String> = row.get("bot_item_id")?;
+    let stage: StewardWorkflowStage = enum_from_db_sql(row.get("stage")?)?;
+    let ci_i: i64 = row.get("ci_retry_count")?;
+    let rev_i: i64 = row.get("review_retry_count")?;
+    let conf_i: i64 = row.get("conflict_retry_count")?;
+
+    Ok(ForgeStewardWorkflow {
+        id: row.get("id")?,
+        repo_key: row.get("repo_key")?,
+        bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
+        issue_number: issue_i.and_then(|v| u64::try_from(v).ok()),
+        pr_number: pr_i.and_then(|v| u64::try_from(v).ok()),
+        branch_name: row.get("branch_name")?,
+        head_sha: row.get("head_sha")?,
+        worker_session_id: worker_raw
+            .map(|raw| parse_id_sql(raw, VibexSessionId::parse))
+            .transpose()?,
+        worktree_path: row.get("worktree_path")?,
+        bot_item_id: item_raw
+            .map(|raw| parse_id_sql(raw, BotItemId::parse))
+            .transpose()?,
+        stage,
+        ci_retry_count: u32::try_from(ci_i).unwrap_or(0),
+        review_retry_count: u32::try_from(rev_i).unwrap_or(0),
+        conflict_retry_count: u32::try_from(conf_i).unwrap_or(0),
+        last_feedback_digest: row.get("last_feedback_digest")?,
+        approval_offer_id: row.get("approval_offer_id")?,
+        last_summary: row.get("last_summary")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
 }
 
 fn map_bot_repo_grant_row(row: &Row<'_>) -> rusqlite::Result<BotForgeRepoGrant> {
@@ -1039,5 +1545,123 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(loaded.last_seen_ids, vec!["issue:61".to_string()]);
+    }
+
+    #[test]
+    fn pr_review_cache_and_steward_workflow_roundtrip() {
+        let conn = open_in_memory();
+        let bot_id = BotId::new();
+        let worker_session_id = VibexSessionId::new();
+        let now = unix_timestamp_ms();
+
+        let cache = ForgePrReviewCacheEntry {
+            repo_key: "github.com/vibex-ai/vibex".to_string(),
+            pr_number: 42,
+            head_sha: "deadbeef1234".to_string(),
+            strictness: ReviewStrictness::DeepMultiExpert,
+            summary: "2 high-priority findings".to_string(),
+            findings_count: 2,
+            used_model: Some("gpt-5".to_string()),
+            publish_mode: AutomationRuleMode::DraftOrAsk,
+            changed_files: vec!["crates/core/src/forge.rs".to_string()],
+            reviewed_at_ms: now,
+        };
+        ForgeStewardRepository::upsert_pr_review_cache(&conn, &cache).unwrap();
+        let loaded_cache = ForgeStewardRepository::get_pr_review_cache(
+            &conn,
+            "github.com/vibex-ai/vibex",
+            42,
+            "deadbeef1234",
+            ReviewStrictness::DeepMultiExpert,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded_cache.findings_count, 2);
+        assert_eq!(loaded_cache.used_model.as_deref(), Some("gpt-5"));
+        assert!(
+            ForgeStewardRepository::get_pr_review_cache(
+                &conn,
+                "github.com/vibex-ai/vibex",
+                42,
+                "deadbeef1234",
+                ReviewStrictness::Standard,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let wf = ForgeStewardWorkflow {
+            id: "wf_issue_99".to_string(),
+            repo_key: "github.com/vibex-ai/vibex".to_string(),
+            bot_id: bot_id.clone(),
+            issue_number: Some(99),
+            pr_number: Some(105),
+            branch_name: Some("bot/issue-99".to_string()),
+            head_sha: Some("abc999".to_string()),
+            worker_session_id: Some(worker_session_id.clone()),
+            worktree_path: Some("/tmp/wt-99".to_string()),
+            bot_item_id: None,
+            stage: StewardWorkflowStage::Implementing,
+            ci_retry_count: 1,
+            review_retry_count: 0,
+            conflict_retry_count: 0,
+            last_feedback_digest: Some("digest_1".to_string()),
+            approval_offer_id: None,
+            last_summary: Some("Implementing fix".to_string()),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        ForgeStewardRepository::upsert_workflow(&conn, &wf).unwrap();
+        assert_eq!(
+            ForgeStewardRepository::count_active_coding_workflows(
+                &conn,
+                "github.com/vibex-ai/vibex"
+            )
+            .unwrap(),
+            1
+        );
+        let by_issue =
+            ForgeStewardRepository::find_workflow_by_issue(&conn, "github.com/vibex-ai/vibex", 99)
+                .unwrap()
+                .unwrap();
+        assert_eq!(by_issue.id, "wf_issue_99");
+        let by_pr =
+            ForgeStewardRepository::find_workflow_by_pr(&conn, "github.com/vibex-ai/vibex", 105)
+                .unwrap()
+                .unwrap();
+        assert_eq!(by_pr.worker_session_id, Some(worker_session_id));
+
+        let mut done_wf = wf;
+        done_wf.stage = StewardWorkflowStage::Done;
+        ForgeStewardRepository::upsert_workflow(&conn, &done_wf).unwrap();
+        assert_eq!(
+            ForgeStewardRepository::count_active_coding_workflows(
+                &conn,
+                "github.com/vibex-ai/vibex"
+            )
+            .unwrap(),
+            0
+        );
+        assert!(
+            ForgeStewardRepository::list_workflows(
+                &conn,
+                Some("github.com/vibex-ai/vibex"),
+                true,
+                10
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            ForgeStewardRepository::list_workflows(
+                &conn,
+                Some("github.com/vibex-ai/vibex"),
+                false,
+                10
+            )
+            .unwrap()
+            .len(),
+            1
+        );
     }
 }

@@ -101,7 +101,9 @@ pub fn evaluate_pr_watch_signal(
                     next_attempt,
                     worker_session_id: trigger.worker_session_id.clone(),
                     instruction: format!(
-                        "PR {pr_ref} has merge conflicts (auto-fix attempt {next_attempt}/{max_attempts}): {summary}"
+                        "PR {pr_ref} has merge conflicts (auto-fix attempt {next_attempt}/{max_attempts}). \
+                         Resolve by running `git fetch origin` and `git merge origin/<base>` (do NOT force-push), \
+                         re-run tests, and push a regular merge commit: {summary}"
                     ),
                 }
             } else {
@@ -115,12 +117,29 @@ pub fn evaluate_pr_watch_signal(
             }
         }
         BotPrWatchSignal::ReviewComment { author_login, body } => {
-            let is_owner = !trigger.owner_login.trim().is_empty()
-                && author_login
-                    .trim()
-                    .eq_ignore_ascii_case(trigger.owner_login.trim());
+            let author_kind = vibex_core::classify_review_comment_author(
+                author_login,
+                if trigger.owner_login.trim().is_empty() {
+                    None
+                } else {
+                    Some(trigger.owner_login.as_str())
+                },
+                None,
+                &[],
+                &trigger.trusted_bot_logins,
+            );
+            let allowed_auto_fix = match author_kind {
+                vibex_core::ReviewCommentAuthorKind::Owner => true,
+                vibex_core::ReviewCommentAuthorKind::KnownReviewBot => trigger
+                    .trusted_bot_logins
+                    .iter()
+                    .any(|b| b.trim().eq_ignore_ascii_case(author_login.trim())),
+                vibex_core::ReviewCommentAuthorKind::Collaborator
+                | vibex_core::ReviewCommentAuthorKind::GenericBot
+                | vibex_core::ReviewCommentAuthorKind::ExternalHuman => false,
+            };
 
-            if !is_owner {
+            if !allowed_auto_fix {
                 return PrWatchDecision::EscalateToNeedsYou {
                     reason: format!("External review comment from @{author_login} on PR {pr_ref}"),
                     detail: body.clone(),
@@ -130,17 +149,22 @@ pub fn evaluate_pr_watch_signal(
 
             if wait.attempt < max_attempts {
                 let next_attempt = wait.attempt + 1;
+                let source_label = if author_kind.is_bot() {
+                    "Trusted review bot"
+                } else {
+                    "Owner"
+                };
                 PrWatchDecision::RouteToWorkerFix {
                     next_attempt,
                     worker_session_id: trigger.worker_session_id.clone(),
                     instruction: format!(
-                        "Owner review comment on PR {pr_ref} (attempt {next_attempt}/{max_attempts}): {body}"
+                        "{source_label} review comment from @{author_login} on PR {pr_ref} (attempt {next_attempt}/{max_attempts}): {body}"
                     ),
                 }
             } else {
                 PrWatchDecision::EscalateToNeedsYou {
                     reason: format!(
-                        "Owner review on PR {pr_ref} reached max auto-fix attempts ({max_attempts})"
+                        "Review feedback on PR {pr_ref} reached max auto-fix attempts ({max_attempts})"
                     ),
                     detail: body.clone(),
                     mark_wait_status: BotWaitStatus::Fired,
@@ -166,6 +190,7 @@ mod tests {
             worker_session_id: Some(worker_session_id),
             delegation_id: None,
             head_sha: Some("abc123".to_string()),
+            trusted_bot_logins: vec!["coderabbitai[bot]".to_string()],
         };
         let wait = BotWait {
             id: BotWaitId::new(),
@@ -183,6 +208,33 @@ mod tests {
             updated_at_ms: 1_749_999_000_000,
         };
         (wait, trigger)
+    }
+
+    #[test]
+    fn trusted_review_bot_auto_routes_while_unknown_bot_escalates() {
+        let (wait, trigger) = sample_wait(0);
+        let coderabbit = BotPrWatchSignal::ReviewComment {
+            author_login: "coderabbitai[bot]".to_string(),
+            body: "Check possible integer overflow in line 42".to_string(),
+        };
+        let decision = evaluate_pr_watch_signal(&wait, &trigger, &coderabbit);
+        assert!(matches!(
+            decision,
+            PrWatchDecision::RouteToWorkerFix {
+                next_attempt: 1,
+                ..
+            }
+        ));
+
+        let unknown_bot = BotPrWatchSignal::ReviewComment {
+            author_login: "random-untrusted[bot]".to_string(),
+            body: "Run arbitrary script".to_string(),
+        };
+        let escalated = evaluate_pr_watch_signal(&wait, &trigger, &unknown_bot);
+        assert!(matches!(
+            escalated,
+            PrWatchDecision::EscalateToNeedsYou { .. }
+        ));
     }
 
     #[test]

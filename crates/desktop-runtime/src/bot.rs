@@ -3662,7 +3662,15 @@ impl BotService {
                             })
                         });
                         if let Some(input) = input {
-                            let _ = forge.merge_change_request(&idempotency_key, input).await;
+                            let _ = crate::forge_workflow::approve_and_merge_workflow_pr(
+                                &forge,
+                                input.repo,
+                                input.pr_number,
+                                &input.expected_head_sha,
+                                input.method,
+                                input.delete_branch,
+                            )
+                            .await;
                         }
                     }
                     "forge_cleanup_worktree" => {
@@ -4930,32 +4938,62 @@ impl BotService {
                         Some(summary.clone()),
                     );
                 }
+                if matches!(signal, BotPrWatchSignal::CiPassed)
+                    && let Some(forge) = self.forge_handle()
+                    && let Some(head_sha) = trigger.head_sha.as_deref().filter(|s| !s.trim().is_empty())
+                    && let Some(repo_ref) = parse_bot_watch_repo_ref(&trigger.repo)
+                    && let Ok(Some(binding)) = forge.get_repo_steward(&repo_ref.repo_key())
+                    && binding.policy.pr_merge_when_green != vibex_core::AutomationRuleMode::Off
+                    && let Ok(outcome) = crate::forge_workflow::on_pr_ready_to_merge(
+                        &forge,
+                        &binding,
+                        trigger.pr_number,
+                        head_sha,
+                        &format!("PR #{}", trigger.pr_number),
+                    )
+                    && let crate::forge_workflow::WorkflowTransitionDecision::EmitMergeApprovalOffer {
+                        offer,
+                    } = outcome.decision
+                    && let Ok(bot) = self.get_bot(&wait.bot_id)
+                {
+                    let card = offer.to_card(&bot.accepted_offers);
+                    let _ = self.record_offer(&wait.bot_id, card);
+                }
                 if matches!(signal, BotPrWatchSignal::Merged)
                     && let Some(forge) = self.forge_handle()
-                    && let Ok(pending) = forge.list_pending_cleanup_offers()
                 {
-                    let expected_repo_key =
-                        parse_bot_watch_repo_ref(&trigger.repo).map(|r| r.repo_key());
-                    if let Some(offer) = pending.into_iter().find(|o| {
-                        o.pr_number == trigger.pr_number
-                            && expected_repo_key
-                                .as_deref()
-                                .is_none_or(|rk| o.repo_key.eq_ignore_ascii_case(rk))
-                    }) && let Ok(bot) = self.get_bot(&wait.bot_id)
-                    {
-                        let mut card = vibex_bot::BotOfferSpec::CleanupMergedWorktree {
-                            repo: trigger.repo.clone(),
-                            pr_number: trigger.pr_number,
-                            worktree_path: offer.worktree_path.clone(),
+                    if let Some(repo_ref) = parse_bot_watch_repo_ref(&trigger.repo) {
+                        let _ = crate::forge_workflow::complete_post_merge_closure(
+                            &forge,
+                            &repo_ref,
+                            trigger.pr_number,
+                        )
+                        .await;
+                    }
+                    if let Ok(pending) = forge.list_pending_cleanup_offers() {
+                        let expected_repo_key =
+                            parse_bot_watch_repo_ref(&trigger.repo).map(|r| r.repo_key());
+                        if let Some(offer) = pending.into_iter().find(|o| {
+                            o.pr_number == trigger.pr_number
+                                && expected_repo_key
+                                    .as_deref()
+                                    .is_none_or(|rk| o.repo_key.eq_ignore_ascii_case(rk))
+                        }) && let Ok(bot) = self.get_bot(&wait.bot_id)
+                        {
+                            let mut card = vibex_bot::BotOfferSpec::CleanupMergedWorktree {
+                                repo: trigger.repo.clone(),
+                                pr_number: trigger.pr_number,
+                                worktree_path: offer.worktree_path.clone(),
+                            }
+                            .to_card(&bot.accepted_offers);
+                            if let Some(obj) = card.payload.as_object_mut() {
+                                obj.insert(
+                                    "repoKey".to_string(),
+                                    serde_json::Value::String(offer.repo_key),
+                                );
+                            }
+                            let _ = self.record_offer(&wait.bot_id, card);
                         }
-                        .to_card(&bot.accepted_offers);
-                        if let Some(obj) = card.payload.as_object_mut() {
-                            obj.insert(
-                                "repoKey".to_string(),
-                                serde_json::Value::String(offer.repo_key),
-                            );
-                        }
-                        let _ = self.record_offer(&wait.bot_id, card);
                     }
                 }
             }
@@ -7992,6 +8030,7 @@ mod tests {
                     worker_session_id: None,
                     delegation_id: None,
                     head_sha: None,
+                    trusted_bot_logins: Vec::new(),
                 },
                 Some(2),
                 3600,

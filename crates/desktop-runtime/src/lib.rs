@@ -19,7 +19,9 @@ mod events;
 mod first_start;
 mod fixture;
 mod forge;
+pub mod forge_review;
 mod forge_watcher;
+pub mod forge_workflow;
 pub mod helper_ai;
 mod home_lock;
 mod home_owner;
@@ -3816,6 +3818,11 @@ impl DesktopRuntime {
             provider_config_service.clone(),
             ModelGatewayLimits::default(),
         );
+        forge.attach_ai_completer(Arc::new(crate::forge_review::RuntimeForgeAiCompleter::new(
+            db_path.clone(),
+            model_gateway.clone(),
+            Arc::new(provider_config_service.clone()),
+        )));
         let workspace_handle = WorkspaceHandle {
             db_path: db_path.clone(),
             home_dir: config.home_dir.clone(),

@@ -13414,6 +13414,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_agent_program_preference(conn, &mut applied)?;
     apply_forge_repo_steward(conn, &mut applied)?;
     apply_zero_config_bootstrap_and_auth_metadata(conn, &mut applied)?;
+    apply_forge_steward_workflows_and_review_cache(conn, &mut applied)?;
     Ok(applied)
 }
 

@@ -23,17 +23,18 @@ use gpui_component::{
 };
 use vibex_backend::{BackendFacade, DisconnectedBackend};
 use vibex_core::{
-    AddProjectDraftIssueInput, BindRepoStewardInput, BotId, BotTemplateId, BranchForgeLifecycle,
-    BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CloseChangeRequestInput,
-    CreateBotRequest, CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput,
-    ForgeAutomationRun, ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
-    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun,
-    IssueListQuery, MergeChangeRequestInput, MergeCleanupStatus, MergeMethod, PostCommentInput,
-    PreviewPrInput, PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput,
-    RepoAutomationPolicy, RepoStewardBinding, RerunCiInput, ReviewEvent, SetIssueStateInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    AddProjectDraftIssueInput, AutomationRuleMode, BindRepoStewardInput, BotId, BotTemplateId,
+    BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery,
+    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery,
+    CloseChangeRequestInput, CreateBotRequest, CreateChangeRequestInput, CreateIssueInput,
+    DispatchIssueToBotInput, DraftChangeRequestInput, ForgeAutomationRun, ForgeCapabilities,
+    ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery,
+    MergeChangeRequestInput, MergeCleanupStatus, MergeMethod, PostCommentInput, PreviewPrInput,
+    PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput, RepoAutomationPolicy,
+    RepoStewardBinding, RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput,
+    SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, WorkspaceId, unix_timestamp_ms,
 };
 use vibex_forge_ui::{
@@ -42,7 +43,8 @@ use vibex_forge_ui::{
     PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
 };
 use vibex_ui::{
-    BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, build_fix_ci_prompt,
+    BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab,
+    build_address_review_prompt, build_fix_ci_prompt, build_resolve_conflicts_prompt,
     build_work_on_issue_prompt, project_branch_forge_card, repo_hub_title,
 };
 
@@ -222,6 +224,10 @@ pub(crate) struct ForgeHubView {
     steward_repo_key: Option<String>,
 
     create_mode: CreateComposerMode,
+    ai_review_running: bool,
+    ai_draft_running: bool,
+    drafted_pr_proposal: Option<(u64, String, String)>,
+    draft_proposal_seq: u64,
     pending_merge: Option<PendingMergeConfirmation>,
     pending_fork_preview: Option<PendingForkPreviewConfirmation>,
 
@@ -318,6 +324,10 @@ impl ForgeHubView {
             steward_saving: false,
             steward_repo_key: None,
             create_mode: CreateComposerMode::None,
+            ai_review_running: false,
+            ai_draft_running: false,
+            drafted_pr_proposal: None,
+            draft_proposal_seq: 0,
             pending_merge: None,
             pending_fork_preview: None,
             workspace_meta_cache: HashMap::new(),
@@ -360,6 +370,9 @@ impl ForgeHubView {
         self.clear_all_caches();
         self.clear_displayed_workspace_state();
         self.create_mode = CreateComposerMode::None;
+        self.ai_review_running = false;
+        self.ai_draft_running = false;
+        self.drafted_pr_proposal = None;
         self.pending_merge = None;
         self.pending_fork_preview = None;
         self.active_preview = None;
@@ -1545,6 +1558,9 @@ impl ForgeHubView {
             steward_loading: self.steward_loading,
             steward_saving: self.steward_saving,
             create_mode: self.create_mode,
+            ai_review_running: self.ai_review_running,
+            ai_draft_running: self.ai_draft_running,
+            drafted_pr_proposal: self.drafted_pr_proposal.clone(),
             pending_merge: self.pending_merge.clone(),
             pending_fork_preview: self.pending_fork_preview.clone(),
         }
@@ -1608,6 +1624,11 @@ impl ForgeHubView {
                 thread_id,
                 resolved,
             } => self.set_review_thread_resolved(pr_number, thread_id, resolved, cx),
+            ForgeHubCommand::HandoffAddressReview => self.handoff_address_review(cx),
+            ForgeHubCommand::HandoffResolveConflicts => self.handoff_resolve_conflicts(cx),
+            ForgeHubCommand::RunDeepAiPrReview { deep_multi_expert } => {
+                self.run_deep_ai_pr_review(deep_multi_expert, cx);
+            }
             ForgeHubCommand::OpenMergeModal => {
                 if let Some(detail) = self.selected_pr_detail.as_ref() {
                     self.pending_merge = Some(PendingMergeConfirmation {
@@ -1811,6 +1832,7 @@ impl ForgeHubView {
                 self.create_mode = CreateComposerMode::None;
                 cx.notify();
             }
+            ForgeHubCommand::DraftPrWithAi => self.draft_pr_with_ai(cx),
             ForgeHubCommand::SubmitCreate { title, body, draft } => {
                 self.submit_create_composer(title, body, draft, cx);
             }
@@ -3840,6 +3862,194 @@ impl ForgeHubView {
             workspace_id: ws_id,
             prompt,
         });
+    }
+
+    fn handoff_address_review(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        let Some(detail) = self.selected_pr_detail.as_ref() else {
+            return;
+        };
+        let prompt = build_address_review_prompt(&detail.summary, &detail.review_threads);
+        cx.emit(ForgeHubEvent::StartSessionWithPrompt {
+            workspace_id: ws_id,
+            prompt,
+        });
+    }
+
+    fn handoff_resolve_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        let Some(detail) = self.selected_pr_detail.as_ref() else {
+            return;
+        };
+        let prompt = build_resolve_conflicts_prompt(&detail.summary);
+        cx.emit(ForgeHubEvent::StartSessionWithPrompt {
+            workspace_id: ws_id,
+            prompt,
+        });
+    }
+
+    fn run_deep_ai_pr_review(&mut self, deep_multi_expert: bool, cx: &mut Context<Self>) {
+        if self.ai_review_running {
+            return;
+        }
+        let Some(detail) = self.selected_pr_detail.as_ref() else {
+            return;
+        };
+        let repo = detail.summary.repo.clone();
+        let pr_number = detail.summary.number;
+        let repo_key = repo.repo_key();
+        let ws_id = self.workspace_id.clone();
+
+        self.ai_review_running = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let outcome = backend
+                .forge()
+                .run_ai_pr_review(RunAiPrReviewInput {
+                    workspace_id: ws_id,
+                    repo: Some(repo),
+                    pr_number,
+                    strictness: Some(if deep_multi_expert {
+                        ReviewStrictness::DeepMultiExpert
+                    } else {
+                        ReviewStrictness::Standard
+                    }),
+                    force_re_review: true,
+                    publish_mode: Some(AutomationRuleMode::DraftOrAsk),
+                    changed_files_filter: Vec::new(),
+                })
+                .await?;
+            let drafts = backend
+                .forge()
+                .list_review_drafts(repo_key, pr_number)
+                .await
+                .unwrap_or_default();
+            Ok::<_, vibex_backend::BackendError>((outcome, drafts))
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_review_running = false;
+                match result {
+                    Ok(Ok((outcome, drafts))) => {
+                        let count = outcome.findings.len();
+                        let staged = outcome.staged_draft_ids.len();
+                        if view.selected_pr_number == Some(pr_number) {
+                            view.selected_pr_drafts = drafts.clone();
+                            if staged > 0 {
+                                view.pr_sub_tab = PrSubTab::Files;
+                            }
+                        }
+                        if let Some(cached) =
+                            view.pr_detail_cache.get_mut(&(outcome.repo_key.clone(), pr_number))
+                        {
+                            cached.drafts = drafts;
+                        }
+                        let msg = if count == 0 {
+                            locale::text(
+                                "AI deep review complete: no blocking issues found",
+                                "AI 深度评审完成：未发现阻塞问题",
+                                "AI 深度評審完成：未發現阻塞問題",
+                            )
+                            .to_string()
+                        } else {
+                            let en = format!(
+                                "AI deep review staged {staged} draft note(s) from {count} finding(s)"
+                            );
+                            let zh = format!(
+                                "AI 深度评审发现 {count} 个问题，已暂存 {staged} 条本地评审批注"
+                            );
+                            let tw = format!(
+                                "AI 深度評審發現 {count} 個問題，已暫存 {staged} 條本地評審批註"
+                            );
+                            match locale::shared_locale() {
+                                vibex_ui::locale::Locale::ZhCn => zh,
+                                vibex_ui::locale::Locale::ZhTw => tw,
+                                _ => en,
+                            }
+                        };
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn draft_pr_with_ai(&mut self, cx: &mut Context<Self>) {
+        if self.ai_draft_running {
+            return;
+        }
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+
+        self.ai_draft_running = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .draft_change_request_description(DraftChangeRequestInput {
+                    workspace_id: ws_id,
+                    base_ref: None,
+                    head_ref: None,
+                    linked_issue_number: None,
+                    verified_tests: Vec::new(),
+                    skipped_checks: Vec::new(),
+                })
+                .await
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_draft_running = false;
+                match result {
+                    Ok(Ok(drafted)) => {
+                        view.draft_proposal_seq = view.draft_proposal_seq.saturating_add(1);
+                        view.drafted_pr_proposal =
+                            Some((view.draft_proposal_seq, drafted.title, drafted.body));
+                        view.notice_message = Some(
+                            locale::text(
+                                "AI drafted PR title and Change Readiness description",
+                                "AI 已起草 PR 标题与变更就绪说明",
+                                "AI 已起草 PR 標題與變更就緒說明",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn dispatch_selected_issue_to_bot(&mut self, cx: &mut Context<Self>) {

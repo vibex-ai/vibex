@@ -140,6 +140,10 @@ pub fn render_pr_detail(
         .find(|c| c.status == CheckRollupState::Failing)
         .and_then(|c| c.run_id);
     let ci_failing = pr.check_rollup == CheckRollupState::Failing && failing_run_id.is_some();
+    let is_conflicting = pr
+        .mergeable
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CONFLICTING") || m.eq_ignore_ascii_case("DIRTY"));
 
     let preview_active_here = snap
         .active_preview
@@ -169,6 +173,15 @@ pub fn render_pr_detail(
                     send_to_agent: true,
                 });
             },
+        ));
+    } else if is_open && is_conflicting {
+        let b_conflict = bridge.clone();
+        actions = actions.child(primary_btn(
+            locale.tr("Resolve Conflicts", "解决冲突", "解決衝突"),
+            Some(icons::git_branch()),
+            snap.busy_action,
+            theme,
+            move || b_conflict.send(ForgeHubCommand::HandoffResolveConflicts),
         ));
     } else if is_open && pr.state != ChangeRequestState::Draft {
         let b_merge = bridge.clone();
@@ -800,12 +813,22 @@ pub fn render_pr_detail(
             .tr("PR URL copied", "已复制 PR 链接", "已複製 PR 連結")
             .to_string();
         let b_merge = bridge.clone();
+        let b_deep_review = bridge.clone();
+        let b_addr_review = bridge.clone();
+        let b_resolve_conflicts = bridge.clone();
         let b_copy = bridge.clone();
         let b_open = bridge.clone();
         let b_close = bridge.clone();
 
+        let unresolved_count = detail
+            .review_threads
+            .iter()
+            .filter(|t| !t.is_resolved)
+            .count()
+            .max(pr.unresolved_thread_count as usize);
+
         let mut menu = view()
-            .w(px(210.0))
+            .w(px(236.0))
             .p(px(6.0))
             .rounded(px(12.0))
             .bg(theme.surface_elevated)
@@ -816,18 +839,88 @@ pub fn render_pr_detail(
             .gap(px(2.0))
             .on_press(|_ev: &PressEvent| {});
 
-        if ci_failing && is_open && pr.state != ChangeRequestState::Draft {
+        if is_open {
+            let ai_review_label = if snap.ai_review_running {
+                locale.tr("Running AI Review", "AI 深度评审中", "AI 深度評審中")
+            } else {
+                locale.tr("AI Deep Review", "AI 深度评审", "AI 深度評審")
+            };
+            let ai_review_running = snap.ai_review_running;
             menu = menu.child(menu_row(
-                locale.tr("Merge PR", "合并 PR", "合併 PR"),
-                icons::git_merge(),
+                ai_review_label,
+                icons::sparkles(),
                 false,
                 false,
                 theme,
                 move || {
                     signals.overflow_open.set(false);
-                    b_merge.send(ForgeHubCommand::OpenMergeModal);
+                    if !ai_review_running {
+                        b_deep_review.send(ForgeHubCommand::RunDeepAiPrReview {
+                            deep_multi_expert: true,
+                        });
+                    }
                 },
             ));
+
+            let review_label = if unresolved_count > 0 {
+                locale.tr_fmt(
+                    "Address Review ({n})",
+                    "处理评审意见 ({n})",
+                    "處理評審意見 ({n})",
+                    &[("n", unresolved_count.to_string())],
+                )
+            } else {
+                locale
+                    .tr("Address Review Comments", "处理评审意见", "處理評審意見")
+                    .to_string()
+            };
+            menu = menu.child(menu_row(
+                review_label,
+                icons::message_square(),
+                false,
+                false,
+                theme,
+                move || {
+                    signals.overflow_open.set(false);
+                    b_addr_review.send(ForgeHubCommand::HandoffAddressReview);
+                },
+            ));
+
+            if ci_failing || !is_conflicting {
+                menu = menu.child(menu_row(
+                    locale.tr("Resolve Conflicts", "解决合并冲突", "解決合併衝突"),
+                    icons::git_branch(),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.overflow_open.set(false);
+                        b_resolve_conflicts.send(ForgeHubCommand::HandoffResolveConflicts);
+                    },
+                ));
+            }
+
+            if (ci_failing || is_conflicting) && pr.state != ChangeRequestState::Draft {
+                menu = menu.child(menu_row(
+                    locale.tr("Merge PR", "合并 PR", "合併 PR"),
+                    icons::git_merge(),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.overflow_open.set(false);
+                        b_merge.send(ForgeHubCommand::OpenMergeModal);
+                    },
+                ));
+            }
+
+            menu = menu.child(
+                view()
+                    .my(px(4.0))
+                    .h(px(1.0))
+                    .w_full()
+                    .bg(theme.border_subtle),
+            );
         }
 
         menu = menu

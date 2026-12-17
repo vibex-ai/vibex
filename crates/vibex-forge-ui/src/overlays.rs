@@ -492,18 +492,38 @@ pub fn render_create_modal(
         },
     ));
 
-    modal = modal.child(form_body).child(
-        view()
-            .w_full()
-            .px(px(20.0))
-            .py(px(14.0))
-            .border_t(px(1.0))
-            .border_color(theme.border_subtle)
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .child(footer_right),
-    );
+    let mut footer_row = view()
+        .w_full()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0));
+
+    if is_pr {
+        let b_ai_draft = bridge.clone();
+        let ai_label = if snap.ai_draft_running {
+            locale.tr("Drafting", "起草中", "起草中")
+        } else {
+            locale.tr("AI Draft", "AI 起草", "AI 起草")
+        };
+        footer_row = footer_row.child(secondary_btn(
+            ai_label,
+            Some(icons::sparkles()),
+            snap.busy_action || snap.ai_draft_running,
+            theme,
+            move || b_ai_draft.send(ForgeHubCommand::DraftPrWithAi),
+        ));
+    } else {
+        footer_row = footer_row.child(view());
+    }
+
+    footer_row = footer_row.child(footer_right);
+
+    modal = modal.child(form_body).child(footer_row);
 
     modal_scrim(theme, modal, move || {
         b_close_bg.send(ForgeHubCommand::CloseCreateModal)

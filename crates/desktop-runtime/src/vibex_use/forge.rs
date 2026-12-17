@@ -9,12 +9,13 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vibex_core::{
-    AddForgeReactionInput, BotOfferCard, ChangeRequestListQuery, CiRunListQuery,
-    CreateChangeRequestInput, EffectiveBotRepoAccess, ForgeEntityKind, ForgeLinkSource,
-    ForgeLinkStrength, ForgeReactionEmoji, ForgeReactionTargetKind, ForgeRepoRef, IssueListQuery,
-    LinkSessionForgeInput, PostCommentInput, ReplyReviewThreadInput, RerunCiInput, ReviewEvent,
+    AddForgeReactionInput, AutomationRuleMode, BotOfferCard, ChangeRequestListQuery,
+    CiRunListQuery, CreateChangeRequestInput, DraftChangeRequestInput, EffectiveBotRepoAccess,
+    ForgeEntityKind, ForgeLinkSource, ForgeLinkStrength, ForgeReactionEmoji,
+    ForgeReactionTargetKind, ForgeRepoRef, IssueListQuery, LinkSessionForgeInput, PostCommentInput,
+    ReplyReviewThreadInput, RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput,
     SetReviewThreadResolvedInput, SubmitReviewInput, UpdateForgeEntityInput, VibexError,
-    VibexResult, VibexSessionId, VibexUseActor, VibexUseTool,
+    VibexResult, VibexSessionId, VibexUseActor, VibexUseTool, WorkspaceId,
 };
 use vibex_forge::{infer_forge_kind, normalize_forge_host};
 
@@ -70,6 +71,10 @@ impl VibexUseService {
             VibexUseTool::ForgeSubmitReview => self.forge_submit_review(actor, arguments).await,
             VibexUseTool::ForgeCreatePr => self.forge_create_pr(actor, arguments).await,
             VibexUseTool::ForgeRerunCi => self.forge_rerun_ci(actor, arguments).await,
+            VibexUseTool::ForgeRunAiReview => self.forge_run_ai_review(actor, arguments).await,
+            VibexUseTool::ForgeDraftPrDescription => {
+                self.forge_draft_pr_description(actor, arguments).await
+            }
             _ => Err(VibexError::validation(
                 "forge_tool_unknown",
                 format!("unexpected tool '{}' routed to forge handler", tool.name()),
@@ -823,6 +828,89 @@ impl VibexUseService {
         );
         let receipt = forge.rerun_ci(&idem, input).await?;
         serde_json::to_value(receipt).map_err(internal_encode_error)
+    }
+
+    async fn forge_run_ai_review(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let raw_repo = required_string(arguments, "repo", 256)?;
+        let pr_number = required_u64(arguments, "prNumber")?;
+        let strictness = optional_string(arguments, "strictness", 32).and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "standard" => Some(ReviewStrictness::Standard),
+                "deep_multi_expert" | "deep" | "multi_expert" => {
+                    Some(ReviewStrictness::DeepMultiExpert)
+                }
+                _ => None,
+            }
+        });
+        let requested_publish_mode = optional_string(arguments, "publishMode", 32).and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "off" => Some(AutomationRuleMode::Off),
+                "draft_or_ask" | "draft" => Some(AutomationRuleMode::DraftOrAsk),
+                "auto" => Some(AutomationRuleMode::Auto),
+                _ => None,
+            }
+        });
+        let force_re_review = optional_bool(arguments, "forceReReview", false);
+        let changed_files_filter = optional_string_vec(arguments, "changedFilesFilter");
+
+        let (forge, repo, access, _bot) = self.resolve_forge_access(actor, &raw_repo, false)?;
+        // Enforce access level: only `policy_auto_write` may publish `ReviewEvent::Comment`
+        // directly to GitHub; read-only / `ask_to_write` bots downgrade `Auto` to `DraftOrAsk`.
+        let effective_publish_mode = match requested_publish_mode {
+            Some(AutomationRuleMode::Auto) if !access.access_level.can_auto_write() => {
+                Some(AutomationRuleMode::DraftOrAsk)
+            }
+            None if !access.access_level.can_auto_write() => Some(AutomationRuleMode::DraftOrAsk),
+            other => other,
+        };
+
+        let outcome = forge
+            .run_ai_pr_review(RunAiPrReviewInput {
+                workspace_id: None,
+                repo: Some(repo),
+                pr_number,
+                strictness,
+                publish_mode: effective_publish_mode,
+                force_re_review,
+                changed_files_filter,
+            })
+            .await?;
+        serde_json::to_value(outcome).map_err(internal_encode_error)
+    }
+
+    async fn forge_draft_pr_description(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &Value,
+    ) -> VibexResult<Value> {
+        let forge = self.require_forge()?;
+        let _ = self.require_bot_context(actor)?;
+        let raw_workspace_id = required_string(arguments, "workspaceId", 128)?;
+        let workspace_id = WorkspaceId::parse(&raw_workspace_id)?;
+        let base_ref = optional_string(arguments, "baseRef", 128);
+        let head_ref = optional_string(arguments, "headRef", 128);
+        let linked_issue_number = arguments
+            .get("linkedIssueNumber")
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0);
+        let verified_tests = optional_string_vec(arguments, "verifiedTests");
+        let skipped_checks = optional_string_vec(arguments, "skippedChecks");
+
+        let outcome = forge
+            .draft_change_request_description(DraftChangeRequestInput {
+                workspace_id,
+                base_ref,
+                head_ref,
+                linked_issue_number,
+                verified_tests,
+                skipped_checks,
+            })
+            .await?;
+        serde_json::to_value(outcome).map_err(internal_encode_error)
     }
 }
 

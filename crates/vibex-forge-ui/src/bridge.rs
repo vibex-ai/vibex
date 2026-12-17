@@ -308,6 +308,9 @@ pub struct ForgeHubSnapshot {
     pub steward_saving: bool,
 
     pub create_mode: CreateComposerMode,
+    pub ai_review_running: bool,
+    pub ai_draft_running: bool,
+    pub drafted_pr_proposal: Option<(u64, String, String)>,
     pub pending_merge: Option<PendingMergeConfirmation>,
     pub pending_fork_preview: Option<PendingForkPreviewConfirmation>,
 }
@@ -372,6 +375,9 @@ impl Default for ForgeHubSnapshot {
             steward_loading: false,
             steward_saving: false,
             create_mode: CreateComposerMode::None,
+            ai_review_running: false,
+            ai_draft_running: false,
+            drafted_pr_proposal: None,
             pending_merge: None,
             pending_fork_preview: None,
         }
@@ -417,6 +423,11 @@ pub enum ForgeHubCommand {
         pr_number: u64,
         thread_id: String,
         resolved: bool,
+    },
+    HandoffAddressReview,
+    HandoffResolveConflicts,
+    RunDeepAiPrReview {
+        deep_multi_expert: bool,
     },
     OpenMergeModal,
     CancelMergeModal,
@@ -516,6 +527,7 @@ pub enum ForgeHubCommand {
 
     OpenCreateModal(CreateComposerMode),
     CloseCreateModal,
+    DraftPrWithAi,
     SubmitCreate {
         title: String,
         body: String,

@@ -8,8 +8,8 @@ use vibex_core::{
     AutomationRuleMode, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestState,
     ChangeRequestSummary, CheckRollupState, ForgeAutomationPolicyDecision, ForgeAutomationRun,
     ForgeAutomationRunStatus, ForgeCapabilities, ForgeEntityKind, ForgeIssueSummary,
-    ForgeUsageAttribution, RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding,
-    ReviewStrictness,
+    ForgeReviewThread, ForgeUsageAttribution, RedactedLogTail, RepoAutomationPolicy,
+    RepoStewardBinding, ReviewStrictness,
 };
 use vibex_locale::locale::Locale;
 
@@ -511,6 +511,86 @@ pub fn build_fix_ci_prompt(pr: &ChangeRequestSummary, log_tail: &RedactedLogTail
         log_tail.failure_categories.join(", "),
         log_tail.run_id,
         log_tail.content.trim()
+    )
+}
+
+/// Builds a structured Agent prompt for addressing unresolved PR review threads.
+pub fn build_address_review_prompt(
+    pr: &ChangeRequestSummary,
+    threads: &[ForgeReviewThread],
+) -> String {
+    let mut unresolved_lines = Vec::new();
+    for thread in threads.iter().filter(|t| !t.is_resolved).take(12) {
+        let loc = match thread.line {
+            Some(line) => format!("{}:{line}", thread.path),
+            None => thread.path.clone(),
+        };
+        let latest = thread.comments.last();
+        let author = latest
+            .map(|c| c.author_login.as_str())
+            .filter(|a| !a.is_empty())
+            .unwrap_or("reviewer");
+        let raw_body = latest.map(|c| c.body.trim()).unwrap_or("");
+        let bounded = if raw_body.len() > 400 {
+            &raw_body[..raw_body.floor_char_boundary(400)]
+        } else {
+            raw_body
+        };
+        unresolved_lines.push(format!(
+            "- `{loc}` (thread `{}` · @{author}): {}",
+            thread.id,
+            bounded.replace('\n', " ")
+        ));
+    }
+
+    let threads_section = if unresolved_lines.is_empty() {
+        "No inline review threads were pre-loaded; inspect the PR review comments and requested changes on the current branch.".to_string()
+    } else {
+        format!(
+            "Unresolved review threads ({}):\n{}",
+            unresolved_lines.len(),
+            unresolved_lines.join("\n")
+        )
+    };
+
+    format!(
+        "Address the review feedback on PR #{} (`{}` -> `{}`) in `{}`.\nURL: {}\n\n{}\n\nGuidelines:\n- Verify each review comment against the codebase before editing.\n- Apply fixes cleanly, run targeted tests/checks, and push normal follow-up commits (never force-push).\n- Summarize which comments were addressed and note any suggestions you intentionally declined with technical justification.",
+        pr.number,
+        pr.head_ref,
+        pr.base_ref,
+        pr.repo.full_name(),
+        pr.html_url,
+        threads_section
+    )
+}
+
+/// Builds a structured Agent prompt for resolving PR merge conflicts safely without force-push.
+pub fn build_resolve_conflicts_prompt(pr: &ChangeRequestSummary) -> String {
+    let base = if pr.base_ref.trim().is_empty() {
+        "main"
+    } else {
+        pr.base_ref.trim()
+    };
+    format!(
+        "Resolve merge conflicts on PR #{} (`{}` -> `{base}`) in `{}`.\nURL: {}\n\nRequired safe workflow:\n1. Ensure you are on branch `{}` and run `git fetch origin`.\n2. Run `git merge origin/{base}` to bring in upstream changes.\n3. NEVER rewrite shared PR history with `git rebase` or `git push --force` / `--force-with-lease`.\n4. Resolve all conflict markers carefully while preserving both the PR intent and upstream changes.\n5. Run targeted build/test verification, commit the merge resolution, and `git push` normally.",
+        pr.number,
+        pr.head_ref,
+        pr.repo.full_name(),
+        pr.html_url,
+        pr.head_ref
+    )
+}
+
+/// Builds a read-only Agent prompt for performing a deep multi-angle code review on a PR.
+pub fn build_deep_review_prompt(pr: &ChangeRequestSummary) -> String {
+    format!(
+        "Perform a thorough, read-only deep code review of PR #{} (`{}` -> `{}`) in `{}`.\nTitle: {}\nURL: {}\n\nReview dimensions:\n1. Correctness, edge cases, concurrency, and regressions.\n2. Security, untrusted input boundaries, permissions, and error handling.\n3. Architecture, maintainability, and test coverage.\n\nHard constraints:\n- Keep the review read-only: do NOT modify repository files or push commits.\n- NEVER submit a GitHub `APPROVE` review; only stage local review drafts or post `COMMENT` feedback with concrete file:line references.",
+        pr.number,
+        pr.head_ref,
+        pr.base_ref,
+        pr.repo.full_name(),
+        pr.title,
+        pr.html_url
     )
 }
 
@@ -1459,5 +1539,94 @@ mod tests {
             compute_repo_hub_corner_status_from_prs(&[warn_pr, fail_pr]),
             RepoHubCornerStatus::Danger
         );
+    }
+
+    #[test]
+    fn pr_handoff_prompts_enforce_review_conflict_and_readonly_rules() {
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let pr = ChangeRequestSummary {
+            repo,
+            number: 88,
+            title: "feat: deep review engine".to_string(),
+            state: ChangeRequestState::Open,
+            author_login: "dev".to_string(),
+            head_ref: "feat/m4-review".to_string(),
+            head_sha: "deadbeef".to_string(),
+            base_ref: "main".to_string(),
+            is_cross_repository: false,
+            review_decision: Some("CHANGES_REQUESTED".to_string()),
+            check_rollup: CheckRollupState::Passing,
+            checks_passed: 3,
+            checks_total: 3,
+            mergeable: Some("CONFLICTING".to_string()),
+            comment_count: 2,
+            unresolved_thread_count: 1,
+            additions: 42,
+            deletions: 7,
+            changed_files: 3,
+            html_url: "https://github.com/vibex-ai/vibex/pull/88".to_string(),
+            updated_at_ms: 1,
+            linked_session_ids: Vec::new(),
+            linked_bot_item_ids: Vec::new(),
+            linked_issue_numbers: Vec::new(),
+        };
+
+        let threads = vec![
+            ForgeReviewThread {
+                id: "thread-open".to_string(),
+                path: "crates/desktop-runtime/src/forge_review.rs".to_string(),
+                line: Some(120),
+                side: Some("RIGHT".to_string()),
+                is_resolved: false,
+                is_outdated: false,
+                comments: vec![vibex_core::ForgeComment {
+                    id: "c1".to_string(),
+                    author_login: "maintainer".to_string(),
+                    body: "Guard against empty diff patches.".to_string(),
+                    html_url: String::new(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    op_marker: None,
+                }],
+            },
+            ForgeReviewThread {
+                id: "thread-done".to_string(),
+                path: "README.md".to_string(),
+                line: Some(5),
+                side: None,
+                is_resolved: true,
+                is_outdated: false,
+                comments: vec![vibex_core::ForgeComment {
+                    id: "c2".to_string(),
+                    author_login: "bot".to_string(),
+                    body: "Already fixed.".to_string(),
+                    html_url: String::new(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    op_marker: None,
+                }],
+            },
+        ];
+
+        let review_prompt = build_address_review_prompt(&pr, &threads);
+        assert!(review_prompt.contains("thread-open"));
+        assert!(review_prompt.contains("Guard against empty diff patches."));
+        assert!(!review_prompt.contains("thread-done"));
+        assert!(review_prompt.contains("never force-push"));
+
+        let conflict_prompt = build_resolve_conflicts_prompt(&pr);
+        assert!(conflict_prompt.contains("git merge origin/main"));
+        assert!(conflict_prompt.contains("NEVER rewrite shared PR history"));
+        assert!(conflict_prompt.contains("git push --force"));
+
+        let deep_prompt = build_deep_review_prompt(&pr);
+        assert!(deep_prompt.contains("read-only"));
+        assert!(deep_prompt.contains("NEVER submit a GitHub `APPROVE`"));
     }
 }

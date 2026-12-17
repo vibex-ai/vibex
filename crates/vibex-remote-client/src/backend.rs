@@ -10608,6 +10608,33 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>> {
         self.forge_rpc(vibex_core::RemoteForgeAction::ListAutomationRuns { repo_key, limit })
     }
+
+    fn run_ai_pr_review(
+        &self,
+        input: vibex_core::RunAiPrReviewInput,
+    ) -> BackendFuture<'_, vibex_core::AiPrReviewOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::RunAiPrReview { input })
+    }
+
+    fn draft_change_request_description(
+        &self,
+        input: vibex_core::DraftChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::DraftChangeRequestOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DraftChangeRequestDescription { input })
+    }
+
+    fn list_steward_workflows(
+        &self,
+        repo_key: Option<String>,
+        active_only: bool,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListStewardWorkflows {
+            repo_key,
+            active_only,
+            limit,
+        })
+    }
 }
 
 #[cfg(test)]
