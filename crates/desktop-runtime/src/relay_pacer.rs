@@ -510,6 +510,7 @@ impl PeerPacing {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn acknowledges(&self) -> bool {
         matches!(self.mode, FlowMode::Acked)
     }
