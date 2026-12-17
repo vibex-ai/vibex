@@ -6153,6 +6153,8 @@ mod tests {
             command: None,
             env: BTreeMap::new(),
             params: serde_json::Value::Null,
+            program_preference: vibex_core::AgentProgramPreference::PreferUser,
+            resolved_origin: None,
             models: Vec::new(),
             modes: Vec::new(),
             capability_hints: Vec::new(),

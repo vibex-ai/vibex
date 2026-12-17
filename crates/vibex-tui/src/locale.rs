@@ -1237,6 +1237,7 @@ strings! {
     config_field_id => { "Id", "标识", "識別碼" },
     config_field_install => { "Install", "安装", "安裝" },
     config_field_version => { "Version", "版本", "版本" },
+    config_field_runtime => { "Runtime", "运行时", "執行環境" },
     config_field_configured => { "Configured", "已配置", "已設定" },
     config_field_models => { "Models", "模型", "模型" },
     config_field_model => { "Default model", "默认模型", "預設模型" },

@@ -7737,13 +7737,25 @@ impl AcpProcess {
                         &stderr_summary,
                     ))
                 } else {
-                    Err(VibexError::process(
+                    let exit_diag =
+                        crate::exit_diagnostics::summarize_process_exit_stderr(&stderr_summary);
+                    let mut err = VibexError::process(
                         "acp_process_exited",
                         "ACP agent process exited before returning a JSON-RPC response",
                     )
                     .with_diagnostic("method", method)
                     .with_diagnostic("command", self.command_display.clone())
-                    .with_diagnostic("stderrSummary", stderr_summary))
+                    .with_diagnostic("stderrSummary", stderr_summary);
+                    if !exit_diag.excerpt.is_empty() {
+                        err = err.with_diagnostic("stderrExcerpt", exit_diag.excerpt);
+                    }
+                    if exit_diag.kind != crate::exit_diagnostics::ProcessExitFailureKind::Generic {
+                        err = err.with_diagnostic("exitFailureKind", exit_diag.kind.as_str());
+                    }
+                    if let Some(hint) = exit_diag.recovery_hint {
+                        err = err.with_recovery_hint(hint);
+                    }
+                    Err(err)
                 }
             }
             RequestOutcome::TimedOut => Err(VibexError::process(
@@ -14829,10 +14841,10 @@ impl AcpRuntimeClient {
             agent_id: agent_id.clone(),
             adapter_id: route_key.adapter_id,
             adapter_version: adapter_identity.adapter_version,
-            adapter_binary_identity: format!(
-                "{};binary={}",
-                adapter_identity.compatibility_identity,
-                binary_identity(&config.command)
+            adapter_binary_identity: adapter_and_bridged_binary_identity(
+                &adapter_identity.compatibility_identity,
+                &config.command,
+                &non_secret_env,
             ),
             auth_source: auth_source.clone(),
             auth_source_revision,
@@ -14950,10 +14962,10 @@ impl AcpRuntimeClient {
             agent_id: profile.agent_id.clone(),
             adapter_id: route_key.adapter_id,
             adapter_version: adapter_identity.adapter_version,
-            adapter_binary_identity: format!(
-                "{};binary={}",
-                adapter_identity.compatibility_identity,
-                binary_identity(&config.command)
+            adapter_binary_identity: adapter_and_bridged_binary_identity(
+                &adapter_identity.compatibility_identity,
+                &config.command,
+                &non_secret_env,
             ),
             auth_source: RuntimeAuthSource::provider_profile(profile_id.clone()),
             auth_source_revision: profile.launch_revision(),
@@ -20086,6 +20098,26 @@ pub(super) fn append_projection_process_args(
     } else {
         args.extend(projection_args.iter().cloned());
     }
+}
+
+fn adapter_and_bridged_binary_identity(
+    compatibility_identity: &str,
+    command: &str,
+    non_secret_env: &BTreeMap<String, String>,
+) -> String {
+    let mut identity = format!(
+        "{compatibility_identity};binary={}",
+        binary_identity(command)
+    );
+    if let Some(bridged_cli) = non_secret_env
+        .get("CLAUDE_CODE_EXECUTABLE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        identity.push_str(";cli=");
+        identity.push_str(&binary_identity(bridged_cli));
+    }
+    identity
 }
 
 fn binary_identity(command: &str) -> String {
@@ -25400,6 +25432,7 @@ mod tests {
                     }),
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap();
             persist_managed_runtime(&conn, "opencode", "opencode", version, config);
@@ -34094,6 +34127,7 @@ for line in sys.stdin:
                 }),
                 env: Some(env),
                 params: None,
+                program_preference: None,
             })
             .unwrap();
     }
@@ -34184,6 +34218,7 @@ for line in sys.stdin:
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let mut config = service
@@ -47609,6 +47644,7 @@ for line in sys.stdin:
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 

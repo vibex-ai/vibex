@@ -1620,10 +1620,44 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                     agent.native_config_paths.join("\n"),
                 )
                 .actions(&actions);
+            if let Some(origin) = agent.resolved_origin.as_ref() {
+                row = row.detail(
+                    strings.config_field_runtime(),
+                    resolved_origin_summary(origin),
+                );
+            }
             row.enabled = agent.enabled;
             row
         })
         .collect()
+}
+
+fn resolved_origin_summary(origin: &vibex_core::ResolvedAgentProgramOrigin) -> String {
+    match origin {
+        vibex_core::ResolvedAgentProgramOrigin::UserCli {
+            binary_path,
+            install_method,
+            ..
+        } => format!("local CLI ({install_method:?}) · {binary_path}"),
+        vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+            cli_path,
+            cli_install_method,
+            ..
+        } => format!("local CLI ({cli_install_method:?}) + managed adapter · {cli_path}"),
+        vibex_core::ResolvedAgentProgramOrigin::ManagedCopy {
+            binary_path,
+            version,
+        } => match version.as_deref() {
+            Some(version) => format!("managed v{version} · {binary_path}"),
+            None => format!("managed · {binary_path}"),
+        },
+        vibex_core::ResolvedAgentProgramOrigin::Custom { command } => {
+            format!("custom · {command}")
+        }
+        vibex_core::ResolvedAgentProgramOrigin::Unavailable { reason } => {
+            format!("unavailable · {reason}")
+        }
+    }
 }
 
 /// What the runtime last said about one Agent's account.

@@ -125319,6 +125319,7 @@ impl VibexWorkbench {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 }))
                 .await
                 .map_err(remote_error_into_vibex)?;

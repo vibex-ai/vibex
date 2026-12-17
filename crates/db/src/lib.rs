@@ -9,25 +9,25 @@ use vibex_core::{
     AdapterDiagnostic, AgentAuthCatalog, AgentCommandConfig, AgentConfig, AgentDelegation,
     AgentDelegationId, AgentDelegationStatus, AgentDiscoveryRecord, AgentId,
     AgentManagedInstallState, AgentModelListResponse, AgentModelProviderDefaultSelection,
-    AgentModelProviderDisplayOrderEntry, AgentModelProviderFailoverEntry, AgentRetryPayload,
-    AgentSession, AgentSessionConfigProbe, AgentSessionSafety, AgentSessionState, AutomationEdge,
-    AutomationEdgeCreateRequest, AutomationEdgeId, AutomationGraph, AutomationGraphCreateRequest,
-    AutomationGraphId, AutomationGraphListRequest, AutomationGraphStatus,
-    AutomationGraphUpdateRequest, AutomationNode, AutomationNodeCreateRequest, AutomationNodeId,
-    AutomationRun, AutomationRunCreateRequest, AutomationRunId, AutomationRunListRequest,
-    AutomationRunStep, AutomationRunStepCreateRequest, AutomationRunStepId,
-    AutomationRunStepListRequest, AutomationRunStepUpdateRequest, AutomationRunUpdateRequest,
-    CorrelationId, DelegationCollaborationKind, DelegationTaskPhase, DelegationWakeMode, DeviceId,
-    ElicitationRequest, ElicitationRequestStatus, ElicitationResolution,
-    ElicitationResolutionAction, FileOperationPatchFormat, FileOperationPayload,
-    GitManagedWorktreeRecord, GitManagedWorktreeStatus, GitWorktreeDiagnostic,
-    GitWorktreeOperationCheckpoint, GitWorktreeOperationDetail, GitWorktreeOperationRecord,
-    GitWorktreeOperationStatus, GitWorktreeReadinessRecord, GitWorktreeReconciliationState, Hook,
-    HookCreateRequest, HookId, HookInstallPreview, HookInstallState, LocalHistoryImportRecord,
-    LocalHistoryKey, LocalHistoryMaterializedSession, LocalHistorySource, McpServer,
-    McpServerAgentMatrix, McpServerCreateRequest, McpServerId, McpServerProviderMatrix,
-    McpServerSecretReference, McpServerStatus, PermissionActionDetail, PermissionRequest,
-    PermissionRequestStatus, PermissionResolution, PermissionResponseKind,
+    AgentModelProviderDisplayOrderEntry, AgentModelProviderFailoverEntry, AgentProgramPreference,
+    AgentRetryPayload, AgentSession, AgentSessionConfigProbe, AgentSessionSafety,
+    AgentSessionState, AutomationEdge, AutomationEdgeCreateRequest, AutomationEdgeId,
+    AutomationGraph, AutomationGraphCreateRequest, AutomationGraphId, AutomationGraphListRequest,
+    AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationNode,
+    AutomationNodeCreateRequest, AutomationNodeId, AutomationRun, AutomationRunCreateRequest,
+    AutomationRunId, AutomationRunListRequest, AutomationRunStep, AutomationRunStepCreateRequest,
+    AutomationRunStepId, AutomationRunStepListRequest, AutomationRunStepUpdateRequest,
+    AutomationRunUpdateRequest, CorrelationId, DelegationCollaborationKind, DelegationTaskPhase,
+    DelegationWakeMode, DeviceId, ElicitationRequest, ElicitationRequestStatus,
+    ElicitationResolution, ElicitationResolutionAction, FileOperationPatchFormat,
+    FileOperationPayload, GitManagedWorktreeRecord, GitManagedWorktreeStatus,
+    GitWorktreeDiagnostic, GitWorktreeOperationCheckpoint, GitWorktreeOperationDetail,
+    GitWorktreeOperationRecord, GitWorktreeOperationStatus, GitWorktreeReadinessRecord,
+    GitWorktreeReconciliationState, Hook, HookCreateRequest, HookId, HookInstallPreview,
+    HookInstallState, LocalHistoryImportRecord, LocalHistoryKey, LocalHistoryMaterializedSession,
+    LocalHistorySource, McpServer, McpServerAgentMatrix, McpServerCreateRequest, McpServerId,
+    McpServerProviderMatrix, McpServerSecretReference, McpServerStatus, PermissionActionDetail,
+    PermissionRequest, PermissionRequestStatus, PermissionResolution, PermissionResponseKind,
     PermissionResponseOption, ProjectId, ProjectRecord, Prompt, PromptCreateRequest, PromptId,
     PromptKind, PromptStatus, PromptUsage, ProviderCapabilityProbeResult,
     ProviderHealthProbeResult, ProviderInjectionPreview, ProviderInjectionPreviewRequest,
@@ -51,8 +51,8 @@ use vibex_core::{
     TimelinePayloadDepth, TimelineRedactionState, TimelineSequenceGap, TimelineSource,
     TimelineTurnIndex, TimelineTurnIndexEntry, TimelineTurnStart, TurnExecutionAttribution,
     UserMessagePayload, VibexError, VibexExecutionId, VibexResult, VibexSessionId, WorkspaceId,
-    WorkspaceMode, WorkspaceRecord, agent_id_for_provider_kind, legacy_status_for_phase,
-    phase_for_legacy_status, unix_timestamp_ms,
+    WorkspaceMode, WorkspaceRecord, agent_id_for_provider_kind, builtin_agent_definitions,
+    legacy_status_for_phase, phase_for_legacy_status, unix_timestamp_ms,
 };
 
 mod im;
@@ -4306,9 +4306,9 @@ impl AgentConfigRepository {
                 agent_id, runtime_kind, source_kind, label_override,
                 description_override, enabled, order_index, command_json,
                 env_json, params_json, created_at_ms, updated_at_ms,
-                deleted_at_ms
+                deleted_at_ms, program_preference
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(agent_id) DO UPDATE SET
                 runtime_kind = excluded.runtime_kind,
                 source_kind = excluded.source_kind,
@@ -4320,7 +4320,8 @@ impl AgentConfigRepository {
                 env_json = excluded.env_json,
                 params_json = excluded.params_json,
                 updated_at_ms = excluded.updated_at_ms,
-                deleted_at_ms = excluded.deleted_at_ms
+                deleted_at_ms = excluded.deleted_at_ms,
+                program_preference = excluded.program_preference
             ",
             params![
                 config.agent_id.as_str(),
@@ -4335,7 +4336,8 @@ impl AgentConfigRepository {
                 json_to_db(&config.params)?,
                 config.created_at_ms,
                 config.updated_at_ms,
-                config.deleted_at_ms
+                config.deleted_at_ms,
+                config.program_preference.as_str()
             ],
         )
         .map_err(storage_err(
@@ -4356,7 +4358,7 @@ impl AgentConfigRepository {
                 SELECT agent_id, runtime_kind, source_kind, label_override,
                     description_override, enabled, order_index, command_json,
                     env_json, params_json, created_at_ms, updated_at_ms,
-                    deleted_at_ms
+                    deleted_at_ms, program_preference
                 FROM agent_configs
                 WHERE runtime_kind IN ('claude_sdk', 'codex_sdk', 'acp')
                 ORDER BY order_index ASC, agent_id ASC
@@ -4386,7 +4388,7 @@ impl AgentConfigRepository {
             SELECT agent_id, runtime_kind, source_kind, label_override,
                 description_override, enabled, order_index, command_json,
                 env_json, params_json, created_at_ms, updated_at_ms,
-                deleted_at_ms
+                deleted_at_ms, program_preference
             FROM agent_configs
             WHERE agent_id = ?1
             ",
@@ -13409,8 +13411,180 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // Recorded last; it only adds a defaulted column to the remote audit log,
     // which nothing earlier in this list reads.
     apply_remote_audit_event_count(conn, &mut applied)?;
+    apply_agent_program_preference(conn, &mut applied)?;
     apply_forge_repo_steward(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Persists each Agent's binary source preference (`prefer_user`,
+/// `prefer_managed`, `custom_command`) and backfills existing installations so
+/// upgrading users keep their current managed or custom command behavior while
+/// new installations default to preferring user-installed CLIs.
+fn apply_agent_program_preference(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 101;
+    const NAME: &str = "agent_program_preference";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start agent program preference migration transaction",
+    ))?;
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('agent_configs') WHERE name = 'program_preference'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        tx.execute_batch(
+            "ALTER TABLE agent_configs ADD COLUMN program_preference TEXT NOT NULL DEFAULT 'prefer_user';",
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add program_preference to agent_configs",
+        ))?;
+    }
+
+    let builtin_commands: HashMap<String, Option<AgentCommandConfig>> = builtin_agent_definitions()
+        .into_iter()
+        .map(|definition| (definition.id.into_string(), definition.command))
+        .collect();
+
+    let mut managed_by_agent: HashMap<String, (bool, Option<AgentCommandConfig>, Option<String>)> =
+        HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT agent_id, state_json, command_json, install_root FROM agent_managed_installations",
+            )
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to query managed installations during program_preference backfill",
+            ))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to read managed installations during program_preference backfill",
+            ))?;
+        for row in rows {
+            let (agent_id, state_json, command_json, install_root) = row.map_err(storage_err(
+                "migration_apply_failed",
+                "failed to decode managed installation during program_preference backfill",
+            ))?;
+            let usable = serde_json::from_str::<AgentManagedInstallState>(&state_json)
+                .map(|state| state.has_usable_installation())
+                .unwrap_or(false);
+            let managed_command = command_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<AgentCommandConfig>(raw).ok());
+            managed_by_agent.insert(agent_id, (usable, managed_command, install_root));
+        }
+    }
+
+    let mut updates: Vec<(String, AgentProgramPreference)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT agent_id, source_kind, command_json FROM agent_configs")
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to query agent_configs during program_preference backfill",
+            ))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to read agent_configs during program_preference backfill",
+            ))?;
+        for row in rows {
+            let (agent_id, source_kind, command_json) = row.map_err(storage_err(
+                "migration_apply_failed",
+                "failed to decode agent_configs during program_preference backfill",
+            ))?;
+            let row_command = command_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<AgentCommandConfig>(raw).ok());
+            let preference = if source_kind == "custom" {
+                AgentProgramPreference::CustomCommand
+            } else {
+                let managed = managed_by_agent.get(&agent_id);
+                let managed_usable = managed
+                    .map(|(usable, cmd, _)| *usable && cmd.is_some())
+                    .unwrap_or(false);
+                let matches_managed = managed
+                    .map(|(_, managed_cmd, install_root)| {
+                        row_command.is_none()
+                            || (managed_cmd.is_some() && row_command == *managed_cmd)
+                            || row_command
+                                .as_ref()
+                                .zip(install_root.as_deref())
+                                .is_some_and(|(cmd, root)| {
+                                    !root.trim().is_empty()
+                                        && Path::new(&cmd.command).starts_with(Path::new(root))
+                                })
+                    })
+                    .unwrap_or(false);
+                let builtin_default = builtin_commands.get(&agent_id).and_then(|cmd| cmd.as_ref());
+                if managed_usable && matches_managed {
+                    AgentProgramPreference::PreferManaged
+                } else if let Some(cmd) = row_command.as_ref()
+                    && builtin_default != Some(cmd)
+                {
+                    AgentProgramPreference::CustomCommand
+                } else {
+                    AgentProgramPreference::PreferUser
+                }
+            };
+            if preference != AgentProgramPreference::PreferUser {
+                updates.push((agent_id, preference));
+            }
+        }
+    }
+
+    for (agent_id, preference) in updates {
+        tx.execute(
+            "UPDATE agent_configs SET program_preference = ?1 WHERE agent_id = ?2",
+            params![preference.as_str(), agent_id],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to backfill agent program_preference",
+        ))?;
+    }
+
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record agent program preference migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit agent program preference migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Lets one remote audit row stand for several events.
@@ -18482,6 +18656,7 @@ fn map_agent_delegation(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDelega
 
 fn map_agent_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConfig> {
     let enabled: i64 = row.get(5)?;
+    let program_preference: String = row.get(13)?;
     Ok(AgentConfig {
         agent_id: parse_id_sql(row.get(0)?, AgentId::parse)?,
         runtime_kind: enum_from_db_sql(row.get(1)?)?,
@@ -18503,6 +18678,7 @@ fn map_agent_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConfig> {
             })?,
         env: json_from_db_sql(row.get(8)?)?,
         params: json_from_db_sql(row.get(9)?)?,
+        program_preference: AgentProgramPreference::from_db_str(&program_preference),
         created_at_ms: row.get(10)?,
         updated_at_ms: row.get(11)?,
         deleted_at_ms: row.get(12)?,
@@ -23275,6 +23451,127 @@ mod tests {
     }
 
     #[test]
+    fn migration_101_backfills_legacy_agent_program_preferences() {
+        let temp = temp_db_path("agent_program_preference_v101");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        // Simulate a pre-101 database: remove migration 101 record and drop the column
+        // (or reset all rows to 'prefer_user' and re-run migration 101).
+        conn.execute("DELETE FROM schema_migrations WHERE version = 101", [])
+            .unwrap();
+        let now = unix_timestamp_ms();
+
+        // 1. Existing managed-installed agent (`gemini`) whose command matches managed install -> PreferManaged.
+        let managed_cmd = AgentCommandConfig {
+            command: "/home/user/.vibex/agents/gemini/0.71.1/bin/gemini".to_string(),
+            args: vec!["--acp".to_string()],
+        };
+        let managed_state = AgentManagedInstallState {
+            managed: true,
+            status: vibex_core::AgentManagedInstallStatus::Installed,
+            distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Npm),
+            installed_version: Some("0.71.1".to_string()),
+            available_version: Some("0.71.1".to_string()),
+            last_error_code: None,
+            last_error_message: None,
+            updated_at_ms: Some(now),
+        };
+        conn.execute(
+            "INSERT INTO agent_managed_installations (agent_id, registry_agent_id, state_json, command_json, install_root, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "gemini",
+                "gemini",
+                serde_json::to_string(&managed_state).unwrap(),
+                serde_json::to_string(&managed_cmd).unwrap(),
+                "/home/user/.vibex/agents/gemini/0.71.1",
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_configs (agent_id, runtime_kind, source_kind, enabled, order_index, command_json, env_json, params_json, created_at_ms, updated_at_ms, program_preference)
+             VALUES (?1, 'acp', 'catalog', 1, 10, ?2, '{}', '{}', ?3, ?3, 'prefer_user')",
+            params!["gemini", serde_json::to_string(&managed_cmd).unwrap(), now],
+        )
+        .unwrap();
+
+        // 2. Existing agent (`opencode`) with a hand-edited custom command -> CustomCommand.
+        let custom_cmd = AgentCommandConfig {
+            command: "/opt/my-tools/opencode-wrapper".to_string(),
+            args: vec!["acp".to_string(), "--debug".to_string()],
+        };
+        conn.execute(
+            "INSERT INTO agent_configs (agent_id, runtime_kind, source_kind, enabled, order_index, command_json, env_json, params_json, created_at_ms, updated_at_ms, program_preference)
+             VALUES (?1, 'acp', 'builtin', 1, 20, ?2, '{}', '{}', ?3, ?3, 'prefer_user')",
+            params!["opencode", serde_json::to_string(&custom_cmd).unwrap(), now],
+        )
+        .unwrap();
+
+        // 3. Existing built-in agent (`kimi`) with default built-in command and no managed install -> PreferUser.
+        let kimi_default = builtin_agent_definitions()
+            .into_iter()
+            .find(|def| def.id.as_str() == "kimi")
+            .unwrap()
+            .command
+            .unwrap();
+        conn.execute(
+            "INSERT INTO agent_configs (agent_id, runtime_kind, source_kind, enabled, order_index, command_json, env_json, params_json, created_at_ms, updated_at_ms, program_preference)
+             VALUES (?1, 'acp', 'catalog', 1, 30, ?2, '{}', '{}', ?3, ?3, 'prefer_user')",
+            params!["kimi", serde_json::to_string(&kimi_default).unwrap(), now],
+        )
+        .unwrap();
+
+        // 4. Existing custom source agent -> CustomCommand.
+        conn.execute(
+            "INSERT INTO agent_configs (agent_id, runtime_kind, source_kind, enabled, order_index, command_json, env_json, params_json, created_at_ms, updated_at_ms, program_preference)
+             VALUES (?1, 'acp', 'custom', 1, 40, NULL, '{}', '{}', ?2, ?2, 'prefer_user')",
+            params!["my-custom-agent", now],
+        )
+        .unwrap();
+
+        let applied = apply_migrations(&mut conn).unwrap();
+        assert!(
+            applied
+                .iter()
+                .any(|item| item == "101:agent_program_preference"),
+            "expected migration 101 to apply: {applied:?}"
+        );
+
+        assert_eq!(
+            AgentConfigRepository::get(&conn, &AgentId::parse("gemini").unwrap())
+                .unwrap()
+                .unwrap()
+                .program_preference,
+            AgentProgramPreference::PreferManaged
+        );
+        assert_eq!(
+            AgentConfigRepository::get(&conn, &AgentId::parse("opencode").unwrap())
+                .unwrap()
+                .unwrap()
+                .program_preference,
+            AgentProgramPreference::CustomCommand
+        );
+        assert_eq!(
+            AgentConfigRepository::get(&conn, &AgentId::parse("kimi").unwrap())
+                .unwrap()
+                .unwrap()
+                .program_preference,
+            AgentProgramPreference::PreferUser
+        );
+        assert_eq!(
+            AgentConfigRepository::get(&conn, &AgentId::parse("my-custom-agent").unwrap())
+                .unwrap()
+                .unwrap()
+                .program_preference,
+            AgentProgramPreference::CustomCommand
+        );
+
+        cleanup_db(temp);
+    }
+
+    #[test]
     fn agent_config_and_discovery_round_trip() {
         let temp = temp_db_path("agent");
         let mut conn = open_database(&temp).unwrap();
@@ -23298,6 +23595,7 @@ mod tests {
             }),
             env,
             params: serde_json::json!({ "preset": "opencode" }),
+            program_preference: AgentProgramPreference::PreferManaged,
             created_at_ms: now,
             updated_at_ms: now,
             deleted_at_ms: None,
@@ -23305,6 +23603,7 @@ mod tests {
         AgentConfigRepository::upsert(&conn, &config).unwrap();
 
         config.enabled = false;
+        config.program_preference = AgentProgramPreference::CustomCommand;
         config.updated_at_ms = now + 1;
         AgentConfigRepository::upsert(&conn, &config).unwrap();
 
@@ -23312,6 +23611,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!loaded.enabled);
+        assert_eq!(
+            loaded.program_preference,
+            AgentProgramPreference::CustomCommand
+        );
         assert_eq!(loaded.command.unwrap().command, "opencode");
         assert_eq!(AgentConfigRepository::list(&conn).unwrap().len(), 1);
 

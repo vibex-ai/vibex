@@ -3333,11 +3333,39 @@ pub struct RemoteAgentListResponse {
 pub fn redact_agent_snapshot_for_remote(
     mut entry: crate::AgentSnapshotEntry,
 ) -> crate::AgentSnapshotEntry {
+    fn redact_path_basename(path: &mut String) {
+        if let Some(name) = path.rsplit(['/', '\\']).next()
+            && !name.is_empty()
+        {
+            *path = name.to_string();
+        }
+    }
+
     for value in entry.env.values_mut() {
         value.clear();
     }
     entry.native_config_paths.clear();
     entry.diagnostics.clear();
+    if let Some(origin) = entry.resolved_origin.as_mut() {
+        match origin {
+            crate::ResolvedAgentProgramOrigin::UserCli { binary_path, .. }
+            | crate::ResolvedAgentProgramOrigin::ManagedCopy { binary_path, .. } => {
+                redact_path_basename(binary_path);
+            }
+            crate::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                cli_path,
+                adapter_path,
+                ..
+            } => {
+                redact_path_basename(cli_path);
+                redact_path_basename(adapter_path);
+            }
+            crate::ResolvedAgentProgramOrigin::Custom { command } => {
+                redact_path_basename(command);
+            }
+            crate::ResolvedAgentProgramOrigin::Unavailable { .. } => {}
+        }
+    }
     entry
 }
 

@@ -10154,6 +10154,7 @@ impl ManagementCenter {
                         command: None,
                         env: None,
                         params: None,
+                        program_preference: None,
                     }))
                     .await
                     .map_err(crate::app::remote_error_into_vibex)?;
@@ -10358,6 +10359,7 @@ impl ManagementCenter {
                         command: None,
                         env: None,
                         params: None,
+                        program_preference: None,
                     }))
                     .await
                     .map_err(crate::app::remote_error_into_vibex)?;
@@ -10393,6 +10395,7 @@ impl ManagementCenter {
                             command: None,
                             env: None,
                             params: None,
+                            program_preference: None,
                         }))
                         .await
                         .map_err(crate::app::remote_error_into_vibex)?;
@@ -10523,6 +10526,7 @@ impl ManagementCenter {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 }))
                 .await
                 .map_err(crate::app::remote_error_into_vibex)?;
@@ -10673,6 +10677,56 @@ impl ManagementCenter {
         );
     }
 
+    fn set_agent_program_preference(
+        &mut self,
+        agent_id: String,
+        preference: vibex_core::AgentProgramPreference,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(parsed_agent_id) = AgentId::parse(agent_id.clone()) else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let active_locale = locale::current_locale();
+        self.begin_simple_task(
+            ManagementMutation::AgentToggle(format!("pref:{agent_id}")),
+            cx,
+            async move {
+                let providers = backend.management();
+                providers
+                    .update_agent_config(MutationRequest::new(AgentUpdateConfigRequest {
+                        agent_id: parsed_agent_id.clone(),
+                        added: None,
+                        enabled: None,
+                        label_override: None,
+                        description_override: None,
+                        order_index: None,
+                        command: None,
+                        env: None,
+                        params: None,
+                        program_preference: Some(preference),
+                    }))
+                    .await
+                    .map_err(crate::app::remote_error_into_vibex)?;
+                let _ = providers
+                    .refresh_agent_snapshot(vibex_core::AgentRefreshSnapshotRequest {
+                        agent_id: parsed_agent_id,
+                        cwd_scope: None,
+                    })
+                    .await;
+                Ok(management_locale_text_for(
+                    active_locale,
+                    "Agent source preference updated",
+                    "Agent 启动来源偏好已更新",
+                    "Agent 啟動來源偏好已更新",
+                )
+                .to_string())
+            },
+        );
+    }
+
     fn discover_local_agents(&mut self, cx: &mut Context<Self>) {
         let candidates = self
             .snapshot
@@ -10714,6 +10768,7 @@ impl ManagementCenter {
                         command: None,
                         env: None,
                         params: None,
+                        program_preference: None,
                     }))
                     .await
                     .map_err(crate::app::remote_error_into_vibex)?;
@@ -10736,6 +10791,7 @@ impl ManagementCenter {
                             command: None,
                             env: None,
                             params: None,
+                            program_preference: None,
                         }))
                         .await
                         .map_err(crate::app::remote_error_into_vibex)?;
@@ -10776,6 +10832,7 @@ impl ManagementCenter {
                             command: None,
                             env: None,
                             params: None,
+                            program_preference: None,
                         }))
                         .await
                         .map_err(crate::app::remote_error_into_vibex)?;
@@ -10859,6 +10916,7 @@ impl ManagementCenter {
                             command: None,
                             env: None,
                             params: None,
+                            program_preference: None,
                         }))
                         .await
                         .map_err(crate::app::remote_error_into_vibex)?;
@@ -28399,8 +28457,12 @@ impl ManagementCenter {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &agent.managed_install;
+        let origin_summary = agent
+            .resolved_origin
+            .as_ref()
+            .map(management_resolved_origin_summary);
         if !state.managed {
-            let content = v_flex()
+            let mut content = v_flex()
                 .w_full()
                 .gap_2()
                 .child(
@@ -28430,6 +28492,28 @@ impl ManagementCenter {
                             "Vibex 使用此 Agent 在 PATH 中已有的 CLI。",
                         )),
                 );
+            if let Some((origin_label, origin_detail)) = origin_summary {
+                content =
+                    content.child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(div().text_xs().text_color(cx.theme().foreground).child(
+                                format!(
+                                    "{}: {origin_label}",
+                                    management_locale_text("Active source", "当前来源", "目前來源")
+                                ),
+                            ))
+                            .when_some(origin_detail, |col, detail| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(detail),
+                                )
+                            }),
+                    );
+            }
             return management_card_with_icon(
                 management_locale_text("Agent installation", "Agent 安装", "Agent 安裝"),
                 management_locale_text(
@@ -28524,6 +28608,114 @@ impl ManagementCenter {
                         }),
                 ),
         );
+        if let Some((origin_label, origin_detail)) = origin_summary {
+            content = content.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "{}: {origin_label}",
+                                management_locale_text("Active source", "当前来源", "目前來源")
+                            )),
+                    )
+                    .when_some(origin_detail, |col, detail| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail),
+                        )
+                    }),
+            );
+        }
+        let pending = mutation.is_some();
+        if agent.source_kind == vibex_core::AgentSourceKind::Builtin {
+            let prefer_user =
+                agent.program_preference == vibex_core::AgentProgramPreference::PreferUser;
+            let prefer_managed =
+                agent.program_preference == vibex_core::AgentProgramPreference::PreferManaged;
+            content = content.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(management_locale_text(
+                                "Runtime preference",
+                                "运行时偏好",
+                                "執行環境偏好",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child({
+                                let button = Button::new(SharedString::from(format!(
+                                    "management-agent-pref-user-{id}"
+                                )))
+                                .small()
+                                .label(management_locale_text(
+                                    "Prefer local",
+                                    "优先本机",
+                                    "優先本機",
+                                ))
+                                .disabled(pending || prefer_user)
+                                .on_click(cx.listener({
+                                    let id = id.clone();
+                                    move |this, _, _, cx| {
+                                        this.set_agent_program_preference(
+                                            id.clone(),
+                                            vibex_core::AgentProgramPreference::PreferUser,
+                                            cx,
+                                        )
+                                    }
+                                }));
+                                if prefer_user {
+                                    button.primary()
+                                } else {
+                                    button.secondary()
+                                }
+                            })
+                            .child({
+                                let button = Button::new(SharedString::from(format!(
+                                    "management-agent-pref-managed-{id}"
+                                )))
+                                .small()
+                                .label(management_locale_text(
+                                    "Prefer managed",
+                                    "优先托管",
+                                    "優先託管",
+                                ))
+                                .disabled(pending || prefer_managed)
+                                .on_click(cx.listener({
+                                    let id = id.clone();
+                                    move |this, _, _, cx| {
+                                        this.set_agent_program_preference(
+                                            id.clone(),
+                                            vibex_core::AgentProgramPreference::PreferManaged,
+                                            cx,
+                                        )
+                                    }
+                                }));
+                                if prefer_managed {
+                                    button.primary()
+                                } else {
+                                    button.secondary()
+                                }
+                            }),
+                    ),
+            );
+        }
         if let Some(error) = state.last_error_message.as_deref() {
             content = content.child(
                 div()
@@ -28532,7 +28724,6 @@ impl ManagementCenter {
                     .child(error.to_string()),
             );
         }
-        let pending = mutation.is_some();
         let mut actions = h_flex().w_full().justify_end().gap_2();
         if needs_install {
             actions = actions.child(management_detail_icon_action(
@@ -44033,6 +44224,89 @@ fn management_managed_install_status_label(
         vibex_core::AgentManagedInstallStatus::Uninstalling => {
             management_locale_text("Uninstalling", "卸载中", "解除安裝中")
         }
+    }
+}
+
+fn management_cli_install_method_label(method: vibex_core::CliInstallMethod) -> &'static str {
+    match method {
+        vibex_core::CliInstallMethod::Homebrew => "Homebrew",
+        vibex_core::CliInstallMethod::NpmGlobal => "npm",
+        vibex_core::CliInstallMethod::PnpmGlobal => "pnpm",
+        vibex_core::CliInstallMethod::UvTool => "uv",
+        vibex_core::CliInstallMethod::Cargo => "Cargo",
+        vibex_core::CliInstallMethod::Scoop => "Scoop",
+        vibex_core::CliInstallMethod::Winget => "winget",
+        vibex_core::CliInstallMethod::VendorScript => {
+            management_locale_text("Official installer", "官方安装脚本", "官方安裝腳本")
+        }
+        vibex_core::CliInstallMethod::SystemPath => "PATH",
+        vibex_core::CliInstallMethod::VibexManaged => {
+            management_locale_text("Vibex managed", "Vibex 托管", "Vibex 託管")
+        }
+        vibex_core::CliInstallMethod::Unknown => management_locale_text("Local", "本机", "本機"),
+    }
+}
+
+fn management_resolved_origin_summary(
+    origin: &vibex_core::ResolvedAgentProgramOrigin,
+) -> (String, Option<String>) {
+    match origin {
+        vibex_core::ResolvedAgentProgramOrigin::UserCli {
+            binary_path,
+            install_method,
+            ..
+        } => (
+            format!(
+                "{} ({})",
+                management_locale_text("Local CLI", "本机 CLI", "本機 CLI"),
+                management_cli_install_method_label(*install_method)
+            ),
+            Some(binary_path.clone()),
+        ),
+        vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+            cli_path,
+            cli_install_method,
+            ..
+        } => (
+            format!(
+                "{} ({})",
+                management_locale_text(
+                    "Local CLI + Vibex adapter",
+                    "本机 CLI + Vibex 适配器",
+                    "本機 CLI + Vibex 介面卡"
+                ),
+                management_cli_install_method_label(*cli_install_method)
+            ),
+            Some(cli_path.clone()),
+        ),
+        vibex_core::ResolvedAgentProgramOrigin::ManagedCopy {
+            binary_path,
+            version,
+        } => {
+            let label = match version.as_deref() {
+                Some(version) => format!(
+                    "{} (v{version})",
+                    management_locale_text(
+                        "Vibex managed copy",
+                        "Vibex 托管副本",
+                        "Vibex 託管副本"
+                    )
+                ),
+                None => {
+                    management_locale_text("Vibex managed copy", "Vibex 托管副本", "Vibex 託管副本")
+                        .to_string()
+                }
+            };
+            (label, Some(binary_path.clone()))
+        }
+        vibex_core::ResolvedAgentProgramOrigin::Custom { command } => (
+            management_locale_text("Custom command", "自定义命令", "自訂命令").to_string(),
+            Some(command.clone()),
+        ),
+        vibex_core::ResolvedAgentProgramOrigin::Unavailable { reason } => (
+            management_locale_text("Unavailable", "不可用", "不可用").to_string(),
+            Some(reason.clone()),
+        ),
     }
 }
 

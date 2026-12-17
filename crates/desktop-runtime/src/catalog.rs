@@ -1492,6 +1492,7 @@ mod tests {
                 }),
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         provider_config
@@ -1512,6 +1513,7 @@ mod tests {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap();
         }
@@ -1688,6 +1690,7 @@ mod tests {
                 }),
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let provider = Arc::new(CountingProvider {
@@ -1808,6 +1811,7 @@ mod tests {
                 }),
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         provider_config

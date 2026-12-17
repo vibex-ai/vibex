@@ -664,6 +664,7 @@ impl Dispatch {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 });
                 self.facade
                     .management()
@@ -819,6 +820,7 @@ impl Dispatch {
                         command: None,
                         env: None,
                         params: None,
+                        program_preference: None,
                     });
                 self.facade
                     .management()
@@ -3260,6 +3262,7 @@ impl Dispatch {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             });
             self.facade.management().update_agent_config(add).await?;
             let refreshed = self
@@ -3284,6 +3287,7 @@ impl Dispatch {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 });
             self.facade.management().update_agent_config(enable).await?;
             // The runtime options are what the Agent's own CLI advertises; a
@@ -3318,6 +3322,7 @@ impl Dispatch {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
         };
         self.facade

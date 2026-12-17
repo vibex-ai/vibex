@@ -60,6 +60,7 @@ mod claude_session;
 mod codex;
 mod dialect;
 mod events;
+pub mod exit_diagnostics;
 mod goal;
 mod grok;
 mod host_fs;
@@ -100,6 +101,10 @@ pub use events::{
     AgentEventEnricher, AgentEventInput, AgentEventInputSource, CanonicalAgentEvent,
     ClaudeEventEnricher, CodexEventEnricher, NormalizedAgentEvent, PassthroughEventEnricher,
     normalize_agent_event, parse_event_locations, parse_event_meta, stable_event_correlation_id,
+};
+pub use exit_diagnostics::{
+    ExitDiagnosticSummary, ProcessExitFailureKind, strip_ansi_escapes,
+    summarize_process_exit_stderr,
 };
 pub use goal::GoalDialect;
 pub use managed_adapter::{

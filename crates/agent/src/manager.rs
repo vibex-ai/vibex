@@ -16726,6 +16726,7 @@ mod tests {
                 command: definition.command,
                 env: Default::default(),
                 params: definition.params,
+                program_preference: vibex_core::AgentProgramPreference::PreferUser,
                 created_at_ms: now,
                 updated_at_ms: now,
                 deleted_at_ms: None,

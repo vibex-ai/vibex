@@ -106,15 +106,17 @@ pub use agent_auth::{
 };
 pub use agent_config::{
     AgentCatalogListResponse, AgentCommandConfig, AgentConfig, AgentConfigStatus, AgentDefinition,
-    AgentDiscoveryRecord, AgentId, AgentInstallStatus, AgentListRequest, AgentListResponse,
-    AgentManagedDistributionKind, AgentManagedInstallState, AgentManagedInstallStatus,
-    AgentRefreshSnapshotRequest, AgentRefreshSnapshotResponse, AgentRuntimeKind,
-    AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult, AgentRuntimeStatus,
-    AgentSnapshotEntry, AgentSourceKind, AgentUpdateConfigRequest, CustomAgentCreateRequest,
-    CustomAgentDeleteRequest, USER_VISIBLE_AGENT_IDS, acp_registry_agent_id,
+    AgentDiscoveryRecord, AgentId, AgentInstallStatus, AgentLaunchClass, AgentListRequest,
+    AgentListResponse, AgentManagedDistributionKind, AgentManagedInstallState,
+    AgentManagedInstallStatus, AgentProgramPreference, AgentRefreshSnapshotRequest,
+    AgentRefreshSnapshotResponse, AgentRuntimeKind, AgentRuntimeOptionProbeRequest,
+    AgentRuntimeOptionProbeResult, AgentRuntimeStatus, AgentSnapshotEntry, AgentSourceKind,
+    AgentUpdateConfigRequest, CliInstallMethod, CustomAgentCreateRequest, CustomAgentDeleteRequest,
+    ResolvedAgentProgramOrigin, USER_VISIBLE_AGENT_IDS, acp_registry_agent_id,
     agent_id_for_provider_kind, agent_install_url, builtin_agent_definitions,
-    custom_agent_definition, is_user_visible_agent, is_user_visible_agent_source,
-    supports_native_provider_import,
+    builtin_agent_launch_class, builtin_agent_user_acp_command_candidates,
+    builtin_agent_user_native_cli_names, custom_agent_definition, is_user_visible_agent,
+    is_user_visible_agent_source, supports_native_provider_import,
 };
 pub use agent_model_source::{
     AgentModelSourceDefault, AgentModelSourceDefaultRequest, AgentModelSourceRef,

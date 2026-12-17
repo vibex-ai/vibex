@@ -261,6 +261,7 @@ mod tests {
                 }),
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let provider = Arc::new(CountingAuthProvider {

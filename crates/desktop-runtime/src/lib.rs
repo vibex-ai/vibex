@@ -31,6 +31,7 @@ mod rc_import;
 mod relay;
 mod remote_connectivity;
 mod session_terminal;
+pub mod shell_env;
 mod sidebar_organization;
 mod storage;
 mod terminal_observation;
@@ -3378,6 +3379,7 @@ impl DesktopRuntime {
             Ok(None) => {}
             Err(error) => eprintln!("vibex-network-proxy: ignored forwarded route: {error}"),
         }
+        shell_env::ensure_host_shell_search_paths_captured_async(false);
         vibex_config_switch::secrets::configure_provider_secret_store(
             provider_secret_store_config(&config),
         );
@@ -7057,6 +7059,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let runtime = DesktopRuntime::start(config.clone()).await.unwrap();
@@ -7229,6 +7232,7 @@ mod tests {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap();
         }

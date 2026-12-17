@@ -216,6 +216,22 @@ impl AgentInstallService {
         &self.root
     }
 
+    pub fn agent_program_preference(
+        &self,
+        agent_id: &AgentId,
+    ) -> vibex_core::AgentProgramPreference {
+        self.config_service
+            .agent_program_preference(agent_id)
+            .unwrap_or(vibex_core::AgentProgramPreference::PreferUser)
+    }
+
+    pub fn managed_install_root(&self, agent_id: &AgentId) -> Option<PathBuf> {
+        self.config_service
+            .managed_install_root_for_agent(agent_id)
+            .ok()
+            .flatten()
+    }
+
     /// The Agent's native interactive CLI inside its managed installation.
     ///
     /// A managed ACP installation is not only the adapter: for most Agents the
@@ -511,6 +527,10 @@ impl AgentInstallService {
             .find(|agent| agent.id == agent_id);
         let previous_added = previous_agent.as_ref().is_some_and(|agent| agent.added);
         let previous_enabled = previous_agent.as_ref().is_some_and(|agent| agent.enabled);
+        let previous_preference = previous_agent
+            .as_ref()
+            .map(|agent| agent.program_preference)
+            .unwrap_or(vibex_core::AgentProgramPreference::PreferUser);
         let now = unix_timestamp_ms();
         if let Some(record) = previous.as_ref() {
             let mut state = record.state.clone();
@@ -524,18 +544,6 @@ impl AgentInstallService {
         }
 
         let result = (|| -> VibexResult<()> {
-            self.config_service
-                .update_agent_config(AgentUpdateConfigRequest {
-                    agent_id: agent_id.clone(),
-                    added: Some(false),
-                    enabled: Some(false),
-                    label_override: None,
-                    description_override: None,
-                    order_index: None,
-                    command: None,
-                    env: None,
-                    params: None,
-                })?;
             let agent_root = self.agent_root(&agent_id)?;
             if fs::symlink_metadata(&agent_root).is_ok() {
                 remove_path(&agent_root).map_err(|error| {
@@ -548,7 +556,47 @@ impl AgentInstallService {
             }
             let mut conn = self.open_connection()?;
             apply_migrations(&mut conn)?;
-            AgentManagedInstallationRepository::delete(&conn, &agent_id)
+            AgentManagedInstallationRepository::delete(&conn, &agent_id)?;
+            drop(conn);
+
+            // Preserve the Agent when the user explicitly configured a custom
+            // command or still has a usable user-installed CLI/adapter on disk.
+            if previous_preference == vibex_core::AgentProgramPreference::CustomCommand {
+                return Ok(());
+            }
+            let resolved_after_uninstall = self
+                .config_service
+                .resolve_agent_program_for_agent(&agent_id)?;
+            if resolved_after_uninstall.origin.is_user_backed() {
+                self.config_service
+                    .update_agent_config(AgentUpdateConfigRequest {
+                        agent_id: agent_id.clone(),
+                        added: Some(previous_added),
+                        enabled: Some(previous_enabled),
+                        label_override: None,
+                        description_override: None,
+                        order_index: None,
+                        command: None,
+                        env: None,
+                        params: None,
+                        program_preference: Some(vibex_core::AgentProgramPreference::PreferUser),
+                    })?;
+            } else {
+                self.config_service
+                    .update_agent_config(AgentUpdateConfigRequest {
+                        agent_id: agent_id.clone(),
+                        added: Some(false),
+                        enabled: Some(false),
+                        label_override: None,
+                        description_override: None,
+                        order_index: None,
+                        command: None,
+                        env: None,
+                        params: None,
+                        program_preference: None,
+                    })?;
+            }
+            Ok(())
         })();
 
         if let Err(error) = result {
@@ -570,6 +618,7 @@ impl AgentInstallService {
                                     command: None,
                                     env: None,
                                     params: None,
+                                    program_preference: Some(previous_preference),
                                 })
                         });
                     if let Err(restore_error) = restore {
@@ -822,6 +871,7 @@ impl AgentInstallService {
                                 command: None,
                                 env: None,
                                 params: None,
+                                program_preference: None,
                             });
                         let _ = self.write_record(&AgentManagedInstallationRecord {
                             agent_id: agent_id.clone(),
@@ -7635,6 +7685,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 command: Some(command.clone()),
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         service

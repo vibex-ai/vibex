@@ -70,8 +70,10 @@ impl TerminalManagerSessionLauncher {
     ///
     /// The recorded argv keeps the logical command name (`gemini`, `cline`, …)
     /// so a session created before an installation moved still describes the
-    /// same command. Resolution happens here, at every launch, and only when the
-    /// Agent's managed installation currently contains a native entry point.
+    /// same command. Resolution happens here, at every launch, following the
+    /// Agent's `AgentProgramPreference` (`PreferUser` tries the user-installed
+    /// CLI first and falls back to the managed copy; `PreferManaged` tries the
+    /// managed copy first and falls back to the user CLI).
     fn prepare(&self, spec: &TerminalSessionLaunchSpec) -> (Vec<String>, Vec<(String, String)>) {
         let mut normalized_argv = spec.argv.clone();
         vibex_core::native_cli_normalize_arguments(&spec.agent_id, &mut normalized_argv);
@@ -89,34 +91,68 @@ impl TerminalManagerSessionLauncher {
             // command is already explicit; do not reinterpret it.
             return (normalized_argv, spec.env.clone());
         }
-        if let Some(launch) = managed_clis.native_cli_launch(&spec.agent_id) {
-            let mut argv = Vec::with_capacity(launch.arguments.len() + normalized_argv.len());
-            argv.push(launch.program);
-            argv.extend(launch.arguments);
-            argv.extend(normalized_argv.into_iter().skip(1));
-            let env = prepend_path_entries(spec.env.clone(), &launch.path_entries);
-            return (argv, env);
-        }
+
+        let preference = managed_clis.agent_program_preference(&spec.agent_id);
+        let managed_root = managed_clis.managed_install_root(&spec.agent_id);
         let current_path = spec
             .env
             .iter()
             .find(|(key, _)| key == "PATH")
             .map(|(_, value)| value.as_str());
-        if let Some(resolved) = resolve_user_bin_executable(
-            &spec.agent_id,
-            command,
-            user_home_dir().as_deref(),
-            current_path,
-        ) {
+
+        type PreparedTerminalLaunch = (Vec<String>, Vec<(String, String)>);
+
+        let resolve_user_launch = || -> Option<PreparedTerminalLaunch> {
+            let resolved = resolve_terminal_user_executable(
+                &spec.agent_id,
+                command,
+                user_home_dir().as_deref(),
+                current_path,
+                managed_root.as_deref(),
+            )?;
             let mut path_entries = Vec::new();
             if let Some(parent) = resolved.parent() {
                 path_entries.push(parent.to_string_lossy().into_owned());
             }
             let mut argv = Vec::with_capacity(normalized_argv.len());
             argv.push(resolved.to_string_lossy().into_owned());
-            argv.extend(normalized_argv.into_iter().skip(1));
+            argv.extend(normalized_argv.iter().skip(1).cloned());
             let env = prepend_path_entries(spec.env.clone(), &path_entries);
-            return (argv, env);
+            Some((argv, env))
+        };
+
+        let resolve_managed_launch = || -> Option<PreparedTerminalLaunch> {
+            let launch = managed_clis.native_cli_launch(&spec.agent_id)?;
+            let mut argv = Vec::with_capacity(launch.arguments.len() + normalized_argv.len());
+            argv.push(launch.program);
+            argv.extend(launch.arguments);
+            argv.extend(normalized_argv.iter().skip(1).cloned());
+            let env = prepend_path_entries(spec.env.clone(), &launch.path_entries);
+            Some((argv, env))
+        };
+
+        match preference {
+            vibex_core::AgentProgramPreference::PreferUser => {
+                if let Some(user_launch) = resolve_user_launch() {
+                    return user_launch;
+                }
+                if let Some(managed_launch) = resolve_managed_launch() {
+                    return managed_launch;
+                }
+            }
+            vibex_core::AgentProgramPreference::PreferManaged => {
+                if let Some(managed_launch) = resolve_managed_launch() {
+                    return managed_launch;
+                }
+                if let Some(user_launch) = resolve_user_launch() {
+                    return user_launch;
+                }
+            }
+            vibex_core::AgentProgramPreference::CustomCommand => {
+                if let Some(user_launch) = resolve_user_launch() {
+                    return user_launch;
+                }
+            }
         }
         (normalized_argv, spec.env.clone())
     }
@@ -190,10 +226,16 @@ fn user_home_dir() -> Option<PathBuf> {
 fn executable_names(command: &str) -> Vec<String> {
     #[cfg(windows)]
     {
-        if command.to_ascii_lowercase().ends_with(".exe") {
+        let lower = command.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
             vec![command.to_string()]
         } else {
-            vec![format!("{command}.exe"), command.to_string()]
+            vec![
+                format!("{command}.exe"),
+                format!("{command}.cmd"),
+                format!("{command}.bat"),
+                command.to_string(),
+            ]
         }
     }
     #[cfg(not(windows))]
@@ -218,6 +260,54 @@ fn executable_in_path(command: &str, path_override: Option<&str>) -> bool {
         }
     }
     false
+}
+
+fn resolve_terminal_user_executable(
+    agent_id: &AgentId,
+    command: &str,
+    home: Option<&Path>,
+    path_override: Option<&str>,
+    managed_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if command.is_empty() || command.contains('/') || command.contains('\\') {
+        return None;
+    }
+    let is_acceptable = |candidate: &Path| -> bool {
+        if !candidate.is_file() || vibex_config_switch::is_macos_gui_app_binary(candidate) {
+            return false;
+        }
+        if let Some(root) = managed_root
+            && candidate.starts_with(root)
+        {
+            return false;
+        }
+        vibex_config_switch::classify_cli_install_method(candidate, managed_root)
+            != vibex_core::CliInstallMethod::VibexManaged
+    };
+
+    if let Some(explicit_path) = path_override {
+        let names = executable_names(command);
+        for dir in std::env::split_paths(explicit_path) {
+            for name in &names {
+                let candidate = dir.join(name);
+                if is_acceptable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+
+    if let Some(resolved) =
+        vibex_config_switch::resolve_user_native_cli_path(agent_id, managed_root)
+    {
+        let path = PathBuf::from(resolved);
+        if is_acceptable(&path) {
+            return Some(path);
+        }
+    }
+
+    resolve_user_bin_executable(agent_id, command, home, None).filter(|path| is_acceptable(path))
 }
 
 /// Resolves a bare CLI name from common user installation directories when a
@@ -494,7 +584,7 @@ mod tests {
             workspace_id: vibex_core::WorkspaceId::new(),
             workspace_root: temp.path().to_string_lossy().into_owned(),
             argv: vec!["gemini".to_string(), "--model".to_string(), "m".to_string()],
-            env: Vec::new(),
+            env: vec![("PATH".to_string(), "/nonexistent".to_string())],
             title: "gemini".to_string(),
             rows: 24,
             cols: 100,
@@ -510,6 +600,130 @@ mod tests {
             .expect("a managed launch prepends its bin directories");
         assert!(path.contains("node_modules/.bin"));
         assert!(path.contains("runtimes/node"));
+    }
+
+    #[test]
+    fn terminal_launch_respects_prefer_user_and_prefer_managed() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let root = temp.path().join("managed");
+        let user_bin_dir = temp.path().join("user-bin");
+        std::fs::create_dir_all(&user_bin_dir).unwrap();
+        let user_cli_name = if cfg!(windows) {
+            "gemini.cmd"
+        } else {
+            "gemini"
+        };
+        let user_cli = user_bin_dir.join(user_cli_name);
+        std::fs::write(&user_cli, b"#!/bin/sh\n").unwrap();
+
+        let provider_config = vibex_config_switch::ProviderConfigService::new(&db_path);
+        let service = std::sync::Arc::new(
+            crate::agent_install::AgentInstallService::new(
+                &db_path,
+                &root,
+                provider_config.clone(),
+            )
+            .unwrap(),
+        );
+        let node = root.join("runtimes/node/v22.0.0/bin/node");
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, b"fixture").unwrap();
+        let install_root = root.join("agents/gemini/1.0.0-fixture");
+        let script = install_root.join("node_modules/gemini.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, b"// gemini").unwrap();
+        std::fs::create_dir_all(install_root.join("node_modules/.bin")).unwrap();
+        std::fs::write(
+            install_root.join("vibex-install.json"),
+            serde_json::json!({
+                "registryAgentId": "gemini",
+                "version": "1.0.0",
+                "fingerprint": "fixture",
+                "distributionKind": "npm",
+                "launch": {
+                    "type": "node",
+                    "node": node.to_string_lossy(),
+                    "script": "node_modules/gemini.js",
+                    "args": ["--acp"],
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            vibex_db::AgentManagedInstallationRepository::upsert(
+                &conn,
+                &vibex_db::AgentManagedInstallationRecord {
+                    agent_id: vibex_core::AgentId::parse("gemini").unwrap(),
+                    registry_agent_id: "gemini".to_string(),
+                    state: vibex_core::AgentManagedInstallState {
+                        managed: true,
+                        status: vibex_core::AgentManagedInstallStatus::Installed,
+                        distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Npm),
+                        installed_version: Some("1.0.0".to_string()),
+                        available_version: Some("1.0.0".to_string()),
+                        last_error_code: None,
+                        last_error_message: None,
+                        updated_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                    },
+                    command: Some(vibex_core::AgentCommandConfig {
+                        command: node.to_string_lossy().into_owned(),
+                        args: vec![script.to_string_lossy().into_owned(), "--acp".to_string()],
+                    }),
+                    install_root: Some(install_root.to_string_lossy().into_owned()),
+                    updated_at_ms: vibex_core::unix_timestamp_ms(),
+                },
+            )
+            .unwrap();
+        }
+        let launcher = TerminalManagerSessionLauncher::with_managed_clis(
+            TerminalManager::new(),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::terminal_observation::TerminalObservations::new(),
+            )),
+            service,
+        );
+        let spec = TerminalSessionLaunchSpec {
+            agent_id: vibex_core::AgentId::parse("gemini").unwrap(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: temp.path().to_string_lossy().into_owned(),
+            argv: vec!["gemini".to_string(), "--model".to_string(), "m".to_string()],
+            env: vec![(
+                "PATH".to_string(),
+                user_bin_dir.to_string_lossy().into_owned(),
+            )],
+            title: "gemini".to_string(),
+            rows: 24,
+            cols: 100,
+        };
+
+        // Default preference is PreferUser -> selects user CLI over managed copy.
+        let (prefer_user_argv, _) = launcher.prepare(&spec);
+        assert_eq!(prefer_user_argv[0], user_cli.to_string_lossy());
+        assert_eq!(&prefer_user_argv[1..], ["--model", "m"]);
+
+        // Switching preference to PreferManaged -> selects managed Node runtime.
+        provider_config
+            .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                agent_id: vibex_core::AgentId::parse("gemini").unwrap(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::PreferManaged),
+            })
+            .unwrap();
+        let (prefer_managed_argv, _) = launcher.prepare(&spec);
+        assert_eq!(prefer_managed_argv[0], node.to_string_lossy());
+        assert_eq!(prefer_managed_argv[1], script.to_string_lossy());
+        assert_eq!(&prefer_managed_argv[2..], ["--model", "m"]);
     }
 
     #[test]

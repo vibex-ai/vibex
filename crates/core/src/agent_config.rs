@@ -243,6 +243,121 @@ pub struct AgentDefinition {
     pub capability_hints: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProgramPreference {
+    /// Prefer a user-installed local CLI/adapter first, falling back to Vibex's managed copy.
+    #[default]
+    PreferUser,
+    /// Prefer Vibex's managed copy first, falling back to a user-installed binary if unavailable.
+    PreferManaged,
+    /// Honor the explicit user-configured command verbatim without managed override.
+    CustomCommand,
+}
+
+impl AgentProgramPreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreferUser => "prefer_user",
+            Self::PreferManaged => "prefer_managed",
+            Self::CustomCommand => "custom_command",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Self {
+        match value.trim() {
+            "prefer_managed" => Self::PreferManaged,
+            "custom_command" => Self::CustomCommand,
+            _ => Self::PreferUser,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliInstallMethod {
+    Homebrew,
+    NpmGlobal,
+    PnpmGlobal,
+    UvTool,
+    Cargo,
+    Scoop,
+    Winget,
+    VendorScript,
+    SystemPath,
+    VibexManaged,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLaunchClass {
+    /// Agent CLI speaks ACP directly (e.g. `gemini --acp`, `opencode acp`, `kimi acp`).
+    NativeAcp,
+    /// Agent uses an official ACP adapter bridging a user CLI (e.g. `claude`, `codex`).
+    AdapterBridgedCli,
+    /// Agent uses a dedicated companion ACP server binary (e.g. `zcode-acp-server`, `pi-acp`).
+    CompanionAcpServer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolvedAgentProgramOrigin {
+    #[serde(rename_all = "camelCase")]
+    UserCli {
+        binary_path: String,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        install_method: CliInstallMethod,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserCliWithManagedAdapter {
+        cli_path: String,
+        #[serde(default)]
+        cli_version: Option<String>,
+        #[serde(default)]
+        cli_install_method: CliInstallMethod,
+        adapter_path: String,
+        #[serde(default)]
+        adapter_version: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ManagedCopy {
+        binary_path: String,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Custom { command: String },
+    #[serde(rename_all = "camelCase")]
+    Unavailable { reason: String },
+}
+
+impl ResolvedAgentProgramOrigin {
+    pub fn is_available(&self) -> bool {
+        !matches!(self, Self::Unavailable { .. })
+    }
+
+    pub fn is_user_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::UserCli { .. } | Self::UserCliWithManagedAdapter { .. }
+        )
+    }
+
+    pub fn binary_path(&self) -> Option<&str> {
+        match self {
+            Self::UserCli { binary_path, .. } => Some(binary_path.as_str()),
+            Self::UserCliWithManagedAdapter { adapter_path, .. } => Some(adapter_path.as_str()),
+            Self::ManagedCopy { binary_path, .. } => Some(binary_path.as_str()),
+            Self::Custom { command } => Some(command.as_str()),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
@@ -256,6 +371,8 @@ pub struct AgentConfig {
     pub command: Option<AgentCommandConfig>,
     pub env: BTreeMap<String, String>,
     pub params: serde_json::Value,
+    #[serde(default)]
+    pub program_preference: AgentProgramPreference,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub deleted_at_ms: Option<i64>,
@@ -295,6 +412,10 @@ pub struct AgentSnapshotEntry {
     pub install_status: AgentInstallStatus,
     #[serde(default)]
     pub managed_install: AgentManagedInstallState,
+    #[serde(default)]
+    pub program_preference: AgentProgramPreference,
+    #[serde(default)]
+    pub resolved_origin: Option<ResolvedAgentProgramOrigin>,
     pub config_status: AgentConfigStatus,
     pub runtime_status: AgentRuntimeStatus,
     pub command: Option<AgentCommandConfig>,
@@ -427,6 +548,8 @@ pub struct AgentUpdateConfigRequest {
     pub command: Option<AgentCommandConfig>,
     pub env: Option<BTreeMap<String, String>>,
     pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub program_preference: Option<AgentProgramPreference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +743,16 @@ impl AgentSnapshotEntry {
                 .unwrap_or(AgentRuntimeStatus::Unknown)
         };
 
+        let program_preference = config
+            .map(|config| config.program_preference)
+            .unwrap_or_else(|| {
+                if definition.source_kind == AgentSourceKind::Custom {
+                    AgentProgramPreference::CustomCommand
+                } else {
+                    AgentProgramPreference::PreferUser
+                }
+            });
+
         Self {
             id: definition.id.clone(),
             label,
@@ -639,6 +772,8 @@ impl AgentSnapshotEntry {
             } else {
                 AgentManagedInstallState::external()
             },
+            program_preference,
+            resolved_origin: None,
             config_status,
             runtime_status,
             command,
@@ -670,6 +805,89 @@ impl AgentSnapshotEntry {
             self.install_status = AgentInstallStatus::Installed;
         }
         self.managed_install = state;
+    }
+}
+
+/// Classifies how a built-in Agent connects to ACP when resolving user-installed
+/// vs Vibex-managed binaries.
+pub fn builtin_agent_launch_class(agent_id: &AgentId) -> AgentLaunchClass {
+    match agent_id.as_str() {
+        "claude" | "codex" => AgentLaunchClass::AdapterBridgedCli,
+        "antigravity" | "zcode" | "pi" | "deepseek-harness" => AgentLaunchClass::CompanionAcpServer,
+        _ => AgentLaunchClass::NativeAcp,
+    }
+}
+
+/// Candidate user-installed interactive/native CLI binary names for an Agent.
+///
+/// Used for CLI discovery, bridging an official ACP adapter onto a user's
+/// existing CLI (`claude`, `codex`), and launching native terminal sessions.
+pub fn builtin_agent_user_native_cli_names(agent_id: &AgentId) -> &'static [&'static str] {
+    match agent_id.as_str() {
+        "antigravity" => &["agy"],
+        "claude" => &["claude"],
+        "cline" => &["cline"],
+        "codebuddy-code" => &["codebuddy"],
+        "codex" => &["codex"],
+        "copilot" => &["copilot"],
+        "cursor" => &["cursor-agent", "agent"],
+        "deepseek-harness" => &["dsh"],
+        "devin" => &["devin"],
+        "gemini" => &["gemini"],
+        "grok" => &["grok"],
+        "hermes" => &["hermes"],
+        "kimi" => &["kimi"],
+        "opencode" => &["opencode"],
+        "pi" => &["pi"],
+        "zcode" => &["zcode"],
+        _ => &[],
+    }
+}
+
+/// Ordered candidate commands for launching a user-installed ACP executable for
+/// a built-in Agent without going through `npx` or Vibex's managed directory.
+///
+/// For `AdapterBridgedCli` agents (`claude`, `codex`), these are the globally
+/// installed ACP adapter binaries (`claude-agent-acp`, `codex-acp`), not the
+/// interactive CLIs themselves. For `CompanionAcpServer` agents, these are the
+/// dedicated ACP server executables (`agy_acp_server`, `zcode-acp-server`,
+/// `pi-acp`, `deepseek-harness-acp`) so an interactive TUI CLI is never
+/// mistakenly launched as an ACP server.
+pub fn builtin_agent_user_acp_command_candidates(
+    definition: &AgentDefinition,
+) -> Vec<AgentCommandConfig> {
+    let cmd = |binary: &str, args: &[&str]| AgentCommandConfig {
+        command: binary.to_string(),
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+    };
+    match definition.id.as_str() {
+        "antigravity" => vec![cmd("agy_acp_server", &[]), cmd("agy_acp_server.par", &[])],
+        "claude" => vec![cmd("claude-agent-acp", &[])],
+        "cline" => vec![cmd("cline", &["--acp"])],
+        "codebuddy-code" => vec![cmd("codebuddy", &["--acp"])],
+        "codex" => vec![cmd("codex-acp", &[])],
+        "copilot" => vec![cmd("copilot", &["--acp"])],
+        "cursor" => vec![cmd("cursor-agent", &["acp"]), cmd("agent", &["acp"])],
+        "deepseek-harness" => vec![cmd("deepseek-harness-acp", &[])],
+        "devin" => vec![cmd("devin", &["acp"])],
+        "gemini" => vec![cmd("gemini", &["--acp"])],
+        "grok" => vec![cmd("grok", &["--no-auto-update", "agent", "stdio"])],
+        "hermes" => vec![cmd("hermes", &["acp"])],
+        "kimi" => vec![cmd("kimi", &["acp"])],
+        "opencode" => vec![cmd("opencode", &["acp"])],
+        "pi" => vec![cmd("pi-acp", &[])],
+        "zcode" => vec![cmd("zcode-acp-server", &[])],
+        _ => definition
+            .command
+            .iter()
+            .filter(|command| {
+                !matches!(
+                    command.command.as_str(),
+                    "npx" | "npx.cmd" | "uvx" | "uvx.exe"
+                )
+            })
+            .cloned()
+            .collect(),
     }
 }
 
@@ -1265,6 +1483,7 @@ mod tests {
             }),
             env: BTreeMap::new(),
             params: serde_json::json!({"connection": "acp", "custom": true}),
+            program_preference: AgentProgramPreference::CustomCommand,
             created_at_ms: 1,
             updated_at_ms: 1,
             deleted_at_ms: None,
@@ -1273,5 +1492,66 @@ mod tests {
         assert!(definition.is_user_visible());
         let snapshot = AgentSnapshotEntry::from_definition(&definition, Some(&config), None);
         assert!(snapshot.is_user_visible());
+        assert_eq!(
+            snapshot.program_preference,
+            AgentProgramPreference::CustomCommand
+        );
+    }
+
+    #[test]
+    fn program_preference_defaults_to_prefer_user_and_roundtrips_db_strings() {
+        assert_eq!(
+            AgentProgramPreference::default(),
+            AgentProgramPreference::PreferUser
+        );
+        for pref in [
+            AgentProgramPreference::PreferUser,
+            AgentProgramPreference::PreferManaged,
+            AgentProgramPreference::CustomCommand,
+        ] {
+            assert_eq!(AgentProgramPreference::from_db_str(pref.as_str()), pref);
+        }
+        assert_eq!(
+            AgentProgramPreference::from_db_str("unknown"),
+            AgentProgramPreference::PreferUser
+        );
+    }
+
+    #[test]
+    fn builtin_launch_classes_cover_all_user_visible_agents() {
+        let definitions = builtin_agent_definitions();
+        for agent_id in USER_VISIBLE_AGENT_IDS {
+            let id = AgentId::parse(*agent_id).unwrap();
+            let def = definitions.iter().find(|d| d.id == id).unwrap();
+            let candidates = builtin_agent_user_acp_command_candidates(def);
+            assert!(
+                !candidates.is_empty(),
+                "{agent_id} must expose at least one user ACP candidate command"
+            );
+            assert!(
+                !builtin_agent_user_native_cli_names(&id).is_empty(),
+                "{agent_id} must expose at least one user native CLI binary name"
+            );
+        }
+        assert_eq!(
+            builtin_agent_launch_class(&AgentId::parse("claude").unwrap()),
+            AgentLaunchClass::AdapterBridgedCli
+        );
+        assert_eq!(
+            builtin_agent_launch_class(&AgentId::parse("codex").unwrap()),
+            AgentLaunchClass::AdapterBridgedCli
+        );
+        assert_eq!(
+            builtin_agent_launch_class(&AgentId::parse("pi").unwrap()),
+            AgentLaunchClass::CompanionAcpServer
+        );
+        assert_eq!(
+            builtin_agent_launch_class(&AgentId::parse("zcode").unwrap()),
+            AgentLaunchClass::CompanionAcpServer
+        );
+        assert_eq!(
+            builtin_agent_launch_class(&AgentId::parse("gemini").unwrap()),
+            AgentLaunchClass::NativeAcp
+        );
     }
 }

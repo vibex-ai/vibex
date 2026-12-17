@@ -4193,6 +4193,7 @@ impl VibexWorkbench {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 }))
                 .await
                 .map_err(|err| format!("{}: {}", err.code, err.message))?;

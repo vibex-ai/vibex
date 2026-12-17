@@ -27,20 +27,21 @@ use vibex_core::{
     AgentModelProviderProfileSecretValueResponse,
     AgentModelProviderProfileSecretValueUpdateRequest, AgentModelProviderProfileTestRequest,
     AgentModelProviderProfileTestResult, AgentModelProviderProfileUpdateRequest,
-    AgentModelProviderSetDefaultRequest, AgentModelProviderTestStatus, AgentRefreshSnapshotRequest,
-    AgentRefreshSnapshotResponse, AgentRuntimeKind, AgentRuntimeStatus, AgentSnapshotEntry,
-    AgentUpdateConfigRequest, CustomAgentCreateRequest, CustomAgentDeleteRequest, Hook,
-    HookCreateRequest, HookDeleteRequest, HookInstallPreview, HookInstallPreviewRequest,
-    HookInstallState, HookUpdateRequest, McpSecretTarget, McpServer, McpServerAgentMatrix,
-    McpServerAgentMatrixListRequest, McpServerCreateRequest, McpServerDeleteRequest,
-    McpServerDiscoverRequest, McpServerDiscovery, McpServerDiscoveryResponse, McpServerEnvEntry,
-    McpServerForAgentListRequest, McpServerHeaderEntry, McpServerImportRequest,
-    McpServerImportResult, McpServerProviderMatrix, McpServerSecretReferenceCreateRequest,
-    McpServerSetAgentMatrixRequest, McpServerSetProviderMatrixRequest, McpServerTransportKind,
-    McpServerUpdateRequest, McpServerValidateRequest, McpServerValidationResult,
-    McpServerValidationStatus, Prompt, PromptCreateRequest, PromptDeleteRequest,
-    PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest, PromptValidateRequest,
-    PromptValidationResult, PromptValidationStatus, ProviderBindingMetadata, ProviderCapabilities,
+    AgentModelProviderSetDefaultRequest, AgentModelProviderTestStatus, AgentProgramPreference,
+    AgentRefreshSnapshotRequest, AgentRefreshSnapshotResponse, AgentRuntimeKind,
+    AgentRuntimeStatus, AgentSnapshotEntry, AgentUpdateConfigRequest, CustomAgentCreateRequest,
+    CustomAgentDeleteRequest, Hook, HookCreateRequest, HookDeleteRequest, HookInstallPreview,
+    HookInstallPreviewRequest, HookInstallState, HookUpdateRequest, McpSecretTarget, McpServer,
+    McpServerAgentMatrix, McpServerAgentMatrixListRequest, McpServerCreateRequest,
+    McpServerDeleteRequest, McpServerDiscoverRequest, McpServerDiscovery,
+    McpServerDiscoveryResponse, McpServerEnvEntry, McpServerForAgentListRequest,
+    McpServerHeaderEntry, McpServerImportRequest, McpServerImportResult, McpServerProviderMatrix,
+    McpServerSecretReferenceCreateRequest, McpServerSetAgentMatrixRequest,
+    McpServerSetProviderMatrixRequest, McpServerTransportKind, McpServerUpdateRequest,
+    McpServerValidateRequest, McpServerValidationResult, McpServerValidationStatus, Prompt,
+    PromptCreateRequest, PromptDeleteRequest, PromptUpdateRequest, PromptUsage,
+    PromptUsageRecordRequest, PromptValidateRequest, PromptValidationResult,
+    PromptValidationStatus, ProviderBindingMetadata, ProviderCapabilities,
     ProviderCapabilityProbeResult, ProviderCapabilityProbeStatus, ProviderCapabilitySummary,
     ProviderConfiguredModel, ProviderDefaultScopeKind, ProviderFailoverRecommendation,
     ProviderFailoverRecommendationReason, ProviderFailoverRecommendationRequest,
@@ -55,23 +56,23 @@ use vibex_core::{
     ProviderRunHealthProbesRequest, ProviderRunHealthProbesResult, ProviderSecretBackend,
     ProviderSecretKind, ProviderSecretReference, ProviderSecretReferenceCreateRequest,
     ProviderSecretSetupState, ProviderUsageBalance, ProviderUsageListRequest, ProviderUsageRecord,
-    ProviderUsageSummary, RequestId, ResourceAgentMatrixSourceKind, ResourceDiscoveryStatus, Skill,
-    SkillAgentMatrix, SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest,
-    SkillDiscoverRequest, SkillDiscovery, SkillDiscoveryResponse, SkillForAgentListRequest,
-    SkillImportRequest, SkillImportResult, SkillProviderMatrix, SkillSetAgentMatrixRequest,
-    SkillSetProviderMatrixRequest, SkillSourceKind, SkillUpdateRequest, SkillValidateRequest,
-    SkillValidationResult, SkillValidationStatus, VibexError, VibexResult,
-    acp_agent_catalog_entries, builtin_agent_definitions, custom_agent_definition,
-    unix_timestamp_ms,
+    ProviderUsageSummary, RequestId, ResolvedAgentProgramOrigin, ResourceAgentMatrixSourceKind,
+    ResourceDiscoveryStatus, Skill, SkillAgentMatrix, SkillAgentMatrixListRequest,
+    SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest, SkillDiscovery,
+    SkillDiscoveryResponse, SkillForAgentListRequest, SkillImportRequest, SkillImportResult,
+    SkillProviderMatrix, SkillSetAgentMatrixRequest, SkillSetProviderMatrixRequest,
+    SkillSourceKind, SkillUpdateRequest, SkillValidateRequest, SkillValidationResult,
+    SkillValidationStatus, VibexError, VibexResult, acp_agent_catalog_entries,
+    builtin_agent_definitions, custom_agent_definition, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentAuthCatalogSnapshotRepository, AgentConfigRepository,
     AgentDefaultModelProviderProfileRepository, AgentDiscoveryRepository,
-    AgentManagedInstallationRepository, AgentModelProviderDisplayOrderRepository,
-    AgentModelProviderFailoverRepository, AgentRuntimeOptionSnapshotRepository,
-    CustomAgentDefinitionRepository, HookRepository, McpServerRepository, PromptRepository,
-    PromptUsageRepository, ProviderCapabilityRepository, ProviderDefaultProfileRepository,
-    ProviderHealthRepository, ProviderInjectionPreviewRepository,
+    AgentManagedInstallationRecord, AgentManagedInstallationRepository,
+    AgentModelProviderDisplayOrderRepository, AgentModelProviderFailoverRepository,
+    AgentRuntimeOptionSnapshotRepository, CustomAgentDefinitionRepository, HookRepository,
+    McpServerRepository, PromptRepository, PromptUsageRepository, ProviderCapabilityRepository,
+    ProviderDefaultProfileRepository, ProviderHealthRepository, ProviderInjectionPreviewRepository,
     ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository,
     ProviderSecretReferenceRepository, ProviderUsageRepository, SkillRepository, apply_migrations,
     database_is_current, open_database,
@@ -86,8 +87,14 @@ mod model_source;
 mod native_export;
 mod native_import;
 mod native_surface;
+pub mod program_resolution;
 mod provider_projection;
 pub use model_gateway::*;
+pub use program_resolution::{
+    ResolvedAgentProgram, classify_cli_install_method, host_shell_search_paths,
+    is_macos_gui_app_binary, resolve_agent_program, resolve_codex_native_binary,
+    resolve_user_native_cli_path, set_host_shell_search_paths,
+};
 pub use provider_projection::*;
 pub mod secrets;
 mod skill_bundle;
@@ -199,7 +206,7 @@ impl ProviderConfigService {
         let configs = AgentConfigRepository::list(&conn)?;
         let managed_installations = AgentManagedInstallationRepository::list(&conn)?
             .into_iter()
-            .map(|record| (record.agent_id.clone(), record.state))
+            .map(|record| (record.agent_id.clone(), record))
             .collect::<HashMap<_, _>>();
         let mut discoveries =
             AgentDiscoveryRepository::latest_by_agent(&conn, DEFAULT_AGENT_CWD_SCOPE)?;
@@ -223,6 +230,51 @@ impl ProviderConfigService {
                 .collect()
         };
         Ok(AgentListResponse { agents })
+    }
+
+    pub fn agent_program_preference(
+        &self,
+        agent_id: &AgentId,
+    ) -> VibexResult<AgentProgramPreference> {
+        let conn = self.open_connection()?;
+        if let Some(config) = AgentConfigRepository::get(&conn, agent_id)? {
+            return Ok(config.program_preference);
+        }
+        if let Some(definition) = agent_definition(&conn, agent_id)?
+            && definition.source_kind == vibex_core::AgentSourceKind::Custom
+        {
+            return Ok(AgentProgramPreference::CustomCommand);
+        }
+        Ok(AgentProgramPreference::PreferUser)
+    }
+
+    pub fn resolve_agent_program_for_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> VibexResult<ResolvedAgentProgram> {
+        let conn = self.open_connection()?;
+        let definition = agent_definition(&conn, agent_id)?.ok_or_else(|| {
+            VibexError::validation("agent_not_found", "Agent was not found")
+                .with_diagnostic("agentId", agent_id.as_str())
+        })?;
+        let config = AgentConfigRepository::get(&conn, agent_id)?;
+        let managed = AgentManagedInstallationRepository::get(&conn, agent_id)?;
+        Ok(resolve_agent_program(
+            &definition,
+            config.as_ref(),
+            managed.as_ref(),
+        ))
+    }
+
+    pub fn managed_install_root_for_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> VibexResult<Option<PathBuf>> {
+        let conn = self.open_connection()?;
+        Ok(AgentManagedInstallationRepository::get(&conn, agent_id)?
+            .and_then(|record| record.install_root)
+            .filter(|root| !root.trim().is_empty())
+            .map(PathBuf::from))
     }
 
     /// Refreshes binary identities needed by descriptor-driven provider forms.
@@ -326,6 +378,7 @@ impl ProviderConfigService {
             command: Some(request.command),
             env: request.env,
             params: serde_json::json!({"connection": "acp", "custom": true}),
+            program_preference: AgentProgramPreference::CustomCommand,
             created_at_ms: now,
             updated_at_ms: now,
             deleted_at_ms: None,
@@ -334,11 +387,9 @@ impl ProviderConfigService {
         AgentConfigRepository::upsert(&conn, &config)?;
         let definition = custom_agent_definition(&config).expect("new custom Agent is active");
         self.ensure_default_acp_profile_for_agent(&conn, &definition, &config)?;
-        Ok(AgentSnapshotEntry::from_definition(
-            &definition,
-            Some(&config),
-            None,
-        ))
+        let mut snapshot = AgentSnapshotEntry::from_definition(&definition, Some(&config), None);
+        apply_resolved_program_to_snapshot(&mut snapshot, &definition, Some(&config), None);
+        Ok(snapshot)
     }
 
     pub fn delete_custom_agent(&self, request: CustomAgentDeleteRequest) -> VibexResult<()> {
@@ -396,6 +447,7 @@ impl ProviderConfigService {
         })?;
         let now = unix_timestamp_ms();
         let existing = AgentConfigRepository::get(&conn, &request.agent_id)?;
+        let managed_record = AgentManagedInstallationRepository::get(&conn, &definition.id)?;
         let created_at_ms = existing
             .as_ref()
             .map(|config| config.created_at_ms)
@@ -405,6 +457,51 @@ impl ProviderConfigService {
                 .as_ref()
                 .is_none_or(|config| config.deleted_at_ms.is_none())
         });
+        let previous_preference = existing
+            .as_ref()
+            .map(|config| config.program_preference)
+            .unwrap_or_else(|| {
+                if definition.source_kind == vibex_core::AgentSourceKind::Custom {
+                    AgentProgramPreference::CustomCommand
+                } else {
+                    AgentProgramPreference::PreferUser
+                }
+            });
+        let program_preference = if definition.source_kind == vibex_core::AgentSourceKind::Custom {
+            AgentProgramPreference::CustomCommand
+        } else if let Some(preference) = request.program_preference {
+            preference
+        } else if let Some(command) = request.command.as_ref() {
+            let matches_builtin = definition.command.as_ref() == Some(command);
+            let matches_managed = managed_record
+                .as_ref()
+                .and_then(|record| record.command.as_ref())
+                == Some(command);
+            if !matches_builtin && !matches_managed {
+                AgentProgramPreference::CustomCommand
+            } else {
+                previous_preference
+            }
+        } else {
+            previous_preference
+        };
+        let command = if let Some(command) = request.command {
+            Some(command)
+        } else if request
+            .program_preference
+            .is_some_and(|pref| pref != AgentProgramPreference::CustomCommand)
+        {
+            None
+        } else {
+            existing
+                .as_ref()
+                .and_then(|config| config.command.clone())
+                .or_else(|| {
+                    (definition.source_kind == vibex_core::AgentSourceKind::Custom)
+                        .then(|| definition.command.clone())
+                        .flatten()
+                })
+        };
         let config = AgentConfig {
             agent_id: definition.id.clone(),
             runtime_kind: definition.runtime_kind,
@@ -427,10 +524,7 @@ impl ProviderConfigService {
                 .order_index
                 .or_else(|| existing.as_ref().map(|config| config.order_index))
                 .unwrap_or(definition.order_index),
-            command: request
-                .command
-                .or_else(|| existing.as_ref().and_then(|config| config.command.clone()))
-                .or_else(|| definition.command.clone()),
+            command,
             env: request
                 .env
                 .or_else(|| existing.as_ref().map(|config| config.env.clone()))
@@ -439,6 +533,7 @@ impl ProviderConfigService {
                 .params
                 .or_else(|| existing.as_ref().map(|config| config.params.clone()))
                 .unwrap_or_else(|| definition.params.clone()),
+            program_preference,
             created_at_ms,
             updated_at_ms: now,
             deleted_at_ms: if added { None } else { Some(now) },
@@ -451,6 +546,22 @@ impl ProviderConfigService {
         if added && config.enabled && definition.runtime_kind == AgentRuntimeKind::Acp {
             self.ensure_default_acp_profile_for_agent(&conn, &definition, &config)?;
         }
+        let mut reconciled_profiles = Vec::new();
+        if added
+            && definition.runtime_kind == AgentRuntimeKind::Acp
+            && (request.program_preference.is_some() || program_preference != previous_preference)
+        {
+            let resolved =
+                resolve_agent_program(&definition, Some(&config), managed_record.as_ref());
+            if let Some(effective_command) = resolved.command.as_ref() {
+                reconciled_profiles = self.reconcile_profiles_to_command(
+                    &conn,
+                    &config.agent_id,
+                    effective_command,
+                    &resolved.extra_env,
+                )?;
+            }
+        }
         let discovery = AgentDiscoveryRepository::latest_for_agent(
             &conn,
             &config.agent_id,
@@ -458,8 +569,15 @@ impl ProviderConfigService {
         )?;
         let mut snapshot =
             AgentSnapshotEntry::from_definition(&definition, Some(&config), discovery.as_ref());
-        if let Some(record) = AgentManagedInstallationRepository::get(&conn, &config.agent_id)? {
-            snapshot.apply_managed_install_state(record.state);
+        apply_resolved_program_to_snapshot(
+            &mut snapshot,
+            &definition,
+            Some(&config),
+            managed_record.as_ref(),
+        );
+        drop(conn);
+        for profile in &reconciled_profiles {
+            self.notify_profile_saved(profile);
         }
         Ok(snapshot)
     }
@@ -477,8 +595,9 @@ impl ProviderConfigService {
             .and_then(|record| record.state.installed_version))
     }
 
-    /// Converges one built-in online Agent onto its ACP command while keeping
-    /// the user's model-provider profile ids, defaults, models and secrets.
+    /// Converges one built-in online Agent onto its effective ACP command
+    /// (respecting `AgentProgramPreference`) while keeping the user's
+    /// model-provider profile ids, defaults, models and secrets.
     pub fn reconcile_agent_acp_runtime(
         &self,
         agent_id: AgentId,
@@ -491,26 +610,74 @@ impl ProviderConfigService {
             )
             .with_diagnostic("agentId", agent_id.as_str()));
         }
-        {
-            let conn = self.open_connection()?;
-            require_agent_definition(&conn, &agent_id)?;
+        let conn = self.open_connection()?;
+        let definition = require_agent_definition(&conn, &agent_id)?;
+        let existing = AgentConfigRepository::get(&conn, &agent_id)?;
+        if existing.as_ref().is_some_and(|config| {
+            config.program_preference == AgentProgramPreference::CustomCommand
+        }) {
+            return Ok(0);
         }
-        self.update_agent_config(AgentUpdateConfigRequest {
-            agent_id: agent_id.clone(),
-            added: None,
-            enabled: None,
-            label_override: None,
-            description_override: None,
-            order_index: None,
-            command: Some(command.clone()),
-            env: None,
-            params: None,
-        })?;
+        let managed_record = AgentManagedInstallationRepository::get(&conn, &agent_id)?;
+        let (effective_command, extra_env) = if let Some(record) = managed_record.as_ref() {
+            let resolved = resolve_agent_program(&definition, existing.as_ref(), Some(record));
+            match resolved.command {
+                Some(resolved_command)
+                    if !matches!(
+                        resolved.origin,
+                        ResolvedAgentProgramOrigin::Unavailable { .. }
+                    ) =>
+                {
+                    (resolved_command, resolved.extra_env)
+                }
+                _ => (command.clone(), resolved.extra_env),
+            }
+        } else {
+            (command.clone(), std::collections::BTreeMap::new())
+        };
+        let preference = existing
+            .as_ref()
+            .map(|config| config.program_preference)
+            .unwrap_or(AgentProgramPreference::PreferUser);
+        let should_persist_command =
+            managed_record.is_none() || preference == AgentProgramPreference::PreferManaged;
+        drop(conn);
+
+        if should_persist_command {
+            self.update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: None,
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: Some(effective_command.clone()),
+                env: None,
+                params: None,
+                program_preference: Some(preference),
+            })?;
+        }
 
         let conn = self.open_connection()?;
-        let profiles = ProviderProfileRepository::list_by_agent(&conn, &agent_id, true)?;
-        let configuration_kind = agent_model_provider_kind(&agent_id);
-        let default_runtime_config = default_acp_runtime_config_for_agent(&conn, &agent_id)?;
+        let reconciled =
+            self.reconcile_profiles_to_command(&conn, &agent_id, &effective_command, &extra_env)?;
+        drop(conn);
+        for profile in &reconciled {
+            self.notify_profile_saved(profile);
+        }
+        Ok(reconciled.len())
+    }
+
+    fn reconcile_profiles_to_command(
+        &self,
+        conn: &vibex_db::DbConnection,
+        agent_id: &AgentId,
+        command: &AgentCommandConfig,
+        extra_env: &std::collections::BTreeMap<String, String>,
+    ) -> VibexResult<Vec<ProviderProfile>> {
+        let profiles = ProviderProfileRepository::list_by_agent(conn, agent_id, true)?;
+        let configuration_kind = agent_model_provider_kind(agent_id);
+        let default_runtime_config = default_acp_runtime_config_for_agent(conn, agent_id)?;
         let mut reconciled = Vec::new();
         for mut profile in profiles {
             if is_local_default_profile(&profile.id)
@@ -522,6 +689,7 @@ impl ProviderConfigService {
                 .unwrap_or_else(|| default_runtime_config.clone());
             runtime_config.command = command.command.clone();
             runtime_config.args = command.args.clone();
+            apply_bridge_env_to_acp_config(&mut runtime_config, extra_env);
             if runtime_config.modes.is_empty() {
                 runtime_config.modes = default_runtime_config.modes.clone();
             }
@@ -546,21 +714,17 @@ impl ProviderConfigService {
             profile.kind = ProviderKind::Acp;
             profile.provider_options = provider_options;
             profile.updated_at_ms = unix_timestamp_ms();
-            ProviderProfileRepository::update(&conn, &profile)?;
-            let updated = ProviderProfileRepository::get(&conn, &profile.id)?.ok_or_else(|| {
+            ProviderProfileRepository::update(conn, &profile)?;
+            let updated = ProviderProfileRepository::get(conn, &profile.id)?.ok_or_else(|| {
                 VibexError::storage(
                     "agent_acp_profile_reconcile_readback_failed",
                     "failed to read ACP provider profile after runtime reconciliation",
                 )
             })?;
-            self.sync_legacy_projection(&conn, &updated)?;
+            self.sync_legacy_projection(conn, &updated)?;
             reconciled.push(updated);
         }
-        drop(conn);
-        for profile in &reconciled {
-            self.notify_profile_saved(profile);
-        }
-        Ok(reconciled.len())
+        Ok(reconciled)
     }
 
     /// Enabling an ACP agent without any provider profile would leave sessions
@@ -651,7 +815,14 @@ impl ProviderConfigService {
                 .with_diagnostic("agentId", request.agent_id.as_str())
         })?;
         let config = AgentConfigRepository::get(&conn, &definition.id)?;
-        let snapshot = AgentSnapshotEntry::from_definition(&definition, config.as_ref(), None);
+        let managed_record = AgentManagedInstallationRepository::get(&conn, &definition.id)?;
+        let mut snapshot = AgentSnapshotEntry::from_definition(&definition, config.as_ref(), None);
+        apply_resolved_program_to_snapshot(
+            &mut snapshot,
+            &definition,
+            config.as_ref(),
+            managed_record.as_ref(),
+        );
         let cwd_scope = request
             .cwd_scope
             .filter(|scope| !scope.trim().is_empty())
@@ -688,9 +859,12 @@ impl ProviderConfigService {
         }
         let mut agent =
             AgentSnapshotEntry::from_definition(&definition, config.as_ref(), Some(&discovery));
-        if let Some(record) = AgentManagedInstallationRepository::get(&conn, &definition.id)? {
-            agent.apply_managed_install_state(record.state);
-        }
+        apply_resolved_program_to_snapshot(
+            &mut agent,
+            &definition,
+            config.as_ref(),
+            managed_record.as_ref(),
+        );
         // Version discovery is normally idempotent. Only publish a profile
         // event when reconciling the detected identity actually changed the
         // effective projection; otherwise Config Center refresh would call
@@ -3767,7 +3941,7 @@ impl ProviderConfigService {
             AgentDiscoveryRepository::latest_by_agent(&conn, DEFAULT_AGENT_CWD_SCOPE)?;
         let managed_installations = AgentManagedInstallationRepository::list(&conn)?
             .into_iter()
-            .map(|record| (record.agent_id.clone(), record.state))
+            .map(|record| (record.agent_id.clone(), record))
             .collect::<HashMap<_, _>>();
         let snapshots =
             build_agent_snapshots(definitions, configs, discoveries, &managed_installations);
@@ -4832,11 +5006,63 @@ fn find_existing_skill_by_source_uri(
         .find(|skill| skill.source_uri.as_deref() == Some(source_uri)))
 }
 
+fn apply_resolved_program_to_snapshot(
+    snapshot: &mut AgentSnapshotEntry,
+    definition: &AgentDefinition,
+    config: Option<&AgentConfig>,
+    managed_record: Option<&AgentManagedInstallationRecord>,
+) {
+    if let Some(record) = managed_record {
+        snapshot.apply_managed_install_state(record.state.clone());
+    }
+    let resolved = resolve_agent_program(definition, config, managed_record);
+    snapshot.program_preference = resolved.preference;
+    if let Some(command) = resolved.command {
+        snapshot.command = Some(command);
+    }
+    if snapshot.added
+        && matches!(
+            resolved.origin,
+            ResolvedAgentProgramOrigin::UserCli { .. }
+                | ResolvedAgentProgramOrigin::UserCliWithManagedAdapter { .. }
+                | ResolvedAgentProgramOrigin::ManagedCopy { .. }
+        )
+    {
+        snapshot.installed = true;
+        snapshot.install_status = AgentInstallStatus::Installed;
+    }
+    snapshot.resolved_origin = Some(resolved.origin);
+}
+
+fn apply_bridge_env_to_acp_config(
+    config: &mut AcpProviderConfig,
+    extra_env: &std::collections::BTreeMap<String, String>,
+) {
+    // Clear managed bridge override keys before re-applying so switching away
+    // from `UserCliWithManagedAdapter` (for example to `PreferManaged`) drops
+    // stale `CLAUDE_CODE_EXECUTABLE` bindings cleanly.
+    config
+        .env
+        .retain(|reference| reference.key.trim() != "CLAUDE_CODE_EXECUTABLE");
+    for (key, value) in extra_env {
+        config
+            .env
+            .retain(|reference| reference.key.trim() != key.as_str());
+        config.env.push(AcpProviderEnvReference {
+            key: key.clone(),
+            source: AcpProviderEnvSource::Literal,
+            value: Some(value.clone()),
+            secret_lookup_key: None,
+            redacted_hint: "Resolved user CLI executable path".to_string(),
+        });
+    }
+}
+
 fn build_agent_snapshots(
     definitions: Vec<AgentDefinition>,
     configs: Vec<AgentConfig>,
     discoveries: HashMap<AgentId, AgentDiscoveryRecord>,
-    managed_installations: &HashMap<AgentId, vibex_core::AgentManagedInstallState>,
+    managed_installations: &HashMap<AgentId, AgentManagedInstallationRecord>,
 ) -> Vec<AgentSnapshotEntry> {
     let configs_by_id = configs
         .iter()
@@ -4845,14 +5071,18 @@ fn build_agent_snapshots(
     let mut snapshots = definitions
         .iter()
         .map(|definition| {
+            let config = configs_by_id.get(&definition.id).copied();
             let mut snapshot = AgentSnapshotEntry::from_definition(
                 definition,
-                configs_by_id.get(&definition.id).copied(),
+                config,
                 discoveries.get(&definition.id),
             );
-            if let Some(state) = managed_installations.get(&definition.id) {
-                snapshot.apply_managed_install_state(state.clone());
-            }
+            apply_resolved_program_to_snapshot(
+                &mut snapshot,
+                definition,
+                config,
+                managed_installations.get(&definition.id),
+            );
             snapshot
         })
         .collect::<Vec<_>>();
@@ -5160,16 +5390,20 @@ fn resolve_agent_cli_binary(
         .or_else(|| runtime_binary.map(ToString::to_string))
 }
 
-/// Resolves an Agent command through the same PATH and runtime-manager search
-/// used by Provider discovery.
+/// Resolves an Agent command through the same PATH, login-shell, and
+/// runtime-manager search used by Provider discovery.
 pub fn resolve_binary_path(command: &str) -> Option<String> {
     let command = command.trim();
     if command.is_empty() {
         return None;
     }
+    let allow_gui_bundle = has_path_separator(command);
     binary_path_candidates(command)
         .into_iter()
-        .find(|candidate| executable_file_exists(candidate))
+        .find(|candidate| {
+            executable_file_exists(candidate)
+                && (allow_gui_bundle || !is_macos_gui_app_binary(candidate))
+        })
         .map(|candidate| candidate.to_string_lossy().to_string())
 }
 
@@ -5181,6 +5415,12 @@ fn binary_path_candidates(command: &str) -> Vec<PathBuf> {
         return candidates;
     }
     push_path_binary_candidates(&mut candidates, &mut seen, command);
+    program_resolution::push_extended_user_binary_candidates(
+        &mut candidates,
+        &mut seen,
+        command,
+        push_executable_candidate_variants,
+    );
     push_env_manager_binary_candidates(&mut candidates, &mut seen, command);
     push_home_manager_binary_candidates(&mut candidates, &mut seen, command);
     push_fixed_binary_candidates(&mut candidates, &mut seen, command);
@@ -5925,6 +6165,9 @@ fn default_acp_runtime_config_for_agent(
             .with_diagnostic("agentId", agent_id.as_str())
     })?;
     let agent_config = AgentConfigRepository::get(conn, agent_id)?;
+    let managed_record = AgentManagedInstallationRepository::get(conn, agent_id)?;
+    let resolved =
+        resolve_agent_program(&definition, agent_config.as_ref(), managed_record.as_ref());
     let preset_id = agent_config
         .as_ref()
         .map(|config| &config.params)
@@ -5951,14 +6194,20 @@ fn default_acp_runtime_config_for_agent(
             features: default_acp_preset_features(),
             disabled_tools: Vec::new(),
         });
-    if let Some(command) = agent_config
+    if let Some(command) = resolved
+        .command
         .as_ref()
-        .and_then(|agent| agent.command.as_ref())
+        .or_else(|| {
+            agent_config
+                .as_ref()
+                .and_then(|agent| agent.command.as_ref())
+        })
         .or(definition.command.as_ref())
     {
         config.command = command.command.clone();
         config.args = command.args.clone();
     }
+    apply_bridge_env_to_acp_config(&mut config, &resolved.extra_env);
     let agent_env = agent_config
         .as_ref()
         .map(|agent| &agent.env)
@@ -9611,6 +9860,7 @@ mod tests {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap_or_else(|err| panic!("enable {agent_id} failed: {err:?}"));
             assert!(snapshot.enabled, "{agent_id} should be enabled");
@@ -9702,6 +9952,7 @@ mod tests {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap();
         }
@@ -10688,6 +10939,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -10964,6 +11216,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -11839,6 +12092,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let refreshed = service
@@ -11871,6 +12125,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let removed = service
@@ -11913,6 +12168,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -11994,6 +12250,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         assert!(service.refresh_detected_agent_versions().unwrap() >= 1);
@@ -12113,6 +12370,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         service
@@ -12226,6 +12484,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -12395,6 +12654,7 @@ mod tests {
                     "/tmp/opencode-fixture".to_string(),
                 )])),
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -12427,6 +12687,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let conn = service.open_connection().unwrap();
@@ -12471,6 +12732,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -12906,6 +13168,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "configDir": cursor_home })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13006,6 +13269,7 @@ args = ["--root", "/tmp/workspace"]
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "mcpConfigDir": codex_home })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13288,6 +13552,7 @@ command = "mcp-disabled"
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "mcpConfigDir": codex_home })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13315,6 +13580,7 @@ command = "mcp-disabled"
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "mcpConfigDir": codex_home })),
+                program_preference: None,
             })
             .unwrap();
         let removed_agents = service
@@ -13363,6 +13629,7 @@ command = "mcp-disabled"
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "mcpConfigDir": opencode_home })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13426,6 +13693,7 @@ command = "mcp-disabled"
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -13490,6 +13758,7 @@ command = "mcp-disabled"
                     xdg_home.display().to_string(),
                 )])),
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -13544,6 +13813,7 @@ command = "mcp-disabled"
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "mcpConfigPath": config_path })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13598,6 +13868,7 @@ mcp_servers:
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -13663,6 +13934,7 @@ Authorization = "Bearer should-not-be-stored"
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "mcpConfigDir": codex_home })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13886,6 +14158,7 @@ Authorization = "Bearer should-not-be-stored"
                 command: None,
                 env: None,
                 params: Some(serde_json::json!({ "skillsDir": agents_home.join("skills") })),
+                program_preference: None,
             })
             .unwrap();
 
@@ -13997,6 +14270,7 @@ Authorization = "Bearer should-not-be-stored"
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 
@@ -14910,5 +15184,103 @@ mod shared_provider_probe_tests {
             gemini.wire_api,
             Some(vibex_core::ProviderModelWireApi::GoogleGenerativeAi)
         );
+    }
+
+    #[test]
+    fn reconcile_agent_acp_runtime_preserves_custom_command_and_honors_program_preference() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let service = ProviderConfigService::new(&db_path);
+        let agent_id = AgentId::parse("opencode").unwrap();
+
+        let custom_bin = dir.path().join("my-custom-opencode");
+        std::fs::write(&custom_bin, b"#!/bin/sh\n").unwrap();
+        let managed_root = dir.path().join("managed/agents/opencode/1.0.0");
+        std::fs::create_dir_all(&managed_root).unwrap();
+        let managed_bin = managed_root.join("opencode");
+        std::fs::write(&managed_bin, b"#!/bin/sh\n").unwrap();
+
+        // Install a managed copy in DB.
+        {
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            vibex_db::AgentManagedInstallationRepository::upsert(
+                &conn,
+                &vibex_db::AgentManagedInstallationRecord {
+                    agent_id: agent_id.clone(),
+                    registry_agent_id: "opencode".to_string(),
+                    state: vibex_core::AgentManagedInstallState {
+                        managed: true,
+                        status: vibex_core::AgentManagedInstallStatus::Installed,
+                        distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Binary),
+                        installed_version: Some("1.0.0".to_string()),
+                        available_version: Some("1.0.0".to_string()),
+                        last_error_code: None,
+                        last_error_message: None,
+                        updated_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                    },
+                    command: Some(AgentCommandConfig {
+                        command: managed_bin.to_string_lossy().into_owned(),
+                        args: vec!["acp".to_string()],
+                    }),
+                    install_root: Some(managed_root.to_string_lossy().into_owned()),
+                    updated_at_ms: vibex_core::unix_timestamp_ms(),
+                },
+            )
+            .unwrap();
+        }
+
+        // Setting an explicit custom command switches preference to CustomCommand and is preserved.
+        let snapshot = service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: Some(AgentCommandConfig {
+                    command: custom_bin.to_string_lossy().into_owned(),
+                    args: vec!["--custom".to_string()],
+                }),
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::CustomCommand),
+            })
+            .unwrap();
+        assert_eq!(
+            snapshot.program_preference,
+            vibex_core::AgentProgramPreference::CustomCommand
+        );
+        let custom_runtime = service.get_agent_acp_runtime_config(&agent_id).unwrap();
+        assert_eq!(custom_runtime.command, custom_bin.to_string_lossy());
+        assert_eq!(custom_runtime.args, vec!["--custom".to_string()]);
+
+        // Switching to PreferManaged switches runtime to managed copy.
+        let managed_snapshot = service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: None,
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::PreferManaged),
+            })
+            .unwrap();
+        assert_eq!(
+            managed_snapshot.program_preference,
+            vibex_core::AgentProgramPreference::PreferManaged
+        );
+        assert!(matches!(
+            managed_snapshot.resolved_origin,
+            Some(vibex_core::ResolvedAgentProgramOrigin::ManagedCopy { .. })
+        ));
+        let managed_runtime = service.get_agent_acp_runtime_config(&agent_id).unwrap();
+        assert_eq!(managed_runtime.command, managed_bin.to_string_lossy());
+        assert_eq!(managed_runtime.args, vec!["acp".to_string()]);
     }
 }
