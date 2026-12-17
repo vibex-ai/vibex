@@ -111,6 +111,7 @@ vibex-settings-ui = { path = "../../crates/vibex-settings-ui" }
 vibex-usage-ui = { path = "../../crates/vibex-usage-ui" }
 vibex-topbar-ui = { path = "../../crates/vibex-topbar-ui" }
 vibex-terminal = { path = "../../crates/terminal" }
+vibex-workspace-snapshot = { path = "../../crates/workspace-snapshot" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.23" }
