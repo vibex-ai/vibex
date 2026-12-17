@@ -1085,6 +1085,20 @@ pub fn is_runtime_startup_message(message: &str) -> bool {
         || (message.starts_with(TURN_STARTUP_HEAD) && message.ends_with(TURN_STARTUP_TAIL))
 }
 
+/// Correlation-id prefix carried by the system notice that opens a turn the
+/// Agent started on its own without a new user prompt.
+pub const AGENT_INITIATED_TURN_CORRELATION_PREFIX: &str = "vibex:agent-initiated-turn:";
+
+/// Whether a timeline item is the system notice that opens an Agent-initiated
+/// turn.
+pub fn is_agent_initiated_turn_notice(item: &TimelineItem) -> bool {
+    item.kind == TimelineItemKind::SystemNotice
+        && item
+            .provider_correlation_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(AGENT_INITIATED_TURN_CORRELATION_PREFIX))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemNoticePayload {
@@ -1716,6 +1730,7 @@ impl TimelinePayload {
 pub fn latest_timeline_turn_ended_normally(items: &[TimelineItem]) -> Option<bool> {
     let latest_boundary = items.iter().rposition(|item| {
         item.kind == TimelineItemKind::UserMessage
+            || is_agent_initiated_turn_notice(item)
             || (item.kind == TimelineItemKind::Error && item.provider_correlation_id.is_none())
     });
     let turn_items = &items[latest_boundary.unwrap_or_default()..];

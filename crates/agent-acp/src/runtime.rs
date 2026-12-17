@@ -50,13 +50,13 @@ use vibex_agent::{
     ContextBridgeService, JournaledOperation, OperationReconcileOutcome,
     PROVIDER_SELECTED_MODEL_METADATA_KEY, PreparedAttachment, PreparedProcess, ProviderEvent,
     ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
-    ProviderTurnAttachment, ProviderTurnExecutionIdentity, ResolvedInitialRuntimeSelection,
-    ResolvedRuntimeSelection, RestoreAssessment, RuntimeBackendSnapshot, RuntimeLeaseGuard,
-    RuntimeLeaseTarget, RuntimeLifecycleBackend, RuntimeLifecyclePublisher,
-    RuntimeLifecycleService, RuntimeLogContext, RuntimeLogLevel, RuntimeMetricName,
-    RuntimeMetricOperation, RuntimeMetricResult, RuntimeObservability, RuntimeSelectionResolver,
-    RuntimeSweepReport, RuntimeSwitchStrategy, SwitchIntent, SwitchTargetAssessment,
-    SwitchTargetExecutor, default_adapter_for_agent,
+    ProviderSessionEvent, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
+    ResolvedInitialRuntimeSelection, ResolvedRuntimeSelection, RestoreAssessment,
+    RuntimeBackendSnapshot, RuntimeLeaseGuard, RuntimeLeaseTarget, RuntimeLifecycleBackend,
+    RuntimeLifecyclePublisher, RuntimeLifecycleService, RuntimeLogContext, RuntimeLogLevel,
+    RuntimeMetricName, RuntimeMetricOperation, RuntimeMetricResult, RuntimeObservability,
+    RuntimeSelectionResolver, RuntimeSweepReport, RuntimeSwitchStrategy, SwitchIntent,
+    SwitchTargetAssessment, SwitchTargetExecutor, default_adapter_for_agent,
 };
 use vibex_config_switch::{
     CODEX_MODEL_PROVIDER_ID_OPTION_KEY, LegacyAgentProviderModelIdProjection,
@@ -313,6 +313,48 @@ const ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE: Duration = Duration::from_
 const ANTIGRAVITY_CONTINUATION_MAX_WAIT: Duration = Duration::from_secs(15 * 60);
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_MAX_WAIT: Duration = Duration::from_secs(3);
+/// Agent-initiated turns.
+///
+/// ACP v1 gives a prompt an end (the `session/prompt` response) but gives an
+/// Agent no way to say that a turn it started on its own — Claude Code
+/// answering a background task that finished — is over. Such a turn opens
+/// with its first output and is settled by the watchdog below:
+///
+/// - a `usage_update` that carries a cost is the turn's result; the turn ends
+///   once nothing else arrives for [`ACP_AGENT_TURN_RESULT_GRACE`];
+/// - otherwise it ends after [`ACP_AGENT_TURN_QUIET_WINDOW`] without any update
+///   while no tool call it started is still running;
+/// - a running tool call holds it open, for at most
+///   [`ACP_AGENT_TURN_TOOL_STALL_WINDOW`] without an update.
+///
+/// A prompt the user sends, an interrupt, or the attachment going away ends
+/// it at once.
+#[cfg(not(test))]
+const ACP_AGENT_TURN_QUIET_WINDOW: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const ACP_AGENT_TURN_QUIET_WINDOW: Duration = Duration::from_secs(3);
+#[cfg(not(test))]
+const ACP_AGENT_TURN_RESULT_GRACE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const ACP_AGENT_TURN_RESULT_GRACE: Duration = Duration::from_millis(150);
+#[cfg(not(test))]
+const ACP_AGENT_TURN_TOOL_STALL_WINDOW: Duration = Duration::from_secs(10 * 60);
+#[cfg(test)]
+const ACP_AGENT_TURN_TOOL_STALL_WINDOW: Duration = Duration::from_secs(3);
+#[cfg(not(test))]
+const ACP_AGENT_TURN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const ACP_AGENT_TURN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How long a command the Agent sent to the background keeps its attachment
+/// (and with it the Agent process) from the idle sweep.
+///
+/// The ACP wire shows when such a command starts (`rawInput.run_in_background`
+/// on the tool call) but not when it ends; the turn the Agent starts to
+/// report on it is the only sign. Each such turn releases one held command,
+/// and a command is released after this long regardless, so a lost
+/// notification cannot keep a process alive forever. The ordinary attachment
+/// and process idle timeouts apply after the release.
+const ACP_BACKGROUND_COMMAND_MAX_HOLD: Duration = Duration::from_secs(30 * 60);
 const ACP_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const ACP_PERMISSION_CANCELLED_RESPONSE: &str = "cancelled";
 const OPENCODE_AGENT_ID: &str = "opencode";
@@ -1576,6 +1618,90 @@ fn opencode_stream_error_disposition(message: &str) -> OpenCodeStreamErrorDispos
 enum TurnSink {
     Channel(mpsc::UnboundedSender<AcpEvent>),
     Buffer(Vec<AcpEvent>),
+    /// A turn the Agent started on its own. No prompt is open to stream it
+    /// back on, so its events go to the session-scoped sink the manager
+    /// registered.
+    Session {
+        sender: mpsc::UnboundedSender<ProviderSessionEvent>,
+        session_id: VibexSessionId,
+    },
+}
+
+impl TurnSink {
+    fn deliver(&mut self, event: AcpEvent) -> bool {
+        match self {
+            Self::Channel(sender) => sender.send(event).is_ok(),
+            Self::Buffer(buffer) => {
+                buffer.push(event);
+                true
+            }
+            Self::Session { sender, session_id } => sender
+                .send(ProviderSessionEvent::Event(crate::map_acp_event(
+                    session_id.clone(),
+                    event,
+                )))
+                .is_ok(),
+        }
+    }
+}
+
+/// Bookkeeping of a turn the Agent started with no prompt open, such as
+/// Claude Code answering a background task that finished.
+struct AgentTurnState {
+    turn_id: String,
+    /// Tool calls the turn started that have not finished.
+    open_tool_calls: BTreeSet<String>,
+    /// The turn reported its result (a `usage_update` with a cost) and no
+    /// output has streamed since.
+    result_reported: bool,
+}
+
+/// Session updates that start a turn the Agent began on its own when they
+/// arrive while no turn is open: something the model said, thought, planned
+/// or set out to do.
+///
+/// A `tool_call_update` alone does not: an adapter can still be finishing the
+/// calls of the prompt that just ended, and that is no new turn.
+fn is_agent_turn_output_update(kind: &str) -> bool {
+    matches!(
+        kind,
+        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "plan"
+    )
+}
+
+fn agent_turn_tool_call_finished(update: &Value) -> bool {
+    matches!(
+        update.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "cancelled" | "canceled")
+    )
+}
+
+static NEXT_AGENT_TURN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Takes the open turn when the Agent started it on its own.
+///
+/// Such a turn is how the Agent reports on a command it sent to the
+/// background, so ending one releases the oldest command the attachment
+/// holds for that (see [`ACP_BACKGROUND_COMMAND_MAX_HOLD`]).
+fn take_agent_turn(state: &mut AcpAttachmentShared) -> Option<ActiveTurn> {
+    if !state
+        .active_turn
+        .as_ref()
+        .is_some_and(|turn| turn.agent_turn.is_some())
+    {
+        return None;
+    }
+    state.background_commands.pop_front();
+    state.active_turn.take()
+}
+
+/// Whether a command the Agent sent to the background still holds the
+/// attachment. Commands held longer than the bound are released here.
+fn holds_background_command(state: &mut AcpAttachmentShared) -> bool {
+    state
+        .background_commands
+        .retain(|(_, since)| since.elapsed() < ACP_BACKGROUND_COMMAND_MAX_HOLD);
+    !state.background_commands.is_empty()
 }
 
 /// An Antigravity `agent_message_chunk` that matches a terminal error emitted
@@ -1640,6 +1766,99 @@ struct ActiveTurn {
     assistant_segment: String,
     assistant_segment_truncated: bool,
     assistant_segment_phase: Option<AgentMessagePhase>,
+    /// `Some` for a turn the Agent started on its own; `None` for a prompt
+    /// turn or a history replay.
+    agent_turn: Option<AgentTurnState>,
+}
+
+impl ActiveTurn {
+    fn new(
+        sink: TurnSink,
+        history_replay: bool,
+        retry_scope: u64,
+        usage: Option<ActiveUsageTurn>,
+        agent_turn: Option<AgentTurnState>,
+    ) -> Self {
+        Self {
+            sink,
+            history_replay,
+            retry_scope,
+            retry_progress: BTreeMap::new(),
+            retry_exhausted: BTreeMap::new(),
+            usage,
+            chunk_index: 0,
+            codex_reconnect: None,
+            codex_terminal_error: None,
+            antigravity_terminal_error: None,
+            provider_terminal_error: None,
+            opencode_stream_error_count: 0,
+            opencode_stream_error_epoch: 0,
+            latest_opencode_stream_error: None,
+            opencode_stream_error_watchdog: None,
+            turn_output_seen: false,
+            turn_activity_seen: false,
+            last_activity_at: Instant::now(),
+            cancel_requested: false,
+            cancel_notify: Arc::new(Notify::new()),
+            assistant_text: String::new(),
+            assistant_text_truncated: false,
+            assistant_segment: String::new(),
+            assistant_segment_truncated: false,
+            assistant_segment_phase: None,
+            agent_turn,
+        }
+    }
+
+    /// Hands the turn's last events to its sink and returns what a buffered
+    /// turn collected.
+    ///
+    /// A turn the Agent started on its own also tells the manager that it
+    /// ended, so the session settles.
+    fn close(self, emit_final_message: bool) -> Vec<AcpEvent> {
+        let ActiveTurn {
+            sink,
+            assistant_segment,
+            assistant_segment_truncated,
+            assistant_segment_phase,
+            agent_turn,
+            ..
+        } = self;
+        let final_message = (emit_final_message
+            && !assistant_segment_truncated
+            && assistant_segment_phase != Some(AgentMessagePhase::Commentary))
+        .then_some(AcpEvent::AssistantMessage {
+            text: assistant_segment,
+            is_final: true,
+        });
+        match sink {
+            TurnSink::Buffer(mut events) => {
+                events.extend(final_message);
+                events
+            }
+            TurnSink::Channel(sender) => {
+                if let Some(event) = final_message {
+                    let _ = sender.send(event);
+                }
+                Vec::new()
+            }
+            TurnSink::Session { sender, session_id } => {
+                // A turn of tool calls alone has no answer to finalize.
+                if let Some(event) = final_message.filter(|event| {
+                    matches!(event, AcpEvent::AssistantMessage { text, .. } if !text.is_empty())
+                }) {
+                    let _ = sender.send(ProviderSessionEvent::Event(crate::map_acp_event(
+                        session_id, event,
+                    )));
+                }
+                if let Some(agent_turn) = agent_turn {
+                    let _ = sender.send(ProviderSessionEvent::AgentTurnEnded {
+                        turn_id: agent_turn.turn_id,
+                    });
+                }
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -3217,7 +3436,7 @@ struct AcpAttachmentShared {
     /// Session-scoped sink for state events that arrive while no turn is
     /// active. The provider registers it; `None` keeps the historical
     /// drop-without-a-turn behavior.
-    session_event_sender: Option<mpsc::UnboundedSender<ProviderEvent>>,
+    session_event_sender: Option<mpsc::UnboundedSender<ProviderSessionEvent>>,
     current_mode_id: Option<String>,
     model_ids: Vec<String>,
     current_model_id: Option<String>,
@@ -3232,6 +3451,9 @@ struct AcpAttachmentShared {
     tool_calls: HashMap<String, ToolCallSnapshot>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
+    /// Tool calls whose command the Agent sent to the background, oldest
+    /// first, with when each was seen. See [`ACP_BACKGROUND_COMMAND_MAX_HOLD`].
+    background_commands: VecDeque<(String, Instant)>,
 }
 
 struct AcpSessionAttachment {
@@ -4169,10 +4391,27 @@ impl AcpSessionAttachment {
         usage_counter_origin: AgentUsageCounterOrigin,
         usage_event_sender: Option<mpsc::UnboundedSender<AgentUsageTelemetryEvent>>,
     ) -> VibexResult<()> {
+        let has_agent_turn = self
+            .state
+            .lock()
+            .map_err(|_| lock_poisoned_error("attachmentState"))?
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.agent_turn.is_some());
+        if has_agent_turn {
+            self.cancel_pending_host_requests();
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| lock_poisoned_error("attachmentState"))?;
+        // A prompt takes the session over from a turn the Agent started on
+        // its own: that turn ends here without emitting a late final message
+        // after the new prompt, and whatever the Agent still streams belongs
+        // to the prompt.
+        if let Some(agent_turn) = take_agent_turn(&mut state) {
+            agent_turn.close(false);
+        }
         if state.active_turn.is_some() {
             return Err(VibexError::conflict(
                 "acp_turn_already_running",
@@ -4189,48 +4428,41 @@ impl AcpSessionAttachment {
         } else {
             usage_counter_origin
         };
-        state.active_turn = Some(ActiveTurn {
+        state.active_turn = Some(ActiveTurn::new(
             sink,
-            history_replay: false,
+            false,
             retry_scope,
-            retry_progress: BTreeMap::new(),
-            retry_exhausted: BTreeMap::new(),
-            usage: usage_execution_context.zip(usage_event_sender).map(
-                |(context, event_sender)| ActiveUsageTurn {
+            usage_execution_context
+                .zip(usage_event_sender)
+                .map(|(context, event_sender)| ActiveUsageTurn {
                     context,
                     execution: None,
                     counter_origin: usage_counter_origin,
                     event_sender,
-                },
-            ),
-            chunk_index: 0,
-            codex_reconnect: None,
-            codex_terminal_error: None,
-            antigravity_terminal_error: None,
-            provider_terminal_error: None,
-            opencode_stream_error_count: 0,
-            opencode_stream_error_epoch: 0,
-            latest_opencode_stream_error: None,
-            opencode_stream_error_watchdog: None,
-            turn_output_seen: false,
-            turn_activity_seen: false,
-            last_activity_at: Instant::now(),
-            cancel_requested: false,
-            cancel_notify: Arc::new(Notify::new()),
-            assistant_text: String::new(),
-            assistant_text_truncated: false,
-            assistant_segment: String::new(),
-            assistant_segment_truncated: false,
-            assistant_segment_phase: None,
-        });
+                }),
+            None,
+        ));
         Ok(())
     }
 
     fn begin_history_replay(&self) -> VibexResult<()> {
+        let has_agent_turn = self
+            .state
+            .lock()
+            .map_err(|_| lock_poisoned_error("attachmentState"))?
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.agent_turn.is_some());
+        if has_agent_turn {
+            self.cancel_pending_host_requests();
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| lock_poisoned_error("attachmentState"))?;
+        if let Some(agent_turn) = take_agent_turn(&mut state) {
+            agent_turn.close(false);
+        }
         if state.active_turn.is_some() {
             return Err(VibexError::conflict(
                 "acp_turn_already_running",
@@ -4240,33 +4472,13 @@ impl AcpSessionAttachment {
         state.recent_usage_turn = None;
         state.next_retry_scope = state.next_retry_scope.wrapping_add(1);
         let retry_scope = state.next_retry_scope;
-        state.active_turn = Some(ActiveTurn {
-            sink: TurnSink::Buffer(Vec::new()),
-            history_replay: true,
+        state.active_turn = Some(ActiveTurn::new(
+            TurnSink::Buffer(Vec::new()),
+            true,
             retry_scope,
-            retry_progress: BTreeMap::new(),
-            retry_exhausted: BTreeMap::new(),
-            usage: None,
-            chunk_index: 0,
-            codex_reconnect: None,
-            codex_terminal_error: None,
-            antigravity_terminal_error: None,
-            provider_terminal_error: None,
-            opencode_stream_error_count: 0,
-            opencode_stream_error_epoch: 0,
-            latest_opencode_stream_error: None,
-            opencode_stream_error_watchdog: None,
-            turn_output_seen: false,
-            turn_activity_seen: false,
-            last_activity_at: Instant::now(),
-            cancel_requested: false,
-            cancel_notify: Arc::new(Notify::new()),
-            assistant_text: String::new(),
-            assistant_text_truncated: false,
-            assistant_segment: String::new(),
-            assistant_segment_truncated: false,
-            assistant_segment_phase: None,
-        });
+            None,
+            None,
+        ));
         Ok(())
     }
 
@@ -4341,49 +4553,243 @@ impl AcpSessionAttachment {
                 .state
                 .lock()
                 .map_err(|_| lock_poisoned_error("attachmentState"))?;
-            let active_turn = state.active_turn.take();
-            state.recent_usage_turn = active_turn
-                .as_ref()
-                .and_then(|turn| turn.usage.as_ref())
-                .and_then(|usage| {
-                    usage.execution.clone().map(|execution| RecentUsageTurn {
-                        execution,
-                        counter_origin: usage.counter_origin,
-                        event_sender: usage.event_sender.clone(),
-                    })
-                });
-            active_turn
+            if let Some(agent_turn) = take_agent_turn(&mut state) {
+                // A turn the Agent started on its own has no usage execution
+                // of its own: its usage stays with the prompt before it, so
+                // the recent turn is left as it is.
+                Some(agent_turn)
+            } else {
+                let active_turn = state.active_turn.take();
+                state.recent_usage_turn = active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.usage.as_ref())
+                    .and_then(|usage| {
+                        usage.execution.clone().map(|execution| RecentUsageTurn {
+                            execution,
+                            counter_origin: usage.counter_origin,
+                            event_sender: usage.event_sender.clone(),
+                        })
+                    });
+                active_turn
+            }
         };
-        Ok(match active_turn {
-            Some(ActiveTurn {
-                sink,
-                assistant_segment,
-                assistant_segment_truncated,
-                assistant_segment_phase,
-                ..
-            }) => {
-                let final_message = (emit_final_message
-                    && !assistant_segment_truncated
-                    && assistant_segment_phase != Some(AgentMessagePhase::Commentary))
-                .then_some(AcpEvent::AssistantMessage {
-                    text: assistant_segment,
-                    is_final: true,
-                });
-                match sink {
-                    TurnSink::Buffer(mut events) => {
-                        events.extend(final_message);
-                        events
-                    }
-                    TurnSink::Channel(sender) => {
-                        if let Some(event) = final_message {
-                            let _ = sender.send(event);
-                        }
-                        Vec::new()
+        Ok(active_turn
+            .map(|turn| turn.close(emit_final_message))
+            .unwrap_or_default())
+    }
+
+    /// Opens a turn the Agent started on its own when `kind` carries output
+    /// and no turn is open, and returns its id.
+    ///
+    /// Without a session-scoped sink there is nowhere to record the turn, so
+    /// the update is dropped as it always was.
+    fn begin_agent_turn_for_update(&self, kind: &str) -> Option<String> {
+        if !is_agent_turn_output_update(kind) {
+            return None;
+        }
+        self.begin_agent_turn_if_idle()
+    }
+
+    /// Opens an Agent-initiated turn when a host request (permission,
+    /// elicitation, or terminal approval) arrives with no active turn open.
+    fn begin_agent_turn_for_host_request(&self) -> Option<String> {
+        self.begin_agent_turn_if_idle()
+    }
+
+    fn begin_agent_turn_if_idle(&self) -> Option<String> {
+        let turn_id = {
+            let mut state = self.state.lock().ok()?;
+            if state.active_turn.is_some() {
+                return None;
+            }
+            let sender = state.session_event_sender.clone()?;
+            let turn_id = format!(
+                "agent-turn-{}",
+                NEXT_AGENT_TURN_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            if sender
+                .send(ProviderSessionEvent::AgentTurnStarted {
+                    turn_id: turn_id.clone(),
+                })
+                .is_err()
+            {
+                state.session_event_sender = None;
+                return None;
+            }
+            // The usage the turn reports is folded into the prompt before it
+            // (see `merge_and_publish_usage`), so `recent_usage_turn` stays.
+            state.next_retry_scope = state.next_retry_scope.wrapping_add(1);
+            let retry_scope = state.next_retry_scope;
+            state.active_turn = Some(ActiveTurn::new(
+                TurnSink::Session {
+                    sender,
+                    session_id: self.logical_session_id.clone(),
+                },
+                false,
+                retry_scope,
+                None,
+                Some(AgentTurnState {
+                    turn_id: turn_id.clone(),
+                    open_tool_calls: BTreeSet::new(),
+                    result_reported: false,
+                }),
+            ));
+            turn_id
+        };
+        self.process()
+            .spawn_agent_turn_watchdog(self.native_session_id.clone(), turn_id.clone());
+        Some(turn_id)
+    }
+
+    /// Follows what an update says about the open Agent turn: the tool calls
+    /// it still runs and whether it reported its result.
+    fn observe_agent_turn_update(&self, kind: &str, update: &Value) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(agent_turn) = state
+            .active_turn
+            .as_mut()
+            .and_then(|turn| turn.agent_turn.as_mut())
+        else {
+            return;
+        };
+        match kind {
+            "tool_call" | "tool_call_update" => {
+                if kind == "tool_call" {
+                    agent_turn.result_reported = false;
+                }
+                if let Some(raw_tool_call_id) = update
+                    .get("toolCallId")
+                    .or_else(|| update.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    let scoped_id = subagent_scoped_id(
+                        acp_subagent_attribution(update).as_ref(),
+                        raw_tool_call_id,
+                    );
+                    if agent_turn_tool_call_finished(update) {
+                        agent_turn.open_tool_calls.remove(&scoped_id);
+                    } else if kind == "tool_call" {
+                        agent_turn.open_tool_calls.insert(scoped_id);
                     }
                 }
             }
-            None => Vec::new(),
-        })
+            "agent_message_chunk" | "agent_thought_chunk" | "plan" => {
+                agent_turn.result_reported = false;
+            }
+            "usage_update" => {
+                // Claude Code reports a cost only with the result that ends a
+                // model cycle; the usage it streams meanwhile has none.
+                if update.get("cost").is_some_and(|cost| !cost.is_null()) {
+                    agent_turn.result_reported = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Holds a command the Agent sent to the background, so the idle sweep
+    /// leaves its process running until the command reports back.
+    fn observe_background_command(&self, update: &Value) {
+        let backgrounded = update
+            .get("rawInput")
+            .and_then(|input| input.get("run_in_background"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(tool_call_id) = update
+            .get("toolCallId")
+            .or_else(|| update.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        if !backgrounded {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock()
+            && !state
+                .background_commands
+                .iter()
+                .any(|(id, _)| id == tool_call_id)
+        {
+            state
+                .background_commands
+                .push_back((tool_call_id.to_string(), Instant::now()));
+        }
+    }
+
+    fn clear_background_commands(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.background_commands.clear();
+        }
+    }
+
+    /// Polled by the watchdog of the Agent turn `turn_id`. Settles the turn
+    /// once it went quiet (see [`ACP_AGENT_TURN_QUIET_WINDOW`]) and returns
+    /// whether it is still open.
+    fn poll_agent_turn(&self, turn_id: &str) -> bool {
+        let settle = {
+            let Ok(state) = self.state.lock() else {
+                return false;
+            };
+            let Some(turn) = state.active_turn.as_ref() else {
+                return false;
+            };
+            let Some(agent_turn) = turn.agent_turn.as_ref() else {
+                return false;
+            };
+            if agent_turn.turn_id != turn_id {
+                return false;
+            }
+            // A card the user has not answered holds the turn, as it holds a
+            // prompt turn.
+            let waiting_on_user = !state.pending_permissions.is_empty()
+                || !state.pending_elicitations.is_empty()
+                || !state.pending_terminal_creates.is_empty()
+                || state.terminal_creates_in_flight > 0;
+            let quiet = turn.last_activity_at.elapsed();
+            !waiting_on_user
+                && if !agent_turn.open_tool_calls.is_empty() {
+                    quiet >= ACP_AGENT_TURN_TOOL_STALL_WINDOW
+                } else if agent_turn.result_reported {
+                    quiet >= ACP_AGENT_TURN_RESULT_GRACE
+                } else {
+                    quiet >= ACP_AGENT_TURN_QUIET_WINDOW
+                }
+        };
+        if settle {
+            self.end_agent_turn(Some(turn_id));
+            return false;
+        }
+        true
+    }
+
+    /// Ends the open turn the Agent started on its own, when there is one
+    /// (and it is `turn_id`, when given). Returns whether a turn ended.
+    fn end_agent_turn(&self, turn_id: Option<&str>) -> bool {
+        let turn = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let matches = state
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.agent_turn.as_ref())
+                .is_some_and(|agent_turn| turn_id.is_none_or(|id| id == agent_turn.turn_id));
+            if !matches {
+                return false;
+            }
+            take_agent_turn(&mut state)
+        };
+        match turn {
+            Some(turn) => {
+                let emit_final_message = !turn.cancel_requested;
+                turn.close(emit_final_message);
+                true
+            }
+            None => false,
+        }
     }
 
     fn merge_and_publish_usage(&self, decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
@@ -4476,13 +4882,7 @@ impl AcpSessionAttachment {
         let Some(turn) = state.active_turn.as_mut() else {
             return false;
         };
-        match &mut turn.sink {
-            TurnSink::Channel(sender) => sender.send(event).is_ok(),
-            TurnSink::Buffer(buffer) => {
-                buffer.push(event);
-                true
-            }
-        }
+        turn.sink.deliver(event)
     }
 
     /// Emits one state event, into the open turn when there is one and through
@@ -4501,10 +4901,10 @@ impl AcpSessionAttachment {
             .and_then(|state| state.session_event_sender.clone());
         sender.is_some_and(|sender| {
             sender
-                .send(crate::map_acp_event(
+                .send(ProviderSessionEvent::Event(crate::map_acp_event(
                     self.logical_session_id().clone(),
                     event,
-                ))
+                )))
                 .is_ok()
         })
     }
@@ -4617,7 +5017,7 @@ impl AcpSessionAttachment {
     }
 
     /// Registers the session-scoped sink for out-of-turn state events.
-    fn set_session_event_sender(&self, sender: mpsc::UnboundedSender<ProviderEvent>) {
+    fn set_session_event_sender(&self, sender: mpsc::UnboundedSender<ProviderSessionEvent>) {
         if let Ok(mut state) = self.state.lock() {
             state.session_event_sender = Some(sender);
         }
@@ -4640,8 +5040,8 @@ impl AcpSessionAttachment {
             .and_then(|state| state.session_event_sender.clone());
         sender.is_some_and(|sender| {
             sender
-                .send(ProviderEvent::provider(vibex_core::TimelinePayload::Goal(
-                    payload,
+                .send(ProviderSessionEvent::Event(ProviderEvent::provider(
+                    vibex_core::TimelinePayload::Goal(payload),
                 )))
                 .is_ok()
         })
@@ -4706,31 +5106,15 @@ impl AcpSessionAttachment {
                 turn.retry_exhausted.insert(signal.kind, signal.clone());
             }
         }
-        match &mut turn.sink {
-            TurnSink::Channel(sender) => sender
-                .send(AcpEvent::Retry {
-                    kind: signal.kind,
-                    phase: signal.phase,
-                    attempt: signal.attempt,
-                    max_attempts: signal.max_attempts,
-                    delay_ms: signal.delay_ms,
-                    reason: signal.reason,
-                    provider_correlation_id,
-                })
-                .is_ok(),
-            TurnSink::Buffer(buffer) => {
-                buffer.push(AcpEvent::Retry {
-                    kind: signal.kind,
-                    phase: signal.phase,
-                    attempt: signal.attempt,
-                    max_attempts: signal.max_attempts,
-                    delay_ms: signal.delay_ms,
-                    reason: signal.reason,
-                    provider_correlation_id,
-                });
-                true
-            }
-        }
+        turn.sink.deliver(AcpEvent::Retry {
+            kind: signal.kind,
+            phase: signal.phase,
+            attempt: signal.attempt,
+            max_attempts: signal.max_attempts,
+            delay_ms: signal.delay_ms,
+            reason: signal.reason,
+            provider_correlation_id,
+        })
     }
 
     fn recover_retry_if_active(&self, kind: RetryKind) {
@@ -5624,6 +6008,16 @@ impl AcpSessionAttachment {
             })
     }
 
+    /// Whether a recently backgrounded command still protects this attachment
+    /// from idle sweeping. Kept separate from [`Self::active_work_snapshot`]
+    /// so heuristic background-command holds cannot wedge runtime switches.
+    fn has_background_command_hold(&self) -> bool {
+        self.state
+            .lock()
+            .map(|mut state| holds_background_command(&mut state))
+            .unwrap_or(false)
+    }
+
     fn pending_host_callback_count(&self) -> usize {
         self.state
             .lock()
@@ -6076,12 +6470,20 @@ impl AcpSessionAttachment {
 
     fn clear_turn_and_host_requests(&self) {
         self.cancel_pending_host_requests();
-        if let Ok(mut state) = self.state.lock() {
+        let agent_turn = if let Ok(mut state) = self.state.lock() {
+            let agent_turn = take_agent_turn(&mut state);
             state.active_turn = None;
             state.tool_calls.clear();
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
+            state.background_commands.clear();
             state.active_terminal_ids.clear();
+            agent_turn
+        } else {
+            None
+        };
+        if let Some(agent_turn) = agent_turn {
+            agent_turn.close(false);
         }
         self.process()
             .clear_pending_prompt_for_session(&self.native_session_id);
@@ -6094,12 +6496,16 @@ impl AcpSessionAttachment {
             recoverable: true,
             provider_correlation_id: None,
         });
+        // A turn the Agent started on its own has no prompt that the crash
+        // could fail, so it ends here.
+        self.end_agent_turn(None);
         if let Ok(mut state) = self.state.lock() {
             state.pending_permissions.clear();
             state.pending_elicitations.clear();
             state.pending_terminal_creates.clear();
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
+            state.background_commands.clear();
         }
     }
 
@@ -6169,6 +6575,14 @@ impl AcpSessionAttachment {
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
             return;
         };
+        // Output with no turn open is a turn the Agent started on its own,
+        // for example Claude Code answering a background task that finished.
+        // It used to be dropped here, since only a prompt had a sink.
+        self.begin_agent_turn_for_update(kind);
+        self.observe_agent_turn_update(kind, update);
+        if matches!(kind, "tool_call" | "tool_call_update") {
+            self.observe_background_command(update);
+        }
         // Any recognized session update proves the Adapter was alive during the
         // turn, even when it carries no model output (command confirmations,
         // title, mode, config, or usage updates).
@@ -7053,6 +7467,13 @@ impl Drop for AcpSessionAttachment {
             {
                 watcher.abort();
             }
+        }
+        // The manager keeps the session running while the Agent's own turn
+        // streams; a detached attachment must still settle it.
+        if let Ok(state) = self.state.get_mut()
+            && let Some(agent_turn) = take_agent_turn(state)
+        {
+            agent_turn.close(false);
         }
     }
 }
@@ -8570,6 +8991,7 @@ impl AcpProcess {
                 ) {
                     return PermissionAdmission::Rejected;
                 }
+                attachment.begin_agent_turn_for_host_request();
                 let delivered = attachment.emit_turn_event(AcpEvent::PermissionRequest {
                     request_id: Some(request_id.clone()),
                     provider_request_id: Some(request_id.as_str().to_string()),
@@ -8643,6 +9065,7 @@ impl AcpProcess {
                 ) {
                     return false;
                 }
+                attachment.begin_agent_turn_for_host_request();
                 let delivered =
                     attachment.emit_turn_event(AcpEvent::ElicitationRequest(normalized));
                 if !delivered {
@@ -8789,6 +9212,7 @@ impl AcpProcess {
                         "terminal attachment state is unavailable".to_string(),
                     ));
                 }
+                attachment.begin_agent_turn_for_host_request();
                 let delivered = attachment.emit_turn_event(AcpEvent::PermissionRequest {
                     request_id: Some(request_id.clone()),
                     provider_request_id: Some(request_id.as_str().to_string()),
@@ -9013,6 +9437,39 @@ impl AcpProcess {
             })
         };
         let _ = routed;
+    }
+
+    /// Watches one turn the Agent started on its own until it settles.
+    ///
+    /// The turn is reached through the attachment that currently owns
+    /// `native_session_id`; once that attachment is gone, or its open turn is
+    /// another one, there is nothing left to watch.
+    fn spawn_agent_turn_watchdog(self: &Arc<Self>, native_session_id: String, turn_id: String) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let process = Arc::downgrade(self);
+        runtime.spawn(async move {
+            loop {
+                sleep(ACP_AGENT_TURN_POLL_INTERVAL).await;
+                let Some(process) = process.upgrade() else {
+                    return;
+                };
+                let open = match process.route_native(
+                    Some(&native_session_id),
+                    "acp/agent_turn_watchdog",
+                    false,
+                    false,
+                    |attachment| attachment.poll_agent_turn(&turn_id),
+                ) {
+                    AcpNativeRouteOutcome::Delivered(open) => open,
+                    AcpNativeRouteOutcome::Consumed | AcpNativeRouteOutcome::Diagnostic(_) => false,
+                };
+                if !open {
+                    return;
+                }
+            }
+        });
     }
 
     fn register_probe_config_update(&self, native_session_id: &str) -> oneshot::Receiver<Value> {
@@ -9465,6 +9922,8 @@ pub struct AcpRuntimeClient {
     agent_authentication_operations:
         Arc<Mutex<HashMap<AgentAuthenticationOperationId, ActiveAgentAuthentication>>>,
     prompt_gate_sessions: Mutex<BTreeSet<VibexSessionId>>,
+    session_event_senders:
+        Mutex<HashMap<VibexSessionId, mpsc::UnboundedSender<ProviderSessionEvent>>>,
     process_registry: AcpProcessRegistry<AcpProcess>,
     observability: Arc<RuntimeObservability>,
     pub(crate) compatibility_registry: AcpCompatibilityRegistry,
@@ -12094,13 +12553,22 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
         let payload = handle.payload();
         match kind {
             ActiveWorkKind::ActiveTurn => {
+                payload.cancel_pending_host_requests();
                 payload.process().notify(
                     AcpOperation::SessionCancel.method(),
                     protocol::build_session_cancel_params(&payload.native_session_id),
                 )?;
-                if let Ok(mut state) = payload.state.lock() {
+                let agent_turn = if let Ok(mut state) = payload.state.lock() {
+                    let agent_turn = take_agent_turn(&mut state);
                     state.active_turn = None;
                     state.tool_calls.clear();
+                    state.background_commands.clear();
+                    agent_turn
+                } else {
+                    None
+                };
+                if let Some(agent_turn) = agent_turn {
+                    agent_turn.close(false);
                 }
                 payload
                     .process()
@@ -12734,6 +13202,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                 || work.pending_permission
                 || work.active_terminal
                 || work.background_work
+                || handle.payload().has_background_command_hold()
             {
                 continue;
             }
@@ -12793,6 +13262,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                             || work.pending_permission
                             || work.active_terminal
                             || work.background_work
+                            || payload.has_background_command_hold()
                         {
                             return false;
                         }
@@ -13061,6 +13531,7 @@ impl AcpRuntimeClient {
             session_operation_locks: Mutex::new(HashMap::new()),
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
+            session_event_senders: Mutex::new(HashMap::new()),
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -13103,6 +13574,7 @@ impl AcpRuntimeClient {
             session_operation_locks: Mutex::new(HashMap::new()),
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
+            session_event_senders: Mutex::new(HashMap::new()),
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -13887,10 +14359,35 @@ impl AcpRuntimeClient {
             .unwrap_or(true)
     }
 
+    fn apply_session_event_sender(
+        &self,
+        session_id: &VibexSessionId,
+        payload: &AcpSessionAttachment,
+    ) {
+        let sender = self
+            .session_event_senders
+            .lock()
+            .ok()
+            .and_then(|mut senders| {
+                senders.retain(|_, sender| !sender.is_closed());
+                senders.get(session_id).cloned()
+            });
+        if let Some(sender) = sender {
+            payload.set_session_event_sender(sender);
+        }
+    }
+
+    fn clear_session_event_sender(&self, session_id: &VibexSessionId) {
+        if let Ok(mut senders) = self.session_event_senders.lock() {
+            senders.remove(session_id);
+        }
+    }
+
     fn activate_attachment(
         &self,
         handle: &AcpAttachmentHandle,
     ) -> VibexResult<AcpAttachmentHandle> {
+        self.apply_session_event_sender(handle.session_id(), &handle.payload());
         self.attachment_router.registry.activate_with_prompt_closed(
             handle.fence(),
             self.prompt_gate_closed(handle.session_id()),
@@ -22881,10 +23378,14 @@ impl AcpClient for AcpRuntimeClient {
             |current| -> VibexResult<(Arc<AcpProcess>, String)> {
                 current.mark_turn_cancel_requested();
                 current.cancel_pending_host_requests();
+                current.clear_background_commands();
                 current.process().notify(
                     AcpOperation::SessionCancel.method(),
                     protocol::build_session_cancel_params(&current.native_session_id),
                 )?;
+                // A turn the Agent started on its own has no prompt to wait
+                // for: the stop ends it now.
+                current.end_agent_turn(None);
                 Ok((current.process(), current.native_session_id.clone()))
             },
         )??;
@@ -23077,12 +23578,15 @@ impl AcpClient for AcpRuntimeClient {
     async fn register_session_events(
         &self,
         binding: &ProviderBinding,
-        sender: mpsc::UnboundedSender<ProviderEvent>,
+        sender: mpsc::UnboundedSender<ProviderSessionEvent>,
     ) -> VibexResult<bool> {
-        let Some(attachment) = self.current_attachment(&binding.session_id) else {
-            return Ok(false);
-        };
-        attachment.payload().set_session_event_sender(sender);
+        if let Ok(mut senders) = self.session_event_senders.lock() {
+            senders.retain(|_, existing| !existing.is_closed());
+            senders.insert(binding.session_id.clone(), sender.clone());
+        }
+        if let Some(attachment) = self.current_attachment(&binding.session_id) {
+            attachment.payload().set_session_event_sender(sender);
+        }
         Ok(true)
     }
 
@@ -23100,6 +23604,7 @@ impl AcpClient for AcpRuntimeClient {
     async fn close_session(&self, binding: &ProviderBinding) -> VibexResult<()> {
         let operation_lock = self.session_operation_lock(&binding.session_id)?;
         let _operation_guard = operation_lock.lock().await;
+        self.clear_session_event_sender(&binding.session_id);
         if let Some(attachment) = self.current_attachment(&binding.session_id) {
             self.detach_attachment(attachment.fence()).await;
         }
@@ -30972,12 +31477,61 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
 import json
 import os
 import sys
+import threading
 import time
+
+send_lock = threading.Lock()
 
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    # A turn the agent starts on its own is written from a timer thread.
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+
+def send_session_update(session_id, update):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    })
+
+
+def send_agent_turn(session_id, reports_result):
+    # Claude Code answers a background task that finished with a model turn of
+    # its own, after the prompt that started the task has ended. Nothing on the
+    # wire opens that turn; its first update is all the client sees.
+    send_session_update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "The background command finished."},
+    })
+    if not reports_result:
+        return
+    send_session_update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "agent-turn-read",
+        "title": "Read output",
+        "kind": "read",
+        "status": "pending",
+        "rawInput": {"path": "bg.output"},
+    })
+    send_session_update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "agent-turn-read",
+        "status": "completed",
+        "content": [{"type": "content", "content": {"type": "text", "text": "done"}}],
+    })
+    send_session_update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": " It exited with code 0."},
+    })
+    send_session_update(session_id, {
+        "sessionUpdate": "usage_update",
+        "used": 1200,
+        "size": 200000,
+        "cost": {"amount": 0.01, "currency": "USD"},
+    })
 
 
 def send_stream_error(session_id, small, message):
@@ -32377,6 +32931,21 @@ for line in sys.stdin:
             if prompt_mode == "permission_unresolved":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         else:
+            if prompt_mode in ("agent_turn_after_end", "agent_turn_after_end_open"):
+                # The prompt sends a command to the background and ends.
+                send_session_update(session_id, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "background-command",
+                    "title": "sleep 1 && echo done",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"command": "sleep 1 && echo done", "run_in_background": True},
+                })
+                send_session_update(session_id, {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "background-command",
+                    "status": "completed",
+                })
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -32390,6 +32959,12 @@ for line in sys.stdin:
                 },
             })
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            if prompt_mode in ("agent_turn_after_end", "agent_turn_after_end_open"):
+                threading.Timer(
+                    0.3,
+                    send_agent_turn,
+                    args=(session_id, prompt_mode == "agent_turn_after_end"),
+                ).start()
     elif method == "session/cancel":
         if pending_empty_prompt_id is not None:
             send({
@@ -45358,6 +45933,383 @@ for line in sys.stdin:
         fixture.cleanup();
     }
 
+    fn agent_turn_test_request(
+        fixture: &MockAcpFixture,
+        session_id: &VibexSessionId,
+        binding: &ProviderBinding,
+        text: &str,
+    ) -> AcpSendTurnRequest {
+        AcpSendTurnRequest {
+            session_id: session_id.clone(),
+            message_submission_id: None,
+            required_runtime: None,
+            text: text.to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: None,
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        }
+    }
+
+    async fn next_session_event(
+        receiver: &mut mpsc::UnboundedReceiver<ProviderSessionEvent>,
+    ) -> ProviderSessionEvent {
+        timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("the Agent's own turn must reach the session sink")
+            .expect("the session sink stays open")
+    }
+
+    /// Reproduces Claude Code answering a background task that finished: the
+    /// prompt that started the task has already ended, and the Agent streams a
+    /// model turn of its own. That output used to be dropped because only a
+    /// prompt had a sink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_the_agent_starts_after_its_prompt_ended_reaches_the_session_and_settles() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-after-end") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .register_session_events(&binding, sender)
+                .await
+                .unwrap()
+        );
+
+        fixture.set_prompt_mode("agent_turn_after_end");
+        let turn = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "run it in the background"),
+        )
+        .await
+        .unwrap();
+        assert!(turn.completed);
+        let payload = client
+            .current_attachment(&session_id)
+            .unwrap()
+            .payload()
+            .clone();
+        // The command the prompt sent to the background holds the attachment
+        // against idle sweeping until the Agent reports on it, without
+        // blocking runtime switches as confirmed background work.
+        assert!(payload.has_background_command_hold());
+        assert!(!payload.active_work_snapshot().background_work);
+
+        let ProviderSessionEvent::AgentTurnStarted { turn_id } =
+            next_session_event(&mut receiver).await
+        else {
+            panic!("the Agent's own turn must open before its output");
+        };
+        let mut events = Vec::new();
+        let ended = loop {
+            match next_session_event(&mut receiver).await {
+                ProviderSessionEvent::Event(event) => events.push(event),
+                ProviderSessionEvent::AgentTurnEnded { turn_id } => break turn_id,
+                other => panic!("one Agent turn at a time, got {other:?}"),
+            }
+        };
+        assert_eq!(ended, turn_id);
+        let streamed = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                vibex_core::TimelinePayload::AgentMessageDelta(delta) => {
+                    Some(delta.text_delta.as_str())
+                }
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            streamed,
+            "The background command finished. It exited with code 0."
+        );
+        assert!(
+            events.iter().any(|event| !matches!(
+                event.payload,
+                vibex_core::TimelinePayload::AgentMessageDelta(_)
+                    | vibex_core::TimelinePayload::AgentMessage(_)
+            )),
+            "the tool call of the Agent's own turn is recorded too: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.source != vibex_core::TimelineSource::User),
+            "an Agent turn must not be recorded as a user message: {events:?}"
+        );
+        // The turn settled on its result, and the report released the hold.
+        let work = payload.active_work_snapshot();
+        assert!(!work.active_turn);
+        assert!(!work.background_work);
+        assert!(!payload.has_background_command_hold());
+
+        // The next prompt is an ordinary turn again.
+        fixture.set_prompt_mode("success");
+        let next = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "and now?"),
+        )
+        .await
+        .unwrap();
+        assert!(next.completed);
+        assert!(next.events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. } if text_delta.ends_with(":and now?")
+        )));
+        assert!(
+            receiver.try_recv().is_err(),
+            "a prompt's own output stays with the prompt"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_event_sink_registered_before_attachment_captures_agent_turn() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-pre-register") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let pre_binding = test_restore_binding(&session_id, &fixture.profile_id, "pending");
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .register_session_events(&pre_binding, sender)
+                .await
+                .unwrap()
+        );
+
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        fixture.set_prompt_mode("agent_turn_after_end");
+        let turn = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "run in background"),
+        )
+        .await
+        .unwrap();
+        assert!(turn.completed);
+
+        assert!(matches!(
+            next_session_event(&mut receiver).await,
+            ProviderSessionEvent::AgentTurnStarted { .. }
+        ));
+        loop {
+            if matches!(
+                next_session_event(&mut receiver).await,
+                ProviderSessionEvent::AgentTurnEnded { .. }
+            ) {
+                break;
+            }
+        }
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prompt_takes_the_session_over_from_an_open_agent_turn() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-prompt-takeover") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .register_session_events(&binding, sender)
+                .await
+                .unwrap()
+        );
+
+        // The Agent's own turn streams a line and reports no result, so only
+        // the quiet window would end it.
+        fixture.set_prompt_mode("agent_turn_after_end_open");
+        prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "start"),
+        )
+        .await
+        .unwrap();
+        let ProviderSessionEvent::AgentTurnStarted { turn_id } =
+            next_session_event(&mut receiver).await
+        else {
+            panic!("the Agent's own turn must open first");
+        };
+        assert!(matches!(
+            next_session_event(&mut receiver).await,
+            ProviderSessionEvent::Event(_)
+        ));
+
+        fixture.set_prompt_mode("success");
+        let started = Instant::now();
+        let next = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "follow-up"),
+        )
+        .await
+        .expect("a prompt must not be refused while the Agent's own turn is open");
+        assert!(next.completed);
+        assert!(next.events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. } if text_delta.ends_with(":follow-up")
+        )));
+        let events = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ProviderSessionEvent::AgentTurnEnded { turn_id: ended } if *ended == turn_id
+            )),
+            "the prompt ends the Agent's own turn: {events:?}"
+        );
+        assert!(
+            started.elapsed() < ACP_AGENT_TURN_QUIET_WINDOW,
+            "the prompt ended the Agent's own turn before its quiet window could"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_of_an_agent_turn_stays_with_the_prompt_before_it() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-usage") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let attachment = client.current_attachment(&session_id).unwrap();
+        let payload = attachment.payload();
+        let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
+        let execution_id = vibex_core::UsageExecutionId::new();
+        payload
+            .begin_turn_with_usage(
+                TurnSink::Buffer(Vec::new()),
+                Some(AgentUsageExecutionContext {
+                    usage_execution_id: execution_id.clone(),
+                    message_submission_id: None,
+                    project_id: vibex_core::ProjectId::new(),
+                    workspace_id: vibex_core::WorkspaceId::new(),
+                    stream: vibex_core::AgentUsageStreamAttribution {
+                        session_id: session_id.clone(),
+                        binding_id: attachment.binding_id().clone(),
+                        activation_generation: attachment.fence().activation_generation as i64,
+                        agent_id: AgentId::parse(OPENCODE_AGENT_ID).unwrap(),
+                        auth_source: binding.auth_source.clone(),
+                        auth_source_revision: binding.auth_source_revision,
+                        model_id: Some("mock/model-1".to_string()),
+                    },
+                }),
+                AgentUsageCounterOrigin::KnownZero,
+                Some(usage_tx),
+            )
+            .unwrap();
+        payload.mark_turn_dispatched(unix_timestamp_ms()).unwrap();
+        payload.finish_turn(true).unwrap();
+        assert!(matches!(
+            usage_rx.recv().await.unwrap(),
+            AgentUsageTelemetryEvent::ExecutionDispatched { .. }
+        ));
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        payload.set_session_event_sender(sender);
+        payload.process().handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "reporting back"}
+            }
+        }));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ProviderSessionEvent::AgentTurnStarted { .. })
+        ));
+        payload.process().handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 30_000,
+                "size": 200_000,
+                "cost": {"amount": 0.02, "currency": "USD"}
+            }
+        }));
+        let AgentUsageTelemetryEvent::Observation(observation) = usage_rx.recv().await.unwrap()
+        else {
+            panic!("the Agent turn's usage must be observed");
+        };
+        assert_eq!(
+            observation.execution.unwrap().usage_execution_id,
+            execution_id
+        );
+        assert_eq!(observation.context_window_used_tokens, Some(30_000));
+        // The cost marks the turn's result: the watchdog settles it.
+        loop {
+            if matches!(
+                next_session_event(&mut receiver).await,
+                ProviderSessionEvent::AgentTurnEnded { .. }
+            ) {
+                break;
+            }
+        }
+        assert!(!payload.active_work_snapshot().active_turn);
+
+        client.close_session(&binding).await.unwrap();
+        drop(client);
+        fixture.cleanup();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mock_acp_agent_advertises_and_answers_goal_control() {
         let Some(fixture) = MockAcpFixture::create("goal-control") else {
@@ -45403,6 +46355,9 @@ for line in sys.stdin:
             .await
             .expect("an out-of-turn goal update must arrive")
             .expect("the goal sink stays open");
+        let ProviderSessionEvent::Event(event) = event else {
+            panic!("a goal update is session state, not a turn boundary: {event:?}");
+        };
         match event.payload {
             vibex_core::TimelinePayload::Goal(payload) => {
                 let goal = payload.goal.expect("goal snapshot");
@@ -45427,6 +46382,9 @@ for line in sys.stdin:
             .await
             .expect("an out-of-turn goal update must arrive")
             .expect("the goal sink stays open");
+        let ProviderSessionEvent::Event(event) = event else {
+            panic!("a goal update is session state, not a turn boundary: {event:?}");
+        };
         match event.payload {
             vibex_core::TimelinePayload::Goal(payload) => {
                 let goal = payload.goal.expect("goal snapshot");
