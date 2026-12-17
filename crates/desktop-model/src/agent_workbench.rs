@@ -625,7 +625,10 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
 ) -> Vec<TimelineConversationTurn> {
     let visible_items = items
         .iter()
-        .filter(|item| item.kind != TimelineItemKind::SystemNotice)
+        .filter(|item| {
+            item.kind != TimelineItemKind::SystemNotice
+                || vibex_core::is_agent_initiated_turn_notice(item)
+        })
         .collect::<Vec<_>>();
     let mut rows_by_turn = BTreeMap::<String, Vec<TimelineRow>>::new();
     for row in timeline_rows_from_refs(&visible_items) {
@@ -4869,6 +4872,123 @@ mod tests {
                 user_two,
             ]),
             None
+        );
+    }
+
+    #[test]
+    fn agent_initiated_turn_splits_conversation_without_erasing_prior_conclusion() {
+        let user_prompt = item(
+            1,
+            None,
+            TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "Run tests in the background".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        let first_answer = item(
+            2,
+            None,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "Started the background test run.".into(),
+                is_final: true,
+            }),
+        );
+        let mut agent_turn_notice = item(
+            3,
+            None,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "The agent continued on its own after its turn ended.".into(),
+            }),
+        );
+        agent_turn_notice.source = vibex_core::TimelineSource::System;
+        agent_turn_notice.provider_correlation_id = Some(format!(
+            "{}agent-turn-1",
+            vibex_core::AGENT_INITIATED_TURN_CORRELATION_PREFIX
+        ));
+        let streaming_thought = item(
+            4,
+            None,
+            TimelinePayload::Reasoning(vibex_core::ReasoningPayload {
+                text: "Checking background exit code".into(),
+                is_final: false,
+            }),
+        );
+
+        let streaming_items = vec![
+            user_prompt.clone(),
+            first_answer.clone(),
+            agent_turn_notice.clone(),
+            streaming_thought.clone(),
+        ];
+        assert_eq!(
+            vibex_core::latest_timeline_turn_ended_normally(&streaming_items),
+            Some(false)
+        );
+        let streaming_turns =
+            timeline_conversation_turns(&streaming_items, Some(AgentSessionState::Running), false);
+        assert_eq!(streaming_turns.len(), 2);
+        assert_eq!(
+            streaming_turns[0]
+                .conclusion_row
+                .as_ref()
+                .map(|row| row.body.as_str()),
+            Some("Started the background test run.")
+        );
+        assert!(streaming_turns[0].complete);
+        assert!(streaming_turns[0].superseded);
+        assert!(streaming_turns[1].user_row.is_none());
+        assert!(!streaming_turns[1].complete);
+        assert_eq!(
+            streaming_turns[1].live_status.as_deref(),
+            Some("Checking background exit code")
+        );
+        assert!(
+            streaming_turns[1]
+                .process_rows
+                .iter()
+                .any(|row| row.kind == TimelineRowKind::SystemNotice
+                    && row.body == "The agent continued on its own after its turn ended.")
+        );
+
+        let second_answer = item(
+            5,
+            None,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "Background tests passed.".into(),
+                is_final: true,
+            }),
+        );
+        let settled_items = vec![
+            user_prompt,
+            first_answer,
+            agent_turn_notice,
+            streaming_thought,
+            second_answer,
+        ];
+        assert_eq!(
+            vibex_core::latest_timeline_turn_ended_normally(&settled_items),
+            Some(true)
+        );
+        let settled_turns =
+            timeline_conversation_turns(&settled_items, Some(AgentSessionState::Idle), false);
+        assert_eq!(settled_turns.len(), 2);
+        assert_eq!(
+            settled_turns[0]
+                .conclusion_row
+                .as_ref()
+                .map(|row| row.body.as_str()),
+            Some("Started the background test run.")
+        );
+        assert!(settled_turns[1].user_row.is_none());
+        assert!(settled_turns[1].complete);
+        assert_eq!(
+            settled_turns[1]
+                .conclusion_row
+                .as_ref()
+                .map(|row| row.body.as_str()),
+            Some("Background tests passed.")
         );
     }
 }

@@ -450,6 +450,37 @@ impl ProviderEvent {
     }
 }
 
+/// One event a provider reports through its session-scoped sink, that is,
+/// while no prompt the manager sent is open.
+///
+/// Most out-of-turn events are session state (a goal-loop transition). An
+/// Agent can also start a turn of its own, with no prompt: Claude Code answers
+/// a background task that finished. That turn arrives bracketed by
+/// [`ProviderSessionEvent::AgentTurnStarted`] and
+/// [`ProviderSessionEvent::AgentTurnEnded`] so the manager can record it as a
+/// turn and move the session through `running` and back.
+// Nearly every event is `Event`; boxing it would cost an allocation per
+// streamed chunk to shrink the two rare boundary markers.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderSessionEvent {
+    /// One event to record on the timeline. Between the two turn markers it
+    /// belongs to the Agent's own turn.
+    Event(ProviderEvent),
+    /// The Agent started a turn that no prompt asked for. `turn_id` pairs it
+    /// with its end.
+    AgentTurnStarted { turn_id: String },
+    /// The Agent's own turn ended: its output stopped, the user sent a prompt
+    /// that takes the session over, or the user stopped it.
+    AgentTurnEnded { turn_id: String },
+}
+
+impl From<ProviderEvent> for ProviderSessionEvent {
+    fn from(event: ProviderEvent) -> Self {
+        Self::Event(event)
+    }
+}
+
 /// Result of one goal-control mutation.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderGoalControlResult {
@@ -718,13 +749,14 @@ pub trait AgentProvider: Send + Sync {
     }
 
     /// Registers a session-scoped event sink for provider state that arrives
-    /// while no turn is active (for example goal-loop transitions). Returns
-    /// whether the provider accepted the sink; providers without out-of-turn
-    /// state answer `false` and keep dropping such events.
+    /// while no turn is active (for example goal-loop transitions), and for
+    /// turns the Agent starts on its own. Returns whether the provider
+    /// accepted the sink; providers without out-of-turn state answer `false`
+    /// and keep dropping such events.
     async fn register_session_events(
         &self,
         _binding: &ProviderBinding,
-        _sender: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        _sender: tokio::sync::mpsc::UnboundedSender<ProviderSessionEvent>,
     ) -> VibexResult<bool> {
         Ok(false)
     }

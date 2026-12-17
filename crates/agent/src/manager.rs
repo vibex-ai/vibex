@@ -59,8 +59,9 @@ use vibex_db::{
 use crate::adapter::{
     AgentProvider, AgentUsageTelemetryEvent, ProviderElicitationResolution, ProviderEvent,
     ProviderPermissionResolution, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
-    ProviderRuntimeResources, ProviderRuntimeSkill, ProviderSessionHandle, ProviderSteerOutcome,
-    ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
+    ProviderRuntimeResources, ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle,
+    ProviderSteerOutcome, ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest,
+    ProviderTurnResult,
 };
 use crate::context_bridge::{ContextBridgeService, PreparedContextBridge};
 use crate::delegation::AGENT_DELEGATION_MCP_SERVER_ID;
@@ -80,6 +81,7 @@ use crate::state_machine::validate_transition;
 /// session inherits it for the same reason.
 const TERMINAL_SESSION_PROJECTION_FINGERPRINT_ENV: &str = "__VIBEX_PROVIDER_PROJECTION_FINGERPRINT";
 
+mod agent_initiated_turns;
 mod delegation_budget;
 mod delegation_cancellation;
 mod delegation_creation;
@@ -282,9 +284,13 @@ pub struct AgentManager {
     /// SQLite's own write lock would.
     stream_writer: StdMutex<Option<DbConnection>>,
     context_bridge: ContextBridgeService,
-    /// Sessions with a registered out-of-turn provider event pump. Shared with
-    /// the pump task so it can release the slot when the attachment goes away.
-    session_event_pumps: Arc<StdMutex<HashSet<String>>>,
+    /// The out-of-turn provider event pump of each session, by the sink it
+    /// reads. The pump ends when the provider drops its last sender, which
+    /// leaves the weak entry dead and lets the next turn start a new one.
+    session_event_pumps:
+        Arc<StdMutex<HashMap<String, mpsc::WeakUnboundedSender<ProviderSessionEvent>>>>,
+    /// Turns the Agent started on its own that are still open, by session.
+    agent_initiated_turns: agent_initiated_turns::AgentInitiatedTurns,
     /// Sessions with a provider turn currently in flight.
     ///
     /// Session state cannot answer "is a turn active?" on its own: a mid-turn
@@ -791,7 +797,8 @@ impl AgentManager {
             timeline_reader: StdMutex::new(None),
             stream_writer: StdMutex::new(None),
             context_bridge,
-            session_event_pumps: Arc::new(StdMutex::new(HashSet::new())),
+            session_event_pumps: Arc::new(StdMutex::new(HashMap::new())),
+            agent_initiated_turns: Arc::new(StdMutex::new(HashMap::new())),
             active_turn_sessions: Arc::new(StdMutex::new(HashSet::new())),
             active_turn_notify: Arc::new(tokio::sync::Notify::new()),
             session_interrupt_epochs: Arc::new(StdMutex::new(HashMap::new())),
@@ -4364,7 +4371,7 @@ impl AgentManager {
         }
         drop(conn);
 
-        self.ensure_session_event_pump(&provider, &binding);
+        self.ensure_session_event_pump(&provider, &binding).await;
         let handle = ProviderSessionHandle {
             binding: binding.clone(),
             capabilities: provider
@@ -4422,81 +4429,52 @@ impl AgentManager {
         )
     }
 
-    /// Ensures one out-of-turn event pump per session.
+    /// Ensures one out-of-turn event pump per session, and hands its sink to
+    /// the session's current attachment.
     ///
-    /// Providers without out-of-turn state answer `false`; the slot is then
-    /// released so a later turn retries. The pump appends each event as a
+    /// Providers without out-of-turn state answer `false`; their sink is then
+    /// dropped and a later turn retries. The pump appends each event as a
     /// timeline item and publishes it exactly like a streamed turn event, so
-    /// clients need no special case.
-    fn ensure_session_event_pump(
+    /// clients need no special case, and records the turns an Agent starts on
+    /// its own (see `agent_initiated_turns`).
+    ///
+    /// A turn awaits this before it dispatches and again after it completes:
+    /// registering ahead of dispatch stores the sink before the first
+    /// attachment is materialized, and registering again after completion
+    /// covers any provider that binds the sink only once an attachment exists.
+    async fn ensure_session_event_pump(
         &self,
         provider: &Arc<dyn AgentProvider>,
         binding: &ProviderBinding,
     ) {
         let session_key = binding.session_id.as_str().to_string();
-        let pumps = Arc::clone(&self.session_event_pumps);
-        {
-            let Ok(mut registered) = pumps.lock() else {
+        let sender = {
+            let Ok(mut pumps) = self.session_event_pumps.lock() else {
                 return;
             };
-            if !registered.insert(session_key.clone()) {
-                return;
-            }
-        }
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        let db_path = self.db_path.clone();
-        let live_events = self.live_events.clone();
-        let session_events = self.session_events.clone();
-        let session_id = binding.session_id.clone();
-        let provider = Arc::clone(provider);
-        let binding = binding.clone();
-        let registry_key = session_key.clone();
-        tokio::spawn(async move {
-            match provider.register_session_events(&binding, sender).await {
-                Ok(true) => {}
-                _ => {
-                    if let Ok(mut registered) = pumps.lock() {
-                        registered.remove(&registry_key);
-                    }
-                    return;
+            match pumps.get(&session_key).and_then(|sink| sink.upgrade()) {
+                Some(sender) => sender,
+                None => {
+                    pumps.retain(|_, sink| sink.upgrade().is_some());
+                    let (sender, receiver) = mpsc::unbounded_channel();
+                    pumps.insert(session_key, sender.downgrade());
+                    let pump = agent_initiated_turns::SessionEventPump {
+                        db_path: self.db_path.clone(),
+                        session_id: binding.session_id.clone(),
+                        live_events: self.live_events.clone(),
+                        session_events: self.session_events.clone(),
+                        notification_events: self.notification_events.clone(),
+                        agent_turns: Arc::clone(&self.agent_initiated_turns),
+                        prompt_turns: Arc::clone(&self.active_turn_sessions),
+                    };
+                    tokio::spawn(pump.run(receiver));
+                    sender
                 }
             }
-            while let Some(event) = receiver.recv().await {
-                let Ok(mut conn) = open_database(&db_path) else {
-                    continue;
-                };
-                let Ok(item) = TimelineRepository::append_with_attribution(
-                    &mut conn,
-                    &session_id,
-                    event.source,
-                    event.payload,
-                    None,
-                    event.provider_correlation_id.as_deref(),
-                    event.redaction_state,
-                    None,
-                ) else {
-                    continue;
-                };
-                let _ = live_events.send(TimelineLiveEvent {
-                    session_id: item.session_id.clone(),
-                    sequence: item.sequence,
-                    item,
-                });
-                // Hydrated: this snapshot replaces the row a client is
-                // already drawing, and every provider event sends one. A plain
-                // read here stripped a terminal session's link on the first
-                // event its Agent produced, which took the terminal off screen
-                // one frame after it appeared.
-                if let Ok(Some(session)) =
-                    SessionTerminalRepository::get_with_terminal(&conn, &session_id)
-                {
-                    let _ = session_events.send(session);
-                }
-            }
-            if let Ok(mut registered) = pumps.lock() {
-                registered.remove(&registry_key);
-            }
-        });
+        };
+        // A provider that keeps the sink holds the pump open; one that
+        // declines drops it here, and the pump ends.
+        let _ = provider.register_session_events(binding, sender).await;
     }
 
     async fn materialize_turn_runtime(
@@ -4636,7 +4614,12 @@ impl AgentManager {
         {
             return Ok(());
         }
-        if self.session_turn_in_flight(session_id) {
+        if self.session_turn_in_flight(session_id)
+            || agent_initiated_turns::agent_initiated_turn_open(
+                &self.agent_initiated_turns,
+                session_id,
+            )
+        {
             // The provider turn outlived the card: the resolution unblocked it,
             // so it is working again rather than waiting on the user. Compare-
             // and-swap from `NeedsInput` instead of an unconditional write so a
@@ -5256,7 +5239,11 @@ impl AgentManager {
         let session = SessionRepository::get(&conn, &request.session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
-        if session.state == AgentSessionState::Running
+        let has_open_agent_turn = agent_initiated_turns::agent_initiated_turn_open(
+            &self.agent_initiated_turns,
+            &request.session_id,
+        );
+        if (session.state == AgentSessionState::Running && !has_open_agent_turn)
             || self.session_turn_in_flight(&request.session_id)
         {
             return Err(VibexError::conflict(
@@ -5265,7 +5252,13 @@ impl AgentManager {
             ));
         }
         Self::ensure_session_accepts_turn(&session)?;
-        validate_transition(session.state, AgentSessionState::Running)?;
+        let effective_state = if session.state == AgentSessionState::Running && has_open_agent_turn
+        {
+            AgentSessionState::Idle
+        } else {
+            session.state
+        };
+        validate_transition(effective_state, AgentSessionState::Running)?;
         // A task the user delegated from this session lives in a child session,
         // so the parent Agent never saw the tool response that created it. Put
         // the active children in front of its next prompt; this is context, not
@@ -5329,7 +5322,6 @@ impl AgentManager {
                 runtime_state.activation_generation,
             )?;
         let provider = self.runtime(&route_key)?;
-        self.ensure_session_event_pump(&provider, &binding);
         let prepared_context_bridge: Option<PreparedContextBridge> = match context_bridge_behavior {
             ContextBridgeTurnBehavior::ConsumePending => self.context_bridge.pending_for_turn(
                 &session.id,
@@ -5346,12 +5338,26 @@ impl AgentManager {
         if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
             return Err(Self::turn_interrupted_before_dispatch_error());
         }
-        SessionRepository::claim_running_turn(&conn, &session.id, session.state)?;
-        // The provider turn is now admitted and runs below; every exit path
-        // (success, error, or a dropped future) must clear this slot, so the
-        // registration is owned by a guard rather than written next to each
-        // return.
+        // Mark the prompt turn in flight before yielding any open
+        // agent-initiated turn so the session event pump immediately stops
+        // opening or recording agent-turn rows while this prompt claims the
+        // session.
         let _active_turn_guard = self.begin_active_turn(&session.id);
+        let yielded_agent_turn = agent_initiated_turns::yield_agent_initiated_turn(
+            &self.agent_initiated_turns,
+            &mut conn,
+            &session.id,
+        )?;
+        let claim_state = if yielded_agent_turn
+            || (has_open_agent_turn && session.state == AgentSessionState::Running)
+        {
+            SessionRepository::get(&conn, &session.id)?
+                .map(|latest| latest.state)
+                .unwrap_or(effective_state)
+        } else {
+            session.state
+        };
+        SessionRepository::claim_running_turn(&conn, &session.id, claim_state)?;
         // Human takeover was recorded when this input was accepted. Replaying
         // it here would overwrite a newer explicit handback while the input
         // was waiting for its runtime.
@@ -5519,6 +5525,10 @@ impl AgentManager {
         let session_title_policy =
             ProviderSessionTitlePolicy::new(apply_provider_session_title, prompt_context)
                 .with_agent_title_epoch(self.agent_title_epoch(&session.id));
+        let pump_provider = Arc::clone(&provider);
+        let pump_binding = binding.clone();
+        self.ensure_session_event_pump(&pump_provider, &pump_binding)
+            .await;
         let attempt = self
             .run_provider_turn_attempt(
                 &session,
@@ -5536,6 +5546,10 @@ impl AgentManager {
                 Some(start_interrupt_epoch),
                 &runner,
             )
+            .await;
+        // The turn has an attachment now; whatever the Agent does after it
+        // ends reaches the session through this sink.
+        self.ensure_session_event_pump(&pump_provider, &pump_binding)
             .await;
         let (turn_result, mut needs_input, execution_attribution) = match attempt {
             ProviderTurnAttemptOutcome::Success(success) => {
@@ -6933,6 +6947,11 @@ impl AgentManager {
         for resolution in abandoned {
             self.drain_expired_permission(&session.id, resolution).await;
         }
+        // A turn the Agent started on its own was stopped with the rest.
+        agent_initiated_turns::forget_agent_initiated_turn(
+            &self.agent_initiated_turns,
+            &session.id,
+        );
         let conn = self.open_migrated()?;
         SessionRepository::update_state(&conn, &session.id, AgentSessionState::Idle)?;
         if let Some(settled) = self.client_session_snapshot(&conn, &session.id)? {
@@ -8485,26 +8504,7 @@ impl AgentManager {
     }
 
     fn publish_attention_notification(&self, item: &TimelineItem) {
-        let notification = match &item.payload {
-            TimelinePayload::PermissionRequest(request)
-                if request.status == vibex_core::PermissionRequestStatus::Pending =>
-            {
-                Some(AgentNotificationIntent::approval_required(
-                    item,
-                    request.id.clone(),
-                ))
-            }
-            TimelinePayload::ElicitationRequest(request)
-                if request.status == vibex_core::ElicitationRequestStatus::Pending =>
-            {
-                Some(AgentNotificationIntent::input_required(
-                    item,
-                    request.id.clone(),
-                ))
-            }
-            _ => None,
-        };
-        if let Some(notification) = notification {
+        if let Some(notification) = attention_notification(item) {
             self.publish_notification(notification);
         }
     }
@@ -8988,6 +8988,29 @@ fn provider_error_timeline_message(err: &VibexError) -> String {
 /// is the same row the projection would have drawn. The update still reaches
 /// the live stream, as the same sequence carrying the newest payload — the
 /// shape every client already handles as a revision of a row it holds.
+/// The notification a timeline row raises because it waits on the user.
+fn attention_notification(item: &TimelineItem) -> Option<AgentNotificationIntent> {
+    match &item.payload {
+        TimelinePayload::PermissionRequest(request)
+            if request.status == vibex_core::PermissionRequestStatus::Pending =>
+        {
+            Some(AgentNotificationIntent::approval_required(
+                item,
+                request.id.clone(),
+            ))
+        }
+        TimelinePayload::ElicitationRequest(request)
+            if request.status == vibex_core::ElicitationRequestStatus::Pending =>
+        {
+            Some(AgentNotificationIntent::input_required(
+                item,
+                request.id.clone(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn should_coalesce_provider_event(event: &ProviderEvent) -> bool {
     event.provider_correlation_id.is_some()
         && match &event.payload {
@@ -14858,6 +14881,382 @@ mod tests {
             Some(&AgentSessionState::Idle),
             "the turn boundary must publish the settled snapshot: {published_states:?}"
         );
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A provider whose turns complete at once and that keeps the
+    /// session-scoped sink, so a test can play the Agent starting a turn on
+    /// its own after the prompt ended.
+    #[derive(Default)]
+    struct SessionSinkProvider {
+        sink: Mutex<Option<mpsc::UnboundedSender<ProviderSessionEvent>>>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for SessionSinkProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Acp
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::conservative(ProviderKind::Acp, "session-sink-test")
+        }
+
+        async fn create_session(
+            &self,
+            _request: ProviderCreateRequest,
+        ) -> VibexResult<ProviderSessionHandle> {
+            unreachable!("the test harness owns runtime materialization")
+        }
+
+        async fn resume_session(
+            &self,
+            binding: ProviderBinding,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding,
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn prepare_turn_execution(
+            &self,
+            _handle: &ProviderSessionHandle,
+            request: &ProviderTurnRequest,
+        ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+            Ok(request.execution_identity.clone())
+        }
+
+        async fn send_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            request: ProviderTurnRequest,
+        ) -> VibexResult<ProviderTurnResult> {
+            Ok(ProviderTurnResult {
+                stop_reason: None,
+                events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
+                    vibex_core::AgentMessagePayload {
+                        text: format!("completed: {}", request.text),
+                        is_final: true,
+                    },
+                ))],
+                binding_update: None,
+                completed: true,
+            })
+        }
+
+        async fn register_session_events(
+            &self,
+            _binding: &ProviderBinding,
+            sender: mpsc::UnboundedSender<ProviderSessionEvent>,
+        ) -> VibexResult<bool> {
+            *self.sink.lock().unwrap() = Some(sender);
+            Ok(true)
+        }
+    }
+
+    async fn wait_for_session_state(
+        manager: &AgentManager,
+        session_id: &VibexSessionId,
+        state: AgentSessionState,
+    ) {
+        for _ in 0..250 {
+            let conn = manager.open_migrated().unwrap();
+            if SessionRepository::get(&conn, session_id)
+                .unwrap()
+                .unwrap()
+                .state
+                == state
+            {
+                return;
+            }
+            drop(conn);
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the session never reached {state:?}");
+    }
+
+    /// Claude Code reports on a background task that finished with a turn of
+    /// its own, after the prompt that started the task has ended. The turn
+    /// must be on the timeline, marked as one no prompt asked for, with the
+    /// session running while it streams and settled after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_the_agent_starts_on_its_own_is_recorded_and_settles() {
+        let db_path = temp_db_path("agent-initiated-turn");
+        let workspace_root = temp_workspace_path("agent-initiated-turn");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let provider = Arc::new(SessionSinkProvider::default());
+        let manager = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            AgentId::parse("codex").unwrap(),
+            provider.clone(),
+        );
+        let selection = manager
+            .resolve_initial_runtime_selection(None, ProviderKind::Codex, None, None)
+            .unwrap();
+        let session = manager
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: selection.clone(),
+                workspace_root: workspace_root.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Agent-initiated turn".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                tools: Default::default(),
+            })
+            .await
+            .unwrap();
+        let send = |text: &str, key: &str| SendAgentMessageRequest {
+            mentions: Vec::new(),
+            session_id: session.id.clone(),
+            message_idempotency_key: key.to_string(),
+            desired_runtime: selection.clone(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            reasoning_effort: selection.reasoning_effort.clone(),
+            correlation_id: None,
+            delivery: UserMessageDelivery::Prompt,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
+        };
+        manager
+            .send_message(send("run it in the background", "agent-turn-1"))
+            .await
+            .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        let mut sink = None;
+        for _ in 0..250 {
+            sink = provider.sink.lock().unwrap().clone();
+            if sink.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let sink = sink.expect("the turn hands its session sink to the provider");
+
+        let mut live = manager.subscribe();
+        let mut session_updates = manager.subscribe_session_updates();
+        let mut notifications = manager.subscribe_notifications();
+        sink.send(ProviderSessionEvent::AgentTurnStarted {
+            turn_id: "agent-turn-1".to_string(),
+        })
+        .unwrap();
+        sink.send(ProviderSessionEvent::Event(ProviderEvent::agent(
+            TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                text_delta: "The background command finished.".to_string(),
+                chunk_index: 0,
+                phase: None,
+            }),
+        )))
+        .unwrap();
+        sink.send(ProviderSessionEvent::Event(ProviderEvent {
+            source: TimelineSource::Provider,
+            payload: TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "read-output".to_string(),
+                tool_name: "Read".to_string(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "Read output".to_string(),
+                input_summary: None,
+                output_summary: Some("done".to_string()),
+                raw_extension: None,
+            }),
+            provider_correlation_id: Some("read-output".to_string()),
+            redaction_state: TimelineRedactionState::None,
+            session_title: None,
+        }))
+        .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Running).await;
+        sink.send(ProviderSessionEvent::Event(ProviderEvent::agent(
+            TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                text_delta: " It exited with code 0.".to_string(),
+                chunk_index: 1,
+                phase: None,
+            }),
+        )))
+        .unwrap();
+        sink.send(ProviderSessionEvent::AgentTurnEnded {
+            turn_id: "agent-turn-1".to_string(),
+        })
+        .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+
+        let published = std::iter::from_fn(|| session_updates.try_recv().ok())
+            .filter(|update| update.id == session.id)
+            .map(|update| update.state)
+            .collect::<Vec<_>>();
+        assert_eq!(published.first(), Some(&AgentSessionState::Running));
+        assert_eq!(published.last(), Some(&AgentSessionState::Idle));
+        let live_kinds = std::iter::from_fn(|| live.try_recv().ok())
+            .filter(|event| event.session_id == session.id)
+            .map(|event| event.item.payload.kind())
+            .collect::<Vec<_>>();
+        assert!(
+            live_kinds.contains(&vibex_core::TimelineItemKind::AgentMessageDelta)
+                && live_kinds.contains(&vibex_core::TimelineItemKind::ToolCall),
+            "clients see the turn stream live: {live_kinds:?}"
+        );
+        assert!(
+            std::iter::from_fn(|| notifications.try_recv().ok())
+                .any(|notification| notification.session_id == session.id),
+            "the settled turn notifies like a prompt turn"
+        );
+
+        let conn = manager.open_migrated().unwrap();
+        let items = TimelineRepository::fetch_after(&conn, &session.id, None, 500)
+            .unwrap()
+            .items;
+        let notice = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    &item.payload,
+                    TimelinePayload::SystemNotice(notice)
+                        if notice.message == agent_initiated_turns::AGENT_INITIATED_TURN_NOTICE
+                )
+            })
+            .expect("the Agent's own turn opens with its notice");
+        let turn = &items[notice + 1..];
+        let answer = turn
+            .iter()
+            .filter_map(|item| match &item.payload {
+                TimelinePayload::AgentMessageDelta(delta) => Some(delta.text_delta.clone()),
+                TimelinePayload::AgentMessage(message) => Some(message.text.clone()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            answer,
+            "The background command finished. It exited with code 0."
+        );
+        assert!(
+            turn.iter()
+                .any(|item| matches!(item.payload, TimelinePayload::ToolCall(_)))
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+                .count(),
+            1,
+            "no user message is invented for the Agent's own turn"
+        );
+        drop(conn);
+
+        // The next prompt is an ordinary turn.
+        manager
+            .send_message(send("and now?", "agent-turn-2"))
+            .await
+            .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        let conn = manager.open_migrated().unwrap();
+        let items = TimelineRepository::fetch_after(&conn, &session.id, None, 500)
+            .unwrap()
+            .items;
+        // The provider echoes the prompt it received, which opens with the
+        // runtime instructions.
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(message) if message.text.ends_with("\n\nand now?")
+        )));
+        drop(conn);
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A prompt sent while the Agent's own turn still streams takes the
+    /// session over instead of being refused as a second turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prompt_takes_the_session_over_from_the_agents_own_turn() {
+        let db_path = temp_db_path("agent-initiated-turn-takeover");
+        let workspace_root = temp_workspace_path("agent-initiated-turn-takeover");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let provider = Arc::new(SessionSinkProvider::default());
+        let manager = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            AgentId::parse("codex").unwrap(),
+            provider.clone(),
+        );
+        let selection = manager
+            .resolve_initial_runtime_selection(None, ProviderKind::Codex, None, None)
+            .unwrap();
+        let session = manager
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: selection.clone(),
+                workspace_root: workspace_root.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Agent-initiated turn takeover".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                tools: Default::default(),
+            })
+            .await
+            .unwrap();
+        let send = |text: &str, key: &str| SendAgentMessageRequest {
+            mentions: Vec::new(),
+            session_id: session.id.clone(),
+            message_idempotency_key: key.to_string(),
+            desired_runtime: selection.clone(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            reasoning_effort: selection.reasoning_effort.clone(),
+            correlation_id: None,
+            delivery: UserMessageDelivery::Prompt,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
+        };
+        manager
+            .send_message(send("start", "takeover-1"))
+            .await
+            .unwrap();
+        let mut sink = None;
+        for _ in 0..250 {
+            sink = provider.sink.lock().unwrap().clone();
+            if sink.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let sink = sink.expect("the turn hands its session sink to the provider");
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        sink.send(ProviderSessionEvent::AgentTurnStarted {
+            turn_id: "open-turn".to_string(),
+        })
+        .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Running).await;
+
+        manager
+            .send_message(send("follow-up", "takeover-2"))
+            .await
+            .expect("a prompt must not be refused while the Agent's own turn streams");
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        // The provider ends its side when the prompt reaches it; that late end
+        // must not touch the session the prompt settled.
+        sink.send(ProviderSessionEvent::AgentTurnEnded {
+            turn_id: "open-turn".to_string(),
+        })
+        .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let conn = manager.open_migrated().unwrap();
+        let items = TimelineRepository::fetch_after(&conn, &session.id, None, 500)
+            .unwrap()
+            .items;
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(message) if message.text.ends_with("\n\nfollow-up")
+        )));
+        assert_eq!(
+            SessionRepository::get(&conn, &session.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
+        );
+        drop(conn);
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);

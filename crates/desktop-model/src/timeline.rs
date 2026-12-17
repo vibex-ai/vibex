@@ -416,7 +416,7 @@ pub fn live_turn_pending_permission_ids(items: &[TimelineItem]) -> BTreeSet<Stri
                 &item.payload,
                 TimelinePayload::UserMessage(message)
                     if message.delivery != UserMessageDelivery::Steer
-            )
+            ) || vibex_core::is_agent_initiated_turn_notice(item)
         })
         .unwrap_or(0);
     let mut pending = BTreeSet::new();
@@ -498,6 +498,13 @@ pub(crate) fn timeline_turn_refs<'a>(
                 current = empty_turn_ref();
             }
             current.user_item = Some(item);
+        } else if vibex_core::is_agent_initiated_turn_notice(item) {
+            if current.user_item.is_some() || !current.response_items.is_empty() {
+                finish_turn_ref(&mut current, &resolved);
+                turns.push(current);
+                current = empty_turn_ref();
+            }
+            current.response_items.push(item);
         } else {
             if current.failed
                 && item.kind != TimelineItemKind::Error
