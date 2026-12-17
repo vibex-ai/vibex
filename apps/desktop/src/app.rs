@@ -162683,7 +162683,10 @@ Intro paragraph.
             (SettingsSection::Browser, IconName::Globe.path()),
             (SettingsSection::Computer, "icons/vibex/monitor.svg".into()),
             (SettingsSection::Phone, "icons/vibex/smartphone.svg".into()),
-            (SettingsSection::ComputeWorkers, "icons/layers.svg".into()),
+            (
+                SettingsSection::ComputeWorkers,
+                "icons/vibex/layers.svg".into(),
+            ),
             (SettingsSection::Connections, IconName::Network.path()),
             (
                 SettingsSection::OperatorAccess,
