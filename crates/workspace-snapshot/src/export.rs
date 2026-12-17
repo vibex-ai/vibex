@@ -718,8 +718,18 @@ mod tests {
         let source = repo(temp.path());
         let exports = SnapshotExports::new(temp.path().join("source-staging"));
         let me = owner("device-a", 3);
+        // The runtime registered the project through a symlinked parent, as
+        // macOS `/var` or a Windows short name spell the same directory.
+        let link = temp.path().join("linked");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(temp.path(), &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(temp.path(), &link).is_ok();
+        let registered = link.join("app");
+        let mut pack_options = options(temp.path());
+        pack_options.root_aliases = vec![registered.clone(), PathBuf::from("/not/this/project")];
         let started = exports
-            .start(me.clone(), source.clone(), options(temp.path()))
+            .start(me.clone(), source.clone(), pack_options)
             .unwrap();
         assert_eq!(started.state, ProjectPortExportState::Packing);
         let ready = wait_ready(&exports, &me, &started.transfer_id);
@@ -787,6 +797,23 @@ mod tests {
             restore_workspace_snapshot(&resumed.snapshot_dir(), &RestoreOptions::new(&target))
                 .unwrap();
         assert!(report.verified, "{:?}", report.verify_failures);
+        let map = report.path_rewrite_map();
+        let target_text = target.to_string_lossy().into_owned();
+        if linked {
+            assert_eq!(
+                manifest.source.roots[0].aliases,
+                [registered.to_string_lossy().into_owned()],
+                "only a spelling of this root is recorded"
+            );
+            assert!(
+                map.pairs
+                    .iter()
+                    .any(|pair| pair.source == registered.to_string_lossy()
+                        && pair.target == target_text),
+                "{map:?}"
+            );
+        }
+        assert!(map.pairs.iter().all(|pair| pair.target == target_text));
         assert_eq!(
             fs::read(target.join("noise.bin")).unwrap(),
             fs::read(source.join("noise.bin")).unwrap()

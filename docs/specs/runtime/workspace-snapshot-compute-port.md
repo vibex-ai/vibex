@@ -1079,7 +1079,17 @@ it opens, also after a restart.
 `ExportSessionCloneBundle` (`ReadAgentSession`; native artifacts over its
 chunked download) three at a time and imported into the restored workspace
 with `rootMap` = `RestoreReport::path_rewrite_map()`, so every source root,
-worktrees included, maps onto its restored root. They import without a mapped
+worktrees included, maps onto its restored root. Root paths in the manifest are
+the ones git reports, which resolve symlinks and Windows 8.3 short names, while
+sessions name their root by the path the source runtime registered (macOS
+`/var/...` vs `/private/var/...`, `C:\Users\RUNNER~1\...`). The source passes
+its registered workspace paths to the packer (`PackOptions::root_aliases`); each
+one that resolves to a root on the source and is spelled differently is recorded
+as `SnapshotRoot.aliases` (additive, at most 8 per root, absolute for the
+source's path style, no control characters, never used for a filesystem
+operation), and the rewrite map maps every alias onto its root's target too.
+Targets are the paths the user chose, which is also how the receiver registers
+the workspace, so both sides of each pair use the spelling its sessions use. They import without a mapped
 runtime selection (the user picks one on first send); Provider/Model
 synchronisation stays in the Session Clone dialog. A session that fails is
 counted and reported, never failing the port. Imported ids are journaled per

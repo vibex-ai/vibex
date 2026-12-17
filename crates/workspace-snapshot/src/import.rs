@@ -456,6 +456,7 @@ mod tests {
             branch: None,
             head: None,
             managed_worktree_name: None,
+            aliases: Vec::new(),
         }
     }
 
@@ -743,6 +744,34 @@ mod tests {
         let mut bad_id = manifest();
         bad_id.snapshot_id = "../../etc".to_string();
         assert_eq!(code(&bad_id, TargetOs::Linux), "snapshot_manifest_invalid");
+
+        // Aliases only feed the path rewrite, yet they are bounded and must
+        // be absolute paths of the source's style.
+        let mut aliased = manifest();
+        aliased.source.roots[0].aliases = vec!["/var/src/primary".to_string()];
+        validate_incoming_manifest(&aliased, TargetOs::Linux).unwrap();
+        for bad in ["relative/app", "/src/app\nrm -rf /", "C:\\src\\app"] {
+            let mut hostile = manifest();
+            hostile.source.roots[0].aliases = vec![bad.to_string()];
+            assert_eq!(
+                code(&hostile, TargetOs::Linux),
+                "snapshot_manifest_invalid",
+                "{bad:?}"
+            );
+        }
+        let mut windows = manifest();
+        windows.source.path_style = PathStyle::Windows;
+        windows.source.roots[0].aliases = vec![
+            "C:\\Users\\RUNNER~1\\app".to_string(),
+            "\\\\server\\share\\app".to_string(),
+        ];
+        validate_incoming_manifest(&windows, TargetOs::Linux).unwrap();
+        let mut many = manifest();
+        many.source.roots[0].aliases = (0
+            ..=vibex_core::workspace_snapshot::WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES)
+            .map(|index| format!("/alias/{index}"))
+            .collect();
+        assert_eq!(code(&many, TargetOs::Linux), "snapshot_manifest_invalid");
     }
 
     fn sample_part(content: &[u8], chunk_bytes: u64) -> SnapshotPartRef {

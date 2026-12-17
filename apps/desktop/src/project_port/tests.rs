@@ -165,6 +165,11 @@ macro_rules! offline_workspace {
 struct FakeSource {
     exports: SnapshotExports,
     root: PathBuf,
+    /// The path the source runtime registered the project under. It names
+    /// the same directory as `root` but is spelled differently where the
+    /// platform allows (a symlink), as `/var` vs `/private/var` on macOS or
+    /// an 8.3 short name on Windows do.
+    registered_root: PathBuf,
     project_id: ProjectId,
     sessions: Vec<AgentSession>,
     crafted_manifest: Option<Vec<u8>>,
@@ -236,6 +241,8 @@ impl WorkspaceBackend for FakeSource {
             None => {
                 let mut options = PackOptions::new(self.exports.staging_root());
                 options.limits.chunk_bytes = 1024;
+                // What the remote runtime passes: its registered roots.
+                options.root_aliases = vec![self.registered_root.clone(), self.root.clone()];
                 self.exports
                     .start(owner(), self.root.clone(), options)
                     .map_err(to_backend)
@@ -432,13 +439,33 @@ struct Fixture {
     request: PortRequest,
 }
 
+/// A second spelling of `root`: through a directory symlink when the
+/// platform lets this process create one, else `root` itself (whose temp
+/// directory is already a symlinked or short-name path on macOS and Windows
+/// CI).
+fn registered_alias(base: &Path, root: &Path) -> PathBuf {
+    let link = base.join("linked-machine");
+    let target = root.parent().expect("the repo has a parent");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(target, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(target, &link).is_ok();
+    if linked {
+        link.join(root.file_name().expect("the repo has a name"))
+    } else {
+        root.to_path_buf()
+    }
+}
+
 fn fixture(crafted_manifest: Option<Vec<u8>>) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let root = source_repo(temp.path());
+    let registered_root = registered_alias(temp.path(), &root);
     let project_id = ProjectId::new();
     let source = Arc::new(FakeSource {
         exports: SnapshotExports::new(temp.path().join("source-home").join("snapshot-staging")),
         root,
+        registered_root,
         project_id: project_id.clone(),
         sessions: vec![
             session("session_port_a", &project_id, false),
@@ -562,14 +589,29 @@ async fn a_project_is_pulled_paused_resumed_and_its_sessions_imported() {
         .map(|entry| entry.session.source_session_id.as_str().to_string())
         .collect();
     assert_eq!(imported, ["session_port_a", "session_port_b"]);
+    // Every spelling of the source root maps onto the target as chosen:
+    // the one git reports (canonical) and the ones the source registered
+    // (a symlink, `/var` on macOS, an 8.3 name on Windows), because
+    // sessions name their root by the registered path.
     let root_map = imports[0].root_map.as_ref().expect("a root map");
-    let source_root = fixture.source.root.to_string_lossy().into_owned();
+    let maps_to_primary = |source: &Path| {
+        let source = source.to_string_lossy();
+        root_map
+            .pairs
+            .iter()
+            .any(|pair| pair.source == source && Path::new(&pair.target) == primary)
+    };
+    assert!(
+        maps_to_primary(&fixture.source.registered_root),
+        "{root_map:?}"
+    );
+    assert!(maps_to_primary(&fixture.source.root), "{root_map:?}");
     assert!(
         root_map
             .pairs
             .iter()
-            .any(|pair| pair.source == source_root && Path::new(&pair.target) == primary),
-        "{root_map:?}"
+            .all(|pair| Path::new(&pair.target) == primary),
+        "a single-root project maps everything onto its one target: {root_map:?}"
     );
 
     // The source transfer was released and local staging removed.
@@ -631,6 +673,7 @@ fn target_conflicts_follow_the_matrix() {
                     branch: None,
                     head: None,
                     managed_worktree_name: None,
+                    aliases: Vec::new(),
                 },
                 vibex_core::workspace_snapshot::SnapshotRoot {
                     root_id: "wt".to_string(),
@@ -639,6 +682,7 @@ fn target_conflicts_follow_the_matrix() {
                     branch: None,
                     head: None,
                     managed_worktree_name: None,
+                    aliases: Vec::new(),
                 },
             ],
         },

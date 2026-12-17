@@ -79,7 +79,7 @@ fn authorize(
 fn project_source(
     runtime: &RemoteWorkbenchRuntime,
     request: &ProjectPortExportStartRequest,
-) -> VibexResult<(String, PathBuf, Vec<ManagedWorktreeHint>)> {
+) -> VibexResult<ProjectSource> {
     let conn = open_migrated_database(&runtime.db_path)?;
     let project =
         WorkspaceRepository::get_project(&conn, &request.project_id)?.ok_or_else(|| {
@@ -101,31 +101,55 @@ fn project_source(
         )
         .with_diagnostic("path", project.root_path.clone()));
     }
-    let managed = ManagedWorktreeRepository::list_for_project(&conn, &project.id)?
-        .into_iter()
-        .filter(|worktree| worktree.closed_at_ms.is_none())
-        .filter_map(|worktree| {
-            let path = PathBuf::from(&worktree.worktree_path);
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            Some(ManagedWorktreeHint { path, name })
-        })
-        .collect();
-    Ok((project.name, root, managed))
+    let managed: Vec<ManagedWorktreeHint> =
+        ManagedWorktreeRepository::list_for_project(&conn, &project.id)?
+            .into_iter()
+            .filter(|worktree| worktree.closed_at_ms.is_none())
+            .filter_map(|worktree| {
+                let path = PathBuf::from(&worktree.worktree_path);
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                Some(ManagedWorktreeHint { path, name })
+            })
+            .collect();
+    // Sessions name their root by the path this runtime registered, which
+    // can differ from the one git reports (a symlinked or 8.3-shortened
+    // directory); the packer records every such spelling as an alias.
+    let mut aliases: Vec<PathBuf> = vec![root.clone()];
+    aliases.extend(
+        WorkspaceRepository::list(&conn)?
+            .into_iter()
+            .filter(|(owner, _)| owner.id == project.id)
+            .map(|(_, workspace)| PathBuf::from(workspace.root_path)),
+    );
+    aliases.extend(managed.iter().map(|hint| hint.path.clone()));
+    Ok(ProjectSource {
+        name: project.name,
+        root,
+        managed,
+        aliases,
+    })
+}
+
+struct ProjectSource {
+    name: String,
+    root: PathBuf,
+    managed: Vec<ManagedWorktreeHint>,
+    aliases: Vec<PathBuf>,
 }
 
 fn start_export(
     runtime: &RemoteWorkbenchRuntime,
     owner: TransferOwner,
     request: &ProjectPortExportStartRequest,
-    root: PathBuf,
-    managed: Vec<ManagedWorktreeHint>,
+    source: ProjectSource,
 ) -> VibexResult<ProjectPortTransferStatus> {
     let exports = runtime.project_port();
     let mut options = PackOptions::new(exports.staging_root());
     options.project_id = Some(request.project_id.as_str().to_string());
     options.selection = request.selection.clone();
-    options.managed_worktrees = managed;
-    exports.start(owner, root, options)
+    options.managed_worktrees = source.managed;
+    options.root_aliases = source.aliases;
+    exports.start(owner, source.root, options)
 }
 
 pub(crate) fn export_start(
@@ -144,12 +168,10 @@ pub(crate) fn export_start(
     let project_id = request.request.project_id.as_str().to_string();
     let source = project_source(runtime, &request.request);
     let summary = match &source {
-        Ok((name, _, _)) => format!("Project export: {name}"),
+        Ok(source) => format!("Project export: {}", source.name),
         Err(_) => format!("Project export: {project_id}"),
     };
-    let result = source.and_then(|(_, root, managed)| {
-        start_export(runtime, owner, &request.request, root, managed)
-    });
+    let result = source.and_then(|source| start_export(runtime, owner, &request.request, source));
     audit_workbench_mutation(
         runtime,
         &auth,
