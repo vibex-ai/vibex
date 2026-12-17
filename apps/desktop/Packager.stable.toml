@@ -1,6 +1,6 @@
 name = "vibex-desktop"
 productName = "Vibex"
-version = "0.1.15"
+version = "0.1.16"
 identifier = "dev.vibex.desktop"
 description = "Vibex stable candidate after approved identity transfer"
 authors = ["Vibex"]

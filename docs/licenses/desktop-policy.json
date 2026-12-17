@@ -151,15 +151,15 @@
       "extensions": [
         ".svg"
       ],
-      "expectedFileCount": 245,
-      "treeSha256": "09565b64c19a9d770bf9520a53340e942c553c8862e2c911cfdfe0df8afeb3fc",
+      "expectedFileCount": 248,
+      "treeSha256": "bcc4b3abe0f926bfd023831b25e5c63f6c705e7de5806e1cfe4f6ffa9d85e2f4",
       "licenseExpression": "AGPL-3.0-or-later AND ISC AND MIT AND CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks",
       "source": "https://github.com/vibex-ai/vibex/tree/main/apps/desktop/assets/icons",
-      "licenseEvidence": "87 Lucide SVGs (ISC); 15 SVG Logos and 3 Simple Icons SVGs (CC0-1.0); 1 Material Icon Theme, 1 VSCode Icons SVG, 1 Ant Design icon, and 1 GitHub Octicons SVG (MIT); 1 Vibex mark and 6 drawn interface icons (AGPL-3.0-or-later); 30 Agent brand SVGs from the Agent Client Protocol registry and official vendor sources; 59 OpenRouter model/provider brand SVGs vectorized from the OpenRouter model catalog and linked provider marks; 24 provider marks from the LobeHub static icon set (MIT), redistributed as monochrome vectors; several monochrome provider marks redrawn from the same vendors' public logos for theme-paintable use. All vendor brand marks are third-party marks: brand names and marks remain the property of their respective owners.",
+      "licenseEvidence": "89 Lucide SVGs (ISC); 15 SVG Logos and 3 Simple Icons SVGs (CC0-1.0); 1 Material Icon Theme, 1 VSCode Icons SVG, 1 Ant Design icon, and 1 GitHub Octicons SVG (MIT); 1 Vibex mark and 7 drawn interface icons (AGPL-3.0-or-later); 30 Agent brand SVGs from the Agent Client Protocol registry and official vendor sources; 59 OpenRouter model/provider brand SVGs vectorized from the OpenRouter model catalog and linked provider marks; 24 provider marks from the LobeHub static icon set (MIT), redistributed as monochrome vectors; several monochrome provider marks redrawn from the same vendors' public logos for theme-paintable use. All vendor brand marks are third-party marks: brand names and marks remain the property of their respective owners.",
       "sourceComponents": [
         {
           "name": "Lucide",
-          "fileCount": 87,
+          "fileCount": 89,
           "licenseExpression": "ISC",
           "source": "https://github.com/lucide-icons/lucide"
         },
@@ -189,7 +189,7 @@
         },
         {
           "name": "Vibex marks and drawn interface icons",
-          "fileCount": 7,
+          "fileCount": 8,
           "licenseExpression": "AGPL-3.0-or-later",
           "source": "https://github.com/vibex-ai/vibex"
         },
