@@ -655,10 +655,22 @@ impl RemoteFlowAckTracker {
 
     /// Records one opened frame without deciding anything, for a receiver
     /// that may not acknowledge yet.
+    ///
+    /// A frame at or below the counter already acknowledged (a caller that
+    /// replays one) is counted, but owes nothing: it never starts the
+    /// acknowledgement clock, so [`Self::deadline_ms`] cannot name a deadline
+    /// that [`Self::due`] would then refuse to answer.
+    ///
+    /// `now_ms` should come from a monotonic clock: a deadline measured on a
+    /// wall clock that steps backwards would hold the acknowledgement until
+    /// the clock catches up.
     pub fn observe(&mut self, counter: u64, bytes: u64, now_ms: i64) {
         self.last_counter = self.last_counter.max(counter);
         self.frames = self.frames.saturating_add(1);
         self.bytes = self.bytes.saturating_add(bytes);
+        if self.last_counter <= self.acked_counter {
+            return;
+        }
         self.unacked_frames = self.unacked_frames.saturating_add(1);
         self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
         self.unacked_since_ms.get_or_insert(now_ms);
@@ -685,14 +697,16 @@ impl RemoteFlowAckTracker {
     }
 
     /// Everything read so far, acknowledged now regardless of thresholds.
+    /// With nothing new to acknowledge it returns `None` and owes nothing
+    /// afterwards either.
     pub fn take(&mut self) -> Option<RemoteFlowAckV1> {
+        self.unacked_frames = 0;
+        self.unacked_bytes = 0;
+        self.unacked_since_ms = None;
         if self.last_counter <= self.acked_counter {
             return None;
         }
         self.acked_counter = self.last_counter;
-        self.unacked_frames = 0;
-        self.unacked_bytes = 0;
-        self.unacked_since_ms = None;
         Some(RemoteFlowAckV1 {
             received_counter: self.last_counter,
             received_frames: self.frames,
@@ -2748,6 +2762,41 @@ mod tests {
             3 + REMOTE_FLOW_ACK_EVERY_FRAMES
         );
         assert_eq!(tracker.take(), None);
+    }
+
+    /// A frame that advances nothing owes no acknowledgement, so a timer
+    /// driven by `deadline_ms` / `due` can never be left with a deadline that
+    /// has passed and nothing to send (it would spin).
+    #[test]
+    fn flow_ack_tracker_owes_nothing_for_a_counter_it_already_acknowledged() {
+        let mut tracker = RemoteFlowAckTracker::default();
+        assert_eq!(
+            tracker.on_frame(5, 100, 0).map(|ack| ack.received_counter),
+            None
+        );
+        assert_eq!(
+            tracker
+                .due(REMOTE_FLOW_ACK_EVERY_MS)
+                .map(|ack| ack.received_counter),
+            Some(5)
+        );
+        // A repeated or older counter: counted, but no deadline.
+        tracker.observe(5, 100, 1_000);
+        tracker.observe(3, 100, 1_000);
+        assert_eq!(tracker.deadline_ms(), None);
+        assert_eq!(tracker.due(i64::MAX), None);
+        // Whatever `take` finds, it leaves nothing owed.
+        assert_eq!(tracker.take(), None);
+        assert_eq!(tracker.deadline_ms(), None);
+        // The next new frame starts the clock again.
+        tracker.observe(6, 100, 2_000);
+        assert_eq!(
+            tracker.deadline_ms(),
+            Some(2_000 + REMOTE_FLOW_ACK_EVERY_MS)
+        );
+        let ack = tracker.due(2_000 + REMOTE_FLOW_ACK_EVERY_MS).unwrap();
+        assert_eq!(ack.received_counter, 6);
+        assert_eq!(ack.received_frames, 4);
     }
 
     #[test]
