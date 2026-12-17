@@ -438,7 +438,10 @@ impl WebRemoteBackend {
     /// window. The authority already exposes a bounded catch-up page, so the
     /// client asks from the last sequence it rendered and applies the delta.
     /// `compacted` means the authority no longer holds that range; the caller
-    /// then replaces the projection instead of patching it.
+    /// then replaces the projection instead of patching it. So does a backlog
+    /// longer than eight bounded pages (`agent_timeline_catch_up_truncated`):
+    /// a newest window is cheaper than walking it, and returning what was read
+    /// would look like the whole delta.
     pub async fn catch_up_timeline(
         &self,
         session_id: VibexSessionId,
@@ -447,6 +450,7 @@ impl WebRemoteBackend {
     ) -> BackendResult<Vec<TimelineLiveEvent>> {
         let mut after_sequence = after_sequence.max(0);
         let mut events = Vec::new();
+        let mut complete = false;
         for _ in 0..8 {
             let payload = RemoteAgentRequest::CatchUp(vibex_core::RemoteAgentCatchUpRequest {
                 auth: self.auth(),
@@ -495,10 +499,20 @@ impl WebRemoteBackend {
             // due; an older one only clamps each page, so a short page is not
             // proof of the end and only an empty one is.
             let more = response.has_more.unwrap_or(page_len > 0);
-            if next <= after_sequence || !more {
+            if !more {
+                complete = true;
+                break;
+            }
+            if next <= after_sequence {
                 break;
             }
             after_sequence = next;
+        }
+        if !complete {
+            return Err(BackendError::conflict(
+                "agent_timeline_catch_up_truncated",
+                "the missed timeline is longer than one catch-up reads",
+            ));
         }
         Ok(events)
     }

@@ -306,27 +306,41 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     positions the client already holds. A client sends it only to a gateway
     advertising the capability; an older gateway never sees the field
     (`replay` is omitted when absent).
-  - With `replay`, the `agent_session` topic is not answered with the
-    handoff `ResyncRequired`. For each named session in the subscription's
-    scope (at most 16), the gateway reads the stored timeline after the
-    cursor and sends the items as ordinary `agent_session` live events,
-    through the connection's timeline pump, so they share the live events'
-    sequence. One budget covers the whole replay (256 KiB, at most 500 items
-    per session) and a session is replayed whole or not at all. A session the
-    gateway cannot answer (unknown, a cursor past the stored end, or a backlog
-    over the budget) puts one `ResyncRequired { domain: "agent_session",
-    reason: "replay_out_of_range" }` in the `Subscribed` answer itself, never
-    as a loose control frame.
-  - With a catalogue position still inside the change log, `sidebar` is not
-    resynced: the client's own `ListSessionsSince` reads what it missed. A
-    position outside it is answered with a `sidebar` resync with the same
-    reason. Every other topic keeps its handoff resync; those domains carry no
-    replayable state.
-  - The transport fills `replay` on every handshake to a replaying gateway:
-    the timeline cursors the app set (`RemoteTransport::set_replay_timelines`)
-    and the committed catalogue position of the connection's
-    `SessionCatalogMirror` (Auto hands its own mirror's position to each
-    route).
+  - The `agent_session` handoff `ResyncRequired` is dropped only when
+    `timelines` names at least one session in the subscription's scope. For
+    each (at most 16) the gateway reads the stored timeline after the cursor
+    and sends the items as ordinary `agent_session` live events, through the
+    connection's timeline pump, so they share the live events' sequence. One
+    budget covers the whole replay, across sessions: 256 KiB and 128 items,
+    half the client's 256-event queue, which the replay fills before the
+    client starts draining it. A session is replayed whole or not at all. A
+    session the gateway cannot answer (unknown, a cursor past the stored end,
+    a backlog over what is left of the budget, or one item larger than it)
+    puts one `ResyncRequired { domain: "agent_session", reason:
+    "replay_out_of_range" }` in the `Subscribed` answer itself, never as a
+    loose control frame. A `replay` without timelines keeps the handoff
+    resync.
+  - Ordering: the pump holds the named sessions' live events from before the
+    subscription takes effect; `Subscribed` is queued on the connection's
+    outbound queue (the one the pump writes to; on the Relay, the session's
+    outbound queue) and only then is the batch released. The pump sends the
+    batch, then the held events, dropping those below the newest replayed
+    row of their session (only a session's newest row changes in place, so
+    that row is sent again). A Relay path without a session outbound queue
+    (the legacy bridge) does not replay and keeps the resync.
+  - `sidebar` is not resynced only when the client's catalogue revision is
+    the current one. A revision behind it keeps the handoff resync, so a
+    client whose route changed under it (Auto) still learns to read
+    `ListSessionsSince`; one outside the change log is answered with a
+    `sidebar` resync with the out-of-range reason. Every other topic keeps
+    its handoff resync; those domains carry no replayable state.
+  - The transport fills `replay` on a handshake to a replaying gateway when
+    it holds something: the timeline cursors the app set
+    (`RemoteTransport::set_replay_timelines`) or the committed catalogue
+    position of the connection's `SessionCatalogMirror` (Auto hands its own
+    mirror's position to each route). Holding neither, it sends no `replay`.
+  - A client queue overflow keeps the queued resync notices (and projection
+    invalidations) next to its own overflow marker.
 - Bounded reads. Every remote read that can grow with the runtime is bounded
   on the server, for every client, without a capability, keeping the "at least
   one item" rule:
@@ -336,7 +350,9 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     it. A cursor the budget did not reach comes back unchanged in
     `next_cursors`, and `has_more: Some(true)` says to ask again from there.
     An older runtime omits `has_more`; a reader then continues until a page is
-    empty.
+    empty. `WebRemoteBackend::catch_up_timeline` reads at most eight answers
+    and otherwise fails with `agent_timeline_catch_up_truncated`, so its
+    caller reads a newest window instead.
   - `ListSessions { timeline_limit > 0 }`: the per-session previews share one
     1 MiB budget; a session past it gets the omitted preview `timeline_limit:
     0` asks for. Current clients ask for no previews.

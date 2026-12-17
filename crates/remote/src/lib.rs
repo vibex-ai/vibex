@@ -9623,10 +9623,10 @@ pub(crate) struct TimelineReplay {
 
 /// Reads what a resubscribing client missed, all or nothing per session.
 ///
-/// A session's backlog is replayed only when it fits the shared budget whole
-/// ([`vibex_core::REMOTE_REPLAY_MAX_BYTES`], at most
-/// [`vibex_core::REMOTE_REPLAY_MAX_ITEMS`] items): a partial replay would leave
-/// the client holding a gap it cannot see. Anything else is out of range, and
+/// A session's backlog is replayed only when it fits what is left of the
+/// shared budget whole ([`vibex_core::REMOTE_REPLAY_MAX_BYTES`] and
+/// [`vibex_core::REMOTE_REPLAY_MAX_ITEMS`], both across every session): a
+/// partial replay would leave the client holding a gap it cannot see. Anything else is out of range, and
 /// the caller answers it with a resync, which is what every reconnect got
 /// before.
 pub(crate) async fn replay_agent_timelines(
@@ -9644,13 +9644,16 @@ pub(crate) async fn replay_agent_timelines(
         if !seen.insert(cursor.session_id.clone()) {
             continue;
         }
+        let items_left = vibex_core::REMOTE_REPLAY_MAX_ITEMS
+            .saturating_sub(u32::try_from(replay.events.len()).unwrap_or(u32::MAX));
         let after_sequence = cursor.after_sequence.max(0);
         let page = manager
             .fetch_timeline_remote(FetchTimelineRequest {
                 session_id: cursor.session_id.clone(),
                 after_sequence: Some(after_sequence),
                 before_sequence: None,
-                limit: vibex_core::REMOTE_REPLAY_MAX_ITEMS,
+                // One more than fits, so a backlog that does not fit shows.
+                limit: items_left.saturating_add(1),
                 max_turns: None,
                 max_bytes: Some(
                     u32::try_from(budget.saturating_sub(spent))
@@ -9666,7 +9669,8 @@ pub(crate) async fn replay_agent_timelines(
         let bytes = timeline_items_bytes(&page.items);
         if page.has_newer
             || page.omitted.is_some()
-            || (spent > 0 && spent.saturating_add(bytes) > budget)
+            || page.items.len() > items_left as usize
+            || spent.saturating_add(bytes) > budget
         {
             replay.out_of_range = true;
             continue;
@@ -15605,6 +15609,36 @@ mod tests {
         .await;
         assert!(mixed.out_of_range);
         assert_eq!(mixed.events.len(), 1);
+
+        cleanup_db(db_path);
+    }
+
+    /// The item cap covers the whole replay, not each session, and one item
+    /// larger than the byte budget is refused rather than sent alone.
+    #[tokio::test]
+    async fn replay_caps_items_across_sessions_and_refuses_an_oversized_item() {
+        let (db_path, manager) = test_agent_manager("replay-caps");
+        let first = create_mock_session(&manager, "replay-caps-first").await;
+        let second = create_mock_session(&manager, "replay-caps-second").await;
+        let huge = create_mock_session(&manager, "replay-caps-huge").await;
+        append_sized_timeline(&manager, &first, 100, 16);
+        append_sized_timeline(&manager, &second, 100, 16);
+        append_sized_timeline(&manager, &huge, 1, 300 * 1024);
+        // One session's 100 rows fit the total cap; both sessions' 200 do not.
+        const { assert!(100 < vibex_core::REMOTE_REPLAY_MAX_ITEMS) };
+        const { assert!(200 > vibex_core::REMOTE_REPLAY_MAX_ITEMS) };
+
+        let both = replay_agent_timelines(
+            &manager,
+            &[timeline_cursor(&first, 0), timeline_cursor(&second, 0)],
+        )
+        .await;
+        assert!(both.out_of_range);
+        assert_eq!(both.events.len(), 100);
+        assert!(both.events.iter().all(|event| event.session_id == first.id));
+
+        let oversized = replay_agent_timelines(&manager, &[timeline_cursor(&huge, 0)]).await;
+        assert!(oversized.out_of_range && oversized.events.is_empty());
 
         cleanup_db(db_path);
     }

@@ -1786,9 +1786,13 @@ impl TransportInner {
                 }),
                 _ => None,
             });
-        Some(vibex_core::RemoteReplayCursors {
-            timelines: stored.timelines.clone(),
-            catalog,
+        // Naming nothing asks for nothing: the server then resyncs exactly
+        // as it does for a client without the capability.
+        (!stored.timelines.is_empty() || catalog.is_some()).then(|| {
+            vibex_core::RemoteReplayCursors {
+                timelines: stored.timelines.clone(),
+                catalog,
+            }
         })
     }
 }
@@ -5834,9 +5838,20 @@ fn push_domain_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent
                 if let Ok(mut sync) = inner.sync.lock() {
                     sync.pause_domain(&inbound.event.channel);
                 }
+                // Projection invalidations and the resync notices already
+                // queued (a handshake's, say) survive: dropping a notice
+                // would leave its domain looking current.
                 let projections = queue
                     .iter()
-                    .filter(|queued| projection_invalidation_channel(queued).is_some())
+                    .filter(|queued| {
+                        projection_invalidation_channel(queued).is_some()
+                            || matches!(
+                                queued,
+                                RemoteTransportEvent::Control(
+                                    RemoteControlMessageV2::ResyncRequired(_)
+                                )
+                            )
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 queue.clear();
@@ -7479,6 +7494,10 @@ mod tests {
             session_id: session,
             after_sequence: 41,
         };
+        // A transport that holds nothing asks for nothing, so the server keeps
+        // every handoff resync.
+        let replaying = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1]);
+        assert_eq!(transport.inner.replay_request(&replaying), None);
         transport.set_replay_timelines(vec![cursor.clone()]);
 
         let old_server = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1]);
@@ -7930,6 +7949,56 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A replay that overflows the queue before the app drains it must not
+    /// take the handshake's resync notices with it.
+    #[test]
+    fn domain_queue_overflow_keeps_queued_resync_notices() {
+        let mut config = test_config("https://desktop.example");
+        config.event_queue_capacity = 2;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        push_event(
+            &transport.inner,
+            RemoteTransportEvent::Control(RemoteControlMessageV2::ResyncRequired(
+                vibex_core::RemoteResyncRequired {
+                    domain: "git".to_string(),
+                    generation: 1,
+                    reason: "route handoff".to_string(),
+                    authoritative_operation: "git".to_string(),
+                },
+            )),
+        );
+        for sequence in 1..=3 {
+            push_event(
+                &transport.inner,
+                RemoteTransportEvent::Event(RemoteInboundEvent {
+                    event: RemoteEventV2 {
+                        event_id: vibex_core::EventId::new(),
+                        channel: "agent_session".to_string(),
+                        generation: 1,
+                        sequence,
+                        correlation_id: None,
+                        payload: None,
+                        emitted_at_ms: 0,
+                    },
+                    decision: SyncDecision::Apply,
+                }),
+            );
+        }
+        let queued = transport.inner.events.lock().unwrap();
+        assert!(queued.iter().any(|event| matches!(
+            event,
+            RemoteTransportEvent::Control(RemoteControlMessageV2::ResyncRequired(resync))
+                if resync.domain == "git"
+        )));
+        assert!(queued.iter().any(|event| matches!(
+            event,
+            RemoteTransportEvent::Event(RemoteInboundEvent {
+                decision: SyncDecision::Resync { .. },
+                ..
+            })
+        )));
     }
 
     #[test]

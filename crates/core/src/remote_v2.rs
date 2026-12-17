@@ -821,11 +821,16 @@ pub const REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1: &str = "sidebar_event_payl
 pub const REMOTE_CAPABILITY_EVENT_REPLAY_V1: &str = "event_replay_v1";
 
 /// Most timeline bytes one subscription's replay sends, across its sessions.
-/// A backlog that does not fit is answered with a resync instead.
+/// A backlog that does not fit (even a single item larger than this) is
+/// answered with a resync instead.
 pub const REMOTE_REPLAY_MAX_BYTES: u32 = REMOTE_TIMELINE_PAGE_MAX_BYTES;
 
-/// Most timeline items one session's replay sends.
-pub const REMOTE_REPLAY_MAX_ITEMS: u32 = 500;
+/// Most timeline items one subscription's replay sends, across its sessions.
+///
+/// Half the client's 256-event queue: the replay lands before the client
+/// starts draining (it reads the catalogue first), and the rest of the queue
+/// is left for the handshake's resync notices and the live events that follow.
+pub const REMOTE_REPLAY_MAX_ITEMS: u32 = 128;
 
 /// Most sessions one subscription asks to replay; the rest are out of range.
 pub const REMOTE_REPLAY_MAX_SESSIONS: usize = 16;

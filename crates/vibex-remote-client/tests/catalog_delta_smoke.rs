@@ -473,9 +473,12 @@ async fn a_reconnect_replays_the_open_timeline_and_reads_one_catalogue_delta() {
                 assert_eq!(live.session_id, rows[0].id);
                 replayed.push(live.sequence);
             }
-            Some(BackendEvent::Lagged { stream, .. }) => {
-                panic!("a replayed reconnect must not resync {stream:?}")
-            }
+            // The catalogue moved while the client was away, so a `sidebar`
+            // resync is expected; the replayed timeline must not resync.
+            Some(BackendEvent::Lagged {
+                stream: vibex_backend::BackendEventStream::Timeline,
+                ..
+            }) => panic!("a replayed reconnect must not resync the timeline"),
             Some(_) => {}
             None => break,
         }
