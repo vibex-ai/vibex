@@ -698,15 +698,20 @@ primary root); `git: head` and `includeIgnored` wait for Phase 3, so a job never
 receives history or ignored files.
 
 **Worker engine** (`apps/server/src/worker/engine.rs`, Linux/macOS). Every job
-lives under `<worker home>/jobs/<jobId>/` (`0700`): `job.json` (owner, manifest
-hash, process group), `snapshot/` (received parts, deleted after
-materialising), `ws/` (the workspace), and private `home/` and `tmp/`. The
+lives under `<worker home>/jobs/<jobId>/` (`0700`): `snapshot/` (received
+parts, deleted after materialising), `ws/` (the workspace), and private
+`home/` and `tmp/`. The job's metadata (owner, manifest hash, process group)
+is kept outside it, in `<worker home>/jobs-meta/<jobId>.json`, so the job
+cannot rewrite what the crash sweep later trusts. The
 process runs in its own process group with a cleared environment: `PATH` from
 the worker, `HOME`/`TMPDIR` inside the job directory, `LANG`, and only the
 `env` names on the worker's allowlist (`compute-worker.json`, defaults to
-build-tuning names such as `RUST_LOG`, `CI`, `NODE_ENV`). Loader, shell and
-path variables (`LD_*`, `DYLD_*`, `PATH`, `HOME`, `TMPDIR`, `VIBEX_*`, …) can
-never be set. `cwd` must resolve, after links, inside `ws/`. Limits:
+build-tuning names such as `RUST_LOG`, `CI`, `NODE_ENV`). Loader, path, shell
+startup and interpreter preload variables can never be set, whatever the
+allowlist says: `LD_*`, `DYLD_*`, `PATH`, `HOME`, `TMPDIR`, `BASH_ENV`, `ENV`,
+`ZDOTDIR`, `BASH_FUNC_*`, `NODE_OPTIONS`, `PYTHONSTARTUP`/`PYTHONPATH`,
+`PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `GIT_SSH_COMMAND`, `VIBEX_*` and
+similar (`compute_env_name_is_reserved`). `cwd` must resolve, after links, inside `ws/`. Limits:
 `timeoutMs` (kill → `timed_out`), `maxOutputBytes` (the newest bytes are kept,
 `truncatedBefore` says what was dropped), `maxDiskBytes` (declared file sizes
 are checked before materialising; the job directory is measured every 2 s and
@@ -717,13 +722,19 @@ Scheduling is round-robin across runtimes and FIFO within one.
 
 *Teardown* is always kill → wipe → receipt. Kill signals the process group
 (`SIGTERM`, `SIGKILL` after 5 s, and `SIGKILL` again once the leader is gone so
-background children die too). The wipe walks without following links, makes
-each directory writable through an `O_NOFOLLOW` handle (a job cannot
-`chmod 000` its files into surviving), deletes with `remove_dir_all`, and
-verifies absence. A wipe that cannot verify absence marks the worker
+background children die too). The wipe walks top-down through directory
+descriptors: each entry is checked with `fstatat(AT_SYMLINK_NOFOLLOW)`, a
+directory is given `u+rwx` with `fchmodat` through its *parent's* descriptor
+(so a `chmod 000` directory never has to be readable to be unlocked — this
+works for an unprivileged worker user), then opened with `O_NOFOLLOW` and its
+device/inode compared with what `fstatat` saw before it is descended. Links
+are never followed. It then deletes with `remove_dir_all` and verifies
+absence. A wipe that cannot verify absence marks the worker
 `compute_worker_unhealthy`: it refuses new jobs until an operator restarts it
 (the start-up sweep retries the wipe). Receipts are appended to
-`<worker home>/receipts.jsonl` (`0600`, newest 500 kept) and reloaded on start,
+`<worker home>/receipts.jsonl` (`0600`, newest 500 kept; appends and rotation
+are serialised by one lock, and rotation writes a synced temporary file and
+renames it over the ledger) and reloaded on start,
 so a runtime that asks after a restart still gets them.
 
 *Cancellation paths*: `cancel` from the runtime; the runtime's connection
@@ -759,7 +770,15 @@ and a driver task per job:
    flow — worker name, platform and device id, the redacted command, directory,
    env *names*, file count/size/root with the first paths, secret findings,
    limits, and what happens afterwards. `Always allow for this session` covers
-   later runs of that session on that worker (in memory only). There is no
+   later runs of that session on that worker (in memory only) — but not a run
+   whose snapshot has secret findings (that always asks), and not after the
+   worker is disabled (disabling revokes the session grants). After the card
+   is answered the worker must still be enabled, or the job ends `denied`
+   (`compute_worker_disabled`) without being submitted. A job cancelled while
+   its card is open, or a card that times out, withdraws the card (row
+   `expired` plus a timeline resolution, so no client keeps a stale card).
+   When the session works in a subdirectory, the card names the checkout
+   actually packed. There is no
    bypass: a session in a bypass permission mode still gets the card, and a
    read-only Look Around Bot run is not offered the tool at all. Remote
    devices resolve the card with their usual permission level (a `read_only`
@@ -824,7 +843,10 @@ compute-worker code (the Phase 1 action) and shows the
 Tailscale or Direct, or the `--runtime URL --code` form otherwise. Jobs show
 state, duration, exit code, output size, a Cancel button while open, and the
 receipt (counts, bytes, verified or not, manifest hash) once wiped; the page
-refreshes every 2 s while a job is open. Every string has rows for all ten
+refreshes every 2 s while a job is open and re-reads the job list whenever the
+runtime announces a job change (so jobs an agent starts appear on their own);
+each action (toggle, cancel, pairing) has its own task, so one never drops
+another, and a pairing code disappears once its 10-minute lifetime ends. Every string has rows for all ten
 shipped languages.
 
 **Deferred.** Phase 3: leases, `have`/incremental
