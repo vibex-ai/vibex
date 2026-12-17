@@ -947,9 +947,15 @@ impl RelayClientRuntime {
                         // The Relay refused a frame at a bandwidth limit: the
                         // room and address budgets it counts are shared by
                         // every peer, so all of them hold for the wait it
-                        // named, not only the refused one.
+                        // named, not only the refused one. Only a notice
+                        // about a peer with a session counts (the notice
+                        // ends that session), so a device cannot keep the
+                        // others held by sending such errors itself.
                         if let RelayControlMessage::Error(error) = &peer.message
                             && error.code == RelayErrorCode::BandwidthLimit
+                            && sessions.values().any(|session| {
+                                session.crypto.remote_peer_id() == &peer.sender_peer_id
+                            })
                             && let Ok(mut bucket) = bucket.lock()
                         {
                             bucket.hold_until(
