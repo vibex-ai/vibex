@@ -12950,7 +12950,7 @@ mod tests {
 
         // An unresolved PermissionRequest in the timeline keeps the avatar Blocked until
         // either PermissionResolution lands or the request ID is optimistically suppressed.
-        let req_id = vibex_core::RequestId::parse("req_opt_avatar").expect("request id");
+        let req_id = vibex_core::RequestId::parse("request_opt_avatar").expect("request id");
         let perm_timeline = vec![vibex_core::TimelineItem {
             id: vibex_core::TimelineItemId::new(),
             session_id: vibex_core::VibexSessionId::new(),

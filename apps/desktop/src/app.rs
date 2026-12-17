@@ -13057,16 +13057,14 @@ impl Render for TimelineSurfaceView {
         };
         let owner = cx.entity_id();
         let session_id = self.session_id.clone();
-        let containment_id: ElementId = match session_id.as_ref() {
-            Some(id) => {
-                SharedString::from(format!("timeline-selection-scope-{}", id.as_str())).into()
-            }
-            None => "timeline-selection-scope-primary".into(),
-        };
         // The element is wrapped so the view's own root is a sized container:
         // `cached` applies its style to the view, and a surface that sizes
         // itself through `flex_1` inside the pane needs the wrapper to take the
         // pane's height first.
+        // Note: `contain_text_selection` in `gpui-base 1.0.0` mutates the
+        // `TextSelectionScopeStacks` global via `cx.global_mut` during every
+        // layout/prepaint/paint pass, which invalidates gpui-fast view
+        // retention across the entire window.
         div()
             .size_full()
             .min_h_0()
@@ -13080,7 +13078,6 @@ impl Render for TimelineSurfaceView {
                     })
                 })
             }))
-            .contain_text_selection(containment_id)
             .into_any_element()
     }
 }
@@ -93120,7 +93117,6 @@ impl VibexWorkbench {
                     .min_h_0()
                     .child(body),
             )
-            .contain_text_selection("child-agent-rail-selection-scope")
             .into_any_element()
     }
 
@@ -106035,7 +106031,7 @@ impl VibexWorkbench {
                     cx,
                 ));
             }
-            Some(panel.contain_text_selection("sidebar-selection-scope"))
+            Some(panel)
         } else {
             None
         };

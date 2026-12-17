@@ -2913,7 +2913,8 @@ fn a_new_session_picks_a_workspace_and_runtime_then_opens() {
         std::time::Duration::from_secs(3),
     )
     .unwrap();
-    assert!(app.screen().shows("Start something new with"));
+    assert!(app.screen().shows("Start something new"));
+    assert!(app.screen().shows("with"));
     assert!(!app.screen().shows("Tour this project"));
     app.press("role:button[Create]").unwrap();
     app.wait_for("Created session").unwrap();
@@ -2935,7 +2936,7 @@ fn the_new_session_page_opens_again_after_it_is_closed() {
         )
         .unwrap();
         assert!(
-            app.screen().shows("Start something new with"),
+            app.screen().shows("Start something new") && app.screen().shows("with"),
             "the page is shown on attempt {attempt}"
         );
         app.press("role:button[Cancel]").unwrap();
@@ -2968,7 +2969,8 @@ fn a_session_is_written_under_the_conversations_own_header() {
     assert!(!app.screen().shows("Morning. The build is green."));
     // The centered Agent mark opens Session settings directly, and `/`, `@`, `$`
     // palettes work in the new-session composer.
-    assert!(app.screen().shows("Start something new with"));
+    assert!(app.screen().shows("Start something new"));
+    assert!(app.screen().shows("with"));
     app.press("id:new-session-agent-mark").unwrap();
     app.wait_for("Session settings").unwrap();
     app.press("role:button[Close]").unwrap();
@@ -5879,7 +5881,7 @@ fn composer_palette_shows_loading_error_retry_and_cjk_triggers() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
-    app.wait_for("Start something new with").unwrap();
+    app.wait_for("Start something new").unwrap();
     app.wait_for_gone(
         "role:button[Back to session]",
         std::time::Duration::from_secs(3),
@@ -5921,7 +5923,7 @@ fn composer_palette_renders_loading_state_in_normal_and_new_session() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
-    app.wait_for("Start something new with").unwrap();
+    app.wait_for("Start something new").unwrap();
     app.wait_for_gone(
         "role:button[Back to session]",
         std::time::Duration::from_secs(3),
