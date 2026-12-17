@@ -49,19 +49,23 @@ pub(crate) const FALLBACK_BURST_BYTES: u64 = 2 * MIB;
 pub(crate) const FALLBACK_MAX_QUEUE_BYTES: u64 = 4 * MIB;
 /// Half the Relay's 128-frame outbound queue per connection.
 pub(crate) const WINDOW_FRAMES: u32 = 64;
-/// Smallest window a sender-feedback notice can shrink a peer to.
-const MIN_WINDOW_BYTES: u64 = 128 * KIB;
-const MIN_WINDOW_FRAMES: u32 = 4;
-/// Slowest a device without acknowledgements is paced after repeated
-/// sender-feedback notices.
-const MIN_LEGACY_RATE_BYTES_PER_SEC: f64 = 16.0 * KIB as f64;
-/// A device without acknowledgements returns to its nominal half rate after
-/// this long without another sender-feedback notice.
-const LEGACY_RECOVERY: Duration = Duration::from_secs(30);
-/// Pause after a sender-feedback notice that named no wait.
-const DEFAULT_FEEDBACK_PAUSE: Duration = Duration::from_secs(1);
-const MIN_FEEDBACK_PAUSE: Duration = Duration::from_millis(100);
-const MAX_FEEDBACK_PAUSE: Duration = Duration::from_secs(30);
+/// How long an acknowledging peer may keep a full window without
+/// acknowledging anything before its session is reset.
+///
+/// A device that reads acknowledges within 250 ms of reading, so a window
+/// that stays full this long means the device stopped reading or never will:
+/// a frame to it was lost (an older Relay drops without telling the sender,
+/// and a lost frame breaks the device's strict counter order), or it went
+/// away without the Relay noticing yet. Longer than the gateway's 45 s
+/// keepalive timeout, so a device that is merely silent is closed by that
+/// first.
+pub(crate) const WINDOW_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the shared bucket holds after a `bandwidth_limit` notice that
+/// named no wait, and the bounds on a wait it named. The ceiling is the
+/// Relay's own cap on a refused frame's hint.
+const DEFAULT_FEEDBACK_HOLD: Duration = Duration::from_secs(1);
+const MIN_FEEDBACK_HOLD: Duration = Duration::from_millis(100);
+const MAX_FEEDBACK_HOLD: Duration = Duration::from_secs(60);
 
 /// Live events queued for one peer past which its `agent_session` events
 /// collapse into per-session "behind" markers.
@@ -152,13 +156,16 @@ impl RelayPacing {
 
 /// A token bucket over an explicit clock. Tokens may go negative: a frame
 /// larger than the bucket goes out when the bucket is full and leaves a debt
-/// the rate pays back before anything else goes.
+/// the rate pays back before anything else goes (control frames excepted;
+/// see [`Lane::Control`]).
 #[derive(Debug, Clone)]
 pub(crate) struct TokenBucket {
     rate: f64,
     burst: f64,
     tokens: f64,
     refilled_at: Instant,
+    /// Nothing waits its turn before this (a Relay `bandwidth_limit`).
+    held_until: Option<Instant>,
 }
 
 impl TokenBucket {
@@ -169,6 +176,7 @@ impl TokenBucket {
             burst,
             tokens: burst,
             refilled_at: now,
+            held_until: None,
         }
     }
 
@@ -190,6 +198,12 @@ impl TokenBucket {
     /// How long until `bytes` may go (zero when it may go now). A frame
     /// larger than the bucket waits for a full bucket.
     pub(crate) fn wait_for(&mut self, bytes: usize, now: Instant) -> Duration {
+        if let Some(until) = self.held_until {
+            if now < until {
+                return until - now;
+            }
+            self.held_until = None;
+        }
         self.refill(now);
         let needed = (bytes as f64).min(self.burst);
         if self.tokens >= needed {
@@ -205,14 +219,21 @@ impl TokenBucket {
         self.tokens -= bytes as f64;
     }
 
-    pub(crate) fn rate(&self) -> f64 {
-        self.rate
+    /// Holds everything that waits its turn until `until`: the Relay
+    /// refused a frame at a bandwidth limit, and every connection sharing
+    /// this bucket spends from the same room and address budgets.
+    pub(crate) fn hold_until(&mut self, until: Instant) {
+        self.held_until = Some(self.held_until.map_or(until, |held| held.max(until)));
     }
+}
 
-    fn set_rate(&mut self, rate: f64, now: Instant) {
-        self.refill(now);
-        self.rate = rate.max(1.0);
-    }
+/// How long the shared bucket holds after the Relay refused a frame at a
+/// bandwidth limit (`sender_feedback_v1`), from the wait the notice named.
+pub(crate) fn feedback_hold(retry_after_ms: Option<u64>) -> Duration {
+    retry_after_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_FEEDBACK_HOLD)
+        .clamp(MIN_FEEDBACK_HOLD, MAX_FEEDBACK_HOLD)
 }
 
 /// The bucket shared by every Relay connection in this process that reaches
@@ -248,6 +269,10 @@ pub(crate) fn shared_bucket(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Lane {
     /// Pong, close, subscription and attachment answers, acknowledgements.
+    /// Small and bounded by what the device asks, so they never wait for
+    /// the flow window or a bucket (they are still charged to both): a
+    /// `Pong` or `Close` must get out even when bulk traffic left a debt or
+    /// filled the window.
     Control = 0,
     /// Responses to requests a person is waiting on (`is_priority`), and the
     /// desktop's own requests to the device.
@@ -326,10 +351,15 @@ struct Queued {
 /// Why a peer cannot send its next frame now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Blocked {
-    /// Waiting for the device to acknowledge what it has.
-    Window,
-    /// Paused or rate-limited until then.
+    /// Waiting for the device to acknowledge what it has. An acknowledgement
+    /// arrives as an inbound frame, which wakes the writer; if none has by
+    /// `stall_at`, the peer is [`Blocked::Stalled`].
+    Window { stall_at: Instant },
+    /// Rate-limited until then.
     Until(Instant),
+    /// The window has been full for [`WINDOW_STALL_TIMEOUT`] with nothing
+    /// acknowledged: the session cannot recover and must be reset.
+    Stalled,
 }
 
 /// How a peer's bulk traffic is throttled when it backs up.
@@ -392,11 +422,7 @@ enum FlowMode {
     /// The device sends `flow_ack_v1`; sends are bounded by the window.
     Acked,
     /// An older device: its own bucket at half the shared rate.
-    Legacy {
-        bucket: TokenBucket,
-        nominal_rate: f64,
-        reduced_at: Option<Instant>,
-    },
+    Legacy { bucket: TokenBucket },
 }
 
 /// Counters a test or a log line can read.
@@ -405,11 +431,10 @@ pub(crate) struct PeerPacingStats {
     pub live_events_collapsed: u64,
     pub behind_markers: u64,
     pub background_events_collapsed: u64,
-    pub sender_feedback: u64,
 }
 
-/// Lanes, flow window and pause state for one Relay peer (one encrypted
-/// session; a device that reconnects gets a new one).
+/// Lanes and flow window for one Relay peer (one encrypted session; a device
+/// that reconnects gets a new one, with a new counter space and window).
 pub(crate) struct PeerPacing {
     lanes: [VecDeque<Queued>; LANE_COUNT],
     lane_bytes: [usize; LANE_COUNT],
@@ -420,9 +445,9 @@ pub(crate) struct PeerPacing {
     in_flight_bytes: u64,
     window_bytes: u64,
     window_frames: u32,
-    max_window_bytes: u64,
-    max_window_frames: u32,
-    paused_until: Option<Instant>,
+    /// When the window last moved: the first frame into an empty window,
+    /// or an acknowledgement that released something.
+    last_progress: Instant,
     intake: Arc<PeerIntake>,
     last_served: u64,
     stats: PeerPacingStats,
@@ -445,8 +470,6 @@ impl PeerPacing {
             let rate = (pacing.rate_bytes_per_sec / 2).max(1);
             FlowMode::Legacy {
                 bucket: TokenBucket::new(rate, (pacing.burst_bytes / 2).max(1), now),
-                nominal_rate: rate as f64,
-                reduced_at: None,
             }
         };
         Self {
@@ -459,9 +482,7 @@ impl PeerPacing {
             in_flight_bytes: 0,
             window_bytes: pacing.window_bytes,
             window_frames: pacing.window_frames,
-            max_window_bytes: pacing.window_bytes,
-            max_window_frames: pacing.window_frames,
-            paused_until: None,
+            last_progress: now,
             intake: Arc::new(PeerIntake::default()),
             last_served: 0,
             stats: PeerPacingStats::default(),
@@ -486,18 +507,8 @@ impl PeerPacing {
     }
 
     #[cfg(test)]
-    pub(crate) fn window(&self) -> (u64, u32) {
-        (self.window_bytes, self.window_frames)
-    }
-
-    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> (u64, usize) {
         (self.in_flight_bytes, self.in_flight.len())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn paused_until(&self) -> Option<Instant> {
-        self.paused_until
     }
 
     /// Remembers which lane the response to `request` belongs in.
@@ -798,49 +809,28 @@ impl PeerPacing {
         Some((lane, queued.message))
     }
 
-    /// Whether this peer may be considered for a send at all: not paused,
-    /// and with room left in its window.
-    pub(crate) fn admit(&mut self, now: Instant) -> Result<(), Blocked> {
-        if let Some(until) = self.paused_until {
-            if now < until {
-                return Err(Blocked::Until(until));
-            }
-            self.paused_until = None;
+    /// Whether the next frame, from `lane` and of `bytes`, may go now. A
+    /// frame larger than the whole window goes alone; a control frame always
+    /// goes.
+    pub(crate) fn fits(&mut self, lane: Lane, bytes: usize, now: Instant) -> Result<(), Blocked> {
+        if lane == Lane::Control {
+            return Ok(());
         }
-        if let FlowMode::Legacy {
-            bucket,
-            nominal_rate,
-            reduced_at,
-        } = &mut self.mode
-            && reduced_at.is_some_and(|at| now.saturating_duration_since(at) >= LEGACY_RECOVERY)
-        {
-            bucket.set_rate(*nominal_rate, now);
-            *reduced_at = None;
-        }
-        if self.acknowledges()
-            && (self.in_flight.len() >= self.window_frames as usize
-                || self.in_flight_bytes >= self.window_bytes)
-        {
-            return Err(Blocked::Window);
-        }
-        Ok(())
-    }
-
-    /// Whether a frame of `bytes` may go now. A frame larger than the whole
-    /// window goes alone.
-    pub(crate) fn fits(&mut self, bytes: usize, now: Instant) -> Result<(), Blocked> {
-        self.admit(now)?;
         match &mut self.mode {
             FlowMode::Acked => {
-                if self.in_flight.is_empty()
-                    || self.in_flight_bytes.saturating_add(bytes as u64) <= self.window_bytes
-                {
-                    Ok(())
+                let room = self.in_flight.len() < self.window_frames as usize
+                    && self.in_flight_bytes.saturating_add(bytes as u64) <= self.window_bytes;
+                if self.in_flight.is_empty() || room {
+                    return Ok(());
+                }
+                let stall_at = self.last_progress + WINDOW_STALL_TIMEOUT;
+                if now >= stall_at {
+                    Err(Blocked::Stalled)
                 } else {
-                    Err(Blocked::Window)
+                    Err(Blocked::Window { stall_at })
                 }
             }
-            FlowMode::Legacy { bucket, .. } => {
+            FlowMode::Legacy { bucket } => {
                 let wait = bucket.wait_for(bytes, now);
                 if wait.is_zero() {
                     Ok(())
@@ -865,18 +855,19 @@ impl PeerPacing {
                 // Plaintext frames ride the Relay's control queue, which the
                 // window does not cover.
                 if let Some(counter) = counter {
+                    if self.in_flight.is_empty() {
+                        self.last_progress = now;
+                    }
                     self.in_flight.push_back((counter, bytes as u64));
                     self.in_flight_bytes += bytes as u64;
                 }
             }
-            FlowMode::Legacy { bucket, .. } => bucket.take(bytes, now),
+            FlowMode::Legacy { bucket } => bucket.take(bytes, now),
         }
     }
 
-    /// Releases every frame up to `counter`. Each acknowledgement also grows
-    /// a window that sender feedback shrank, an eighth of what it released
-    /// at a time, back to its nominal size.
-    pub(crate) fn on_ack(&mut self, counter: u64) {
+    /// Releases every frame up to `counter`.
+    pub(crate) fn on_ack(&mut self, counter: u64, now: Instant) {
         let mut released = 0_u64;
         while let Some(&(sent, bytes)) = self.in_flight.front() {
             if sent > counter {
@@ -885,41 +876,10 @@ impl PeerPacing {
             self.in_flight.pop_front();
             released += bytes;
         }
-        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(released);
         if released > 0 {
-            self.window_bytes = self
-                .window_bytes
-                .saturating_add((released / 8).max(1))
-                .min(self.max_window_bytes);
-            self.window_frames = self
-                .window_frames
-                .saturating_add(1)
-                .min(self.max_window_frames);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(released);
+            self.last_progress = now;
         }
-    }
-
-    /// The Relay refused one of this peer's frames at its queue or bandwidth
-    /// limit (`sender_feedback_v1`): stop sending it anything for the wait
-    /// the Relay named, and halve what it may have outstanding.
-    pub(crate) fn on_sender_feedback(&mut self, retry_after: Option<Duration>, now: Instant) {
-        let pause = retry_after
-            .unwrap_or(DEFAULT_FEEDBACK_PAUSE)
-            .clamp(MIN_FEEDBACK_PAUSE, MAX_FEEDBACK_PAUSE);
-        let until = now + pause;
-        self.paused_until = Some(self.paused_until.map_or(until, |held| held.max(until)));
-        self.window_bytes =
-            (self.window_bytes / 2).max(MIN_WINDOW_BYTES.min(self.max_window_bytes));
-        self.window_frames =
-            (self.window_frames / 2).max(MIN_WINDOW_FRAMES.min(self.max_window_frames));
-        if let FlowMode::Legacy {
-            bucket, reduced_at, ..
-        } = &mut self.mode
-        {
-            let rate = (bucket.rate() / 2.0).max(MIN_LEGACY_RATE_BYTES_PER_SEC);
-            bucket.set_rate(rate, now);
-            *reduced_at = Some(now);
-        }
-        self.stats.sender_feedback += 1;
     }
 }
 
@@ -1047,46 +1007,120 @@ mod tests {
         )
     }
 
+    fn window(now: Instant) -> Result<(), Blocked> {
+        Err(Blocked::Window {
+            stall_at: now + WINDOW_STALL_TIMEOUT,
+        })
+    }
+
     #[test]
     fn window_blocks_at_its_byte_and_frame_limits_and_resumes_on_ack() {
         let now = Instant::now();
         let mut peer = acked_peer(100 * KIB);
         assert!(peer.acknowledges());
+        let lane = Lane::Background;
         // Bytes: 3 × 40 KiB does not fit a 100 KiB window.
         peer.on_sent(Some(1), 40 * KIB as usize, now, 1);
-        assert_eq!(peer.fits(40 * KIB as usize, now), Ok(()));
+        assert_eq!(peer.fits(lane, 40 * KIB as usize, now), Ok(()));
         peer.on_sent(Some(2), 40 * KIB as usize, now, 2);
-        assert_eq!(peer.fits(40 * KIB as usize, now), Err(Blocked::Window));
+        assert_eq!(peer.fits(lane, 40 * KIB as usize, now), window(now));
         assert_eq!(
-            peer.admit(now),
+            peer.fits(lane, 10 * KIB as usize, now),
             Ok(()),
-            "room left, just not for this frame"
+            "room for less"
         );
-        peer.on_ack(1);
+        peer.on_ack(1, now);
         assert_eq!(peer.in_flight(), (40 * KIB, 1));
-        assert_eq!(peer.fits(40 * KIB as usize, now), Ok(()));
-        peer.on_ack(2);
+        assert_eq!(peer.fits(lane, 40 * KIB as usize, now), Ok(()));
+        peer.on_ack(2, now);
 
         // A frame larger than the whole window goes alone.
-        assert_eq!(peer.fits(MIB as usize, now), Ok(()));
+        assert_eq!(peer.fits(lane, MIB as usize, now), Ok(()));
 
         // Frames: 64 tiny frames fill the frame window.
         let mut peer = acked_peer(100 * MIB);
         for counter in 1..=64 {
-            assert_eq!(peer.admit(now), Ok(()));
+            assert_eq!(peer.fits(lane, 100, now), Ok(()));
             peer.on_sent(Some(counter), 100, now, counter);
         }
-        assert_eq!(peer.admit(now), Err(Blocked::Window));
-        assert_eq!(peer.fits(100, now), Err(Blocked::Window));
-        peer.on_ack(32);
+        assert_eq!(peer.fits(lane, 100, now), window(now));
+        peer.on_ack(32, now);
         assert_eq!(peer.in_flight(), (32 * 100, 32));
-        assert_eq!(peer.admit(now), Ok(()));
+        assert_eq!(peer.fits(lane, 100, now), Ok(()));
         // A stale or repeated acknowledgement releases nothing more.
-        peer.on_ack(10);
+        peer.on_ack(10, now);
         assert_eq!(peer.in_flight(), (32 * 100, 32));
         // Plaintext frames are outside the window.
         peer.on_sent(None, 100, now, 65);
         assert_eq!(peer.in_flight(), (32 * 100, 32));
+    }
+
+    /// Control frames never wait: not for a full window, not for a debt in
+    /// either bucket. They are still charged, so the window and the buckets
+    /// account for them.
+    #[test]
+    fn control_frames_never_wait_for_the_window_or_a_bucket() {
+        let now = Instant::now();
+        let mut peer = acked_peer(100 * KIB);
+        peer.on_sent(Some(1), 200 * KIB as usize, now, 1);
+        assert_eq!(peer.fits(Lane::Interactive, 100, now), window(now));
+        assert_eq!(peer.fits(Lane::Control, 100, now), Ok(()));
+        peer.on_sent(Some(2), 100, now, 2);
+        assert_eq!(peer.in_flight(), (200 * KIB + 100, 2));
+
+        let mut legacy = PeerPacing::new(false, &RelayPacing::default(), now);
+        legacy.on_sent(Some(1), 16 * MIB as usize, now, 1);
+        assert!(matches!(
+            legacy.fits(Lane::Interactive, 100, now),
+            Err(Blocked::Until(_))
+        ));
+        assert_eq!(legacy.fits(Lane::Control, 100, now), Ok(()));
+    }
+
+    /// A window that stays full with nothing acknowledged (a frame to the
+    /// device was lost, so it will never acknowledge past it) ends in
+    /// `Stalled`, which resets the session, never in a wait without end.
+    /// Any acknowledgement that releases something restarts the clock.
+    #[test]
+    fn a_window_full_with_nothing_acknowledged_stalls() {
+        let start = Instant::now();
+        let mut peer = acked_peer(100 * KIB);
+        let lane = Lane::Live;
+        peer.on_sent(Some(1), 60 * KIB as usize, start, 1);
+        peer.on_sent(Some(2), 60 * KIB as usize, start, 2);
+        let later = start + Duration::from_secs(30);
+        assert_eq!(peer.fits(lane, 10, later), window(start));
+        peer.on_ack(1, later);
+        peer.on_sent(Some(3), 60 * KIB as usize, later, 3);
+        assert_eq!(peer.fits(lane, 10, later), window(later));
+        let stalled = later + WINDOW_STALL_TIMEOUT;
+        assert_eq!(peer.fits(lane, 10, stalled), Err(Blocked::Stalled));
+        // Control still goes, so a `Close` can.
+        assert_eq!(peer.fits(Lane::Control, 10, stalled), Ok(()));
+    }
+
+    #[test]
+    fn a_bandwidth_notice_holds_the_shared_bucket() {
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(100 * KIB, 200 * KIB, now);
+        assert_eq!(bucket.wait_for(1, now), Duration::ZERO);
+        bucket.hold_until(now + feedback_hold(Some(1_500)));
+        assert_eq!(bucket.wait_for(1, now), Duration::from_millis(1_500));
+        // A shorter hold never shortens a longer one.
+        bucket.hold_until(now + feedback_hold(None));
+        assert_eq!(
+            bucket.wait_for(1, now + Duration::from_millis(500)),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            bucket.wait_for(1, now + Duration::from_millis(1_500)),
+            Duration::ZERO
+        );
+        // The Relay's hint is clamped: never shorter than 100 ms, never
+        // longer than the Relay's own 60 s cap.
+        assert_eq!(feedback_hold(Some(0)), Duration::from_millis(100));
+        assert_eq!(feedback_hold(Some(600_000)), Duration::from_secs(60));
+        assert_eq!(feedback_hold(None), Duration::from_secs(1));
     }
 
     #[test]
@@ -1107,13 +1141,13 @@ mod tests {
         let mut sent = 0_usize;
         let end = start + Duration::from_secs(10);
         while now < end {
-            match peer.fits(frame, now) {
+            match peer.fits(Lane::Background, frame, now) {
                 Ok(()) => {
                     peer.on_sent(Some(sent as u64 + 1), frame, now, 0);
                     sent += frame;
                 }
                 Err(Blocked::Until(until)) => now = until,
-                Err(Blocked::Window) => panic!("a legacy peer has no window"),
+                Err(other) => panic!("a legacy peer has no window: {other:?}"),
             }
         }
         // Half of 400 KiB/s for 10 s, plus the half-size initial burst.
@@ -1390,49 +1424,6 @@ mod tests {
             .sum()
     }
 
-    #[test]
-    fn sender_feedback_pauses_the_peer_and_shrinks_its_window() {
-        let now = Instant::now();
-        let mut peer = acked_peer(2 * MIB);
-        peer.on_sender_feedback(Some(Duration::from_millis(1_500)), now);
-        assert_eq!(
-            peer.admit(now + Duration::from_millis(1_000)),
-            Err(Blocked::Until(now + Duration::from_millis(1_500)))
-        );
-        assert_eq!(
-            peer.fits(1, now),
-            Err(Blocked::Until(now + Duration::from_millis(1_500)))
-        );
-        assert_eq!(peer.window(), (MIB, 32));
-        assert_eq!(peer.admit(now + Duration::from_millis(1_500)), Ok(()));
-        assert_eq!(peer.paused_until(), None);
-        // Repeated notices keep halving, down to a floor.
-        for _ in 0..20 {
-            peer.on_sender_feedback(None, now);
-        }
-        assert_eq!(peer.window(), (MIN_WINDOW_BYTES, MIN_WINDOW_FRAMES));
-        // Acknowledgements grow it back.
-        let later = now + Duration::from_secs(60);
-        for counter in 1..=300 {
-            peer.on_sent(Some(counter), 64 * KIB as usize, later, counter);
-            peer.on_ack(counter);
-        }
-        assert_eq!(peer.window(), (2 * MIB, 64));
-
-        // A legacy peer gets its rate halved, and back after a quiet spell.
-        let mut legacy = PeerPacing::new(false, &RelayPacing::default(), now);
-        legacy.on_sender_feedback(None, now);
-        let FlowMode::Legacy { bucket, .. } = &legacy.mode else {
-            unreachable!()
-        };
-        assert_eq!(bucket.rate(), (FALLBACK_RATE_BYTES_PER_SEC / 4) as f64);
-        assert!(legacy.admit(now + LEGACY_RECOVERY).is_ok());
-        let FlowMode::Legacy { bucket, .. } = &legacy.mode else {
-            unreachable!()
-        };
-        assert_eq!(bucket.rate(), (FALLBACK_RATE_BYTES_PER_SEC / 2) as f64);
-    }
-
     /// What the forwarder does with a frame from the bulk outbound.
     fn enqueue_bulk(peer: &mut PeerPacing, message: RelayRemoteOutbound) {
         let bytes = estimate_sealed_bytes(&message);
@@ -1540,11 +1531,11 @@ mod tests {
             // Acknowledgements reach the desktop 40 ms after they were sent.
             while acks_in_transit.front().is_some_and(|(at, _)| *at <= now) {
                 let (_, acked) = acks_in_transit.pop_front().unwrap();
-                peer.on_ack(acked);
+                peer.on_ack(acked, now);
             }
             // Writer: send what the gates allow.
-            while let Some((_, bytes)) = peer.peek_next() {
-                if peer.fits(bytes, now).is_err() || !shared.wait_for(bytes, now).is_zero() {
+            while let Some((lane, bytes)) = peer.peek_next() {
+                if peer.fits(lane, bytes, now).is_err() || !shared.wait_for(bytes, now).is_zero() {
                     break;
                 }
                 // Sealed at send time; the estimate stands in for the

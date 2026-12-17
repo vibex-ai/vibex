@@ -830,6 +830,25 @@ impl RelayClientRuntime {
                         }
                         sent += 1;
                     }
+                    PacedFrame::Reset(peer_id) => {
+                        // A peer that will never acknowledge again: end its
+                        // session and tell the device, so it reconnects now
+                        // instead of waiting on frames that cannot come.
+                        if let Some(reset) = reset_peer_sessions(
+                            &settings,
+                            &mut sessions,
+                            &settings.room_id,
+                            &peer_id,
+                            RELAY_WINDOW_STALLED_MESSAGE,
+                        ) && !send_plaintext(&mut writer, &bucket, &reset).await
+                        {
+                            return RelayLoopExit::disconnected(
+                                "Relay session reset could not be sent",
+                                received_heartbeat_ack,
+                            );
+                        }
+                        sent += 1;
+                    }
                     PacedFrame::Wait(wake) => break wake,
                 }
             };
@@ -925,6 +944,18 @@ impl RelayClientRuntime {
                         }
                     };
                     if let Ok(peer) = serde_json::from_str::<RelayPeerMessage>(&message) {
+                        // The Relay refused a frame at a bandwidth limit: the
+                        // room and address budgets it counts are shared by
+                        // every peer, so all of them hold for the wait it
+                        // named, not only the refused one.
+                        if let RelayControlMessage::Error(error) = &peer.message
+                            && error.code == RelayErrorCode::BandwidthLimit
+                            && let Ok(mut bucket) = bucket.lock()
+                        {
+                            bucket.hold_until(
+                                Instant::now() + relay_pacer::feedback_hold(error.retry_after_ms),
+                            );
+                        }
                         // Encrypted answers are queued on the peer's lanes;
                         // what comes back here is plaintext (pairing, peer
                         // errors), which the Relay carries on its control
@@ -1309,27 +1340,39 @@ impl RelayClientRuntime {
                         "evicted disconnected relay peer session"
                     );
                 }
+            } else if matches!(
+                error.code,
+                RelayErrorCode::QueueLimit
+                    | RelayErrorCode::BandwidthLimit
+                    | RelayErrorCode::RateLimit
+            ) {
+                // The Relay's notice that it refused (dropped) one of our
+                // frames to this peer at a limit (`sender_feedback_v1`).
+                // The device opens frames strictly in counter order, so the
+                // session cannot carry another encrypted frame: the next one
+                // would fail `FrameOutOfOrder` on the device, and the lost
+                // frame would never be acknowledged, leaving the window full
+                // for good. End the session here and tell the device, which
+                // ends its side on any `Error` frame and reconnects with a
+                // fresh session, counter space and window, and catches up.
+                // The shared bucket already holds for a bandwidth limit.
+                tracing::info!(
+                    room_id = peer.room_id.as_str(),
+                    peer_id = peer.sender_peer_id.as_str(),
+                    code = error.code.as_str(),
+                    retry_after_ms = error.retry_after_ms,
+                    "relay dropped a frame to this peer; resetting its session"
+                );
+                return reset_peer_sessions(
+                    &self.get_settings().await,
+                    sessions,
+                    &peer.room_id,
+                    &peer.sender_peer_id,
+                    RELAY_FRAME_DROPPED_MESSAGE,
+                )
+                .into_iter()
+                .collect();
             } else {
-                // Includes the Relay's notice that it refused one of our
-                // frames to this peer at a queue or bandwidth limit
-                // (`sender_feedback_v1`). The session stays up, and nothing
-                // is sent back: an answering peer `Error` would reach the
-                // device, which ends its session on any `Error` frame. The
-                // peer's output pauses for the wait the Relay named, and its
-                // window halves.
-                if matches!(
-                    error.code,
-                    RelayErrorCode::QueueLimit | RelayErrorCode::BandwidthLimit
-                ) {
-                    let now = Instant::now();
-                    let retry_after = error.retry_after_ms.map(Duration::from_millis);
-                    for session in sessions
-                        .values_mut()
-                        .filter(|session| session.crypto.remote_peer_id() == &peer.sender_peer_id)
-                    {
-                        session.pacing.on_sender_feedback(retry_after, now);
-                    }
-                }
                 tracing::debug!(
                     room_id = peer.room_id.as_str(),
                     peer_id = peer.sender_peer_id.as_str(),
@@ -1408,7 +1451,7 @@ impl RelayClientRuntime {
             Some(RemoteJsonMessageV2::Control(vibex_core::RemoteControlMessageV2::FlowAck(
                 ack,
             ))) => {
-                session.pacing.on_ack(ack.received_counter);
+                session.pacing.on_ack(ack.received_counter, Instant::now());
                 return Vec::new();
             }
             // Remember whether the answer is one a person is waiting on.
@@ -2020,6 +2063,8 @@ enum PacedFrame {
     /// Nothing may go now; look again at this time (`None`: when something
     /// arrives).
     Wait(Option<Instant>),
+    /// This peer's window stalled; its sessions must be reset.
+    Reset(RelayPeerId),
 }
 
 /// Picks, seals and accounts the next frame for the Relay.
@@ -2045,12 +2090,15 @@ fn next_paced_frame(
         let Some((lane, bytes)) = session.pacing.peek_next() else {
             continue;
         };
-        match session.pacing.fits(bytes, now) {
+        match session.pacing.fits(lane, bytes, now) {
             Ok(()) => candidates.push((lane, session.pacing.last_served(), session_id.clone())),
             Err(relay_pacer::Blocked::Until(at)) => wake_at(at),
             // An acknowledgement arrives as an inbound frame, which wakes
-            // the loop.
-            Err(relay_pacer::Blocked::Window) => {}
+            // the loop; without one, look again when the window would stall.
+            Err(relay_pacer::Blocked::Window { stall_at }) => wake_at(stall_at),
+            Err(relay_pacer::Blocked::Stalled) => {
+                return PacedFrame::Reset(session.crypto.remote_peer_id().clone());
+            }
         }
     }
     candidates.sort();
@@ -2058,13 +2106,18 @@ fn next_paced_frame(
         let Some(session) = sessions.get_mut(&session_id) else {
             continue;
         };
-        let Some((_, bytes)) = session.pacing.peek_next() else {
+        let Some((lane, bytes)) = session.pacing.peek_next() else {
             continue;
         };
-        let shared_wait = bucket
-            .lock()
-            .map(|mut bucket| bucket.wait_for(bytes, now))
-            .unwrap_or_default();
+        // Control frames are charged but never wait (`Lane::Control`).
+        let shared_wait = if lane == relay_pacer::Lane::Control {
+            Duration::ZERO
+        } else {
+            bucket
+                .lock()
+                .map(|mut bucket| bucket.wait_for(bytes, now))
+                .unwrap_or_default()
+        };
         if !shared_wait.is_zero() {
             wake_at(now + shared_wait);
             return PacedFrame::Wait(wake);
@@ -2116,6 +2169,70 @@ fn charge(bucket: &std::sync::Mutex<TokenBucket>, bytes: usize) {
     if let Ok(mut bucket) = bucket.lock() {
         bucket.take(bytes, Instant::now());
     }
+}
+
+/// Sends a plaintext peer message at once, charged to the shared bucket.
+async fn send_plaintext<S>(
+    writer: &mut S,
+    bucket: &std::sync::Mutex<TokenBucket>,
+    message: &RelayPeerMessage,
+) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let Ok(encoded) = serde_json::to_string(message) else {
+        return false;
+    };
+    charge(bucket, encoded.len());
+    send_ws_message(writer, Message::Text(encoded.into())).await
+}
+
+/// Why the desktop ended a device's session after the Relay dropped a frame
+/// to it.
+const RELAY_FRAME_DROPPED_MESSAGE: &str =
+    "the Relay dropped a frame to this device; reconnect to resume";
+/// Why the desktop ended a device's session whose flow window stalled.
+const RELAY_WINDOW_STALLED_MESSAGE: &str =
+    "this device acknowledged nothing for too long; reconnect to resume";
+
+/// Ends every session with `peer_id` whose encrypted frame order can no
+/// longer hold (a frame to it was lost), and returns the plaintext `Error`
+/// that tells the device so; `None` when there was no such session.
+///
+/// The device ends its side on any `Error` frame and reconnects with a fresh
+/// Relay session, which starts a new counter space and flow window, and
+/// catches up on what it missed. Dropping the sessions stops their gateway
+/// pumps and frees whatever waited in their lanes. Should the `Error` itself
+/// be lost, the device's next encrypted frame reaches no session and is
+/// answered with an `Error` anyway.
+fn reset_peer_sessions(
+    settings: &RelayClientSettings,
+    sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
+    room_id: &RelayRoomId,
+    peer_id: &RelayPeerId,
+    reason: &'static str,
+) -> Option<RelayPeerMessage> {
+    let before = sessions.len();
+    sessions.retain(|_, session| session.crypto.remote_peer_id() != peer_id);
+    let reset = before.saturating_sub(sessions.len());
+    if reset == 0 {
+        return None;
+    }
+    tracing::info!(
+        room_id = room_id.as_str(),
+        peer_id = peer_id.as_str(),
+        reset,
+        reason,
+        "reset relay peer session"
+    );
+    Some(RelayPeerMessage {
+        room_id: room_id.clone(),
+        sender_peer_id: settings.pc_peer_id.clone(),
+        recipient_peer_id: peer_id.clone(),
+        message: RelayControlMessage::Error(
+            RelayError::new(RelayErrorCode::FrameOutOfOrder, reason).retryable(true),
+        ),
+    })
 }
 
 async fn send_ws_message<S>(writer: &mut S, message: Message) -> bool
@@ -3965,20 +4082,18 @@ mod tests {
         sessions.insert(offline_session_id.clone(), offline_session);
         sessions.insert(live_session_id.clone(), live_session);
 
-        // Non-PeerNotFound errors, such as the Relay's `sender_feedback_v1`
-        // notice that it refused a frame to this peer, must not evict
-        // sessions or echo a reply.
+        // Other peer errors (here one the device itself sent) neither evict
+        // a session nor get a reply.
         let non_evict_responses = runtime
             .handle_peer_message(
                 RelayPeerMessage {
                     room_id: room_id.clone(),
                     sender_peer_id: offline_peer_id.clone(),
                     recipient_peer_id: pc_peer_id.clone(),
-                    message: RelayControlMessage::Error(
-                        RelayError::new(RelayErrorCode::QueueLimit, "relay device queue is full")
-                            .retryable(true)
-                            .with_retry_after_ms(Some(1_000)),
-                    ),
+                    message: RelayControlMessage::Error(RelayError::new(
+                        RelayErrorCode::InvalidFrame,
+                        "relay frame was invalid",
+                    )),
                 },
                 &mut sessions,
             )
@@ -3986,21 +4101,6 @@ mod tests {
         assert!(non_evict_responses.is_empty());
         assert!(sessions.contains_key(&offline_session_id));
         assert!(sessions.contains_key(&live_session_id));
-        // The notice pauses only that peer, for the wait the Relay named.
-        let paused_until = sessions[&offline_session_id]
-            .pacing
-            .paused_until()
-            .expect("the refused peer is paused");
-        let pause = paused_until.saturating_duration_since(Instant::now());
-        assert!(
-            pause > Duration::from_millis(900) && pause <= Duration::from_millis(1_000),
-            "{pause:?}"
-        );
-        assert_eq!(
-            sessions[&offline_session_id].pacing.stats().sender_feedback,
-            1
-        );
-        assert_eq!(sessions[&live_session_id].pacing.paused_until(), None);
 
         // PeerNotFound must immediately evict only the offline peer's session,
         // abort its forwarder (and drop event_tasks), and emit no reply.
@@ -4028,6 +4128,124 @@ mod tests {
             .await
             .expect("evicted peer forwarder should be aborted promptly")
             .expect_err("aborted forwarder drops its oneshot sender");
+    }
+
+    /// The Relay's notice that it dropped a frame to a peer
+    /// (`sender_feedback_v1`) ends that peer's sessions, since its device can
+    /// open no further frame and will never acknowledge the lost one, and
+    /// tells the device with a plaintext `Error` so it reconnects at once.
+    /// Other peers keep their sessions.
+    #[tokio::test]
+    async fn sender_feedback_resets_only_the_refused_peers_session() {
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        let settings = runtime.get_settings().await;
+        let room_id = settings.room_id.clone();
+        let pc_peer_id = settings.pc_peer_id.clone();
+        let pc_key = RelayKeypair::generate();
+        let make_session = |remote_peer_id: RelayPeerId| {
+            let device_key = RelayKeypair::generate();
+            let session_id = RelaySessionId::new();
+            let crypto = RelaySession::establish_with_suite(
+                &pc_key,
+                &device_key.public_key_base64(),
+                RelaySessionConfig {
+                    room_id: room_id.clone(),
+                    session_id: session_id.clone(),
+                    local_peer_id: pc_peer_id.clone(),
+                    remote_peer_id,
+                },
+                RelayCryptoSuite::DirectionalV2,
+                Some("https://relay.example.com"),
+            )
+            .unwrap();
+            let mut pacing = PeerPacing::new(true, &RelayPacing::default(), Instant::now());
+            pacing.enqueue(RelayRemoteOutbound::Binary(vec![0; 16]));
+            (
+                session_id,
+                ActiveRelaySession {
+                    crypto,
+                    remote_context: None,
+                    remote_auth: None,
+                    subscriptions: Arc::new(std::sync::Mutex::new(
+                        vibex_remote::GatewaySubscriptions::default(),
+                    )),
+                    binary_sequences: HashMap::new(),
+                    attachment_tasks: RelayAttachmentTasks::default(),
+                    outbound_sender: None,
+                    outbound: None,
+                    bulk_outbound: None,
+                    event_tasks: None,
+                    forwarder: None,
+                    pacing,
+                },
+            )
+        };
+        let refused_peer_id = RelayPeerId::new();
+        let other_peer_id = RelayPeerId::new();
+        let (refused_session_id, refused_session) = make_session(refused_peer_id.clone());
+        let (other_session_id, other_session) = make_session(other_peer_id.clone());
+        let mut sessions = HashMap::new();
+        sessions.insert(refused_session_id.clone(), refused_session);
+        sessions.insert(other_session_id.clone(), other_session);
+
+        for code in [
+            RelayErrorCode::QueueLimit,
+            RelayErrorCode::BandwidthLimit,
+            RelayErrorCode::RateLimit,
+        ] {
+            let (session_id, session) = make_session(refused_peer_id.clone());
+            sessions.insert(session_id, session);
+            let responses = runtime
+                .handle_peer_inbound(
+                    RelayPeerMessage {
+                        room_id: room_id.clone(),
+                        sender_peer_id: refused_peer_id.clone(),
+                        recipient_peer_id: pc_peer_id.clone(),
+                        message: RelayControlMessage::Error(
+                            RelayError::new(code, "relay device queue is full")
+                                .retryable(true)
+                                .with_retry_after_ms(Some(1_000)),
+                        ),
+                    },
+                    &mut sessions,
+                )
+                .await;
+            assert!(!sessions.contains_key(&refused_session_id));
+            assert!(
+                sessions
+                    .values()
+                    .all(|session| session.crypto.remote_peer_id() != &refused_peer_id),
+                "every session of the refused peer ends ({code:?})"
+            );
+            assert!(sessions.contains_key(&other_session_id));
+            assert_eq!(responses.len(), 1, "{code:?}");
+            assert_eq!(responses[0].recipient_peer_id, refused_peer_id);
+            assert_eq!(responses[0].sender_peer_id, pc_peer_id);
+            let RelayControlMessage::Error(error) = &responses[0].message else {
+                panic!("the device is told with a plaintext Error");
+            };
+            assert_eq!(error.code, RelayErrorCode::FrameOutOfOrder);
+        }
+
+        // A notice for a peer with no session left changes nothing.
+        let responses = runtime
+            .handle_peer_inbound(
+                RelayPeerMessage {
+                    room_id: room_id.clone(),
+                    sender_peer_id: refused_peer_id.clone(),
+                    recipient_peer_id: pc_peer_id.clone(),
+                    message: RelayControlMessage::Error(RelayError::new(
+                        RelayErrorCode::QueueLimit,
+                        "relay device queue is full",
+                    )),
+                },
+                &mut sessions,
+            )
+            .await;
+        assert!(responses.is_empty());
+        assert_eq!(sessions.len(), 1);
     }
 
     /// The bulk outbound stops being read while the peer's bulk frames back
