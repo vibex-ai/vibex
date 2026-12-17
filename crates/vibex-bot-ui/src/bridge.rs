@@ -587,6 +587,10 @@ pub struct BotSpaceSnapshot {
     pub composer_queue: HashMap<String, Vec<BotComposerQueueItem>>,
     /// Scope keys whose pre-send queue auto-drain is currently paused (after Stop).
     pub composer_queue_paused: Vec<String>,
+    /// Permission request IDs optimistically resolved in the desktop shell while
+    /// awaiting the backend timeline resolution item so the chat avatar leaves
+    /// `Blocked` immediately on click.
+    pub suppressed_permission_request_ids: Vec<String>,
 }
 
 impl BotSpaceSnapshot {

@@ -29,7 +29,7 @@ use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
     AgentSession, AgentSessionState, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar,
     BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExpressionState,
-    BotHomeSessionSummary, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
+    BotHomeSessionSummary, BotId, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
     BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
     BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
     BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
@@ -76,13 +76,15 @@ pub(super) enum BotSpaceTarget {
     NewGroup,
 }
 
-/// Identifies a Bot action card (permission approval, Needs-You item, or inline
-/// offer) currently suppressed while its backend mutation is in flight or
-/// waiting for a post-mutation snapshot to settle.
+/// Identifies a Bot action card (permission approval, Needs-You/Inspector item,
+/// inbox entry, or inline offer) currently suppressed or optimistically patched
+/// while its backend mutation is in flight or waiting for a post-mutation
+/// snapshot to settle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum BotCardSuppressionKey {
     PermissionRequest(String),
     NeedsYouItem(BotItemId),
+    InboxEntry(String),
     Offer { bot_id: BotId, offer_id: String },
 }
 
@@ -97,8 +99,13 @@ impl BotCardSuppressionKey {
                 entry.item_id.as_ref() == Some(item_id)
                     || entry.id.strip_prefix("item:") == Some(item_id.as_str())
             }
+            Self::InboxEntry(item_key) => entry.id == *item_key,
             Self::Offer { .. } => false,
         }
+    }
+
+    fn matches_open_item(&self, item: &BotItem) -> bool {
+        matches!(self, Self::NeedsYouItem(item_id) if item.id == *item_id)
     }
 
     fn matches_offer(&self, bot_id: &BotId, offer_id: &str) -> bool {
@@ -108,6 +115,39 @@ impl BotCardSuppressionKey {
                 bot_id: suppressed_bot,
                 offer_id: suppressed_offer,
             } if suppressed_bot == bot_id && suppressed_offer == offer_id
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OptimisticCardEffect {
+    /// Hide matching Needs-You entries or pending offers immediately.
+    HideCard,
+    /// Hide matching Needs-You entries and mark matching `open_items` as snoozed.
+    SnoozeItem { until_ms: i64 },
+    /// Update matching `open_items` status (removing terminal `Done`/`Canceled`
+    /// items from `open_items`) and hide matching Needs-You entries when the
+    /// new status is no longer `NeedsYou`.
+    UpdateItemStatus { status: BotItemStatus },
+    /// Update the `unread` flag of matching Needs-You entries without removing them.
+    SetInboxUnread { unread: bool },
+}
+
+impl OptimisticCardEffect {
+    fn hides_needs_you(self) -> bool {
+        match self {
+            Self::HideCard | Self::SnoozeItem { .. } => true,
+            Self::UpdateItemStatus { status } => status != BotItemStatus::NeedsYou,
+            Self::SetInboxUnread { .. } => false,
+        }
+    }
+
+    fn removes_open_item(self) -> bool {
+        matches!(
+            self,
+            Self::UpdateItemStatus {
+                status: BotItemStatus::Done | BotItemStatus::Canceled
+            }
         )
     }
 }
@@ -131,41 +171,100 @@ impl SuppressionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardSuppression {
+    state: SuppressionState,
+    effect: OptimisticCardEffect,
+}
+
 #[derive(Debug, Default, Clone)]
 struct BotCardOptimisticBackup {
     global_needs_you: Vec<BotNeedsYouEntry>,
     status_needs_you: Vec<(BotId, Vec<BotNeedsYouEntry>)>,
+    global_needs_you_unread: Vec<(String, bool)>,
+    status_needs_you_unread: Vec<(BotId, String, bool)>,
+    status_open_items_removed: Vec<(BotId, Vec<BotItem>)>,
+    status_open_item_patches: Vec<(BotId, BotItemId, BotItemStatus, Option<i64>)>,
     status_offers: Vec<(BotId, Vec<BotOfferCard>)>,
 }
 
-fn is_needs_you_suppressed(
-    suppressed: &HashMap<BotCardSuppressionKey, SuppressionState>,
+fn is_needs_you_hidden(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
     entry: &BotNeedsYouEntry,
     snapshot_generation: u64,
 ) -> bool {
-    suppressed.iter().any(|(key, state)| {
-        state.is_active_for_generation(snapshot_generation) && key.matches_needs_you(entry)
+    suppressed.iter().any(|(key, suppression)| {
+        suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            && suppression.effect.hides_needs_you()
+            && key.matches_needs_you(entry)
+    })
+}
+
+fn active_inbox_unread_override(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
+    entry: &BotNeedsYouEntry,
+    snapshot_generation: u64,
+) -> Option<bool> {
+    suppressed.iter().find_map(|(key, suppression)| {
+        if !suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            || !key.matches_needs_you(entry)
+        {
+            return None;
+        }
+        match suppression.effect {
+            OptimisticCardEffect::SetInboxUnread { unread } => Some(unread),
+            _ => None,
+        }
+    })
+}
+
+fn active_open_item_effect(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
+    item: &BotItem,
+    snapshot_generation: u64,
+) -> Option<OptimisticCardEffect> {
+    suppressed.iter().find_map(|(key, suppression)| {
+        if suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            && key.matches_open_item(item)
+        {
+            Some(suppression.effect)
+        } else {
+            None
+        }
     })
 }
 
 fn is_offer_suppressed(
-    suppressed: &HashMap<BotCardSuppressionKey, SuppressionState>,
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
     bot_id: &BotId,
     offer_id: &str,
     snapshot_generation: u64,
 ) -> bool {
-    suppressed.iter().any(|(key, state)| {
-        state.is_active_for_generation(snapshot_generation) && key.matches_offer(bot_id, offer_id)
+    suppressed.iter().any(|(key, suppression)| {
+        suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            && key.matches_offer(bot_id, offer_id)
     })
 }
 
-fn reconcile_status_after_needs_you_change(status: &mut BotStatusSnapshot) {
+fn reconcile_status_after_needs_you_change(
+    status: &mut BotStatusSnapshot,
+    home_session_running: bool,
+) {
     status.unread_count = status.needs_you.iter().filter(|entry| entry.unread).count();
     if status.needs_you.is_empty() {
         if status.expression == BotExpressionState::NeedsYou {
             status.expression = if status.bot.paused {
                 BotExpressionState::Paused
-            } else if !status.active_workers.is_empty()
+            } else if home_session_running
+                || !status.active_workers.is_empty()
                 || status.managed_sessions.iter().any(|s| {
                     matches!(
                         s.session_state,
@@ -255,10 +354,10 @@ pub(super) struct BotShellState {
     pub dismissed_idle_bot_ids: HashSet<BotId>,
     pub bot_owned_workspace_ids: HashSet<WorkspaceId>,
     pub bot_home_workspace_ids: HashSet<WorkspaceId>,
-    /// Optimistically suppressed cards while their mutation RPC is in flight or
-    /// awaiting a post-mutation snapshot.
-    suppressed_cards: HashMap<BotCardSuppressionKey, SuppressionState>,
-    /// Removed local card entries kept for immediate rollback on mutation failure.
+    /// Optimistically suppressed or patched cards while their mutation RPC is
+    /// in flight or awaiting a post-mutation snapshot.
+    suppressed_cards: HashMap<BotCardSuppressionKey, CardSuppression>,
+    /// Removed/patched local card entries kept for immediate rollback on failure.
     optimistic_card_backups: HashMap<BotCardSuppressionKey, BotCardOptimisticBackup>,
     /// Per-card in-flight mutation tasks keyed by suppression key so rapid clicks
     /// across multiple cards never drop an earlier card's completion callback.
@@ -328,10 +427,11 @@ impl BotShellState {
         }
         self.sync_in_flight = false;
         self.sync_task = None;
-        self.suppressed_cards.retain(|_, state| match state {
-            SuppressionState::InFlight => true,
-            SuppressionState::AwaitingSnapshotGen(min_gen) => generation < *min_gen,
-        });
+        self.suppressed_cards
+            .retain(|_, suppression| match suppression.state {
+                SuppressionState::InFlight => true,
+                SuppressionState::AwaitingSnapshotGen(min_gen) => generation < min_gen,
+            });
         std::mem::take(&mut self.sync_pending)
     }
 
@@ -353,45 +453,185 @@ impl BotShellState {
     pub(super) fn is_card_action_in_flight(&self, key: &BotCardSuppressionKey) -> bool {
         matches!(
             self.suppressed_cards.get(key),
-            Some(SuppressionState::InFlight)
+            Some(CardSuppression {
+                state: SuppressionState::InFlight,
+                ..
+            })
         )
     }
 
-    /// Records `key` as in-flight, optimistically removes matching cards from
-    /// local `needs_you` and `statuses`, and updates each affected Bot's
-    /// `unread_count` and `expression`.
-    pub(super) fn begin_optimistic_card_action(&mut self, key: BotCardSuppressionKey) {
-        self.suppressed_cards
-            .insert(key.clone(), SuppressionState::InFlight);
+    /// Sorted permission request IDs currently suppressed locally so Bot chat
+    /// avatar derivation does not stay in `Blocked` while the approval RPC is
+    /// still in flight or awaiting a post-mutation snapshot.
+    pub(super) fn active_suppressed_permission_request_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .suppressed_cards
+            .iter()
+            .filter_map(|(key, suppression)| {
+                if !suppression.effect.hides_needs_you() {
+                    return None;
+                }
+                match key {
+                    BotCardSuppressionKey::PermissionRequest(request_id) => {
+                        Some(request_id.clone())
+                    }
+                    BotCardSuppressionKey::InboxEntry(item_key) => {
+                        item_key.strip_prefix("perm:").map(str::to_string)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub(super) fn has_active_needs_you_suppression(&self) -> bool {
+        self.suppressed_cards.iter().any(|(key, suppression)| {
+            !matches!(key, BotCardSuppressionKey::Offer { .. })
+                && suppression.effect.hides_needs_you()
+        })
+    }
+
+    /// Guards live `BotEvent::BotExpressionChanged` updates so a stale
+    /// pre-mutation `NeedsYou` event never flashes back while Needs-You cards
+    /// are optimistically suppressed and `status.needs_you` is empty.
+    pub(super) fn should_apply_expression_event(
+        &self,
+        status: &BotStatusSnapshot,
+        expression: BotExpressionState,
+    ) -> bool {
+        !(expression == BotExpressionState::NeedsYou
+            && status.needs_you.is_empty()
+            && self.has_active_needs_you_suppression())
+    }
+
+    /// Records `key` as in-flight, optimistically updates or removes matching
+    /// cards in local `needs_you` and `statuses`, and reconciles each affected
+    /// Bot's `unread_count` and `expression`.
+    pub(super) fn begin_optimistic_card_action(
+        &mut self,
+        key: BotCardSuppressionKey,
+        effect: OptimisticCardEffect,
+        running_home_bot_ids: &HashSet<BotId>,
+    ) {
+        self.suppressed_cards.insert(
+            key.clone(),
+            CardSuppression {
+                state: SuppressionState::InFlight,
+                effect,
+            },
+        );
 
         let mut removed_global = Vec::new();
-        self.needs_you.retain(|entry| {
-            if key.matches_needs_you(entry) {
-                removed_global.push(entry.clone());
-                false
-            } else {
-                true
-            }
-        });
-
-        let mut removed_status_needs_you = Vec::new();
-        let mut removed_status_offers = Vec::new();
-        for status in &mut self.statuses {
-            let mut removed_entries = Vec::new();
-            status.needs_you.retain(|entry| {
+        let mut unread_global = Vec::new();
+        if effect.hides_needs_you() {
+            self.needs_you.retain(|entry| {
                 if key.matches_needs_you(entry) {
-                    removed_entries.push(entry.clone());
+                    removed_global.push(entry.clone());
                     false
                 } else {
                     true
                 }
             });
-            if !removed_entries.is_empty() {
-                reconcile_status_after_needs_you_change(status);
-                removed_status_needs_you.push((status.bot.id.clone(), removed_entries));
+        } else if let OptimisticCardEffect::SetInboxUnread { unread } = effect {
+            for entry in &mut self.needs_you {
+                if key.matches_needs_you(entry) && entry.unread != unread {
+                    unread_global.push((entry.id.clone(), entry.unread));
+                    entry.unread = unread;
+                }
+            }
+        }
+
+        let mut removed_status_needs_you = Vec::new();
+        let mut unread_status_needs_you = Vec::new();
+        let mut removed_status_open_items = Vec::new();
+        let mut patched_status_open_items = Vec::new();
+        let mut removed_status_offers = Vec::new();
+        for status in &mut self.statuses {
+            let bot_id = status.bot.id.clone();
+            let home_running = running_home_bot_ids.contains(&bot_id);
+            let mut needs_you_changed = false;
+
+            if effect.hides_needs_you() {
+                let mut removed_entries = Vec::new();
+                status.needs_you.retain(|entry| {
+                    if key.matches_needs_you(entry) {
+                        removed_entries.push(entry.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed_entries.is_empty() {
+                    needs_you_changed = true;
+                    removed_status_needs_you.push((bot_id.clone(), removed_entries));
+                }
+            } else if let OptimisticCardEffect::SetInboxUnread { unread } = effect {
+                for entry in &mut status.needs_you {
+                    if key.matches_needs_you(entry) && entry.unread != unread {
+                        unread_status_needs_you.push((
+                            bot_id.clone(),
+                            entry.id.clone(),
+                            entry.unread,
+                        ));
+                        entry.unread = unread;
+                        needs_you_changed = true;
+                    }
+                }
             }
 
-            let bot_id = status.bot.id.clone();
+            if needs_you_changed {
+                reconcile_status_after_needs_you_change(status, home_running);
+            }
+
+            if effect.removes_open_item() {
+                let mut removed_items = Vec::new();
+                status.open_items.retain(|item| {
+                    if key.matches_open_item(item) {
+                        removed_items.push(item.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed_items.is_empty() {
+                    removed_status_open_items.push((bot_id.clone(), removed_items));
+                }
+            } else {
+                match effect {
+                    OptimisticCardEffect::SnoozeItem { until_ms } => {
+                        for item in &mut status.open_items {
+                            if key.matches_open_item(item) {
+                                patched_status_open_items.push((
+                                    bot_id.clone(),
+                                    item.id.clone(),
+                                    item.status,
+                                    item.snoozed_until_ms,
+                                ));
+                                item.snoozed_until_ms = Some(until_ms);
+                            }
+                        }
+                    }
+                    OptimisticCardEffect::UpdateItemStatus { status: new_status } => {
+                        for item in &mut status.open_items {
+                            if key.matches_open_item(item) {
+                                patched_status_open_items.push((
+                                    bot_id.clone(),
+                                    item.id.clone(),
+                                    item.status,
+                                    item.snoozed_until_ms,
+                                ));
+                                item.status = new_status;
+                            }
+                        }
+                    }
+                    OptimisticCardEffect::HideCard
+                    | OptimisticCardEffect::SetInboxUnread { .. } => {}
+                }
+            }
+
             let mut removed_offers = Vec::new();
             status.pending_offers.retain(|offer| {
                 if key.matches_offer(&bot_id, &offer.offer_id) {
@@ -409,6 +649,16 @@ impl BotShellState {
         let backup = self.optimistic_card_backups.entry(key).or_default();
         backup.global_needs_you.extend(removed_global);
         backup.status_needs_you.extend(removed_status_needs_you);
+        backup.global_needs_you_unread.extend(unread_global);
+        backup
+            .status_needs_you_unread
+            .extend(unread_status_needs_you);
+        backup
+            .status_open_items_removed
+            .extend(removed_status_open_items);
+        backup
+            .status_open_item_patches
+            .extend(patched_status_open_items);
         backup.status_offers.extend(removed_status_offers);
     }
 
@@ -419,18 +669,22 @@ impl BotShellState {
     pub(super) fn finish_optimistic_card_action_success(&mut self, key: &BotCardSuppressionKey) {
         self.optimistic_card_backups.remove(key);
         if self.sync_in_flight {
-            self.suppressed_cards.insert(
-                key.clone(),
-                SuppressionState::AwaitingSnapshotGen(self.sync_generation.wrapping_add(1)),
-            );
+            if let Some(suppression) = self.suppressed_cards.get_mut(key) {
+                suppression.state =
+                    SuppressionState::AwaitingSnapshotGen(self.sync_generation.wrapping_add(1));
+            }
         } else {
             self.suppressed_cards.remove(key);
         }
     }
 
-    /// Removes suppression for `key` and restores the optimistically removed
-    /// local card entries so real backend errors immediately roll back.
-    pub(super) fn rollback_optimistic_card_action(&mut self, key: &BotCardSuppressionKey) {
+    /// Removes suppression for `key` and restores the optimistically removed or
+    /// patched local card entries so real backend errors immediately roll back.
+    pub(super) fn rollback_optimistic_card_action(
+        &mut self,
+        key: &BotCardSuppressionKey,
+        running_home_bot_ids: &HashSet<BotId>,
+    ) {
         self.suppressed_cards.remove(key);
         let Some(backup) = self.optimistic_card_backups.remove(key) else {
             return;
@@ -438,7 +692,7 @@ impl BotShellState {
 
         let sync_gen = self.sync_generation;
         for entry in backup.global_needs_you {
-            if !is_needs_you_suppressed(&self.suppressed_cards, &entry, sync_gen)
+            if !is_needs_you_hidden(&self.suppressed_cards, &entry, sync_gen)
                 && !self
                     .needs_you
                     .iter()
@@ -447,14 +701,22 @@ impl BotShellState {
                 self.needs_you.push(entry);
             }
         }
+        for (entry_id, prev_unread) in backup.global_needs_you_unread {
+            if let Some(entry) = self.needs_you.iter_mut().find(|e| e.id == entry_id)
+                && active_inbox_unread_override(&self.suppressed_cards, entry, sync_gen).is_none()
+            {
+                entry.unread = prev_unread;
+            }
+        }
         self.needs_you
             .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
 
         for (bot_id, entries) in backup.status_needs_you {
+            let home_running = running_home_bot_ids.contains(&bot_id);
             if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id) {
                 let mut restored = false;
                 for entry in entries {
-                    if !is_needs_you_suppressed(&self.suppressed_cards, &entry, sync_gen)
+                    if !is_needs_you_hidden(&self.suppressed_cards, &entry, sync_gen)
                         && !status
                             .needs_you
                             .iter()
@@ -468,8 +730,55 @@ impl BotShellState {
                     status
                         .needs_you
                         .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
-                    reconcile_status_after_needs_you_change(status);
+                    reconcile_status_after_needs_you_change(status, home_running);
                 }
+            }
+        }
+
+        for (bot_id, entry_id, prev_unread) in backup.status_needs_you_unread {
+            let home_running = running_home_bot_ids.contains(&bot_id);
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id)
+                && let Some(entry) = status.needs_you.iter_mut().find(|e| e.id == entry_id)
+                && active_inbox_unread_override(&self.suppressed_cards, entry, sync_gen).is_none()
+            {
+                entry.unread = prev_unread;
+                reconcile_status_after_needs_you_change(status, home_running);
+            }
+        }
+
+        for (bot_id, items) in backup.status_open_items_removed {
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id) {
+                let mut restored = false;
+                for item in items {
+                    let suppressed_remove =
+                        active_open_item_effect(&self.suppressed_cards, &item, sync_gen)
+                            .is_some_and(OptimisticCardEffect::removes_open_item);
+                    if !suppressed_remove
+                        && !status
+                            .open_items
+                            .iter()
+                            .any(|existing| existing.id == item.id)
+                    {
+                        status.open_items.push(item);
+                        restored = true;
+                    }
+                }
+                if restored {
+                    status
+                        .open_items
+                        .sort_by_key(|item| std::cmp::Reverse(item.updated_at_ms));
+                }
+            }
+        }
+
+        for (bot_id, item_id, prev_status, prev_snoozed_until_ms) in backup.status_open_item_patches
+        {
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id)
+                && let Some(item) = status.open_items.iter_mut().find(|i| i.id == item_id)
+                && active_open_item_effect(&self.suppressed_cards, item, sync_gen).is_none()
+            {
+                item.status = prev_status;
+                item.snoozed_until_ms = prev_snoozed_until_ms;
             }
         }
 
@@ -493,33 +802,76 @@ impl BotShellState {
         }
     }
 
-    /// Filters incoming snapshot entries against active optimistic suppressions
-    /// for `snapshot_generation` so older snapshots never flash back clicked cards.
+    /// Filters and patches incoming snapshot entries against active optimistic
+    /// suppressions for `snapshot_generation` so older snapshots never flash
+    /// back clicked cards or stale item states.
     pub(super) fn filter_snapshot_with_suppressions(
         &self,
         statuses: &mut [BotStatusSnapshot],
         needs_you: &mut Vec<BotNeedsYouEntry>,
         snapshot_generation: u64,
+        running_home_bot_ids: &HashSet<BotId>,
     ) {
-        let has_active = self
-            .suppressed_cards
-            .values()
-            .any(|state| state.is_active_for_generation(snapshot_generation));
+        let has_active = self.suppressed_cards.values().any(|suppression| {
+            suppression
+                .state
+                .is_active_for_generation(snapshot_generation)
+        });
         if !has_active {
             return;
         }
         needs_you.retain(|entry| {
-            !is_needs_you_suppressed(&self.suppressed_cards, entry, snapshot_generation)
+            !is_needs_you_hidden(&self.suppressed_cards, entry, snapshot_generation)
         });
+        for entry in needs_you.iter_mut() {
+            if let Some(unread) =
+                active_inbox_unread_override(&self.suppressed_cards, entry, snapshot_generation)
+            {
+                entry.unread = unread;
+            }
+        }
         for status in statuses {
+            let bot_id = status.bot.id.clone();
+            let home_running = running_home_bot_ids.contains(&bot_id);
             let before_needs_you = status.needs_you.len();
             status.needs_you.retain(|entry| {
-                !is_needs_you_suppressed(&self.suppressed_cards, entry, snapshot_generation)
+                !is_needs_you_hidden(&self.suppressed_cards, entry, snapshot_generation)
             });
-            if status.needs_you.len() != before_needs_you {
-                reconcile_status_after_needs_you_change(status);
+            let mut unread_changed = false;
+            for entry in &mut status.needs_you {
+                if let Some(unread) =
+                    active_inbox_unread_override(&self.suppressed_cards, entry, snapshot_generation)
+                    && entry.unread != unread
+                {
+                    entry.unread = unread;
+                    unread_changed = true;
+                }
             }
-            let bot_id = status.bot.id.clone();
+            if status.needs_you.len() != before_needs_you || unread_changed {
+                reconcile_status_after_needs_you_change(status, home_running);
+            }
+
+            status.open_items.retain(|item| {
+                !active_open_item_effect(&self.suppressed_cards, item, snapshot_generation)
+                    .is_some_and(OptimisticCardEffect::removes_open_item)
+            });
+            for item in &mut status.open_items {
+                if let Some(effect) =
+                    active_open_item_effect(&self.suppressed_cards, item, snapshot_generation)
+                {
+                    match effect {
+                        OptimisticCardEffect::SnoozeItem { until_ms } => {
+                            item.snoozed_until_ms = Some(until_ms);
+                        }
+                        OptimisticCardEffect::UpdateItemStatus { status: new_status } => {
+                            item.status = new_status;
+                        }
+                        OptimisticCardEffect::HideCard
+                        | OptimisticCardEffect::SetInboxUnread { .. } => {}
+                    }
+                }
+            }
+
             status.pending_offers.retain(|offer| {
                 !is_offer_suppressed(
                     &self.suppressed_cards,
@@ -589,6 +941,25 @@ impl BotShellState {
 }
 
 impl VibexWorkbench {
+    /// Returns the set of Bots whose home session is currently `Running` or
+    /// `Initializing` so optimistic Needs-You expression downgrades match
+    /// backend `compute_expression_from_parts` without flashing `Idle`.
+    fn running_home_bot_ids(&self, statuses: &[BotStatusSnapshot]) -> HashSet<BotId> {
+        statuses
+            .iter()
+            .filter_map(|status| {
+                let home_sid = status.bot.home_session_id.as_ref()?;
+                let running = self.registered_session(home_sid.as_str()).is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                });
+                running.then(|| status.bot.id.clone())
+            })
+            .collect()
+    }
+
     /// Starts or restarts Bot data sync and live event streaming whenever a
     /// local or remote [`BackendFacade`] attaches to the workbench.
     pub(super) fn sync_bots_from_backend(&mut self, cx: &mut Context<Self>) {
@@ -605,9 +976,15 @@ impl VibexWorkbench {
             return;
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let bots = backend.bot().list_bots(true).await?;
-            let statuses = backend.bot().list_bot_statuses().await?;
-            let rooms = backend.bot().list_bot_rooms().await.unwrap_or_default();
+            let bot_api = backend.bot();
+            let (bots_res, statuses_res, rooms_res) = tokio::join!(
+                bot_api.list_bots(true),
+                bot_api.list_bot_statuses(),
+                bot_api.list_bot_rooms(),
+            );
+            let bots = bots_res?;
+            let statuses = statuses_res?;
+            let rooms = rooms_res.unwrap_or_default();
             // `list_bot_statuses` already computes every active Bot's `needs_you`
             // list in a single shared DB pass; derive the combined list locally
             // rather than triggering a duplicate full scan via `list_needs_you(None)`.
@@ -659,10 +1036,12 @@ impl VibexWorkbench {
         snapshot_generation: u64,
         cx: &mut Context<Self>,
     ) {
+        let running_home_bot_ids = self.running_home_bot_ids(&statuses);
         self.bot_shell.filter_snapshot_with_suppressions(
             &mut statuses,
             &mut needs_you,
             snapshot_generation,
+            &running_home_bot_ids,
         );
         let mut owned_workspaces = HashSet::new();
         let mut home_workspaces = HashSet::new();
@@ -840,11 +1219,21 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                     BotEvent::BotExpressionChanged { bot_id, expression } => {
-                        if let Some(status) = this
+                        let should_apply = this
                             .bot_shell
                             .statuses
-                            .iter_mut()
+                            .iter()
                             .find(|status| status.bot.id == bot_id)
+                            .is_some_and(|status| {
+                                this.bot_shell
+                                    .should_apply_expression_event(status, expression)
+                            });
+                        if should_apply
+                            && let Some(status) = this
+                                .bot_shell
+                                .statuses
+                                .iter_mut()
+                                .find(|status| status.bot.id == bot_id)
                         {
                             status.expression = expression;
                             cx.notify();
@@ -1117,39 +1506,22 @@ impl VibexWorkbench {
         };
         let requested_id = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let memory = backend.bot().memory_snapshot(bot_id.clone()).await.ok();
-            let sessions = backend
-                .bot()
-                .list_bot_sessions(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let home_sessions = backend
-                .bot()
-                .list_home_sessions(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let routines = backend
-                .bot()
-                .list_bot_routines(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let suggestions = backend
-                .bot()
-                .list_suggestions(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let today_digest = backend
-                .bot()
-                .get_today_digest(Some(bot_id), Some(24))
-                .await
-                .ok();
+            let bot_api = backend.bot();
+            let (memory, sessions, home_sessions, routines, suggestions, today_digest) = tokio::join!(
+                bot_api.memory_snapshot(bot_id.clone()),
+                bot_api.list_bot_sessions(bot_id.clone()),
+                bot_api.list_home_sessions(bot_id.clone()),
+                bot_api.list_bot_routines(bot_id.clone()),
+                bot_api.list_suggestions(bot_id.clone()),
+                bot_api.get_today_digest(Some(bot_id), Some(24)),
+            );
             (
-                memory,
-                sessions,
-                home_sessions,
-                routines,
-                suggestions,
-                today_digest,
+                memory.ok(),
+                sessions.unwrap_or_default(),
+                home_sessions.unwrap_or_default(),
+                routines.unwrap_or_default(),
+                suggestions.unwrap_or_default(),
+                today_digest.ok(),
             )
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
@@ -1573,6 +1945,22 @@ impl VibexWorkbench {
         }));
     }
 
+    fn begin_optimistic_bot_card_action(
+        &mut self,
+        key: BotCardSuppressionKey,
+        effect: OptimisticCardEffect,
+    ) {
+        let running_home_bot_ids = self.running_home_bot_ids(&self.bot_shell.statuses);
+        self.bot_shell
+            .begin_optimistic_card_action(key, effect, &running_home_bot_ids);
+    }
+
+    fn rollback_optimistic_bot_card_action(&mut self, key: &BotCardSuppressionKey) {
+        let running_home_bot_ids = self.running_home_bot_ids(&self.bot_shell.statuses);
+        self.bot_shell
+            .rollback_optimistic_card_action(key, &running_home_bot_ids);
+    }
+
     pub(super) fn dismiss_bot_item_from_ui(
         &mut self,
         bot_id: BotId,
@@ -1587,8 +1975,10 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.action_error = None;
-        self.bot_shell
-            .begin_optimistic_card_action(suppression_key.clone());
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
         cx.notify();
 
         let runner =
@@ -1604,13 +1994,11 @@ impl VibexWorkbench {
                             .finish_optimistic_card_action_success(&key_for_task);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                     Err(err) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
@@ -1648,8 +2036,10 @@ impl VibexWorkbench {
             .map(|d| d.as_millis() as i64)
             .unwrap_or_default();
         self.bot_shell.action_error = None;
-        self.bot_shell
-            .begin_optimistic_card_action(suppression_key.clone());
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
         cx.notify();
 
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -1690,13 +2080,11 @@ impl VibexWorkbench {
                             .finish_optimistic_card_action_success(&key_for_task);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                     Err(err) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
@@ -1728,8 +2116,10 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.action_error = None;
-        self.bot_shell
-            .begin_optimistic_card_action(suppression_key.clone());
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
         cx.notify();
 
         let bid = bot_id.clone();
@@ -1750,13 +2140,11 @@ impl VibexWorkbench {
                             .finish_optimistic_card_action_success(&key_for_task);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                     Err(err) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
@@ -2810,7 +3198,17 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::NeedsYouItem(item_id.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
         self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::UpdateItemStatus { status },
+        );
+        cx.notify();
+
         let bid = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -2818,18 +3216,33 @@ impl VibexWorkbench {
                 .update_item_status(item_id, status, None)
                 .await
         });
-        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(Err(err)) = result {
-                    this.bot_shell.action_error = Some(err.message);
-                } else {
-                    this.refresh_bots_snapshot(cx);
-                    this.refresh_bot_detail(bid, cx);
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
                 }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn snooze_bot_item_from_ui(
@@ -2847,8 +3260,10 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.action_error = None;
-        self.bot_shell
-            .begin_optimistic_card_action(suppression_key.clone());
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::SnoozeItem { until_ms },
+        );
         cx.notify();
 
         let bid = bot_id.clone();
@@ -2866,13 +3281,11 @@ impl VibexWorkbench {
                             .finish_optimistic_card_action_success(&key_for_task);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.message);
                     }
                     Err(err) => {
-                        this.bot_shell
-                            .rollback_optimistic_card_action(&key_for_task);
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
@@ -2896,30 +3309,51 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::InboxEntry(item_key.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
+        let effect = match state {
+            BotInboxMarkState::Cleared => OptimisticCardEffect::HideCard,
+            BotInboxMarkState::Read => OptimisticCardEffect::SetInboxUnread { unread: false },
+            BotInboxMarkState::Unread => OptimisticCardEffect::SetInboxUnread { unread: true },
+        };
         self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(suppression_key.clone(), effect);
+        cx.notify();
+
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .bot()
                 .mark_inbox_state(bot_id, item_key, state)
                 .await
         });
-        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
                 match result {
                     Ok(Ok(_)) => {
-                        this.refresh_bots_snapshot(cx);
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
                     }
                     Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.message);
                     }
                     Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
+                this.refresh_bots_snapshot(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn update_bot_suggestion_from_ui(
@@ -4160,9 +4594,35 @@ mod tests {
         }
     }
 
+    fn sample_open_item(
+        bot_id: &BotId,
+        item_id: &BotItemId,
+        status: BotItemStatus,
+        updated_at_ms: i64,
+    ) -> BotItem {
+        BotItem {
+            id: item_id.clone(),
+            bot_id: bot_id.clone(),
+            number: 7,
+            title: "Confirm deployment target".to_string(),
+            summary: None,
+            status,
+            origin_session_id: None,
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
+            question: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms,
+        }
+    }
+
     #[test]
     fn optimistic_permission_collapse_prevents_stale_bounce_and_rolls_back_on_error() {
         let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
         let perm_entry = sample_permission_entry(&bot_id, "req-allow-1", 2_000);
         let mut status = sample_status(
             sample_bot(bot_id.clone(), false),
@@ -4196,7 +4656,11 @@ mod tests {
         assert_eq!(gen1, 1);
 
         let key = BotCardSuppressionKey::PermissionRequest("req-allow-1".to_string());
-        shell.begin_optimistic_card_action(key.clone());
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
 
         // Immediately removed locally, unread count drops to 0, expression downgrades to Working.
         assert!(shell.needs_you.is_empty());
@@ -4204,11 +4668,20 @@ mod tests {
         assert_eq!(shell.statuses[0].unread_count, 0);
         assert_eq!(shell.statuses[0].expression, BotExpressionState::Working);
         assert!(shell.is_card_action_in_flight(&key));
+        assert_eq!(
+            shell.active_suppressed_permission_request_ids(),
+            vec!["req-allow-1".to_string()]
+        );
 
         // Stale snapshot from gen 1 arrives while mutation is still in flight -> filtered out.
         let mut stale_statuses = vec![status.clone()];
         let mut stale_needs_you = vec![perm_entry.clone()];
-        shell.filter_snapshot_with_suppressions(&mut stale_statuses, &mut stale_needs_you, gen1);
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            gen1,
+            &no_running_homes,
+        );
         assert!(stale_needs_you.is_empty());
         assert!(stale_statuses[0].needs_you.is_empty());
         assert_eq!(stale_statuses[0].unread_count, 0);
@@ -4218,6 +4691,10 @@ mod tests {
         // until post-mutation gen 2 completes.
         shell.finish_optimistic_card_action_success(&key);
         assert!(!shell.is_card_action_in_flight(&key));
+        assert_eq!(
+            shell.active_suppressed_permission_request_ids(),
+            vec!["req-allow-1".to_string()]
+        );
         assert!(shell.begin_snapshot_sync().is_none()); // marks sync_pending = true
 
         let mut stale_after_ok_statuses = vec![status.clone()];
@@ -4226,6 +4703,7 @@ mod tests {
             &mut stale_after_ok_statuses,
             &mut stale_after_ok_needs_you,
             gen1,
+            &no_running_homes,
         );
         assert!(
             stale_after_ok_needs_you.is_empty(),
@@ -4239,13 +4717,19 @@ mod tests {
         assert_eq!(gen2, 2);
         let mut fresh_statuses = vec![status.clone()];
         let mut fresh_needs_you = vec![perm_entry.clone()];
-        shell.filter_snapshot_with_suppressions(&mut fresh_statuses, &mut fresh_needs_you, gen2);
+        shell.filter_snapshot_with_suppressions(
+            &mut fresh_statuses,
+            &mut fresh_needs_you,
+            gen2,
+            &no_running_homes,
+        );
         assert_eq!(
             fresh_needs_you.len(),
             1,
             "generation >= min_sync_generation must trust authoritative backend snapshot"
         );
         assert!(!shell.complete_snapshot_sync(gen2));
+        assert!(shell.active_suppressed_permission_request_ids().is_empty());
 
         // Now test real error rollback + Waiting/Idle expression downgrade.
         let perm2 = sample_permission_entry(&bot_id, "req-fail-2", 3_000);
@@ -4274,12 +4758,16 @@ mod tests {
         shell.needs_you = vec![perm2];
 
         let fail_key = BotCardSuppressionKey::PermissionRequest("req-fail-2".to_string());
-        shell.begin_optimistic_card_action(fail_key.clone());
+        shell.begin_optimistic_card_action(
+            fail_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
         assert!(shell.needs_you.is_empty());
         assert_eq!(shell.statuses[0].expression, BotExpressionState::Waiting);
 
         // Backend returns a real error -> immediate rollback restores card, unread_count, NeedsYou.
-        shell.rollback_optimistic_card_action(&fail_key);
+        shell.rollback_optimistic_card_action(&fail_key, &no_running_homes);
         assert!(!shell.is_card_action_in_flight(&fail_key));
         assert_eq!(shell.needs_you.len(), 1);
         assert_eq!(shell.statuses[0].needs_you.len(), 1);
@@ -4290,6 +4778,7 @@ mod tests {
     #[test]
     fn optimistic_item_and_offer_collapse_prevent_bounce_and_rollback_on_error() {
         let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
         let item_id = BotItemId::new();
         let item_entry = sample_item_entry(&bot_id, &item_id, 4_000);
         let offer = sample_offer("offer-grant-1");
@@ -4312,8 +4801,16 @@ mod tests {
             offer_id: "offer-grant-1".to_string(),
         };
 
-        shell.begin_optimistic_card_action(item_key.clone());
-        shell.begin_optimistic_card_action(offer_key.clone());
+        shell.begin_optimistic_card_action(
+            item_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+        shell.begin_optimistic_card_action(
+            offer_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
 
         assert!(shell.needs_you.is_empty());
         assert!(shell.statuses[0].needs_you.is_empty());
@@ -4324,15 +4821,20 @@ mod tests {
         // Stale snapshot cannot bring either card back while in flight.
         let mut stale_statuses = vec![status];
         let mut stale_needs_you = vec![item_entry];
-        shell.filter_snapshot_with_suppressions(&mut stale_statuses, &mut stale_needs_you, 1);
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            1,
+            &no_running_homes,
+        );
         assert!(stale_needs_you.is_empty());
         assert!(stale_statuses[0].needs_you.is_empty());
         assert!(stale_statuses[0].pending_offers.is_empty());
         assert_eq!(stale_statuses[0].expression, BotExpressionState::Idle);
 
         // Rolling back both restores both cards and Bot expression.
-        shell.rollback_optimistic_card_action(&item_key);
-        shell.rollback_optimistic_card_action(&offer_key);
+        shell.rollback_optimistic_card_action(&item_key, &no_running_homes);
+        shell.rollback_optimistic_card_action(&offer_key, &no_running_homes);
         assert_eq!(shell.needs_you.len(), 1);
         assert_eq!(shell.statuses[0].needs_you.len(), 1);
         assert_eq!(shell.statuses[0].pending_offers.len(), 1);
@@ -4341,8 +4843,225 @@ mod tests {
     }
 
     #[test]
+    fn optimistic_snooze_and_item_status_patch_open_items_and_roll_back() {
+        let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
+        let item_id = BotItemId::new();
+        let item_entry = sample_item_entry(&bot_id, &item_id, 4_000);
+        let open_item = sample_open_item(&bot_id, &item_id, BotItemStatus::NeedsYou, 4_000);
+        let mut status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![item_entry.clone()],
+            Vec::new(),
+        );
+        status.open_items.push(open_item.clone());
+
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![item_entry.clone()],
+            ..Default::default()
+        };
+
+        // 1. Snooze hides Needs-You entry and immediately marks open_item as snoozed.
+        let key = BotCardSuppressionKey::NeedsYouItem(item_id.clone());
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::SnoozeItem { until_ms: 99_000 },
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].open_items.len(), 1);
+        assert_eq!(
+            shell.statuses[0].open_items[0].snoozed_until_ms,
+            Some(99_000)
+        );
+
+        let mut stale_statuses = vec![status.clone()];
+        let mut stale_needs_you = vec![item_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(stale_needs_you.is_empty());
+        assert_eq!(
+            stale_statuses[0].open_items[0].snoozed_until_ms,
+            Some(99_000)
+        );
+
+        shell.rollback_optimistic_card_action(&key, &no_running_homes);
+        assert_eq!(shell.statuses[0].open_items[0].snoozed_until_ms, None);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+
+        // 2. UpdateItemStatus(Done) removes from both needs_you and open_items,
+        // and rolls back cleanly (e.g. if close guard rejects closing).
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::UpdateItemStatus {
+                status: BotItemStatus::Done,
+            },
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert!(shell.statuses[0].open_items.is_empty());
+
+        let mut stale_done_statuses = vec![status.clone()];
+        let mut stale_done_needs_you = vec![item_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_done_statuses,
+            &mut stale_done_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(stale_done_needs_you.is_empty());
+        assert!(stale_done_statuses[0].open_items.is_empty());
+
+        shell.rollback_optimistic_card_action(&key, &no_running_homes);
+        assert_eq!(shell.statuses[0].open_items.len(), 1);
+        assert_eq!(shell.statuses[0].open_items[0].id, item_id);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+
+        // 3. Non-terminal UpdateItemStatus(Waiting) updates open_items status in place.
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::UpdateItemStatus {
+                status: BotItemStatus::Waiting,
+            },
+            &no_running_homes,
+        );
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].open_items.len(), 1);
+        assert_eq!(
+            shell.statuses[0].open_items[0].status,
+            BotItemStatus::Waiting
+        );
+        shell.rollback_optimistic_card_action(&key, &no_running_homes);
+        assert_eq!(
+            shell.statuses[0].open_items[0].status,
+            BotItemStatus::NeedsYou
+        );
+    }
+
+    #[test]
+    fn optimistic_inbox_mark_read_and_cleared_update_unread_and_roll_back() {
+        let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
+        let perm_entry = sample_permission_entry(&bot_id, "req-inbox-1", 5_000);
+        let status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![perm_entry.clone()],
+            Vec::new(),
+        );
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![perm_entry.clone()],
+            ..Default::default()
+        };
+
+        let inbox_key = BotCardSuppressionKey::InboxEntry(perm_entry.id.clone());
+
+        // Mark Read keeps entry visible while clearing unread count immediately.
+        shell.begin_optimistic_card_action(
+            inbox_key.clone(),
+            OptimisticCardEffect::SetInboxUnread { unread: false },
+            &no_running_homes,
+        );
+        assert_eq!(shell.needs_you.len(), 1);
+        assert!(!shell.needs_you[0].unread);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+        assert!(!shell.statuses[0].needs_you[0].unread);
+        assert_eq!(shell.statuses[0].unread_count, 0);
+        assert!(shell.active_suppressed_permission_request_ids().is_empty());
+
+        // Stale snapshot with unread=true is patched to unread=false.
+        let mut stale_statuses = vec![status.clone()];
+        let mut stale_needs_you = vec![perm_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(!stale_needs_you[0].unread);
+        assert_eq!(stale_statuses[0].unread_count, 0);
+
+        // Rollback restores unread=true and unread_count=1.
+        shell.rollback_optimistic_card_action(&inbox_key, &no_running_homes);
+        assert!(shell.needs_you[0].unread);
+        assert!(shell.statuses[0].needs_you[0].unread);
+        assert_eq!(shell.statuses[0].unread_count, 1);
+
+        // Mark Cleared hides entry and suppresses matching permission avatar state.
+        shell.begin_optimistic_card_action(
+            inbox_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].unread_count, 0);
+        assert_eq!(
+            shell.active_suppressed_permission_request_ids(),
+            vec!["req-inbox-1".to_string()]
+        );
+
+        shell.rollback_optimistic_card_action(&inbox_key, &no_running_homes);
+        assert_eq!(shell.needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].unread_count, 1);
+    }
+
+    #[test]
+    fn running_home_session_and_expression_event_guard_prevent_flashes() {
+        let bot_id = BotId::new();
+        let running_homes = HashSet::from([bot_id.clone()]);
+        let perm_entry = sample_permission_entry(&bot_id, "req-home-1", 6_000);
+        let status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![perm_entry.clone()],
+            Vec::new(),
+        );
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![perm_entry.clone()],
+            ..Default::default()
+        };
+
+        let key = BotCardSuppressionKey::PermissionRequest("req-home-1".to_string());
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::HideCard,
+            &running_homes,
+        );
+
+        // Active home session downgrades expression to Working (not Idle).
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::Working);
+
+        // Stale BotExpressionChanged(NeedsYou) event is rejected while suppressed & empty.
+        assert!(
+            !shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::NeedsYou)
+        );
+        assert!(
+            shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::Working)
+        );
+
+        // Once settled with no in-flight sync, subsequent NeedsYou events apply normally.
+        shell.finish_optimistic_card_action_success(&key);
+        assert!(
+            shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::NeedsYou)
+        );
+    }
+
+    #[test]
     fn refresh_bots_snapshot_coalesces_in_flight_and_resets_on_backend_switch() {
         let mut shell = BotShellState::default();
+        let no_running_homes = HashSet::new();
 
         // First call starts generation 1.
         assert_eq!(shell.begin_snapshot_sync(), Some(1));
@@ -4373,9 +5092,11 @@ mod tests {
         // any stale generation completion callback.
         assert_eq!(shell.begin_snapshot_sync(), Some(3));
         assert_eq!(shell.begin_snapshot_sync(), None);
-        shell.begin_optimistic_card_action(BotCardSuppressionKey::PermissionRequest(
-            "req-switch".to_string(),
-        ));
+        shell.begin_optimistic_card_action(
+            BotCardSuppressionKey::PermissionRequest("req-switch".to_string()),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
         shell.reset_for_backend_switch();
 
         assert!(!shell.sync_in_flight);

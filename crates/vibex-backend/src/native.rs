@@ -6325,6 +6325,22 @@ impl crate::BotEventSubscription for NativeBotEventSubscription {
     }
 }
 
+async fn spawn_blocking_bot_query<T, F>(
+    bots: vibex_desktop_runtime::BotHandle,
+    error_code: &'static str,
+    error_message: &'static str,
+    op: F,
+) -> BackendResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(vibex_desktop_runtime::BotHandle) -> vibex_core::VibexResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || op(bots))
+        .await
+        .map_err(|_| BackendError::failed(error_code, error_message))?
+        .map_err(Into::into)
+}
+
 impl crate::BotBackend for NativeBackend {
     fn subscribe_bot_events(&self) -> BackendResult<Box<dyn crate::BotEventSubscription>> {
         self.runtime.ensure_accepting_actions()?;
@@ -6337,10 +6353,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .list_bots(include_archived)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_list_task_failed",
+                "the Bot list query task did not complete",
+                move |bots| bots.list_bots(include_archived),
+            )
+            .await
         })
     }
 
@@ -6454,10 +6473,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .list_home_sessions(&bot_id)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_home_sessions_task_failed",
+                "the Bot home sessions query task did not complete",
+                move |bots| bots.list_home_sessions(&bot_id),
+            )
+            .await
         })
     }
 
@@ -6468,10 +6490,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .list_bot_sessions(&bot_id)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_sessions_task_failed",
+                "the Bot sessions query task did not complete",
+                move |bots| bots.list_bot_sessions(&bot_id),
+            )
+            .await
         })
     }
 
@@ -6502,16 +6527,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            let bots = runtime.bots();
-            tokio::task::spawn_blocking(move || bots.get_bot_status(&bot_id))
-                .await
-                .map_err(|_| {
-                    BackendError::failed(
-                        "bot_status_task_failed",
-                        "the Bot status query task did not complete",
-                    )
-                })?
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_status_task_failed",
+                "the Bot status query task did not complete",
+                move |bots| bots.get_bot_status(&bot_id),
+            )
+            .await
         })
     }
 
@@ -6519,16 +6541,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            let bots = runtime.bots();
-            tokio::task::spawn_blocking(move || bots.list_bot_statuses())
-                .await
-                .map_err(|_| {
-                    BackendError::failed(
-                        "bot_statuses_task_failed",
-                        "the Bot statuses query task did not complete",
-                    )
-                })?
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_statuses_task_failed",
+                "the Bot statuses query task did not complete",
+                |bots| bots.list_bot_statuses(),
+            )
+            .await
         })
     }
 
@@ -6539,16 +6558,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            let bots = runtime.bots();
-            tokio::task::spawn_blocking(move || bots.list_needs_you(bot_id.as_ref()))
-                .await
-                .map_err(|_| {
-                    BackendError::failed(
-                        "bot_needs_you_task_failed",
-                        "the Bot needs-you query task did not complete",
-                    )
-                })?
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_needs_you_task_failed",
+                "the Bot needs-you query task did not complete",
+                move |bots| bots.list_needs_you(bot_id.as_ref()),
+            )
+            .await
         })
     }
 
@@ -6575,10 +6591,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .memory_snapshot(&bot_id, None)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_memory_snapshot_task_failed",
+                "the Bot memory snapshot query task did not complete",
+                move |bots| bots.memory_snapshot(&bot_id, None),
+            )
+            .await
         })
     }
 
@@ -6786,10 +6805,13 @@ impl crate::BotBackend for NativeBackend {
     ) -> BackendFuture<'_, Vec<vibex_core::BotManagedSessionSummary>> {
         let runtime = self.runtime.clone();
         Box::pin(async move {
-            runtime
-                .bots()
-                .list_managed_sessions(bot_id.as_ref(), include_released)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_managed_sessions_task_failed",
+                "the Bot managed sessions query task did not complete",
+                move |bots| bots.list_managed_sessions(bot_id.as_ref(), include_released),
+            )
+            .await
         })
     }
 
@@ -6817,10 +6839,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .get_today_digest(bot_id.as_ref(), window_hours)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_today_digest_task_failed",
+                "the Bot today digest query task did not complete",
+                move |bots| bots.get_today_digest(bot_id.as_ref(), window_hours),
+            )
+            .await
         })
     }
 
@@ -6846,7 +6871,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().list_suggestions(&bot_id).map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_suggestions_task_failed",
+                "the Bot suggestions query task did not complete",
+                move |bots| bots.list_suggestions(&bot_id),
+            )
+            .await
         })
     }
 
@@ -6957,7 +6988,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().list_bot_rooms().map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_rooms_task_failed",
+                "the Bot rooms query task did not complete",
+                |bots| bots.list_bot_rooms(),
+            )
+            .await
         })
     }
 
@@ -7001,10 +7038,13 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .list_bot_routines(&bot_id)
-                .map_err(Into::into)
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_routines_task_failed",
+                "the Bot routines query task did not complete",
+                move |bots| bots.list_bot_routines(&bot_id),
+            )
+            .await
         })
     }
 

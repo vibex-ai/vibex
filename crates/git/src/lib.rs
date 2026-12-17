@@ -103,29 +103,41 @@ pub fn git_status(repo_path: impl AsRef<Path>) -> VibexResult<GitStatusSummary> 
 /// linked worktree's `.git` `gitdir:` target) without spawning any `git`
 /// subprocess.
 ///
-/// Returns `None` for detached `HEAD`, non-Git directories, or missing/invalid
-/// metadata files.
+/// Walks ancestor directories when `repo_path` is a subdirectory of a Git
+/// repository or linked worktree. Returns `None` for detached `HEAD`,
+/// non-Git directories, or missing/invalid paths and metadata files.
 pub fn current_branch_fast(repo_path: impl AsRef<Path>) -> Option<String> {
     let repo_path = repo_path.as_ref();
-    let dot_git = repo_path.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
-    } else if dot_git.is_file() {
-        let raw = std::fs::read_to_string(&dot_git).ok()?;
-        let first_line = raw.lines().next()?.trim();
-        let gitdir_spec = first_line.strip_prefix("gitdir:")?.trim();
-        if gitdir_spec.is_empty() {
-            return None;
-        }
-        let parsed = PathBuf::from(gitdir_spec);
-        if parsed.is_absolute() {
-            parsed
-        } else {
-            repo_path.join(parsed)
-        }
-    } else {
+    if !repo_path.is_dir() {
         return None;
-    };
+    }
+
+    let git_dir = repo_path.ancestors().find_map(|candidate| {
+        let dot_git = candidate.join(".git");
+        if dot_git.is_dir() {
+            Some(Some(dot_git))
+        } else if dot_git.is_file() {
+            let parsed = std::fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|raw| {
+                    let first_line = raw.lines().next()?.trim();
+                    let gitdir_spec = first_line.strip_prefix("gitdir:")?.trim();
+                    (!gitdir_spec.is_empty()).then(|| PathBuf::from(gitdir_spec))
+                })
+                .map(|parsed| {
+                    if parsed.is_absolute() {
+                        parsed
+                    } else {
+                        candidate.join(parsed)
+                    }
+                });
+            // A `.git` file establishes a repository boundary; if it is
+            // malformed, stop rather than leaking an unrelated outer repo.
+            Some(parsed)
+        } else {
+            None
+        }
+    })??;
 
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let target = head.trim().strip_prefix("ref:")?.trim();
@@ -5619,6 +5631,22 @@ mod tests {
             Some("feat/rel-worktree")
         );
 
+        // 3b. Nested subdirectories inside regular repo & linked worktree
+        let regular_sub = regular_repo.join("crates").join("deep").join("src");
+        std::fs::create_dir_all(&regular_sub).unwrap();
+        assert_eq!(
+            current_branch_fast(&regular_sub).as_deref(),
+            Some("perf/fast-branch")
+        );
+        let wt_rel_sub = wt_rel.join("apps").join("desktop");
+        std::fs::create_dir_all(&wt_rel_sub).unwrap();
+        assert_eq!(
+            current_branch_fast(&wt_rel_sub).as_deref(),
+            Some("feat/rel-worktree")
+        );
+        // Non-existent subdirectory inside a valid repo must still return None.
+        assert_eq!(current_branch_fast(regular_repo.join("missing-dir")), None);
+
         // 4. Detached HEAD (raw commit SHA)
         let detached_repo = base.join("detached");
         std::fs::create_dir_all(detached_repo.join(".git")).unwrap();
@@ -5635,8 +5663,9 @@ mod tests {
         assert_eq!(current_branch_fast(&non_git), None);
         assert_eq!(current_branch_fast(base.join("does-not-exist")), None);
 
-        // 6. Malformed .git file (missing gitdir prefix / empty gitdir)
-        let malformed = base.join("malformed");
+        // 6. Malformed .git file (missing gitdir prefix / empty gitdir),
+        //    including nested inside a valid outer repo so it must not leak.
+        let malformed = regular_repo.join("malformed");
         std::fs::create_dir_all(&malformed).unwrap();
         std::fs::write(malformed.join(".git"), "not-a-gitdir-pointer\n").unwrap();
         assert_eq!(current_branch_fast(&malformed), None);

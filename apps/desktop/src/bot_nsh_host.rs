@@ -931,6 +931,9 @@ impl VibexWorkbench {
             composer_drafts: self.bot_shell.composer_drafts.clone(),
             composer_queue: self.bot_shell.composer_queue.clone(),
             composer_queue_paused,
+            suppressed_permission_request_ids: self
+                .bot_shell
+                .active_suppressed_permission_request_ids(),
         }
     }
 

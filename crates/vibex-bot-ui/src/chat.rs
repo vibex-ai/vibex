@@ -2746,6 +2746,7 @@ fn derive_direct_avatar_behavior(
         has_action_error,
         user_is_typing,
         None,
+        &[],
     )
 }
 
@@ -2760,6 +2761,7 @@ fn derive_direct_avatar_behavior_with_session_state(
     has_action_error: bool,
     user_is_typing: bool,
     direct_session_running: Option<bool>,
+    suppressed_permission_ids: &[String],
 ) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
     if status.bot.paused || matches!(status.expression, BotExpressionState::Paused) {
         return (AvatarMotionState::Paused, AvatarMood::Neutral, None);
@@ -2774,7 +2776,8 @@ fn derive_direct_avatar_behavior_with_session_state(
     let mut turn_has_final_answer = false;
     let mut turn_has_tool_activity = false;
     let mut turn_has_reasoning = false;
-    let mut pending_approval_depth = 0isize;
+    let mut pending_permission_ids = HashSet::new();
+    let mut pending_elicitation_depth = 0isize;
     for item in &timeline[turn_start..] {
         match &item.payload {
             TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
@@ -2790,12 +2793,20 @@ fn derive_direct_avatar_behavior_with_session_state(
             TimelinePayload::Reasoning(_) | TimelinePayload::Plan(_) => {
                 turn_has_reasoning = true;
             }
-            TimelinePayload::PermissionRequest(_) | TimelinePayload::ElicitationRequest(_) => {
-                pending_approval_depth += 1;
+            TimelinePayload::PermissionRequest(req) => {
+                let req_id = req.id.as_str();
+                if !suppressed_permission_ids.iter().any(|id| id == req_id) {
+                    pending_permission_ids.insert(req_id);
+                }
             }
-            TimelinePayload::PermissionResolution(_)
-            | TimelinePayload::ElicitationResolution(_) => {
-                pending_approval_depth = (pending_approval_depth - 1).max(0);
+            TimelinePayload::PermissionResolution(res) => {
+                pending_permission_ids.remove(res.request_id.as_str());
+            }
+            TimelinePayload::ElicitationRequest(_) => {
+                pending_elicitation_depth += 1;
+            }
+            TimelinePayload::ElicitationResolution(_) => {
+                pending_elicitation_depth = (pending_elicitation_depth - 1).max(0);
             }
             _ => {}
         }
@@ -2809,7 +2820,8 @@ fn derive_direct_avatar_behavior_with_session_state(
         || matches!(status.expression, BotExpressionState::NeedsYou)
         || has_action_error
         || has_soul_drift
-        || pending_approval_depth > 0
+        || !pending_permission_ids.is_empty()
+        || pending_elicitation_depth > 0
         || has_blocking_ui_surface
     {
         return (AvatarMotionState::Blocked, AvatarMood::Neutral, None);
@@ -3199,6 +3211,7 @@ pub fn render_direct_chat_stage(
                         snap.action_error.is_some(),
                         user_is_typing,
                         snap.direct_session_running,
+                        &snap.suppressed_permission_request_ids,
                     );
                 let is_busy = matches!(
                     motion_state,
@@ -12911,6 +12924,7 @@ mod tests {
             false,
             false,
             Some(false),
+            &[],
         );
         assert_eq!(motion, vibex_ui::bot_avatar::AvatarMotionState::Idle);
 
@@ -12927,9 +12941,78 @@ mod tests {
             false,
             false,
             Some(true),
+            &[],
         );
         assert_eq!(
             motion_running,
+            vibex_ui::bot_avatar::AvatarMotionState::Thinking
+        );
+
+        // An unresolved PermissionRequest in the timeline keeps the avatar Blocked until
+        // either PermissionResolution lands or the request ID is optimistically suppressed.
+        let req_id = vibex_core::RequestId::parse("req_opt_avatar").expect("request id");
+        let perm_timeline = vec![vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::Provider,
+            kind: vibex_core::TimelineItemKind::PermissionRequest,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::PermissionRequest(
+                vibex_core::PermissionRequest {
+                    id: req_id.clone(),
+                    session_id: vibex_core::VibexSessionId::new(),
+                    project_id: None,
+                    workspace_id: None,
+                    provider_request_id: None,
+                    risk_category: vibex_core::PermissionRiskCategory::Command,
+                    title: "Run cargo test".to_string(),
+                    details: Vec::new(),
+                    allowed_responses: vec![vibex_core::PermissionResponseKind::Approve],
+                    response_options: Vec::new(),
+                    status: vibex_core::PermissionRequestStatus::Pending,
+                    requested_at_ms: 1_000,
+                    expires_at_ms: None,
+                },
+            ),
+        }];
+        let (blocked_motion, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &status,
+            &perm_timeline,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(true),
+            &[],
+        );
+        assert_eq!(
+            blocked_motion,
+            vibex_ui::bot_avatar::AvatarMotionState::Blocked
+        );
+
+        let suppressed = vec![req_id.as_str().to_string()];
+        let (unblocked_motion, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &status,
+            &perm_timeline,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(true),
+            &suppressed,
+        );
+        assert_eq!(
+            unblocked_motion,
             vibex_ui::bot_avatar::AvatarMotionState::Thinking
         );
     }

@@ -897,6 +897,22 @@ impl BotHandle {
             .run_dream_distillation(bot_id, apply_immediately)
     }
 
+    async fn run_blocking<T, F>(&self, op: F) -> VibexResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Self) -> VibexResult<T> + Send + 'static,
+    {
+        let bots = self.clone();
+        tokio::task::spawn_blocking(move || op(bots))
+            .await
+            .map_err(|_| {
+                VibexError::storage(
+                    "bot_blocking_task_failed",
+                    "the Bot blocking task did not complete",
+                )
+            })?
+    }
+
     pub async fn execute_remote_action(
         &self,
         action: vibex_core::RemoteBotAction,
@@ -912,9 +928,10 @@ impl BotHandle {
             })
         };
         match action {
-            RemoteBotAction::ListBots { include_archived } => {
-                encode(serde_json::to_value(self.list_bots(include_archived)?))
-            }
+            RemoteBotAction::ListBots { include_archived } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.list_bots(include_archived))
+                    .await?,
+            )),
             RemoteBotAction::GetBot { bot_id } => {
                 encode(serde_json::to_value(self.get_bot(&bot_id)?))
             }
@@ -947,12 +964,14 @@ impl BotHandle {
             RemoteBotAction::SwitchHomeSession { bot_id, session_id } => encode(
                 serde_json::to_value(self.switch_home_session(&bot_id, &session_id)?),
             ),
-            RemoteBotAction::ListHomeSessions { bot_id } => {
-                encode(serde_json::to_value(self.list_home_sessions(&bot_id)?))
-            }
-            RemoteBotAction::ListBotSessions { bot_id } => {
-                encode(serde_json::to_value(self.list_bot_sessions(&bot_id)?))
-            }
+            RemoteBotAction::ListHomeSessions { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.list_home_sessions(&bot_id))
+                    .await?,
+            )),
+            RemoteBotAction::ListBotSessions { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.list_bot_sessions(&bot_id))
+                    .await?,
+            )),
             RemoteBotAction::SendBotMessage(request) => encode(serde_json::to_value(
                 self.send_bot_message_request_until_dispatched(
                     *request,
@@ -962,15 +981,17 @@ impl BotHandle {
                 )
                 .await?,
             )),
-            RemoteBotAction::GetBotStatus { bot_id } => {
-                encode(serde_json::to_value(self.get_bot_status(&bot_id)?))
-            }
-            RemoteBotAction::ListBotStatuses => {
-                encode(serde_json::to_value(self.list_bot_statuses()?))
-            }
-            RemoteBotAction::ListNeedsYou { bot_id } => {
-                encode(serde_json::to_value(self.list_needs_you(bot_id.as_ref())?))
-            }
+            RemoteBotAction::GetBotStatus { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.get_bot_status(&bot_id))
+                    .await?,
+            )),
+            RemoteBotAction::ListBotStatuses => encode(serde_json::to_value(
+                self.run_blocking(|bots| bots.list_bot_statuses()).await?,
+            )),
+            RemoteBotAction::ListNeedsYou { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.list_needs_you(bot_id.as_ref()))
+                    .await?,
+            )),
             RemoteBotAction::MarkInboxState {
                 bot_id: _,
                 item_key,
@@ -980,9 +1001,10 @@ impl BotHandle {
                 &item_key,
                 state,
             )?)),
-            RemoteBotAction::MemorySnapshot { bot_id } => {
-                encode(serde_json::to_value(self.memory_snapshot(&bot_id, None)?))
-            }
+            RemoteBotAction::MemorySnapshot { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.memory_snapshot(&bot_id, None))
+                    .await?,
+            )),
             RemoteBotAction::SaveMemory(request) => encode(serde_json::to_value(
                 self.save_memory_request(request, BotInputAuthority::Owner)?,
             )),
@@ -1051,20 +1073,25 @@ impl BotHandle {
                 bot_id,
                 include_released,
             } => encode(serde_json::to_value(
-                self.list_managed_sessions(bot_id.as_ref(), include_released)?,
+                self.run_blocking(move |bots| {
+                    bots.list_managed_sessions(bot_id.as_ref(), include_released)
+                })
+                .await?,
             )),
             RemoteBotAction::GetTodayDigest {
                 bot_id,
                 window_hours,
             } => encode(serde_json::to_value(
-                self.get_today_digest(bot_id.as_ref(), window_hours)?,
+                self.run_blocking(move |bots| bots.get_today_digest(bot_id.as_ref(), window_hours))
+                    .await?,
             )),
             RemoteBotAction::RunTidyUp { bot_id, proposal } => {
                 encode(serde_json::to_value(self.run_tidy_up(&bot_id, &proposal)?))
             }
-            RemoteBotAction::ListSuggestions { bot_id } => {
-                encode(serde_json::to_value(self.list_suggestions(&bot_id)?))
-            }
+            RemoteBotAction::ListSuggestions { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.list_suggestions(&bot_id))
+                    .await?,
+            )),
             RemoteBotAction::UpdateSuggestion {
                 bot_id,
                 suggestion_id,
@@ -1101,7 +1128,9 @@ impl BotHandle {
             RemoteBotAction::DeleteBotRoom { room_id } => {
                 encode(serde_json::to_value(self.delete_bot_room(&room_id)?))
             }
-            RemoteBotAction::ListBotRooms => encode(serde_json::to_value(self.list_bot_rooms()?)),
+            RemoteBotAction::ListBotRooms => encode(serde_json::to_value(
+                self.run_blocking(|bots| bots.list_bot_rooms()).await?,
+            )),
             RemoteBotAction::ListBotRoomMessages { room_id, limit } => encode(
                 serde_json::to_value(self.list_bot_room_messages(&room_id, limit)?),
             ),
@@ -1126,9 +1155,10 @@ impl BotHandle {
                     .await?,
                 ))
             }
-            RemoteBotAction::ListBotRoutines { bot_id } => {
-                encode(serde_json::to_value(self.list_bot_routines(&bot_id)?))
-            }
+            RemoteBotAction::ListBotRoutines { bot_id } => encode(serde_json::to_value(
+                self.run_blocking(move |bots| bots.list_bot_routines(&bot_id))
+                    .await?,
+            )),
             RemoteBotAction::CreateBotRoutine(request) => {
                 encode(serde_json::to_value(self.create_bot_routine(request)?))
             }
