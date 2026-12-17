@@ -68,7 +68,9 @@ pub(crate) async fn run_first_start_agent_discovery(
     events: broadcast::Sender<DesktopEvent>,
     remote_gateway: RemoteGateway,
 ) -> VibexResult<FirstStartDiscoveryOutcome> {
-    if is_first_start_completed_or_legacy(&db_path)? {
+    let current_home =
+        crate::agent_local_account::resolve_user_home(&shell_env::host_shell_env_snapshot());
+    if is_first_start_completed_or_legacy(&db_path, current_home.as_deref())? {
         return Ok(FirstStartDiscoveryOutcome::AlreadyCompleted);
     }
 
@@ -120,14 +122,57 @@ pub(crate) async fn run_first_start_agent_discovery(
     Ok(outcome)
 }
 
-fn is_first_start_completed_or_legacy(db_path: &Path) -> VibexResult<bool> {
+const FIRST_START_HOST_FINGERPRINT_KEY: &str = "first_start_host_fingerprint_v1";
+
+pub(crate) fn compute_host_fingerprint(home: Option<&Path>) -> String {
+    // Deterministic FNV-1a 64-bit hash over OS, CPU arch, and user home path so
+    // the stored fingerprint stays opaque (no raw path/username in SQLite).
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *h ^= u64::from(byte);
+            *h = h.wrapping_mul(0x00000100000001b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x00000100000001b3);
+    };
+    feed(&mut hash, std::env::consts::OS.as_bytes());
+    feed(&mut hash, std::env::consts::ARCH.as_bytes());
+    if let Some(home_dir) = home {
+        feed(&mut hash, home_dir.to_string_lossy().as_bytes());
+    }
+    format!(
+        "{}-{}-{hash:016x}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+fn is_first_start_completed_or_legacy(db_path: &Path, home: Option<&Path>) -> VibexResult<bool> {
     let conn = open_database(db_path)?;
-    if RuntimeBootstrapStateRepository::get(
+    if let Some(marker) = RuntimeBootstrapStateRepository::get(
         &conn,
         RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
-    )?
-    .is_some()
-    {
+    )? {
+        // If a completed zero-config database was restored from another machine
+        // (host fingerprint mismatch), allow local CLI discovery to run again on
+        // the new host while preserving existing AgentProgramPreference rows.
+        if marker == "completed" {
+            let current_fp = compute_host_fingerprint(home);
+            match RuntimeBootstrapStateRepository::get(&conn, FIRST_START_HOST_FINGERPRINT_KEY)? {
+                Some(stored_fp) if stored_fp != current_fp => {
+                    return Ok(false);
+                }
+                None => {
+                    let _ = RuntimeBootstrapStateRepository::set(
+                        &conn,
+                        FIRST_START_HOST_FINGERPRINT_KEY,
+                        &current_fp,
+                    );
+                }
+                Some(_) => {}
+            }
+        }
         return Ok(true);
     }
     // Defense-in-depth legacy check: if the user already configured or removed
@@ -166,7 +211,7 @@ pub(crate) fn execute_first_start_discovery(
     home: Option<&Path>,
     candidates: &[LocalBuiltinAgentCandidate],
 ) -> VibexResult<FirstStartDiscoveryOutcome> {
-    if is_first_start_completed_or_legacy(db_path)? {
+    if is_first_start_completed_or_legacy(db_path, home)? {
         return Ok(FirstStartDiscoveryOutcome::AlreadyCompleted);
     }
 
@@ -222,10 +267,15 @@ pub(crate) fn execute_first_start_discovery(
     }
 
     let conn = open_database(db_path)?;
-    RuntimeBootstrapStateRepository::set_if_absent(
+    RuntimeBootstrapStateRepository::set(
         &conn,
         RuntimeBootstrapStateRepository::FIRST_START_AGENT_DISCOVERY_KEY,
         "completed",
+    )?;
+    RuntimeBootstrapStateRepository::set(
+        &conn,
+        FIRST_START_HOST_FINGERPRINT_KEY,
+        &compute_host_fingerprint(home),
     )?;
 
     Ok(FirstStartDiscoveryOutcome::Completed {
@@ -462,5 +512,68 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn first_start_rediscovers_when_host_fingerprint_changes_after_backup_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, ui_state_path, provider_config, auth_contexts) = test_services(dir.path());
+        let home_a = dir.path().join("host-a-home");
+        let home_b = dir.path().join("host-b-home");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+        let env = HostShellEnvSnapshot {
+            source: ShellEnvSource::LoginShell,
+            search_paths: Vec::new(),
+            vars: BTreeMap::new(),
+        };
+
+        let first = execute_first_start_discovery(
+            &db_path,
+            &ui_state_path,
+            &provider_config,
+            &auth_contexts,
+            &env,
+            Some(&home_a),
+            &[candidate("claude")],
+        )
+        .unwrap();
+        assert!(matches!(
+            first,
+            FirstStartDiscoveryOutcome::Completed { .. }
+        ));
+
+        // Same host stays completed.
+        let same_host = execute_first_start_discovery(
+            &db_path,
+            &ui_state_path,
+            &provider_config,
+            &auth_contexts,
+            &env,
+            Some(&home_a),
+            &[candidate("codex")],
+        )
+        .unwrap();
+        assert_eq!(same_host, FirstStartDiscoveryOutcome::AlreadyCompleted);
+
+        // Restored onto a different machine (different home path -> different
+        // host fingerprint): newly present local CLI is discovered cleanly.
+        let migrated = execute_first_start_discovery(
+            &db_path,
+            &ui_state_path,
+            &provider_config,
+            &auth_contexts,
+            &env,
+            Some(&home_b),
+            &[candidate("codex")],
+        )
+        .unwrap();
+        assert!(matches!(
+            migrated,
+            FirstStartDiscoveryOutcome::Completed {
+                ref registered_agent_ids,
+                ..
+            } if registered_agent_ids.contains(&AgentId::parse("codex").unwrap())
+        ));
     }
 }

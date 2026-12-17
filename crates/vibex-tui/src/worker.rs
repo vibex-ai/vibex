@@ -130,6 +130,7 @@ pub enum AppMessage {
     },
     TimelineRefreshed(BackendResult<i64>),
     RuntimeOptions(BackendResult<vibex_core::SessionRuntimeOptionCatalog>),
+    AgentQuotas(BackendResult<vibex_core::AgentSubscriptionQuotaList>),
     SessionCreated {
         request_id: VibexSessionId,
         result: BackendResult<AgentSession>,
@@ -2740,6 +2741,14 @@ impl Dispatch {
                     }
                     (Ok(_), None) => {}
                 }
+            }
+            Effect::ListAgentQuotas { force_refresh } => {
+                let result = self
+                    .facade
+                    .agent()
+                    .list_agent_subscription_quotas(force_refresh)
+                    .await;
+                self.send(AppMessage::AgentQuotas(result));
             }
             Effect::LogoutAgent { agent_id } => {
                 let record = agent_id.as_str().to_string();

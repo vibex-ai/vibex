@@ -26,8 +26,9 @@ use tokio::{
 };
 use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BackendEvent, BackendProjection, BackendResult,
-    BotBackend, FileBackend, GitBackend, MutationRequest, SidebarBackend, TerminalBackend,
-    TerminalFrameBatch, TerminalFrameSubscription, WorkspaceBackend, WorkspaceSummary,
+    BotBackend, FileBackend, GitBackend, ManagementBackend, MutationRequest, SidebarBackend,
+    TerminalBackend, TerminalFrameBatch, TerminalFrameSubscription, WorkspaceBackend,
+    WorkspaceSummary,
 };
 use vibex_core::{
     AgentCommandDiscoverRequest, AgentCommandEntry, AgentCommandExecuteRequest,
@@ -87,17 +88,17 @@ use vibex_mobile_ui::{
         WorkspaceChoice,
     },
     screens::session::{
-        ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
-        ComposerHistoryEntry, ConversationState, EntryKind, GoalControl, GoalPhaseView, GoalView,
-        MessageDelivery, PaletteStatus, PendingPermission, PendingQuestion, PermissionChoice,
-        PermissionOption, PlanStepState, PlanStepView, PlanView, PredictedInputView,
-        QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, QuestionResponse,
-        QueuedMessageView, RuntimeChoiceView, RuntimeFeatureView, RuntimeOptionView,
-        RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost, SessionState,
-        SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView, SidebarSectionKind,
-        SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode,
-        SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange, VoiceComposerHost,
-        mention_query, skill_query, slash_query,
+        ActivityDetail, ActivityGlyph, ActivityView, AgentReadinessView, AttachmentItem,
+        CommandEntry, ComposerHistoryEntry, ConversationState, EntryKind, GoalControl,
+        GoalPhaseView, GoalView, MessageDelivery, PaletteStatus, PendingPermission,
+        PendingQuestion, PermissionChoice, PermissionOption, PlanStepState, PlanStepView, PlanView,
+        PredictedInputView, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption,
+        QuestionResponse, QueuedMessageView, RuntimeChoiceView, RuntimeFeatureView,
+        RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost,
+        SessionState, SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView,
+        SidebarSectionKind, SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters,
+        SidebarSessionSortMode, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
+        VoiceComposerHost, mention_query, skill_query, slash_query,
     },
     screens::team::TeamTaskView,
     screens::terminal::TerminalChoice,
@@ -842,6 +843,13 @@ pub struct SessionService {
     runtime_generation: Rc<Cell<u64>>,
     runtime_summary: Signal<Option<RuntimeSummaryView>>,
     runtime_option_views: Signal<Vec<RuntimeOptionView>>,
+    /// Cached Agent catalog entries, Tier-0/1 auth contexts, and live subscription
+    /// quotas used to project shared readiness summaries on mobile.
+    agent_snapshots: Rc<RefCell<BTreeMap<String, vibex_core::AgentSnapshotEntry>>>,
+    agent_auth_contexts: Rc<RefCell<BTreeMap<String, vibex_core::AgentAuthContext>>>,
+    agent_quotas: Rc<RefCell<BTreeMap<String, vibex_core::AgentSubscriptionQuota>>>,
+    agent_readiness: Signal<BTreeMap<String, AgentReadinessView>>,
+    agent_readiness_in_flight: Rc<Cell<bool>>,
     runtime_reasoning: Signal<Vec<RuntimeChoiceView>>,
     runtime_modes: Signal<Vec<RuntimeChoiceView>>,
     runtime_features: Signal<Vec<RuntimeFeatureView>>,
@@ -1221,6 +1229,11 @@ impl SessionService {
             runtime_generation: Rc::new(Cell::new(0)),
             runtime_summary: signal(None),
             runtime_option_views: signal(Vec::new()),
+            agent_snapshots: Rc::new(RefCell::new(BTreeMap::new())),
+            agent_auth_contexts: Rc::new(RefCell::new(BTreeMap::new())),
+            agent_quotas: Rc::new(RefCell::new(BTreeMap::new())),
+            agent_readiness: signal(BTreeMap::new()),
+            agent_readiness_in_flight: Rc::new(Cell::new(false)),
             runtime_reasoning: signal(Vec::new()),
             runtime_modes: signal(Vec::new()),
             runtime_features: signal(Vec::new()),
@@ -1760,6 +1773,7 @@ impl SessionService {
             new_runtime: RuntimePickerHost {
                 summary: self.new_runtime_summary,
                 options: self.new_runtime_option_views,
+                readiness: self.agent_readiness,
                 reasoning: self.new_runtime_reasoning,
                 modes: self.new_runtime_modes,
                 features: self.new_runtime_features,
@@ -1767,7 +1781,10 @@ impl SessionService {
                 busy: self.new_busy,
                 on_open: {
                     let service = self.clone();
-                    Rc::new(move || service.new_runtime_open.set(true))
+                    Rc::new(move || {
+                        service.new_runtime_open.set(true);
+                        service.refresh_agent_readiness();
+                    })
                 },
                 on_close: {
                     let service = self.clone();
@@ -1852,6 +1869,7 @@ impl SessionService {
             on_open_settings: self.on_open_settings.clone(),
             runtime_summary: self.runtime_summary,
             runtime_options: self.runtime_option_views,
+            agent_readiness: self.agent_readiness,
             runtime_reasoning: self.runtime_reasoning,
             runtime_modes: self.runtime_modes,
             runtime_features: self.runtime_features,
@@ -3429,6 +3447,42 @@ impl SessionService {
         });
     }
 
+    /// Surfaces a proactive quota threshold notice (90%, 100%, or reset).
+    ///
+    /// Foreground warning/exhaustion notices appear via the compact toast
+    /// banner; background notices post a native OS notification when allowed
+    /// by mobile notification settings.
+    fn present_quota_limit_notice(&self, notice: &vibex_core::AgentQuotaLimitNotice) {
+        let locale = copy::language().locale();
+        let title = vibex_ui::format_quota_limit_notice_title(notice, locale);
+        let body = vibex_ui::format_quota_limit_notice_body(notice, locale);
+        let background = nsh_core::element::lifecycle() != Lifecycle::Active;
+        if !background {
+            if matches!(
+                notice.kind,
+                vibex_core::AgentQuotaLimitNoticeKind::Warning90
+                    | vibex_core::AgentQuotaLimitNoticeKind::Exhausted
+            ) {
+                self.error.set(Some(format!("{title} — {body}").into()));
+            }
+            return;
+        }
+        if !crate::settings::notification_allowed(crate::settings::NotificationKind::NeedsInput) {
+            return;
+        }
+        let id = format!(
+            "quota:{}:{}:{}",
+            notice.agent_id.as_str(),
+            notice.window_id,
+            notice.observed_at_ms
+        );
+        spawn(async move {
+            let _ = request_notification_permission().await;
+            let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body))
+                .await;
+        });
+    }
+
     /// Opens the session a notification tap names.
     fn start_notification_presses(&self) {
         self.notification_generation
@@ -3652,6 +3706,18 @@ impl SessionService {
                 self.note_online();
                 self.present_notification(intent);
             }
+            BackendEvent::AgentQuotaUpdated(quota) => {
+                self.note_online();
+                let quota = *quota;
+                self.agent_quotas
+                    .borrow_mut()
+                    .insert(quota.agent_id.as_str().to_owned(), quota);
+                self.recompute_agent_readiness();
+            }
+            BackendEvent::AgentQuotaLimitNotice(notice) => {
+                self.note_online();
+                self.present_quota_limit_notice(&notice);
+            }
             BackendEvent::SessionInterrupted(session_id) => {
                 self.note_online();
                 self.pause_next_auto_continue(session_id.as_str());
@@ -3687,13 +3753,21 @@ impl SessionService {
                 // stale and only fetch now if a runtime picker or the
                 // new-session sheet is currently visible.
                 self.runtime_catalog_stale.set(true);
-                if self.runtime_open.get_untracked()
+                let runtime_visible = self.runtime_open.get_untracked();
+                let new_session_visible = self.new_session_open.get_untracked();
+                if runtime_visible
                     && let Some(active) = self.active.get_untracked()
                     && let Ok(session_id) = VibexSessionId::parse(active)
                 {
                     self.refresh_runtime(&session_id);
-                } else if self.new_session_open.get_untracked() {
+                } else if new_session_visible {
                     self.refresh_runtime_catalog_only();
+                }
+                if runtime_visible
+                    || new_session_visible
+                    || !self.agent_readiness.with_untracked(|m| m.is_empty())
+                {
+                    self.refresh_agent_readiness();
                 }
             }
             BackendProjection::Usage => {
@@ -4413,6 +4487,7 @@ impl SessionService {
     /// Opens the runtime sheet, loading its choices when they are not held.
     fn open_runtime(&self) {
         self.runtime_open.set(true);
+        self.refresh_agent_readiness();
         let Some(active) = self.active.get_untracked() else {
             return;
         };
@@ -4583,6 +4658,102 @@ impl SessionService {
                 }
             }
         });
+    }
+
+    /// Coalesced background fetch of Agent catalog snapshots, Tier-0/1 auth
+    /// contexts, and live subscription quotas for the compact readiness strip.
+    fn refresh_agent_readiness(&self) {
+        if self.agent_readiness_in_flight.get() {
+            return;
+        }
+        self.agent_readiness_in_flight.set(true);
+        let service = self.clone();
+        let web = self.web.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            struct ClearReadinessInFlight(Rc<Cell<bool>>);
+            impl Drop for ClearReadinessInFlight {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _guard = ClearReadinessInFlight(service.agent_readiness_in_flight.clone());
+            let fetched = crate::runtime::handle()
+                .spawn(async move {
+                    tokio::join!(
+                        web.list_agents(vibex_core::AgentListRequest {
+                            include_disabled: false,
+                        }),
+                        backend.list_agent_auth_contexts(),
+                        backend.list_agent_subscription_quotas(false),
+                    )
+                })
+                .await;
+            let Ok((agents_res, auth_res, quotas_res)) = fetched else {
+                return;
+            };
+            if !service.alive.get() {
+                return;
+            }
+            let mut changed = false;
+            if let Ok(response) = agents_res {
+                let mut map = service.agent_snapshots.borrow_mut();
+                map.clear();
+                for entry in response.agents {
+                    map.insert(entry.id.as_str().to_owned(), entry);
+                }
+                changed = true;
+            }
+            if let Ok(contexts) = auth_res {
+                let mut map = service.agent_auth_contexts.borrow_mut();
+                map.clear();
+                for ctx in contexts {
+                    map.insert(ctx.agent_id.as_str().to_owned(), ctx);
+                }
+                changed = true;
+            }
+            if let Ok(list) = quotas_res {
+                let mut map = service.agent_quotas.borrow_mut();
+                for quota in list.items {
+                    map.insert(quota.agent_id.as_str().to_owned(), quota);
+                }
+                changed = true;
+            }
+            if changed {
+                service.recompute_agent_readiness();
+            }
+        });
+    }
+
+    /// Re-projects the compact per-Agent readiness map consumed by mobile
+    /// runtime pickers from cached catalog snapshots, auth contexts, and live
+    /// subscription quotas.
+    fn recompute_agent_readiness(&self) {
+        let locale = copy::language().locale();
+        let now_ms = unix_timestamp_ms();
+        let snapshots = self.agent_snapshots.borrow();
+        let auth_contexts = self.agent_auth_contexts.borrow();
+        let quotas = self.agent_quotas.borrow();
+
+        let mut ids = BTreeSet::new();
+        ids.extend(snapshots.keys().cloned());
+        ids.extend(auth_contexts.keys().cloned());
+        ids.extend(quotas.keys().cloned());
+
+        let mut projected = BTreeMap::new();
+        for id in ids {
+            if let Some(view) = project_mobile_agent_readiness_view(
+                snapshots.get(&id),
+                auth_contexts.get(&id),
+                quotas.get(&id),
+                now_ms,
+                locale,
+            ) {
+                projected.insert(id, view);
+            }
+        }
+        drop((snapshots, auth_contexts, quotas));
+        self.agent_readiness.set(projected);
     }
 
     /// Takes the session's selection: enough for the composer's chip.
@@ -18656,13 +18827,156 @@ fn session_snapshot_starts_a_turn(previous: AgentSessionState, current: AgentSes
         )
 }
 
+fn project_mobile_agent_readiness_view(
+    snapshot: Option<&vibex_core::AgentSnapshotEntry>,
+    auth: Option<&vibex_core::AgentAuthContext>,
+    quota: Option<&vibex_core::AgentSubscriptionQuota>,
+    now_ms: i64,
+    locale: vibex_ui::locale::Locale,
+) -> Option<AgentReadinessView> {
+    let (summary, origin_label) = if let Some(entry) = snapshot {
+        let summary = vibex_ui::project_agent_readiness_summary(entry, auth, quota);
+        let origin = Some(summary.origin_badge.label(locale).to_owned());
+        (summary, origin)
+    } else {
+        let agent_id = auth
+            .map(|ctx| ctx.agent_id.clone())
+            .or_else(|| quota.map(|q| q.agent_id.clone()))?;
+        let account_kind =
+            auth.and_then(|ctx| ctx.account_kind)
+                .or_else(|| match quota.map(|q| q.status) {
+                    Some(vibex_core::AgentQuotaStatus::ApiKeyOnly) => {
+                        Some(vibex_core::AgentAccountKind::ApiKey)
+                    }
+                    Some(
+                        vibex_core::AgentQuotaStatus::Available
+                        | vibex_core::AgentQuotaStatus::LocalOnly,
+                    ) => Some(vibex_core::AgentAccountKind::Subscription),
+                    _ => None,
+                });
+        let plan_capsule = auth
+            .and_then(|ctx| ctx.plan_label.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                quota.and_then(|q| q.plan_label.as_deref().filter(|s| !s.trim().is_empty()))
+            })
+            .or_else(|| {
+                auth.and_then(|ctx| ctx.plan_tier.as_deref().filter(|s| !s.trim().is_empty()))
+            })
+            .map(ToString::to_string)
+            .or_else(|| match account_kind {
+                Some(vibex_core::AgentAccountKind::Gateway) => Some("Gateway".to_string()),
+                Some(vibex_core::AgentAccountKind::ApiKey) => Some("API Key".to_string()),
+                Some(vibex_core::AgentAccountKind::ExternalCloud) => Some("Cloud".to_string()),
+                _ => None,
+            });
+        let tightest = quota.and_then(vibex_core::AgentSubscriptionQuota::tightest_window);
+        let tightest_remaining_percent = tightest.and_then(|w| {
+            w.remaining_percent
+                .or_else(|| w.used_percent.map(|used| (100.0 - used).clamp(0.0, 100.0)))
+        });
+        let quota_tone = match tightest_remaining_percent {
+            None => vibex_ui::AgentQuotaTone::Unknown,
+            Some(remaining) if remaining <= 10.0 => vibex_ui::AgentQuotaTone::Critical,
+            Some(remaining) if remaining <= 25.0 => vibex_ui::AgentQuotaTone::Warning,
+            Some(_) => vibex_ui::AgentQuotaTone::Healthy,
+        };
+        let needs_sign_in = match auth.map(|ctx| ctx.status) {
+            Some(vibex_core::AgentAuthContextStatus::AuthenticationRequired) => true,
+            Some(vibex_core::AgentAuthContextStatus::Authenticated) => false,
+            _ => quota.is_some_and(|q| q.status == vibex_core::AgentQuotaStatus::Unauthenticated),
+        };
+        (
+            vibex_ui::AgentReadinessSummary {
+                agent_id,
+                origin_badge: vibex_ui::AgentOriginBadge::Unavailable,
+                account_kind,
+                plan_capsule,
+                account_label: None,
+                tightest_window_label: tightest.map(|w| w.label.clone()),
+                tightest_remaining_percent,
+                tightest_resets_at_ms: tightest.and_then(|w| w.resets_at_ms),
+                quota_tone,
+                needs_sign_in,
+                is_ready: !needs_sign_in,
+            },
+            None,
+        )
+    };
+
+    let view = AgentReadinessView {
+        origin_label,
+        plan_capsule: summary.plan_capsule.clone(),
+        remaining_label: summary.remaining_label(locale),
+        reset_hint: summary.reset_hint(now_ms, locale),
+        quota_tone: summary.quota_tone,
+        needs_sign_in: summary.needs_sign_in,
+    };
+    (!view.is_empty()).then_some(view)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AttachmentItem, BTreeMap, Duration, TerminalFrameBatch, TerminalFrameSubscription,
-        TerminalId, answered_requests, mpsc, spawn_terminal_stream, swap_attachment_draft,
-        workspace_file_path,
+        TerminalId, answered_requests, mpsc, project_mobile_agent_readiness_view,
+        spawn_terminal_stream, swap_attachment_draft, workspace_file_path,
     };
+
+    #[test]
+    fn mobile_readiness_projection_handles_quota_only_push_and_sign_in_state() {
+        let now_ms = 1_700_000_000_000;
+        let mut window = vibex_core::AgentQuotaWindow::from_remaining_percent(
+            "5h",
+            "5h",
+            vibex_core::AgentQuotaWindowKind::RollingWindow,
+            8.0,
+        );
+        window.resets_at_ms = Some(now_ms + 90 * 60 * 1000);
+        let quota = vibex_core::AgentSubscriptionQuota {
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            agent_label: "Codex".to_string(),
+            status: vibex_core::AgentQuotaStatus::Available,
+            source: "live".to_string(),
+            account_label: Some("dev@example.com".to_string()),
+            plan_label: Some("Plus".to_string()),
+            auth_mode: None,
+            windows: vec![window],
+            balances: Vec::new(),
+            details: Vec::new(),
+            note: None,
+            fetched_at_ms: now_ms,
+        };
+        let view = project_mobile_agent_readiness_view(
+            None,
+            None,
+            Some(&quota),
+            now_ms,
+            vibex_ui::locale::Locale::En,
+        )
+        .expect("quota-only push should project a readiness strip");
+        assert_eq!(view.origin_label, None);
+        assert_eq!(view.plan_capsule.as_deref(), Some("Plus"));
+        assert_eq!(view.remaining_label.as_deref(), Some("8% left"));
+        assert_eq!(view.reset_hint.as_deref(), Some("Resets in 1h 30m"));
+        assert_eq!(view.quota_tone, vibex_ui::AgentQuotaTone::Critical);
+        assert!(!view.needs_sign_in);
+
+        let unauth_quota = vibex_core::AgentSubscriptionQuota {
+            status: vibex_core::AgentQuotaStatus::Unauthenticated,
+            windows: Vec::new(),
+            plan_label: None,
+            ..quota
+        };
+        let sign_in_view = project_mobile_agent_readiness_view(
+            None,
+            None,
+            Some(&unauth_quota),
+            now_ms,
+            vibex_ui::locale::Locale::En,
+        )
+        .expect("unauthenticated quota should prompt sign-in");
+        assert!(sign_in_view.needs_sign_in);
+    }
 
     /// An answer sent from another device must retire the card here too.
     ///

@@ -692,6 +692,43 @@ impl ManagementRow {
 /// because that is where every other page's navigation types live.
 pub use crate::settings::{SettingKind, SettingRow, SettingsMode, SettingsState};
 
+/// Compact, equality-comparable quota projection held inside [`ManagementData`]
+/// so the Agents configuration detail pane can show live plan and quota status
+/// without sacrificing `Eq` on `ManagementData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuotaDisplay {
+    pub plan_label: Option<String>,
+    pub account_label: Option<String>,
+    pub tightest_window_label: Option<String>,
+    pub tightest_remaining_percent: Option<u8>,
+    pub tightest_resets_at_ms: Option<i64>,
+    pub status: vibex_core::AgentQuotaStatus,
+}
+
+impl AgentQuotaDisplay {
+    pub fn from_quota(quota: &vibex_core::AgentSubscriptionQuota) -> Self {
+        let tightest = quota.tightest_window();
+        let remaining = tightest.and_then(|window| {
+            window
+                .remaining_percent
+                .or_else(|| {
+                    window
+                        .used_percent
+                        .map(|used| (100.0 - used).clamp(0.0, 100.0))
+                })
+                .map(|pct| pct.round().clamp(0.0, 100.0) as u8)
+        });
+        Self {
+            plan_label: quota.plan_label.clone(),
+            account_label: quota.account_label.clone(),
+            tightest_window_label: tightest.map(|w| w.label.clone()),
+            tightest_remaining_percent: remaining,
+            tightest_resets_at_ms: tightest.and_then(|w| w.resets_at_ms),
+            status: quota.status,
+        }
+    }
+}
+
 /// The data each management page holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagementData {
@@ -736,6 +773,7 @@ pub struct ManagementData {
     pub provider_models: Vec<vibex_core::ProviderConfiguredModel>,
     pub agents: Vec<vibex_core::AgentSnapshotEntry>,
     pub agent_auth: Vec<vibex_core::AgentAuthContext>,
+    pub agent_quota_displays: BTreeMap<vibex_core::AgentId, AgentQuotaDisplay>,
     pub mcp: Vec<vibex_core::McpServer>,
     pub skills: Vec<vibex_core::Skill>,
     pub prompts: Vec<vibex_core::Prompt>,
@@ -1184,6 +1222,9 @@ pub struct App {
 
     pub settings: SettingsState,
     pub management_data: ManagementData,
+    /// Live subscription quota snapshots keyed by Agent, populated from
+    /// `list_agent_subscription_quotas` and proactive `AgentQuotaUpdated` pushes.
+    pub agent_quotas: BTreeMap<vibex_core::AgentId, vibex_core::AgentSubscriptionQuota>,
     /// The profile read a surface is waiting on, if the reader asked for one
     /// whose configuration this client has not read yet.
     pub pending_provider_open: Option<(vibex_core::ProviderProfileId, ProviderOpen)>,
@@ -2159,6 +2200,7 @@ impl App {
                 filter: String::new(),
             },
             management_data: ManagementData::default(),
+            agent_quotas: BTreeMap::new(),
             pending_provider_open: None,
             pending_form: None,
             install_watch: None,
@@ -2293,6 +2335,91 @@ impl App {
         self.yield_signal
             .as_ref()
             .is_some_and(crate::YieldSignal::is_triggered)
+    }
+
+    /// Stores a live subscription quota snapshot and refreshes the equality-safe
+    /// display summary kept inside [`ManagementData`] for Config Center rendering.
+    pub fn upsert_agent_quota(&mut self, quota: vibex_core::AgentSubscriptionQuota) {
+        let display = AgentQuotaDisplay::from_quota(&quota);
+        let agent_id = quota.agent_id.clone();
+        self.management_data
+            .agent_quota_displays
+            .insert(agent_id.clone(), display);
+        self.agent_quotas.insert(agent_id, quota);
+    }
+
+    /// Projects the shared [`vibex_ui::AgentReadinessSummary`] for `agent_id`
+    /// from the Agent roster, Tier-0/1 authentication context, and live quota
+    /// cache.
+    pub fn agent_readiness_summary(
+        &self,
+        agent_id: &vibex_core::AgentId,
+    ) -> Option<vibex_ui::AgentReadinessSummary> {
+        let agent = self
+            .management_data
+            .agents
+            .iter()
+            .find(|entry| &entry.id == agent_id);
+        let auth = self
+            .management_data
+            .agent_auth
+            .iter()
+            .find(|ctx| &ctx.agent_id == agent_id);
+        let quota = self.agent_quotas.get(agent_id);
+        if let Some(agent) = agent {
+            return Some(vibex_ui::project_agent_readiness_summary(
+                agent, auth, quota,
+            ));
+        }
+        if auth.is_none() && quota.is_none() {
+            return None;
+        }
+        // Fallback projection when quota or auth state arrived before the full
+        // Agents roster read completed.
+        let tightest = quota.and_then(vibex_core::AgentSubscriptionQuota::tightest_window);
+        let tightest_remaining_percent = tightest.and_then(|w| {
+            w.remaining_percent
+                .or_else(|| w.used_percent.map(|used| (100.0 - used).clamp(0.0, 100.0)))
+        });
+        let quota_tone = match tightest_remaining_percent {
+            None => vibex_ui::AgentQuotaTone::Unknown,
+            Some(rem) if rem <= 10.0 => vibex_ui::AgentQuotaTone::Critical,
+            Some(rem) if rem <= 25.0 => vibex_ui::AgentQuotaTone::Warning,
+            Some(_) => vibex_ui::AgentQuotaTone::Healthy,
+        };
+        let plan_capsule = auth
+            .and_then(|ctx| ctx.plan_label.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                quota.and_then(|q| q.plan_label.as_deref().filter(|s| !s.trim().is_empty()))
+            })
+            .or_else(|| {
+                auth.and_then(|ctx| ctx.plan_tier.as_deref().filter(|s| !s.trim().is_empty()))
+            })
+            .map(ToString::to_string);
+        let needs_sign_in = match auth.map(|ctx| ctx.status) {
+            Some(vibex_core::AgentAuthContextStatus::AuthenticationRequired) => true,
+            Some(vibex_core::AgentAuthContextStatus::Authenticated) => false,
+            _ => quota.is_some_and(|q| q.status == vibex_core::AgentQuotaStatus::Unauthenticated),
+        };
+        Some(vibex_ui::AgentReadinessSummary {
+            agent_id: agent_id.clone(),
+            origin_badge: vibex_ui::AgentOriginBadge::Unavailable,
+            account_kind: auth.and_then(|ctx| ctx.account_kind),
+            plan_capsule,
+            account_label: auth
+                .and_then(|ctx| {
+                    ctx.account_email
+                        .clone()
+                        .or_else(|| ctx.account_hint.clone())
+                })
+                .or_else(|| quota.and_then(|q| q.account_label.clone())),
+            tightest_window_label: tightest.map(|w| w.label.clone()),
+            tightest_remaining_percent,
+            tightest_resets_at_ms: tightest.and_then(|w| w.resets_at_ms),
+            quota_tone,
+            needs_sign_in,
+            is_ready: !needs_sign_in,
+        })
     }
 
     /// The directory this client was started in, when it is one.
@@ -10085,6 +10212,9 @@ pub enum Effect {
         /// asks for that; a re-read that only refreshes the row does not.
         open: bool,
     },
+    ListAgentQuotas {
+        force_refresh: bool,
+    },
     LogoutAgent {
         agent_id: vibex_core::AgentId,
     },
@@ -10367,6 +10497,7 @@ impl Effect {
             Effect::InstallAgent { .. } => "install_agent",
             Effect::UninstallAgent { .. } => "uninstall_agent",
             Effect::ListAgentAuth { .. } => "agent_auth",
+            Effect::ListAgentQuotas { .. } => "agent_quotas",
             Effect::LogoutAgent { .. } => "logout_agent",
             Effect::ListMcp => "mcp",
             Effect::ListSkills => "skills",
@@ -11724,5 +11855,58 @@ mod tests {
         assert!(app.dismiss_predicted_session_input());
         assert!(app.active_predicted_session_input().is_none());
         assert!(!app.accept_predicted_session_input());
+    }
+
+    #[test]
+    fn upsert_agent_quota_updates_display_and_readiness_summary() {
+        let mut app = App::new(
+            vibex_backend::DisconnectedBackend::facade(),
+            AppOptions::default(),
+        );
+        let agent_id = vibex_core::AgentId::parse("claude-code").unwrap();
+        let mut window = vibex_core::AgentQuotaWindow::from_remaining_percent(
+            "5h",
+            "5h",
+            vibex_core::AgentQuotaWindowKind::RollingWindow,
+            18.0,
+        );
+        window.resets_at_ms = Some(1_700_003_600_000);
+        let quota = vibex_core::AgentSubscriptionQuota {
+            agent_id: agent_id.clone(),
+            agent_label: "Claude Code".to_string(),
+            status: vibex_core::AgentQuotaStatus::Available,
+            source: "live".to_string(),
+            account_label: Some("user@example.com".to_string()),
+            plan_label: Some("Max".to_string()),
+            auth_mode: None,
+            windows: vec![window],
+            balances: Vec::new(),
+            details: Vec::new(),
+            note: None,
+            fetched_at_ms: 1_700_000_000_000,
+        };
+
+        app.upsert_agent_quota(quota);
+
+        let display = app
+            .management_data
+            .agent_quota_displays
+            .get(&agent_id)
+            .expect("compact quota display should be cached");
+        assert_eq!(display.plan_label.as_deref(), Some("Max"));
+        assert_eq!(display.tightest_remaining_percent, Some(18));
+
+        let summary = app
+            .agent_readiness_summary(&agent_id)
+            .expect("quota-only fallback should project a readiness summary");
+        assert_eq!(summary.plan_capsule.as_deref(), Some("Max"));
+        assert_eq!(summary.quota_tone, vibex_ui::AgentQuotaTone::Warning);
+        assert_eq!(
+            summary
+                .remaining_label(vibex_ui::locale::Locale::En)
+                .as_deref(),
+            Some("18% left")
+        );
+        assert!(!summary.needs_sign_in);
     }
 }

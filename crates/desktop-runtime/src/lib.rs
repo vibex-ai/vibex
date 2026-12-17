@@ -8,6 +8,7 @@ mod agent_install;
 mod agent_limit_notices;
 pub mod agent_local_account;
 mod agent_quota;
+mod agent_self_check;
 mod auth_catalog;
 mod bot;
 mod browser;
@@ -4325,6 +4326,7 @@ impl DesktopRuntime {
             // Skip the immediate tick: Tier 1 cold-start warmup already handles
             // initial quota loading shortly after bootstrap.
             interval.tick().await;
+            let mut last_tick_wall_ms = unix_timestamp_ms();
             loop {
                 interval.tick().await;
                 let Some(runtime) = weak_runtime.upgrade() else {
@@ -4333,12 +4335,21 @@ impl DesktopRuntime {
                 if runtime.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
+                let now_ms = unix_timestamp_ms();
+                let wake_recovered =
+                    crate::agent_self_check::is_wake_clock_jump(last_tick_wall_ms, now_ms);
+                last_tick_wall_ms = now_ms;
+
+                if wake_recovered {
+                    let _ = runtime.agent_quota.reset_transient_backoffs();
+                    let _ = runtime.reconcile_agent_readiness().await;
+                }
+
                 let sessions = match runtime.agent.list_sessions(false).await {
                     Ok(sessions) => sessions,
                     Err(_) => continue,
                 };
-                let now_ms = unix_timestamp_ms();
-                let active_agent_ids: BTreeSet<AgentId> = sessions
+                let mut target_agent_ids: BTreeSet<AgentId> = sessions
                     .into_iter()
                     .filter(|session| {
                         session.archived_at_ms.is_none()
@@ -4358,18 +4369,36 @@ impl DesktopRuntime {
                     })
                     .map(|session| session.agent_id)
                     .collect();
-                if active_agent_ids.is_empty() {
+
+                // On active ticks (when not already run during wake recovery),
+                // run the zero-subprocess Tier-0 self-check so external CLI
+                // logins or expired tokens propagate automatically.
+                if !wake_recovered && !target_agent_ids.is_empty() {
+                    let _ = runtime.reconcile_agent_readiness().await;
+                }
+
+                // After sleep/wake recovery, also re-check any Agent that had a
+                // cached quota snapshot prior to sleep so reset windows show up
+                // promptly across Desktop, Mobile, and TUI.
+                if wake_recovered {
+                    target_agent_ids.extend(runtime.agent_quota.cached_agent_ids());
+                }
+
+                if target_agent_ids.is_empty() {
                     continue;
                 }
                 let eligible = collect_eligible_background_quota_agents(
                     &runtime.providers.service(),
                     &runtime.agent.auth_contexts(),
-                    Some(&active_agent_ids),
+                    Some(&target_agent_ids),
                 );
                 let due: Vec<AgentId> = eligible
                     .into_iter()
-                    .filter(
-                        |agent_id| match runtime.agent_quota.cached_quota(agent_id) {
+                    .filter(|agent_id| {
+                        if wake_recovered {
+                            return true;
+                        }
+                        match runtime.agent_quota.cached_quota(agent_id) {
                             None => true,
                             Some((snapshot, cached_at_ms)) => {
                                 let stale = now_ms.saturating_sub(cached_at_ms) >= QUOTA_STALE_MS;
@@ -4379,8 +4408,8 @@ impl DesktopRuntime {
                                     .is_some_and(|resets_at_ms| resets_at_ms <= now_ms);
                                 stale || reset_crossed
                             }
-                        },
-                    )
+                        }
+                    })
                     .collect();
                 if due.is_empty() {
                     continue;
@@ -5899,6 +5928,72 @@ impl DesktopRuntime {
 
     pub fn agent_quota(&self) -> AgentSubscriptionQuotaService {
         self.agent_quota.clone()
+    }
+
+    /// Runs a zero-subprocess, zero-keychain Tier-0 self-check across added &
+    /// enabled Agents to detect external CLI logins, plan/account metadata
+    /// updates, or expired sign-in tokens, broadcasting updates to all
+    /// connected surfaces when state changes.
+    pub async fn reconcile_agent_readiness(
+        &self,
+    ) -> VibexResult<crate::agent_self_check::AgentReadinessSelfCheckReport> {
+        let host_env = crate::shell_env::host_shell_env_snapshot();
+        let Some(home) = crate::agent_local_account::resolve_user_home(&host_env) else {
+            return Ok(crate::agent_self_check::AgentReadinessSelfCheckReport::default());
+        };
+        let db_path = self.config.database_path.clone();
+        let provider_config = self.providers.service();
+        let auth_contexts = self.agent.auth_contexts();
+        let now_ms = unix_timestamp_ms();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::agent_self_check::reconcile_agent_readiness_with_home(
+                &db_path,
+                &provider_config,
+                &auth_contexts,
+                &home,
+                &host_env,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|error| {
+            VibexError::process(
+                "agent_self_check_join_failed",
+                format!("Agent readiness self-check panicked: {error}"),
+            )
+        })??;
+
+        if report.has_changes() {
+            let _ = self.events.send(DesktopEvent::ProviderConfigChanged(
+                ProviderConfigChangedEvent {
+                    provider_profile_ids: Vec::new(),
+                    phase: ProviderConfigChangePhase::ProfilesChanged,
+                },
+            ));
+            let _ = self.events.send(DesktopEvent::ProviderConfigChanged(
+                ProviderConfigChangedEvent {
+                    provider_profile_ids: Vec::new(),
+                    phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
+                },
+            ));
+            let _ = self.remote.gateway().publish_provider_invalidation();
+        }
+
+        if !report.promoted_agents.is_empty() {
+            let promoted_set: BTreeSet<AgentId> = report.promoted_agents.iter().cloned().collect();
+            let eligible = collect_eligible_background_quota_agents(
+                &self.providers.service(),
+                &self.agent.auth_contexts(),
+                Some(&promoted_set),
+            );
+            if !eligible.is_empty() {
+                self.agent_quota
+                    .warm_subscription_quotas(eligible, false)
+                    .await;
+            }
+        }
+
+        Ok(report)
     }
 
     pub fn agent_token_usage_snapshot(

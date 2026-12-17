@@ -255,12 +255,33 @@ pub struct RuntimeSummaryView {
     pub available: bool,
 }
 
+/// Compact, Zedra-aligned readiness summary for one Agent in the runtime picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentReadinessView {
+    pub origin_label: Option<String>,
+    pub plan_capsule: Option<String>,
+    pub remaining_label: Option<String>,
+    pub reset_hint: Option<String>,
+    pub quota_tone: vibex_ui::AgentQuotaTone,
+    pub needs_sign_in: bool,
+}
+
+impl AgentReadinessView {
+    pub fn is_empty(&self) -> bool {
+        self.origin_label.is_none()
+            && self.plan_capsule.is_none()
+            && self.remaining_label.is_none()
+            && !self.needs_sign_in
+    }
+}
+
 /// The state and callbacks shared by the Agent settings sheet in both an open
 /// session and a session being created.
 #[derive(Clone)]
 pub struct RuntimePickerHost {
     pub summary: Signal<Option<RuntimeSummaryView>>,
     pub options: Signal<Vec<RuntimeOptionView>>,
+    pub readiness: Signal<std::collections::BTreeMap<String, AgentReadinessView>>,
     pub reasoning: Signal<Vec<RuntimeChoiceView>>,
     pub modes: Signal<Vec<RuntimeChoiceView>>,
     pub features: Signal<Vec<RuntimeFeatureView>>,
@@ -757,6 +778,7 @@ pub struct SessionHost {
     /// The runtime the open session runs on, and the choices the runtime offers.
     pub runtime_summary: Signal<Option<RuntimeSummaryView>>,
     pub runtime_options: Signal<Vec<RuntimeOptionView>>,
+    pub agent_readiness: Signal<std::collections::BTreeMap<String, AgentReadinessView>>,
     pub runtime_reasoning: Signal<Vec<RuntimeChoiceView>>,
     pub runtime_modes: Signal<Vec<RuntimeChoiceView>>,
     pub runtime_features: Signal<Vec<RuntimeFeatureView>>,
@@ -1944,6 +1966,7 @@ fn shell(
             RuntimePickerHost {
                 summary: host.runtime_summary,
                 options: host.runtime_options,
+                readiness: host.agent_readiness,
                 reasoning: host.runtime_reasoning,
                 modes: host.runtime_modes,
                 features: host.runtime_features,
@@ -9034,6 +9057,7 @@ pub(crate) fn runtime_sheet(
     let query = signal(String::new());
     let agent = signal(None::<String>);
     let options = host.options;
+    let readiness = host.readiness;
     let busy = host.busy;
     let reasoning = host.reasoning;
     let modes = host.modes;
@@ -9348,6 +9372,84 @@ pub(crate) fn runtime_sheet(
                                     )),
                             ),
                         )
+                        .child(dynamic(move || {
+                            let summary = active_agent.get().and_then(|id| {
+                                readiness.with(|map| map.get(&id).cloned())
+                            });
+                            let Some(summary) = summary.filter(|s| !s.is_empty()) else {
+                                return view();
+                            };
+                            let quota_color = match summary.quota_tone {
+                                vibex_ui::AgentQuotaTone::Critical => theme::accent_red(),
+                                vibex_ui::AgentQuotaTone::Warning => theme::accent_yellow(),
+                                vibex_ui::AgentQuotaTone::Healthy => theme::accent_success(),
+                                vibex_ui::AgentQuotaTone::Unknown => theme::text_secondary(),
+                            };
+                            let mut row = view()
+                                .mx(px(theme::SPACING_MD))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACING_SM))
+                                .rounded(px(theme::RADIUS_CONTROL))
+                                .bg(theme::fill())
+                                .border_1()
+                                .border_color(theme::hairline);
+                            if let Some(plan) = summary.plan_capsule {
+                                row = row.child(
+                                    view()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(theme::RADIUS_CHIP))
+                                        .bg(theme::fill_strong())
+                                        .child(
+                                            text(plan)
+                                                .text_size(px(theme::font_micro()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        ),
+                                );
+                            }
+                            if let Some(remaining) = summary.remaining_label {
+                                let label = match summary.reset_hint {
+                                    Some(hint) => format!("{remaining} · {hint}"),
+                                    None => remaining,
+                                };
+                                row = row.child(
+                                    text(label)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme::font_micro()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(quota_color),
+                                );
+                            } else {
+                                row = row.child(view().flex_1().min_w(px(0.0)));
+                            }
+                            if summary.needs_sign_in {
+                                row = row.child(
+                                    text(copy::text(
+                                        "Sign in needed",
+                                        "需登录",
+                                        "需登入",
+                                    ))
+                                    .flex_shrink_0()
+                                    .text_size(px(theme::font_micro()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_yellow()),
+                                );
+                            } else if let Some(origin) = summary.origin_label {
+                                row = row.child(
+                                    text(origin)
+                                        .flex_shrink_0()
+                                        .text_size(px(theme::font_micro()))
+                                        .text_color(theme::text_muted),
+                                );
+                            }
+                            row
+                        }))
                         .child(
                             surface::field_pill()
                                 .mx(px(theme::SPACING_MD))

@@ -3284,6 +3284,13 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             }
             Err(error) => app.toast(Toast::danger(error.message)),
         },
+        AppMessage::AgentQuotas(result) => {
+            if let Ok(list) = result {
+                for quota in list.items {
+                    app.upsert_agent_quota(quota);
+                }
+            }
+        }
         AppMessage::AgentAuthTerminal {
             agent_id,
             terminal_id,
@@ -3622,8 +3629,17 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                 vibex_backend::BackendEvent::Lagged { refetch, .. }
                     if refetch.projection == Some(vibex_backend::BackendProjection::Management)
             );
-            if management_invalidated && let Some(effect) = app.refresh_runtime_catalogue() {
-                worker.dispatch(effect);
+            if management_invalidated {
+                if let Some(effect) = app.refresh_runtime_catalogue() {
+                    worker.dispatch(effect);
+                }
+                if app.page == Page::Agents
+                    || matches!(app.overlay, Some(Overlay::RuntimePicker { .. }))
+                {
+                    worker.dispatch(Effect::ListAgentQuotas {
+                        force_refresh: false,
+                    });
+                }
             }
             // The unread mark and the last thing a session did are both the
             // client's own readings of the events it already receives: the
@@ -3664,6 +3680,9 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             }
             if let vibex_backend::BackendEvent::SessionInterrupted(session_id) = &event {
                 app.auto_continue.pause_next(session_id);
+            }
+            if let vibex_backend::BackendEvent::AgentQuotaUpdated(quota) = &event {
+                app.upsert_agent_quota(quota.as_ref().clone());
             }
             if let vibex_backend::BackendEvent::AgentQuotaLimitNotice(notice) = &event {
                 let locale = app.strings.locale;

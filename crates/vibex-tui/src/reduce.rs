@@ -1315,6 +1315,9 @@ impl App {
                     agent_id: None,
                     open: false,
                 },
+                Effect::ListAgentQuotas {
+                    force_refresh: false,
+                },
             ],
             (_, ConfigSection::Providers) => {
                 let mut effects = vec![Effect::ListProfiles, Effect::LoadGateway];
@@ -8043,18 +8046,33 @@ impl App {
             return Outcome::quiet();
         }
         self.runtime_picker_target = Some(self.runtime_target());
+        let mut prefetch = Vec::new();
+        if self.management_data.agents.is_empty() {
+            prefetch.push(Effect::ListAgents);
+        }
+        if self.management_data.agent_auth.is_empty() {
+            prefetch.push(Effect::ListAgentAuth {
+                agent_id: None,
+                open: false,
+            });
+        }
+        if self.agent_quotas.is_empty() {
+            prefetch.push(Effect::ListAgentQuotas {
+                force_refresh: false,
+            });
+        }
         if self.runtime_options.is_none() {
             // Opening the picker is what asked for the catalogue; the message
             // that carries it is what opens the overlay. A read already on its
             // way will answer this request too, so it is not asked twice.
             self.runtime_picker_pending = true;
-            if self.runtime_options_reading {
-                return Outcome::quiet();
+            if !self.runtime_options_reading {
+                prefetch.insert(0, self.read_runtime_catalogue());
             }
-            return Outcome::effects(vec![self.read_runtime_catalogue()]);
+            return Outcome::effects(prefetch);
         }
         self.show_runtime_picker();
-        Outcome::effects(vec![])
+        Outcome::effects(prefetch)
     }
 
     /// Open the picker on the choice the session is already on.

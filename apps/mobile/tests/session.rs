@@ -476,6 +476,30 @@ fn RuntimeShell() -> impl IntoElement {
             model_id: "openai/o3".to_owned(),
         },
     ]);
+    host.agent_readiness = signal(std::collections::BTreeMap::from([
+        (
+            "claude".to_owned(),
+            vibex_mobile_ui::screens::session::AgentReadinessView {
+                origin_label: Some("Local CLI".to_owned()),
+                plan_capsule: Some("Max".to_owned()),
+                remaining_label: Some("72% left".to_owned()),
+                reset_hint: Some("Resets in 2h".to_owned()),
+                quota_tone: vibex_ui::AgentQuotaTone::Healthy,
+                needs_sign_in: false,
+            },
+        ),
+        (
+            "codex".to_owned(),
+            vibex_mobile_ui::screens::session::AgentReadinessView {
+                origin_label: Some("Local CLI".to_owned()),
+                plan_capsule: Some("Plus".to_owned()),
+                remaining_label: Some("12% left".to_owned()),
+                reset_hint: None,
+                quota_tone: vibex_ui::AgentQuotaTone::Warning,
+                needs_sign_in: false,
+            },
+        ),
+    ]));
     host.runtime_reasoning = signal(vec![RuntimeChoiceView {
         value: "default".to_owned(),
         label: "Default".to_owned(),
@@ -1248,6 +1272,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
     let new_runtime = RuntimePickerHost {
         summary: new_runtime_summary,
         options: new_runtime_options,
+        readiness: signal(std::collections::BTreeMap::new()),
         reasoning: new_runtime_reasoning,
         modes: signal(Vec::new()),
         features: signal(Vec::new()),
@@ -1461,6 +1486,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         loading_older,
         runtime_summary,
         runtime_options,
+        agent_readiness: signal(std::collections::BTreeMap::new()),
         runtime_reasoning,
         runtime_modes,
         runtime_features,
@@ -1876,6 +1902,10 @@ fn the_composer_opens_the_runtime_choices() {
     );
     app.press("Claude 4").unwrap();
     app.wait_for("Session settings").unwrap();
+    // Compact readiness strip displays the selected Agent's plan, remaining quota, and origin.
+    assert!(app.screen().shows("Max"));
+    assert!(app.screen().shows("72% left · Resets in 2h"));
+    assert!(app.screen().shows("Local CLI"));
     // The fold header shows the provider's name ("Pro"), not the Agent's name.
     assert!(app.screen().shows("Pro"));
     assert!(!app.screen().shows("GPT-5"));
@@ -1884,6 +1914,8 @@ fn the_composer_opens_the_runtime_choices() {
     // first provider ("Team") while keeping sibling providers ("OpenRouter")
     // folded, and provider fold headers never repeat the Agent name.
     app.wait_for("role:button[Team]").unwrap();
+    assert!(app.screen().shows("Plus"));
+    assert!(app.screen().shows("12% left"));
     assert!(app.screen().shows("OpenRouter"));
     assert!(
         !app.screen().matches("role:button[Codex] >> nth=1").unwrap(),

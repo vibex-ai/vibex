@@ -216,6 +216,34 @@ impl AgentSubscriptionQuotaService {
             .map(|entry| (entry.snapshot, entry.cached_at_ms))
     }
 
+    /// Lists all Agents that currently hold a cached quota snapshot.
+    pub fn cached_agent_ids(&self) -> Vec<AgentId> {
+        self.cache
+            .lock()
+            .ok()
+            .map(|cache| {
+                cache
+                    .keys()
+                    .filter_map(|raw| AgentId::parse(raw).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Clears transient probe-failure backoffs (e.g. after host sleep/wake or
+    /// network recovery) while keeping user-denied keychain backoff intact.
+    pub fn reset_transient_backoffs(&self) -> usize {
+        self.backoff
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                let count = guard.len();
+                guard.clear();
+                count
+            })
+            .unwrap_or(0)
+    }
+
     fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .in_flight_locks
@@ -3899,5 +3927,24 @@ done
             vibex_core::AgentAuthContextStatus::Unverified,
             None,
         ));
+    }
+
+    #[test]
+    fn reset_transient_backoffs_clears_probe_backoff_only() {
+        let service = AgentSubscriptionQuotaService::new();
+        {
+            let mut guard = service.backoff.lock().expect("backoff lock");
+            let mut entry = ProbeBackoffEntry::default();
+            entry.record_failure(1_000);
+            guard.insert("claude".to_string(), entry);
+        }
+        service
+            .keychain_backoff
+            .record_denial("claude:oauth", 1_000);
+
+        assert_eq!(service.reset_transient_backoffs(), 1);
+        assert_eq!(service.reset_transient_backoffs(), 0);
+        // Keychain user-denial backoff must remain intact after sleep/wake reset.
+        assert!(service.keychain_backoff.is_blocked("claude:oauth", 2_000));
     }
 }

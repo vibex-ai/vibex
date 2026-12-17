@@ -1589,10 +1589,42 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                             .unwrap_or_else(|| strings.config_result_signed_in().to_string()),
                     },
                 )
-                .detail(
-                    strings.config_field_source(),
-                    format!("{:?}", agent.source_kind),
-                )
+                .detail(strings.config_field_source(), {
+                    let auth_ctx = data.agent_auth.iter().find(|ctx| ctx.agent_id == agent.id);
+                    let summary = vibex_ui::project_agent_readiness_summary(agent, auth_ctx, None);
+                    let origin = summary.origin_badge.label(strings.locale);
+                    let plan = data
+                        .agent_quota_displays
+                        .get(&agent.id)
+                        .and_then(|q| q.plan_label.as_deref())
+                        .or(summary.plan_capsule.as_deref());
+                    let quota_note = data.agent_quota_displays.get(&agent.id).and_then(|q| {
+                        let pct = q.tightest_remaining_percent?;
+                        if pct == 0 {
+                            Some(
+                                strings
+                                    .locale
+                                    .text("Quota exhausted", "额度已耗尽", "額度已耗盡")
+                                    .to_string(),
+                            )
+                        } else {
+                            Some(strings.locale.text_filled(
+                                "{pct}% left",
+                                "剩余 {pct}%",
+                                "剩餘 {pct}%",
+                                &[("pct", pct.to_string())],
+                            ))
+                        }
+                    });
+                    let mut parts = vec![origin.to_string()];
+                    if let Some(plan) = plan {
+                        parts.push(plan.to_string());
+                    }
+                    if let Some(quota_note) = quota_note {
+                        parts.push(quota_note);
+                    }
+                    parts.join(" · ")
+                })
                 .detail(
                     strings.config_field_configured(),
                     if agent.configured {

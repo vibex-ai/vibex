@@ -65,6 +65,7 @@ mod goal;
 mod grok;
 mod host_fs;
 mod managed_adapter;
+pub mod memory_pressure;
 mod private_fs;
 mod process_environment;
 mod process_registry;

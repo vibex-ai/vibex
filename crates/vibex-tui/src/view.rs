@@ -12372,6 +12372,38 @@ fn runtime_picker_heading_line(
             Style::default().fg(theme.roles.accent_user),
         ));
     }
+    if let Some(summary) = app.agent_readiness_summary(agent_id) {
+        let locale = strings.locale;
+        if let Some(plan) = summary.plan_capsule.as_deref() {
+            spans.push(Span::styled(
+                format!("  [{plan}]"),
+                Style::default().fg(theme.roles.accent),
+            ));
+        }
+        if let Some(remaining) = summary.remaining_label(locale) {
+            let color = match summary.quota_tone {
+                vibex_ui::AgentQuotaTone::Critical => theme.roles.danger,
+                vibex_ui::AgentQuotaTone::Warning => theme.roles.warning,
+                vibex_ui::AgentQuotaTone::Healthy => theme.roles.success,
+                vibex_ui::AgentQuotaTone::Unknown => theme.roles.gray,
+            };
+            spans.push(Span::styled(
+                format!("  {remaining}"),
+                Style::default().fg(color),
+            ));
+        }
+        if summary.needs_sign_in {
+            spans.push(Span::styled(
+                format!("  {}", strings.runtime_status_sign_in()),
+                Style::default().fg(theme.roles.warning),
+            ));
+        } else if summary.origin_badge != vibex_ui::AgentOriginBadge::Unavailable {
+            spans.push(Span::styled(
+                format!("  {}", summary.origin_badge.label(locale)),
+                theme.dimmed(theme.roles.gray_dim),
+            ));
+        }
+    }
     if *unavailable > 0 {
         spans.push(Span::styled(
             format!("  {} {unavailable}", strings.runtime_unavailable()),

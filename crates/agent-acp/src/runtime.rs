@@ -12897,9 +12897,14 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
             .saturating_sub(self.global_process_limit);
         let mut quota_remaining = process_overage;
         let mut processes_removed = 0;
+        let effective_idle_timeout_ms = crate::memory_pressure::effective_process_idle_timeout(
+            self.process_idle_timeout,
+            crate::memory_pressure::current_memory_pressure(),
+        )
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
         for snapshot in process_candidates {
-            let idle = now_ms.saturating_sub(snapshot.last_used_at_ms)
-                >= self.process_idle_timeout.as_millis().min(i64::MAX as u128) as i64;
+            let idle = now_ms.saturating_sub(snapshot.last_used_at_ms) >= effective_idle_timeout_ms;
             let stale = snapshot
                 .process_config_status
                 .is_some_and(|status| status != crate::ProcessConfigStatus::Current);
@@ -12911,7 +12916,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                 &snapshot.process_instance_id,
                 snapshot.last_used_at_ms,
                 now_ms,
-                self.process_idle_timeout.as_millis().min(i64::MAX as u128) as i64,
+                effective_idle_timeout_ms,
                 quota_victim,
             )?
             else {

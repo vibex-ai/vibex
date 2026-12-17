@@ -1,0 +1,303 @@
+//! Proactive Tier-0 credential/expiry self-check and sleep-wake recovery
+//! helpers for zero-config Agent readiness.
+//!
+//! Strictly adheres to the Tier-0 safety contract: zero subprocess spawning,
+//! zero OS keychain access, zero network calls. Pure local credential file
+//! inspection plus SQLite state reconciliation.
+
+use std::path::Path;
+
+use vibex_config_switch::ProviderConfigService;
+use vibex_core::{AgentAuthContext, AgentAuthContextStatus, AgentId, VibexResult};
+use vibex_db::{AgentAuthContextRepository, open_database};
+
+use crate::agent_auth_context::AgentAuthContextService;
+use crate::agent_local_account::detect_local_agent_account;
+use crate::shell_env::HostShellEnvSnapshot;
+
+/// Elapsed wall-clock threshold (10 minutes, 2x the normal 5-minute refresh
+/// tick) that indicates host sleep/hibernate or a forward system clock jump.
+pub(crate) const WAKE_CLOCK_JUMP_THRESHOLD_MS: i64 = 10 * 60 * 1_000;
+
+/// Returns `true` when wall-clock elapsed time since the previous tick
+/// indicates the host slept/hibernated or jumped forward in time.
+pub(crate) fn is_wake_clock_jump(previous_wall_ms: i64, now_wall_ms: i64) -> bool {
+    now_wall_ms.saturating_sub(previous_wall_ms) >= WAKE_CLOCK_JUMP_THRESHOLD_MS
+}
+
+/// Summary of state changes applied during a Tier-0 readiness self-check pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentReadinessSelfCheckReport {
+    /// Agents promoted from `Unverified` to `Authenticated` via fresh local credentials.
+    pub promoted_agents: Vec<AgentId>,
+    /// Already-authenticated Agents whose local account metadata (email, plan, expiry) changed.
+    pub metadata_updated_agents: Vec<AgentId>,
+    /// Authenticated Agents whose persisted `sign_in_expires_at_ms` passed without a fresh local token.
+    pub expired_agents: Vec<AgentId>,
+}
+
+impl AgentReadinessSelfCheckReport {
+    pub fn has_changes(&self) -> bool {
+        !self.promoted_agents.is_empty()
+            || !self.metadata_updated_agents.is_empty()
+            || !self.expired_agents.is_empty()
+    }
+}
+
+/// Runs a zero-subprocess, zero-keychain Tier-0 self-check across all added &
+/// enabled Agents that support agent-account authentication.
+///
+/// 1. Detects newly valid local CLI logins (e.g. after running `claude login`
+///    or `codex login` in an external terminal) and promotes `Unverified`
+///    contexts to `Authenticated`.
+/// 2. Refreshes changed metadata (plan tier, account email, renewed expiry) on
+///    already-authenticated contexts.
+/// 3. Detects expired `sign_in_expires_at_ms` tokens when local credentials no
+///    longer carry a valid non-expired token, transitioning the context to
+///    `AuthenticationRequired` so all clients surface the sign-in affordance
+///    proactively.
+/// 4. Never overrides an explicit `AuthenticationRequired` (user logout) or
+///    in-progress `Verifying` context.
+pub(crate) fn reconcile_agent_readiness_with_home(
+    db_path: &Path,
+    provider_config: &ProviderConfigService,
+    auth_contexts: &AgentAuthContextService,
+    home: &Path,
+    host_env: &HostShellEnvSnapshot,
+    now_ms: i64,
+) -> VibexResult<AgentReadinessSelfCheckReport> {
+    let mut report = AgentReadinessSelfCheckReport::default();
+    let agents = provider_config
+        .list_agents(vibex_core::AgentListRequest {
+            include_disabled: false,
+        })?
+        .agents;
+    let existing_contexts = auth_contexts.list()?;
+
+    for agent in agents {
+        if !agent.added || !agent.enabled || !auth_contexts.supports_agent_account(&agent.id) {
+            continue;
+        }
+        let existing = existing_contexts
+            .iter()
+            .find(|ctx| ctx.agent_id == agent.id)
+            .cloned();
+
+        // Never override explicit logout or an in-flight interactive verification.
+        if existing.as_ref().is_some_and(|ctx| {
+            matches!(
+                ctx.status,
+                AgentAuthContextStatus::AuthenticationRequired | AgentAuthContextStatus::Verifying
+            )
+        }) {
+            continue;
+        }
+
+        let detection = detect_local_agent_account(&agent.id, home, host_env);
+        let local_token_valid = detection.authenticated
+            && !detection
+                .sign_in_expires_at_ms
+                .is_some_and(|exp| exp <= now_ms);
+
+        if local_token_valid {
+            let needs_promotion = existing
+                .as_ref()
+                .is_none_or(|ctx| ctx.status == AgentAuthContextStatus::Unverified);
+            let metadata_changed = existing
+                .as_ref()
+                .is_some_and(|ctx| metadata_differs(ctx, &detection));
+            if (needs_promotion || metadata_changed)
+                && let Some(updated) = auth_contexts
+                    .apply_tier0_local_discovery_with_home(&agent.id, home, host_env)?
+            {
+                if needs_promotion && updated.status == AgentAuthContextStatus::Authenticated {
+                    report.promoted_agents.push(agent.id.clone());
+                } else if metadata_changed {
+                    report.metadata_updated_agents.push(agent.id.clone());
+                }
+            }
+            continue;
+        }
+
+        // Check whether an already-authenticated context's known expiration
+        // timestamp has passed without a refreshed local credential replacing it.
+        if let Some(ctx) = existing
+            && ctx.status == AgentAuthContextStatus::Authenticated
+            && ctx.sign_in_expires_at_ms.is_some_and(|exp| exp <= now_ms)
+        {
+            let conn = open_database(db_path)?;
+            if AgentAuthContextRepository::compare_and_set(
+                &conn,
+                &ctx.id,
+                ctx.revision,
+                AgentAuthContextStatus::AuthenticationRequired,
+                None,
+                None,
+                None,
+                false,
+            )
+            .is_ok()
+            {
+                report.expired_agents.push(agent.id.clone());
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn metadata_differs(
+    existing: &AgentAuthContext,
+    detection: &crate::agent_local_account::LocalAgentAccountDetection,
+) -> bool {
+    let update = detection.to_metadata_update();
+    (update.account_kind.is_some() && update.account_kind != existing.account_kind)
+        || (update.plan_label.is_some() && update.plan_label != existing.plan_label)
+        || (update.plan_tier.is_some() && update.plan_tier != existing.plan_tier)
+        || (update.account_email.is_some() && update.account_email != existing.account_email)
+        || (update.sign_in_expires_at_ms.is_some()
+            && update.sign_in_expires_at_ms != existing.sign_in_expires_at_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::Arc;
+    use vibex_agent::AgentManager;
+    use vibex_agent_acp::{AcpRuntimeClient, DisabledAcpTerminalHost};
+    use vibex_core::ShellEnvSource;
+    use vibex_db::apply_migrations;
+
+    use crate::AgentAuthCatalogService;
+
+    fn test_host_env() -> HostShellEnvSnapshot {
+        HostShellEnvSnapshot {
+            source: ShellEnvSource::LoginShell,
+            search_paths: Vec::new(),
+            vars: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn detects_wake_clock_jump_threshold() {
+        assert!(!is_wake_clock_jump(1_000, 1_000 + 5 * 60 * 1_000));
+        assert!(!is_wake_clock_jump(
+            1_000,
+            1_000 + WAKE_CLOCK_JUMP_THRESHOLD_MS - 1
+        ));
+        assert!(is_wake_clock_jump(
+            1_000,
+            1_000 + WAKE_CLOCK_JUMP_THRESHOLD_MS
+        ));
+        assert!(is_wake_clock_jump(1_000, 1_000 + 60 * 60 * 1_000));
+    }
+
+    #[test]
+    fn promotes_external_login_updates_metadata_and_flags_expired_tokens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let auth_contexts = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config.clone(),
+        )
+        .expect("auth_contexts");
+
+        let claude = AgentId::parse("claude").expect("claude");
+        provider_config
+            .auto_register_discovered_builtin_agent(&claude)
+            .expect("register claude");
+        let env = test_host_env();
+
+        // 1. Before any local credential exists, self-check is a clean no-op.
+        let initial = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("initial self-check");
+        assert!(!initial.has_changes());
+
+        // 2. User runs `claude login` externally; Tier-0 self-check promotes it.
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).expect("claude dir");
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-fresh-token",
+                    "expiresAt": 1700010000000,
+                    "subscriptionType": "max",
+                    "rateLimitTier": "default_claude_max_20x"
+                }
+            }"#,
+        )
+        .expect("write credentials");
+
+        let promoted = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("promote self-check");
+        assert_eq!(promoted.promoted_agents, vec![claude.clone()]);
+        assert!(promoted.expired_agents.is_empty());
+
+        // 3. Re-running with unchanged credentials is an idempotent no-op.
+        let steady = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("steady self-check");
+        assert!(!steady.has_changes());
+
+        // 4. After expiry passes without a refreshed token, self-check marks
+        // AuthenticationRequired so clients show the sign-in CTA proactively.
+        let expired = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_020_000_000,
+        )
+        .expect("expiry self-check");
+        assert_eq!(expired.expired_agents, vec![claude.clone()]);
+        let ctx = auth_contexts
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|ctx| ctx.agent_id == claude)
+            .expect("claude context");
+        assert_eq!(ctx.status, AgentAuthContextStatus::AuthenticationRequired);
+    }
+}
