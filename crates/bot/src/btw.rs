@@ -66,8 +66,9 @@ pub fn build_btw_fork_seed(context: &[BtwContextMessage], question: &str, answer
     if !context.is_empty() {
         out.push_str("### Inherited Context\n");
         for msg in context {
-            let preview = if msg.text.len() > 240 {
-                format!("{}...", &msg.text[..240])
+            let preview = if msg.text.chars().count() > 240 {
+                let truncated: String = msg.text.chars().take(240).collect();
+                format!("{truncated}...")
             } else {
                 msg.text.clone()
             };
@@ -152,5 +153,20 @@ mod tests {
 
         let suggestion = evaluate_suggested_reply(Some(reply), false, true);
         assert!(suggestion.is_some());
+    }
+
+    #[test]
+    fn btw_fork_seed_handles_multibyte_utf8_without_panicking() {
+        let long_cjk = "中文上下文测试内容".repeat(40);
+        let ctx = vec![BtwContextMessage {
+            role: "assistant".to_string(),
+            sequence: 1,
+            text: long_cjk,
+        }];
+        let seed = build_btw_fork_seed(&ctx, "为什么这里会触发回调？", "因为共享了队列");
+        assert!(seed.contains("Forked from a `/btw` side question."));
+        assert!(seed.contains("..."));
+        assert!(seed.contains("### Side Question\n为什么这里会触发回调？"));
+        assert!(seed.contains("### Side Answer\n因为共享了队列"));
     }
 }

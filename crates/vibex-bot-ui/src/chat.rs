@@ -19,8 +19,9 @@ use vibex_core::{
     BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
     PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem,
     TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
+    unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -45,8 +46,8 @@ use crate::{
         render_mention_popover_card, render_slash_popover_card, render_staged_attachments_strip,
     },
     controls::{
-        badge_pill, format_message_count, format_session_timestamp, format_time_hm,
-        gradient_button, home_session_display_label, icon_btn, pill_button,
+        badge_pill, direct_topic_display_title, format_message_count, format_session_timestamp,
+        format_time_hm, gradient_button, home_session_display_label, icon_btn, pill_button,
     },
     forms::{
         humanize_permission_card, humanize_tool_activity, render_bot_elicitation_card,
@@ -2884,6 +2885,10 @@ struct DirectHeaderMemo {
     managed_count: usize,
     managed_controlled_count: usize,
     home_session_count: usize,
+    active_session_id: Option<VibexSessionId>,
+    active_topic_title: String,
+    active_topic_raw_title: String,
+    active_topic_is_home: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -2935,30 +2940,26 @@ pub fn render_direct_chat_stage(
     let composer_history = stored(ComposerHistoryState::default());
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
-    let direct_scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+    let renaming_topic = signal(false);
+    let renaming_topic_draft = signal(String::new());
+    let direct_scope_key_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || snapshot.with(|snap| snap.direct_scope_key_for(&bot_id)))
+    };
 
     // Clear transient chat state, bubble selections, and overlays whenever the
-    // active Bot's home session switches (fresh chat or historical switch).
+    // active Bot's selected topic session switches.
     {
         let bot_id = bot_id.clone();
         let bridge = bridge.clone();
         let auto_scroll = auto_scroll.clone();
-        let last_home_session_id = stored(snapshot.with_untracked(|snap| {
-            snap.statuses
-                .iter()
-                .find(|s| s.bot.id == bot_id)
-                .and_then(|s| s.bot.home_session_id.clone())
-        }));
+        let last_active_session_id =
+            stored(snapshot.with_untracked(|snap| snap.active_session_id_for(&bot_id)));
         effect(move || {
-            let current_home = snapshot.with(|snap| {
-                snap.statuses
-                    .iter()
-                    .find(|s| s.bot.id == bot_id)
-                    .and_then(|s| s.bot.home_session_id.clone())
-            });
-            let changed = last_home_session_id.with(|slot| {
-                if *slot != current_home {
-                    *slot = current_home.clone();
+            let current_session = snapshot.with(|snap| snap.active_session_id_for(&bot_id));
+            let changed = last_active_session_id.with(|slot| {
+                if *slot != current_session {
+                    *slot = current_session.clone();
                     true
                 } else {
                     false
@@ -2973,6 +2974,7 @@ pub fn render_direct_chat_stage(
                 history_menu_open.set(false);
                 quick_menu_open.set(false);
                 runtime_menu_open.set(false);
+                renaming_topic.set(false);
                 auto_scroll.scroll_to_end_on_send();
             }
         });
@@ -2991,7 +2993,9 @@ pub fn render_direct_chat_stage(
             let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
             let (persisted_user_count, persisted_reply_count) =
                 direct_timeline_counts(&snap.direct_timeline);
-            let backend_busy = snap.is_direct_bot_generating(&bot_id, status);
+            let active_session_id = snap.active_session_id_for(&bot_id);
+            let backend_busy =
+                snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
                 probe.reconcile_direct(
@@ -3032,7 +3036,11 @@ pub fn render_direct_chat_stage(
             pending_outgoing.update(|state| {
                 state.awaiting_reply = false;
             });
-            bridge.send(BotSpaceCommand::StopDirectBot(bot_id.clone()));
+            let session_id = snapshot.with_untracked(|snap| snap.active_session_id_for(&bot_id));
+            bridge.send(BotSpaceCommand::StopDirectBot {
+                bot_id: bot_id.clone(),
+                session_id,
+            });
         })
     };
 
@@ -3049,7 +3057,10 @@ pub fn render_direct_chat_stage(
                 }
                 BotSlashCommandKind::NewChat => {
                     composer_text.set(String::new());
-                    bridge.send(BotSpaceCommand::StartFreshChat(bot_id.clone()));
+                    bridge.send(BotSpaceCommand::CreateDirectTopic {
+                        bot_id: bot_id.clone(),
+                        title: None,
+                    });
                 }
                 BotSlashCommandKind::Soul => {
                     composer_text.set(String::new());
@@ -3083,14 +3094,17 @@ pub fn render_direct_chat_stage(
     type DirectSendFn = Rc<dyn Fn(&str, bool)>;
     let dispatch_direct_send: DirectSendFn = {
         let bot_id = bot_id.clone();
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         let auto_scroll = auto_scroll.clone();
         let exec_slash = execute_direct_slash.clone();
         Rc::new(move |raw_text: &str, use_quote: bool| {
             let trimmed = raw_text.trim();
-            let attachments =
-                snapshot.with_untracked(|snap| snap.staged_attachments_for(&scope_key).to_vec());
+            let (scope_key, active_session_id, attachments) = snapshot.with_untracked(|snap| {
+                let sk = snap.direct_scope_key_for(&bot_id);
+                let sid = snap.active_session_id_for(&bot_id);
+                let atts = snap.staged_attachments_for(&sk).to_vec();
+                (sk, sid, atts)
+            });
             if trimmed.is_empty() && attachments.is_empty() {
                 return;
             }
@@ -3139,8 +3153,9 @@ pub fn render_direct_chat_stage(
                     snap.active_bot_runtime.as_ref().or(bot_default),
                 );
                 let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
-                let busy = status.is_some_and(|st| snap.is_direct_bot_generating(&bot_id, st))
-                    || has_streaming
+                let busy = status.is_some_and(|st| {
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
+                }) || has_streaming
                     || pending_outgoing.with_untracked(|p| p.awaiting_reply);
                 (u, r, rt, snap.action_error.clone(), busy)
             });
@@ -3157,14 +3172,14 @@ pub fn render_direct_chat_stage(
 
             if is_generating && !trimmed.starts_with("/btw ") {
                 bridge.send(BotSpaceCommand::EnqueueComposerMessage {
-                    scope_key: scope_key.clone(),
+                    scope_key,
                     text: full_text,
                     attachments,
                 });
                 return;
             }
 
-            if !full_text.trim().is_empty() {
+            if !full_text.trim().is_empty() && !trimmed.starts_with("/btw ") {
                 pending_outgoing.update(|state| {
                     state.record_send(
                         full_text.clone(),
@@ -3177,6 +3192,7 @@ pub fn render_direct_chat_stage(
             auto_scroll.scroll_to_end_on_send();
             bridge.send(BotSpaceCommand::SendDirectMessage {
                 bot_id: bot_id.clone(),
+                session_id: active_session_id,
                 text: full_text,
                 attachments,
                 desired_runtime,
@@ -3195,6 +3211,31 @@ pub fn render_direct_chat_stage(
             let awaiting_reply = pending_outgoing.with(|p| p.awaiting_reply);
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id)?;
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let topics = snap.topics_for_bot(&bot_id);
+                let active_topic = active_session_id
+                    .as_ref()
+                    .and_then(|sid| topics.iter().find(|t| &t.session_id == sid));
+                let active_topic_is_home = active_topic.map(|t| t.is_home).unwrap_or_else(|| {
+                    active_session_id.is_none() || active_session_id == status.bot.home_session_id
+                });
+                let active_topic_title = active_topic
+                    .map(|t| direct_topic_display_title(t, &status.bot.name, snap.locale))
+                    .unwrap_or_else(|| {
+                        if active_topic_is_home {
+                            snap.locale.tr("Main", "主话题", "主話題").to_string()
+                        } else {
+                            snap.locale.tr("New Topic", "新话题", "新話題").to_string()
+                        }
+                    });
+                let active_topic_raw_title = active_topic
+                    .map(|t| t.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| active_topic_title.clone());
+                let is_sending_active = active_session_id
+                    .as_ref()
+                    .is_some_and(|sid| snap.is_sending_session(sid))
+                    || (active_session_id.is_none() && snap.is_sending_bot(&bot_id));
                 let has_soul_drift = snap
                     .direct_memory
                     .as_ref()
@@ -3205,7 +3246,7 @@ pub fn render_direct_chat_stage(
                         status,
                         &snap.direct_timeline,
                         has_active_streaming,
-                        snap.is_sending_bot(&bot_id),
+                        is_sending_active,
                         awaiting_reply,
                         has_soul_drift,
                         snap.action_error.is_some(),
@@ -3233,11 +3274,8 @@ pub fn render_direct_chat_stage(
                         )
                     })
                     .count();
-                let home_session_count = snap
-                    .direct_home_sessions
-                    .iter()
-                    .filter(|s| s.bot_id == bot_id)
-                    .count();
+                let home_session_count =
+                    topics.iter().filter(|t| t.archived_at_ms.is_none()).count();
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
@@ -3252,6 +3290,10 @@ pub fn render_direct_chat_stage(
                     managed_count,
                     managed_controlled_count,
                     home_session_count,
+                    active_session_id,
+                    active_topic_title,
+                    active_topic_raw_title,
+                    active_topic_is_home,
                     locale: snap.locale,
                     theme,
                 })
@@ -3271,7 +3313,9 @@ pub fn render_direct_chat_stage(
                     collect_direct_chat_entries(&snap.direct_timeline);
                 let (persisted_user_count, persisted_reply_count) =
                     direct_timeline_counts(&snap.direct_timeline);
-                let is_working = snap.is_direct_bot_generating(&bot_id, status);
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let is_working =
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
                 let effective_pending = pending.effective_direct(
                     persisted_user_count,
                     persisted_reply_count,
@@ -3407,6 +3451,155 @@ pub fn render_direct_chat_stage(
                 .into_element()
         }));
 
+    let top_left_topic_bar = {
+        let bridge_topic = bridge.clone();
+        view()
+            .absolute()
+            .top(px(14.0))
+            .left(px(16.0))
+            .z_index(4)
+            .pointer_events(PointerEvents::None)
+            .child(dynamic(move || {
+                let Some(hdr) = header_memo.get() else {
+                    return view().into_element();
+                };
+                let theme = hdr.theme;
+                let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+                let is_renaming = renaming_topic.get();
+
+                if is_renaming && let Some(active_sid) = hdr.active_session_id.clone() {
+                    let draft = renaming_topic_draft.get();
+                    let b_submit = bridge_topic.clone();
+                    let bid_submit = hdr.bot_id.clone();
+                    let sid_submit = active_sid.clone();
+                    let b_save = bridge_topic.clone();
+                    let bid_save = hdr.bot_id.clone();
+                    let sid_save = active_sid;
+                    return view()
+                        .pointer_events(PointerEvents::Auto)
+                        .h(px(28.0))
+                        .max_w(px(260.0))
+                        .px(px(8.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .border_1()
+                        .border_color(theme.primary)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            input()
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .value(draft)
+                                .placeholder(hdr.locale.tr("Topic name", "话题名称", "話題名稱"))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.primary)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| renaming_topic_draft.set(v.to_string()))
+                                .on_submit(move |v: &str| {
+                                    let title = v.trim().to_string();
+                                    if !title.is_empty() {
+                                        b_submit.send(BotSpaceCommand::RenameDirectTopic {
+                                            bot_id: bid_submit.clone(),
+                                            session_id: sid_submit.clone(),
+                                            title,
+                                        });
+                                    }
+                                    renaming_topic.set(false);
+                                }),
+                        )
+                        .child(icon_btn(
+                            icons::check(),
+                            20.0,
+                            11.0,
+                            theme.primary,
+                            theme.surface_hover,
+                            None,
+                            move || {
+                                let title = renaming_topic_draft.get_untracked().trim().to_string();
+                                if !title.is_empty() {
+                                    b_save.send(BotSpaceCommand::RenameDirectTopic {
+                                        bot_id: bid_save.clone(),
+                                        session_id: sid_save.clone(),
+                                        title,
+                                    });
+                                }
+                                renaming_topic.set(false);
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::x_mark(),
+                            20.0,
+                            11.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || renaming_topic.set(false),
+                        ))
+                        .into_element();
+                }
+
+                let mut pill = view()
+                    .pointer_events(PointerEvents::Auto)
+                    .h(px(28.0))
+                    .max_w(px(240.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(with_alpha(theme.surface_elevated, 0.94))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(view().flex_shrink_0().size(px(6.0)).rounded_full().bg(
+                        if hdr.active_topic_is_home {
+                            theme.primary
+                        } else {
+                            pal.accent
+                        },
+                    ))
+                    .child(
+                        text(hdr.active_topic_title.clone())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    );
+
+                if hdr.active_topic_is_home {
+                    pill = pill.child(badge_pill(
+                        hdr.locale.tr("Main", "主话题", "主話題"),
+                        theme.surface_subtle,
+                        theme.fg_muted,
+                    ));
+                }
+
+                if hdr.active_session_id.is_some() {
+                    let initial_draft = hdr.active_topic_raw_title.clone();
+                    pill = pill.child(icon_btn(
+                        icons::edit_pencil(),
+                        18.0,
+                        10.5,
+                        theme.fg_muted,
+                        theme.surface_hover,
+                        None,
+                        move || {
+                            renaming_topic_draft.set(initial_draft.clone());
+                            renaming_topic.set(true);
+                        },
+                    ));
+                }
+
+                pill.into_element()
+            }))
+    };
+
     let top_right_controls = {
         let bridge_top_right = bridge.clone();
         let bid_top_right = bot_id.clone();
@@ -3513,6 +3706,48 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let bridge_new_topic = bridge_top_right.clone();
+                let bid_new_topic = bid_top_right.clone();
+                row = row.child(
+                    button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            history_menu_open.set(false);
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_new_topic.clone(),
+                                title: None,
+                            });
+                        })
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.94))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.5))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.97))
+                        .child(
+                            svg(icons::plus())
+                                .size(px(12.0))
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(hdr.locale.tr("New topic", "新话题", "新話題"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        ),
+                );
+
                 let is_history_open = history_menu_open.get();
                 let history_bg = if is_history_open {
                     pal.soft_tint
@@ -3566,7 +3801,7 @@ pub fn render_direct_chat_stage(
                     .active(|s| s.scale(0.97))
                     .child(svg(icons::clock()).size(px(12.5)).text_color(history_fg))
                     .child(
-                        text(hdr.locale.tr("History", "历史会话", "歷史會話"))
+                        text(hdr.locale.tr("Topics", "话题", "話題"))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(history_fg),
@@ -3609,11 +3844,8 @@ pub fn render_direct_chat_stage(
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let now_ms = unix_timestamp_ms();
-            let home_sessions: Vec<_> = snap
-                .direct_home_sessions
-                .iter()
-                .filter(|s| s.bot_id == bot.id)
-                .collect();
+            let active_session_id = snap.active_session_id_for(&bot.id);
+            let home_sessions = snap.topics_for_bot(&bot.id);
 
             let b_new = bridge.clone();
             let bid_new = bot.id.clone();
@@ -3634,7 +3866,7 @@ pub fn render_direct_chat_stage(
                         .gap(px(6.0))
                         .child(svg(icons::clock()).size(px(13.0)).text_color(pal.accent))
                         .child(
-                            text(locale.tr("Chat History", "历史会话", "歷史會話"))
+                            text(locale.tr("Topics", "话题列表", "話題列表"))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.fg),
@@ -3646,7 +3878,7 @@ pub fn render_direct_chat_stage(
                         )),
                 )
                 .child(pill_button(
-                    locale.tr("New chat", "新建会话", "新對話"),
+                    locale.tr("New topic", "新建话题", "新建話題"),
                     Some(icons::message_plus()),
                     pal.soft_tint,
                     theme.surface_hover,
@@ -3654,7 +3886,10 @@ pub fn render_direct_chat_stage(
                     None,
                     move || {
                         history_menu_open.set(false);
-                        b_new.send(BotSpaceCommand::StartFreshChat(bid_new.clone()));
+                        b_new.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_new.clone(),
+                            title: None,
+                        });
                     },
                 ));
 
@@ -3662,54 +3897,72 @@ pub fn render_direct_chat_stage(
             if home_sessions.is_empty() {
                 list = list.child(
                     view().w_full().px(px(10.0)).py(px(14.0)).child(
-                        text(locale.tr("No chat history yet.", "暂无历史会话。", "暫無歷史會話。"))
+                        text(locale.tr("No topics yet.", "暂无话题。", "暫無話題。"))
                             .text_size(px(12.0))
                             .text_color(theme.fg_muted),
                     ),
                 );
             } else {
                 for summary in home_sessions {
-                    let is_current = summary.is_home
-                        || bot
-                            .home_session_id
-                            .as_ref()
-                            .is_some_and(|active| active == &summary.session_id);
-                    let (primary_label, secondary_preview) =
+                    let is_current = active_session_id
+                        .as_ref()
+                        .is_some_and(|active| active == &summary.session_id);
+                    let is_archived = summary.archived_at_ms.is_some();
+                    let primary_label = direct_topic_display_title(summary, &bot.name, locale);
+                    let (_, secondary_preview) =
                         home_session_display_label(summary, &bot.name, locale);
                     let ts_label = format_session_timestamp(summary.updated_at_ms, now_ms, locale);
                     let msg_label = format_message_count(summary.message_count, locale);
                     let meta_line = format!("{ts_label} · {msg_label}");
 
-                    let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                text(primary_label)
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(if is_current {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(theme.fg)
-                                    .truncate(),
-                            )
-                            .child(if is_current {
-                                badge_pill(
-                                    locale.tr("Current", "当前", "目前"),
-                                    with_alpha(pal.accent, 0.16),
-                                    pal.accent,
-                                )
-                                .into_element()
-                            } else {
-                                view().into_element()
-                            }),
-                    );
+                    let mut title_line = view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(primary_label)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(if is_current {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_archived {
+                                    theme.fg_muted
+                                } else {
+                                    theme.fg
+                                })
+                                .truncate(),
+                        );
+                    if summary.is_home {
+                        title_line = title_line.child(badge_pill(
+                            locale.tr("Main", "主话题", "主話題"),
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        ));
+                    } else if is_archived {
+                        title_line = title_line.child(badge_pill(
+                            locale.tr("Archived", "已归档", "已封存"),
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        ));
+                    }
+                    if is_current {
+                        title_line = title_line.child(badge_pill(
+                            locale.tr("Current", "当前", "目前"),
+                            with_alpha(pal.accent, 0.16),
+                            pal.accent,
+                        ));
+                    }
+
+                    let mut text_col = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(title_line);
                     if let Some(preview) = secondary_preview {
                         text_col = text_col.child(
                             text(preview)
@@ -3745,7 +3998,7 @@ pub fn render_direct_chat_stage(
                             .on_press(move || {
                                 history_menu_open.set(false);
                                 if !is_current {
-                                    b_switch.send(BotSpaceCommand::SwitchHomeSession {
+                                    b_switch.send(BotSpaceCommand::SelectBotTopic {
                                         bot_id: bid_switch.clone(),
                                         session_id: sid_switch.clone(),
                                     });
@@ -3835,7 +4088,9 @@ pub fn render_direct_chat_stage(
                 .as_ref()
                 .is_some_and(|m| m.soul_drift.is_some());
             let has_active_workers = !status.active_workers.is_empty();
-            let is_working = snap.is_direct_bot_generating(&bot_id, status);
+            let active_session_id = snap.active_session_id_for(&bot_id);
+            let is_working =
+                snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
 
             let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                 snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
@@ -4242,7 +4497,7 @@ pub fn render_direct_chat_stage(
                                     .justify_start()
                                     .child(render_bot_ui_surface_card(
                                         resolved,
-                                        bot.home_session_id.clone(),
+                                        active_session_id.clone(),
                                         bot.id.clone(),
                                         pal,
                                         theme,
@@ -4925,11 +5180,40 @@ pub fn render_direct_chat_stage(
                                             .truncate(),
                                     ),
                             )
-                            .child(badge_pill(
-                                locale.tr("Quick check", "请你确认", "請你確認"),
-                                pal.soft_tint,
-                                pal.accent,
-                            )),
+                            .child({
+                                let is_other_topic = active_session_id
+                                    .as_ref()
+                                    .is_some_and(|cur| cur != &entry.session_id);
+                                let mut right = view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0));
+                                if is_other_topic {
+                                    let b_jump = bridge.clone();
+                                    let bid_jump = bot.id.clone();
+                                    let sid_jump = entry.session_id.clone();
+                                    right = right.child(pill_button(
+                                        locale.tr("Open topic", "跳转原话题", "跳轉原話題"),
+                                        None,
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            b_jump.send(BotSpaceCommand::SelectBotTopic {
+                                                bot_id: bid_jump.clone(),
+                                                session_id: sid_jump.clone(),
+                                            });
+                                        },
+                                    ));
+                                }
+                                right.child(badge_pill(
+                                    locale.tr("Quick check", "请你确认", "請你確認"),
+                                    pal.soft_tint,
+                                    pal.accent,
+                                ))
+                            }),
                     );
 
                 if !detail_text.trim().is_empty() {
@@ -5223,6 +5507,13 @@ pub fn render_direct_chat_stage(
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = snap.direct_btw.as_ref().filter(|b| b.bot_id == bot.id) {
                 let b_close = bridge.clone();
+                let bid_close = bot.id.clone();
+                let sid_close = active_session_id.clone();
+                let b_fork = bridge.clone();
+                let bid_fork = bot.id.clone();
+                let sid_fork = active_session_id.clone();
+                let q_fork = btw.question.clone();
+                let a_fork = btw.answer.clone();
                 stream = stream.child(
                     view()
                         .w_full()
@@ -5239,6 +5530,8 @@ pub fn render_direct_chat_stage(
                                 .p(px(14.0))
                                 .rounded(px(16.0))
                                 .bg(theme.surface_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
                                 .gap(px(8.0))
                                 .child(
                                     view()
@@ -5276,7 +5569,12 @@ pub fn render_direct_chat_stage(
                                             theme.fg_muted,
                                             theme.surface_hover,
                                             None,
-                                            move || b_close.send(BotSpaceCommand::ClearBtw),
+                                            move || {
+                                                b_close.send(BotSpaceCommand::ClearBtw {
+                                                    bot_id: Some(bid_close.clone()),
+                                                    session_id: sid_close.clone(),
+                                                })
+                                            },
                                         )),
                                 )
                                 .child(
@@ -5285,13 +5583,40 @@ pub fn render_direct_chat_stage(
                                         .text_color(theme.fg_secondary),
                                 )
                                 .child(
-                                    text(locale.tr(
-                                        "Side answer (not added to chat history)",
-                                        "旁路回答（未写入主会话历史）",
-                                        "旁路回答（未寫入主會話歷史）",
-                                    ))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.fg_muted),
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(locale.tr(
+                                                "Side answer (not added to chat history)",
+                                                "旁路回答（未写入主会话历史）",
+                                                "旁路回答（未寫入主會話歷史）",
+                                            ))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted),
+                                        )
+                                        .child(pill_button(
+                                            locale.tr("Fork to thread", "转成新话题", "轉成新話題"),
+                                            Some(icons::directions()),
+                                            pal.soft_tint,
+                                            theme.surface_hover,
+                                            pal.accent,
+                                            None,
+                                            move || {
+                                                if let Some(source_session_id) = sid_fork.clone() {
+                                                    b_fork.send(BotSpaceCommand::ForkBtwToTopic {
+                                                        bot_id: bid_fork.clone(),
+                                                        source_session_id,
+                                                        question: q_fork.clone(),
+                                                        answer: a_fork.clone(),
+                                                    });
+                                                }
+                                            },
+                                        )),
                                 ),
                         ),
                 );
@@ -5556,7 +5881,6 @@ pub fn render_direct_chat_stage(
     //    them floats over the conversation stream without pushing chat messages upward.
     let composer_top = {
         let bot_id = bot_id.clone();
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         dynamic(move || {
             let snap = snapshot.get();
@@ -5564,12 +5888,15 @@ pub fn render_direct_chat_stage(
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                 return view().into_element();
             };
+            let scope_key = snap.direct_scope_key_for(&bot_id);
+            let active_session_id = snap.active_session_id_for(&bot_id);
             let locale = snap.locale;
             let content_max_w = content_max_w_length(&snap.appearance);
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let active_quote = reply_quote.get();
-            let is_working = snap.is_direct_bot_generating(&bot_id, status);
+            let is_working =
+                snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
             let has_pending_approval = status
                 .needs_you
@@ -5717,15 +6044,18 @@ pub fn render_direct_chat_stage(
             }
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                let active_session_id = snap.active_session_id_for(&bot_id);
                 let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
-                status.is_some_and(|st| snap.is_direct_bot_generating(&bot_id, st)) || has_streaming
+                status.is_some_and(|st| {
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
+                }) || has_streaming
             })
         })
     };
-    let staged_attachments_memo = {
-        let scope_key = direct_scope_key.clone();
-        computed(move || snapshot.with(|snap| snap.staged_attachments_for(&scope_key).to_vec()))
-    };
+    let staged_attachments_memo = computed(move || {
+        let scope_key = direct_scope_key_memo.get();
+        snapshot.with(|snap| snap.staged_attachments_for(&scope_key).to_vec())
+    });
     let has_draft_memo = computed(move || {
         !composer_text.with(|t| t.trim().is_empty())
             || !staged_attachments_memo.with(|a| a.is_empty())
@@ -6068,13 +6398,13 @@ pub fn render_direct_chat_stage(
     // Permanently mounted at tree position [0] above the input row so `input()` stays fixed
     // at [1, 1] across Slim <-> Full and attachment staging transitions without dropping focus.
     let staged_attachments_slot = {
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         dynamic(move || {
             let atts = staged_attachments_memo.get();
             if atts.is_empty() {
                 return view().into_element();
             }
+            let scope_key = direct_scope_key_memo.get();
             let theme = theme_memo.get();
             view()
                 .w_full()
@@ -6093,7 +6423,6 @@ pub fn render_direct_chat_stage(
     // across Slim <-> Full auto-grow transitions without dropping focus.
     let top_leading_slot = {
         let bridge = bridge.clone();
-        let scope_key = direct_scope_key.clone();
         dynamic(move || {
             if !is_slim_memo.get() {
                 return view().into_element();
@@ -6102,7 +6431,7 @@ pub fn render_direct_chat_stage(
             let menu_open = quick_menu_open.get();
             let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
             let b_attach = bridge.clone();
-            let sk_attach = scope_key.clone();
+            let sk_attach = direct_scope_key_memo.get();
 
             view()
                 .flex_shrink_0()
@@ -6229,7 +6558,6 @@ pub fn render_direct_chat_stage(
 
     let bottom_toolbar_slot = {
         let bridge = bridge.clone();
-        let scope_key = direct_scope_key.clone();
         dynamic(move || {
             if is_slim_memo.get() {
                 return view().into_element();
@@ -6247,7 +6575,7 @@ pub fn render_direct_chat_stage(
             let empty_draft = composer_text.with(|t| t.is_empty())
                 && composer_composing_text.with(|c| c.is_empty());
             let b_attach = bridge.clone();
-            let sk_attach = scope_key.clone();
+            let sk_attach = direct_scope_key_memo.get();
 
             let mut right_cluster = view()
                 .flex_shrink(1.0)
@@ -6642,7 +6970,6 @@ pub fn render_direct_chat_stage(
     //    resizes the conversation scroll viewport or pushes messages upward.
     let composer_overlay = {
         let bot_id = bot_id.clone();
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         let exec_slash = execute_direct_slash.clone();
         let confirm_tab = confirm_active_popover;
@@ -6654,7 +6981,6 @@ pub fn render_direct_chat_stage(
             },
             move || {
                 let bot_id = bot_id.clone();
-                let scope_key = scope_key.clone();
                 let bridge = bridge.clone();
                 let exec_slash = exec_slash.clone();
                 let confirm_tab_inner = confirm_tab.clone();
@@ -6892,7 +7218,7 @@ pub fn render_direct_chat_stage(
                             )
                             .to_string();
                         let b_attach = bridge.clone();
-                        let sk_attach = scope_key.clone();
+                        let sk_attach = direct_scope_key_memo.get();
                         let b_fresh = bridge.clone();
                         let bid_fresh = bot.id.clone();
 
@@ -7016,11 +7342,11 @@ pub fn render_direct_chat_stage(
                                     )
                                     .child(render_quick_action_row(
                                         icons::message_plus(),
-                                        locale.tr("Start fresh chat", "开启新对话", "開啟新對話"),
+                                        locale.tr("New topic", "新建话题", "新建話題"),
                                         locale.tr(
-                                            "Begin a clean thread while keeping memory",
-                                            "开启全新上下文，保留长期记忆",
-                                            "開啟全新上下文，保留長期記憶",
+                                            "Open a parallel thread while keeping main chat intact",
+                                            "开启并行子话题，不影响主话题上下文",
+                                            "開啟並行子話題，不影響主話題上下文",
                                         ),
                                         theme.fg_secondary,
                                         theme,
@@ -7028,9 +7354,10 @@ pub fn render_direct_chat_stage(
                                             quick_menu_open.set(false);
                                             reply_quote.set(None);
                                             pending_outgoing.update(PendingOutgoingState::clear);
-                                            b_fresh.send(BotSpaceCommand::StartFreshChat(
-                                                bid_fresh.clone(),
-                                            ));
+                                            b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                                                bot_id: bid_fresh.clone(),
+                                                title: None,
+                                            });
                                         },
                                     )),
                             )
@@ -7131,6 +7458,7 @@ pub fn render_direct_chat_stage(
         )
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
         .child(floating_capsule)
+        .child(top_left_topic_bar)
         .child(top_right_controls)
         .child(composer)
         .child(predicted_tab_binding)

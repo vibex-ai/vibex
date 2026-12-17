@@ -9722,6 +9722,55 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::SwitchHomeSession { bot_id, session_id })
     }
 
+    fn create_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateDirectTopic { bot_id, title })
+    }
+
+    fn rename_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        title: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RenameDirectTopic {
+            bot_id,
+            session_id,
+            title,
+        })
+    }
+
+    fn archive_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ArchiveDirectTopic {
+            bot_id,
+            session_id,
+            archived,
+        })
+    }
+
+    fn fork_btw_to_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ForkBtwToTopic {
+            bot_id,
+            source_session_id,
+            question,
+            answer,
+        })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,

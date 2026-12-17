@@ -521,6 +521,7 @@ pub struct BotSpaceSnapshot {
     pub all_paused: bool,
     pub is_sending: bool,
     pub sending_bot_ids: Vec<BotId>,
+    pub sending_session_ids: Vec<VibexSessionId>,
     pub sending_room_ids: Vec<String>,
     pub direct_session_running: Option<bool>,
     pub creating_bot: Option<BotCreatingSnapshot>,
@@ -536,6 +537,8 @@ pub struct BotSpaceSnapshot {
     pub bot_tags: HashMap<BotId, String>,
     pub bot_previews: HashMap<BotId, String>,
     pub bot_last_activity_ms: HashMap<BotId, i64>,
+    pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+    pub bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>>,
     pub room_previews: HashMap<String, String>,
     pub room_unread_counts: HashMap<String, usize>,
 
@@ -579,11 +582,11 @@ pub struct BotSpaceSnapshot {
     pub mention_sessions: Vec<BotMentionSessionChoice>,
     /// Predicted next user input for the active Direct Bot when idle.
     pub direct_predicted_input: Option<BotPredictedInput>,
-    /// Staged composer attachments keyed by scope (`"bot:{id}"` / `"room:{id}"`).
+    /// Staged composer attachments keyed by scope (`"bot:{id}:session:{sid}"` / `"bot:{id}"` / `"room:{id}"`).
     pub composer_attachments: HashMap<String, Vec<MessageAttachment>>,
-    /// Per-scope composer text drafts keyed by scope (`"bot:{id}"` / `"room:{id}"`).
+    /// Per-scope composer text drafts keyed by scope (`"bot:{id}:session:{sid}"` / `"bot:{id}"` / `"room:{id}"`).
     pub composer_drafts: HashMap<String, String>,
-    /// Pre-send queued messages keyed by scope (`"bot:{id}"` / `"room:{id}"`).
+    /// Pre-send queued messages keyed by scope (`"bot:{id}:session:{sid}"` / `"bot:{id}"` / `"room:{id}"`).
     pub composer_queue: HashMap<String, Vec<BotComposerQueueItem>>,
     /// Scope keys whose pre-send queue auto-drain is currently paused (after Stop).
     pub composer_queue_paused: Vec<String>,
@@ -598,13 +601,72 @@ impl BotSpaceSnapshot {
         format!("bot:{}", bot_id.as_str())
     }
 
+    pub fn bot_session_scope_key(bot_id: &BotId, session_id: &VibexSessionId) -> String {
+        format!("bot:{}:session:{}", bot_id.as_str(), session_id.as_str())
+    }
+
+    pub fn parse_bot_scope_key(scope_key: &str) -> Option<(BotId, Option<VibexSessionId>)> {
+        let rest = scope_key.strip_prefix("bot:")?;
+        if let Some((bot_raw, session_raw)) = rest.split_once(":session:") {
+            let bot_id = BotId::parse(bot_raw).ok()?;
+            let session_id = VibexSessionId::parse(session_raw).ok()?;
+            Some((bot_id, Some(session_id)))
+        } else {
+            let bot_id = BotId::parse(rest).ok()?;
+            Some((bot_id, None))
+        }
+    }
+
     pub fn room_scope_key(room_id: &str) -> String {
         format!("room:{room_id}")
+    }
+
+    /// Returns the currently selected direct topic session for `bot_id`,
+    /// falling back to the Bot's fixed default `home_session_id`.
+    pub fn active_session_id_for(&self, bot_id: &BotId) -> Option<VibexSessionId> {
+        self.selected_session_by_bot
+            .get(bot_id)
+            .cloned()
+            .or_else(|| {
+                self.statuses
+                    .iter()
+                    .find(|s| &s.bot.id == bot_id)
+                    .and_then(|s| s.bot.home_session_id.clone())
+            })
+    }
+
+    /// Returns the composer scope key for `bot_id`'s currently selected topic
+    /// (`"bot:{bot_id}:session:{session_id}"`, or `"bot:{bot_id}"` if no session
+    /// exists yet).
+    pub fn direct_scope_key_for(&self, bot_id: &BotId) -> String {
+        match self.active_session_id_for(bot_id) {
+            Some(sid) => Self::bot_session_scope_key(bot_id, &sid),
+            None => Self::bot_scope_key(bot_id),
+        }
+    }
+
+    /// Returns all known direct topics for `bot_id` (pinned main topic first,
+    /// followed by active sub-topics and archived sub-topics).
+    pub fn topics_for_bot(&self, bot_id: &BotId) -> &[BotHomeSessionSummary] {
+        if let Some(topics) = self.bot_topics.get(bot_id)
+            && !topics.is_empty()
+        {
+            return topics.as_slice();
+        }
+        if matches!(&self.target, BotSpaceViewTarget::Bot(active) if active == bot_id) {
+            return self.direct_home_sessions.as_slice();
+        }
+        &[]
     }
 
     /// Returns true if an outbound direct send is currently in flight for `bot_id`.
     pub fn is_sending_bot(&self, bot_id: &BotId) -> bool {
         self.sending_bot_ids.iter().any(|id| id == bot_id)
+    }
+
+    /// Returns true if an outbound direct send is currently in flight for `session_id`.
+    pub fn is_sending_session(&self, session_id: &VibexSessionId) -> bool {
+        self.sending_session_ids.iter().any(|id| id == session_id)
     }
 
     /// Returns true if an outbound room send is currently in flight for `room_id`.
@@ -622,11 +684,45 @@ impl BotSpaceSnapshot {
                 .any(|reply| reply.room_id == room_id)
     }
 
-    /// Returns true when the 1:1 direct chat with `bot_id` is actively generating
-    /// a reply. Deliberately ignores in-flight sends to other Bots/Rooms and
-    /// room-thread or background-worker activity when the host reports the home
-    /// direct session state (`direct_session_running`).
+    /// Returns true when the specific direct topic `session_id` of `bot_id` is
+    /// actively generating a reply, completely isolated from sibling topics.
+    pub fn is_direct_session_generating(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+        status: &BotStatusSnapshot,
+    ) -> bool {
+        if let Some(sid) = session_id {
+            if self.is_sending_session(sid) {
+                return true;
+            }
+            if matches!(&self.target, BotSpaceViewTarget::Bot(active) if active == bot_id)
+                && self.active_session_id_for(bot_id).as_ref() == Some(sid)
+                && let Some(running) = self.direct_session_running
+            {
+                return running;
+            }
+            if let Some(topic) = self
+                .topics_for_bot(bot_id)
+                .iter()
+                .find(|topic| &topic.session_id == sid)
+            {
+                return matches!(
+                    topic.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                );
+            }
+            return false;
+        }
+        self.is_direct_bot_generating(bot_id, status)
+    }
+
+    /// Returns true when the active direct topic of `bot_id` is actively
+    /// generating a reply.
     pub fn is_direct_bot_generating(&self, bot_id: &BotId, status: &BotStatusSnapshot) -> bool {
+        if let Some(active_sid) = self.active_session_id_for(bot_id) {
+            return self.is_direct_session_generating(bot_id, Some(&active_sid), status);
+        }
         if self.is_sending_bot(bot_id) {
             return true;
         }
@@ -668,6 +764,30 @@ impl BotSpaceSnapshot {
 #[derive(Debug, Clone)]
 pub enum BotSpaceCommand {
     SelectBot(BotId),
+    SelectBotTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    CreateDirectTopic {
+        bot_id: BotId,
+        title: Option<String>,
+    },
+    RenameDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        title: String,
+    },
+    ArchiveDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    },
+    ForkBtwToTopic {
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    },
     SelectRoom(String),
     OpenNewGroup,
     OpenCreateBot,
@@ -714,11 +834,15 @@ pub enum BotSpaceCommand {
 
     SendDirectMessage {
         bot_id: BotId,
+        session_id: Option<VibexSessionId>,
         text: String,
         attachments: Vec<MessageAttachment>,
         desired_runtime: Option<SessionRuntimeSelection>,
     },
-    StopDirectBot(BotId),
+    StopDirectBot {
+        bot_id: BotId,
+        session_id: Option<VibexSessionId>,
+    },
     StartFreshChat(BotId),
     SwitchHomeSession {
         bot_id: BotId,
@@ -853,9 +977,13 @@ pub enum BotSpaceCommand {
     RefreshTodayDigest(BotId),
     AskBtw {
         bot_id: BotId,
+        session_id: Option<VibexSessionId>,
         question: String,
     },
-    ClearBtw,
+    ClearBtw {
+        bot_id: Option<BotId>,
+        session_id: Option<VibexSessionId>,
+    },
     CollaborateWithBot {
         from_bot_id: BotId,
         to_bot_id: BotId,
@@ -1271,5 +1399,115 @@ mod tests {
             clamp_bot_inspector_width(f32::NAN, 1200.0),
             DEFAULT_BOT_INSPECTOR_WIDTH
         );
+    }
+
+    #[test]
+    fn bot_session_scope_keys_and_topic_generating_state_are_isolated() {
+        let bot_id = BotId::parse("bot_alpha").unwrap();
+        let main_sid = VibexSessionId::parse("session_main").unwrap();
+        let topic_sid = VibexSessionId::parse("session_topic").unwrap();
+
+        let scoped = BotSpaceSnapshot::bot_session_scope_key(&bot_id, &topic_sid);
+        assert_eq!(scoped, "bot:bot_alpha:session:session_topic");
+        assert_eq!(
+            BotSpaceSnapshot::parse_bot_scope_key(&scoped),
+            Some((bot_id.clone(), Some(topic_sid.clone())))
+        );
+        assert_eq!(
+            BotSpaceSnapshot::parse_bot_scope_key(&BotSpaceSnapshot::bot_scope_key(&bot_id)),
+            Some((bot_id.clone(), None))
+        );
+        assert_eq!(BotSpaceSnapshot::parse_bot_scope_key("room:r1"), None);
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_sid.clone());
+        snap.sending_session_ids.push(main_sid.clone());
+        snap.bot_topics.insert(
+            bot_id.clone(),
+            vec![
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: main_sid.clone(),
+                    title: "Main".to_string(),
+                    is_home: true,
+                    message_count: 2,
+                    preview: None,
+                    updated_at_ms: 200,
+                    created_at_ms: 100,
+                    state: AgentSessionState::Running,
+                    unread_count: 1,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_sid.clone(),
+                    title: "PR Review".to_string(),
+                    is_home: false,
+                    message_count: 1,
+                    preview: None,
+                    updated_at_ms: 300,
+                    created_at_ms: 150,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                },
+            ],
+        );
+
+        assert_eq!(snap.active_session_id_for(&bot_id), Some(topic_sid.clone()));
+        assert_eq!(snap.direct_scope_key_for(&bot_id), scoped);
+
+        let dummy_status = BotStatusSnapshot {
+            bot: vibex_core::BotRecord {
+                id: bot_id.clone(),
+                slug: "alpha".to_string(),
+                name: "Alpha".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(main_sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Working,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".to_string(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        };
+
+        assert!(snap.is_direct_session_generating(&bot_id, Some(&main_sid), &dummy_status));
+        assert!(!snap.is_direct_session_generating(&bot_id, Some(&topic_sid), &dummy_status));
+        assert!(!snap.is_direct_bot_generating(&bot_id, &dummy_status));
     }
 }

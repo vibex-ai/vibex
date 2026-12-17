@@ -1970,6 +1970,42 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn create_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn rename_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+        _title: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn archive_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+        _archived: bool,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn fork_btw_to_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _source_session_id: VibexSessionId,
+        _question: String,
+        _answer: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
     fn list_home_sessions(
         &self,
         _bot_id: vibex_core::BotId,

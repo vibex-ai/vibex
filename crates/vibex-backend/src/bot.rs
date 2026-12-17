@@ -52,6 +52,34 @@ pub trait BotBackend: BackendBound {
         session_id: VibexSessionId,
     ) -> BackendFuture<'_, AgentSession>;
 
+    fn create_direct_topic(
+        &self,
+        bot_id: BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn rename_direct_topic(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        title: String,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn archive_direct_topic(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn fork_btw_to_topic(
+        &self,
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    ) -> BackendFuture<'_, AgentSession>;
+
     fn list_home_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotHomeSessionSummary>>;
 
     fn list_bot_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotSessionLink>>;

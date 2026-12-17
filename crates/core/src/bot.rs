@@ -852,12 +852,24 @@ pub struct BotHomeSessionSummary {
     pub is_home: bool,
     #[serde(default)]
     pub title: String,
+    #[serde(default = "default_bot_home_session_state")]
+    pub state: AgentSessionState,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub pending_attention_count: u32,
     #[serde(default)]
     pub message_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+}
+
+fn default_bot_home_session_state() -> AgentSessionState {
+    AgentSessionState::Idle
 }
 
 /// Human-facing work item status owned by a Bot.
@@ -2061,6 +2073,27 @@ pub enum RemoteBotAction {
         bot_id: BotId,
         session_id: VibexSessionId,
     },
+    CreateDirectTopic {
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    RenameDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        title: String,
+    },
+    ArchiveDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    },
+    ForkBtwToTopic {
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    },
     ListBotSessions {
         bot_id: BotId,
     },
@@ -2481,20 +2514,72 @@ mod tests {
             }
             .is_mutation()
         );
+        assert!(
+            RemoteBotAction::CreateDirectTopic {
+                bot_id: b1.clone(),
+                title: Some("CI Debug".to_string()),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::RenameDirectTopic {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+                title: "Release Triage".to_string(),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::ArchiveDirectTopic {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+                archived: true,
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::ForkBtwToTopic {
+                bot_id: b1.clone(),
+                source_session_id: sid.clone(),
+                question: "Why did it fail?".to_string(),
+                answer: "Lock contention.".to_string(),
+            }
+            .is_mutation()
+        );
 
         let summary = BotHomeSessionSummary {
-            bot_id: b1,
-            session_id: sid,
+            bot_id: b1.clone(),
+            session_id: sid.clone(),
             is_home: true,
             title: "Alpha Home".to_string(),
+            state: AgentSessionState::Running,
+            unread_count: 2,
+            pending_attention_count: 1,
             message_count: 42,
             preview: Some("Last discussion summary".to_string()),
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
+            archived_at_ms: None,
         };
         let decoded_summary: BotHomeSessionSummary =
             serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
         assert_eq!(decoded_summary, summary);
+
+        // Backwards compatibility: legacy payloads omitting new topic metadata deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "botId": b1.as_str(),
+            "sessionId": sid.as_str(),
+            "isHome": false,
+            "title": "Legacy Topic",
+            "messageCount": 3,
+            "createdAtMs": 1000,
+            "updatedAtMs": 2000
+        });
+        let legacy_decoded: BotHomeSessionSummary = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_decoded.state, AgentSessionState::Idle);
+        assert_eq!(legacy_decoded.unread_count, 0);
+        assert_eq!(legacy_decoded.pending_attention_count, 0);
+        assert_eq!(legacy_decoded.archived_at_ms, None);
     }
 
     #[test]

@@ -171,10 +171,17 @@ fn resolve_main_stage_key(snap: &BotSpaceSnapshot) -> MainStageKey {
     }
 }
 
-fn scope_key_for_stage(key: &MainStageKey) -> Option<String> {
-    match key {
-        MainStageKey::DirectChat(bot_id) => Some(BotSpaceSnapshot::bot_scope_key(bot_id)),
-        MainStageKey::RoomChat(room_id) => Some(BotSpaceSnapshot::room_scope_key(room_id)),
+fn resolve_active_draft_scope_key(snap: &BotSpaceSnapshot) -> Option<String> {
+    if snap.creating_bot.is_some() {
+        return None;
+    }
+    match &snap.target {
+        BotSpaceViewTarget::Bot(bot_id) if snap.statuses.iter().any(|s| &s.bot.id == bot_id) => {
+            Some(snap.direct_scope_key_for(bot_id))
+        }
+        BotSpaceViewTarget::Room(room_id) if snap.rooms.iter().any(|r| &r.id == room_id) => {
+            Some(BotSpaceSnapshot::room_scope_key(room_id))
+        }
         _ => None,
     }
 }
@@ -235,8 +242,7 @@ pub fn BotMainRoot() -> impl IntoElement {
             }),
     );
 
-    let initial_stage_key = snapshot.with_untracked(resolve_main_stage_key);
-    let initial_draft_scope = scope_key_for_stage(&initial_stage_key);
+    let initial_draft_scope = snapshot.with_untracked(resolve_active_draft_scope_key);
     let initial_composer_text = initial_draft_scope
         .as_deref()
         .map(|scope| snapshot.with_untracked(|s| s.composer_draft_for(scope).to_string()))
@@ -289,6 +295,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     });
 
     let stage_key = computed(move || snapshot.with(resolve_main_stage_key));
+    let draft_scope_key = computed(move || snapshot.with(resolve_active_draft_scope_key));
     let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
 
     // Sync persisted inspector width from host snapshots when not actively dragging.
@@ -304,71 +311,75 @@ pub fn BotMainRoot() -> impl IntoElement {
         }
     });
 
-    // Reset transient composer overlays, swap per-scope drafts, and clear stale
-    // bubble selection when switching between Bot/Group stages; also clear
-    // Create Bot wizard state after a successful creation finishes.
+    // Reset transient composer overlays, swap per-(bot_id, session_id) / room
+    // drafts, and clear stale bubble selection when switching stages or parallel
+    // direct topics; also clear Create Bot wizard state after creation finishes.
     let bridge_stage_switch = bridge.clone();
     effect(move || {
         let next_key = stage_key.get();
+        let next_scope = draft_scope_key.get();
         let prev_key = last_stage_key.with(|slot| slot.replace(next_key.clone()));
-        if prev_key.as_ref() != Some(&next_key) {
-            if matches!(prev_key, Some(MainStageKey::CreatingBot))
-                && snapshot.with_untracked(|s| s.action_error.is_none())
-            {
-                create_signals.reset();
-            }
-            if prev_key.is_some() {
-                bridge_stage_switch.clear_active_bubble_selection();
+        let stage_changed = prev_key.as_ref() != Some(&next_key);
+        let prev_scope = active_draft_scope.with(|slot| slot.clone());
+        let scope_changed = prev_scope != next_scope;
 
-                let prev_scope = active_draft_scope.with(|slot| slot.clone());
-                let next_scope = scope_key_for_stage(&next_key);
-                if prev_scope != next_scope {
-                    let current_text = composer_text.get_untracked();
-                    if let Some(prev_scope_key) = prev_scope {
-                        let changed = draft_cache.with(|cache| {
-                            let prev_saved =
-                                cache.get(&prev_scope_key).map(String::as_str).unwrap_or("");
-                            if prev_saved == current_text {
-                                false
-                            } else {
-                                // Keep an explicit empty entry when cleared so a
-                                // stale host snapshot cannot resurrect the old draft.
-                                cache.insert(prev_scope_key.clone(), current_text.clone());
-                                true
-                            }
-                        });
-                        if changed {
-                            bridge_stage_switch
-                                .update_latest_composer_draft(&prev_scope_key, &current_text);
-                            bridge_stage_switch.send(BotSpaceCommand::SetComposerDraft {
-                                scope_key: prev_scope_key,
-                                text: current_text,
-                            });
+        if stage_changed
+            && matches!(prev_key, Some(MainStageKey::CreatingBot))
+            && snapshot.with_untracked(|s| s.action_error.is_none())
+        {
+            create_signals.reset();
+        }
+
+        if prev_key.is_some() && (stage_changed || scope_changed) {
+            bridge_stage_switch.clear_active_bubble_selection();
+
+            if scope_changed {
+                let current_text = composer_text.get_untracked();
+                if let Some(prev_scope_key) = prev_scope {
+                    let changed = draft_cache.with(|cache| {
+                        let prev_saved =
+                            cache.get(&prev_scope_key).map(String::as_str).unwrap_or("");
+                        if prev_saved == current_text {
+                            false
+                        } else {
+                            // Keep an explicit empty entry when cleared so a
+                            // stale host snapshot cannot resurrect the old draft.
+                            cache.insert(prev_scope_key.clone(), current_text.clone());
+                            true
                         }
-                    }
-                    active_draft_scope.with(|slot| *slot = next_scope.clone());
-                    let next_text = next_scope
-                        .as_deref()
-                        .map(|scope| {
-                            draft_cache.with(|cache| {
-                                cache.get(scope).cloned().unwrap_or_else(|| {
-                                    snapshot
-                                        .with_untracked(|s| s.composer_draft_for(scope).to_string())
-                                })
-                            })
-                        })
-                        .unwrap_or_default();
-                    if composer_text.get_untracked() != next_text {
-                        composer_text.set(next_text);
+                    });
+                    if changed {
+                        bridge_stage_switch
+                            .update_latest_composer_draft(&prev_scope_key, &current_text);
+                        bridge_stage_switch.send(BotSpaceCommand::SetComposerDraft {
+                            scope_key: prev_scope_key,
+                            text: current_text,
+                        });
                     }
                 }
+                active_draft_scope.with(|slot| *slot = next_scope.clone());
+                let next_text = next_scope
+                    .as_deref()
+                    .map(|scope| {
+                        draft_cache.with(|cache| {
+                            cache.get(scope).cloned().unwrap_or_else(|| {
+                                snapshot.with_untracked(|s| s.composer_draft_for(scope).to_string())
+                            })
+                        })
+                    })
+                    .unwrap_or_default();
+                if composer_text.get_untracked() != next_text {
+                    composer_text.set(next_text);
+                }
+            }
 
-                reply_quote.set(None);
-                bubble_context_menu.set(None);
-                quick_menu_open.set(false);
-                runtime_menu_open.set(false);
-                history_menu_open.set(false);
-                chat_runtime_picker.reset();
+            reply_quote.set(None);
+            bubble_context_menu.set(None);
+            quick_menu_open.set(false);
+            runtime_menu_open.set(false);
+            history_menu_open.set(false);
+            chat_runtime_picker.reset();
+            if stage_changed {
                 inspector_signals.runtime_edit_open.set(false);
                 inspector_resizing.set(false);
                 new_group_title_focused.set(false);
