@@ -67,10 +67,22 @@ const DEFAULT_FEEDBACK_HOLD: Duration = Duration::from_secs(1);
 const MIN_FEEDBACK_HOLD: Duration = Duration::from_millis(100);
 const MAX_FEEDBACK_HOLD: Duration = Duration::from_secs(60);
 
-/// Live events queued for one peer past which its `agent_session` events
-/// collapse into per-session "behind" markers.
+/// Live events queued for one peer past which the lane collapses: its
+/// `agent_session` events into per-session "behind" markers, and its other
+/// events and resync notices to what the device needs to recover (see
+/// [`PeerPacing::collapse_live`]).
+///
+/// Must stay above the most timeline items one subscription's replay sends
+/// (`vibex_core::REMOTE_REPLAY_MAX_ITEMS`, 128, from the replay caches in
+/// #61 P3), so that a whole replay arriving at once never trips the collapse
+/// and is undone into a "behind" marker. Once both are on the same branch, a
+/// `const` assertion can tie the two together.
 pub(crate) const LIVE_COLLAPSE_FRAMES: usize = 256;
 pub(crate) const LIVE_COLLAPSE_BYTES: usize = 2 * MIB as usize;
+/// The newest `agent_notification` events a collapse keeps; older ones are
+/// dropped, as the gateway drops the notifications its own queue lagged on.
+/// The gap in their sequence still tells the device.
+pub(crate) const LIVE_KEPT_NOTIFICATIONS: usize = 16;
 /// Background invalidations queued for one peer past which they collapse to
 /// one per channel.
 pub(crate) const BACKGROUND_COLLAPSE_FRAMES: usize = 32;
@@ -428,6 +440,7 @@ enum FlowMode {
 /// Counters a test or a log line can read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PeerPacingStats {
+    pub live_collapses: u64,
     pub live_events_collapsed: u64,
     pub behind_markers: u64,
     pub background_events_collapsed: u64,
@@ -449,6 +462,11 @@ pub(crate) struct PeerPacing {
     /// or an acknowledgement that released something.
     last_progress: Instant,
     intake: Arc<PeerIntake>,
+    /// Size past which each event lane collapses next: never below its
+    /// threshold, and twice what the last collapse left, so collapsing is
+    /// amortised constant work per queued event.
+    live_collapse_at: (usize, usize),
+    background_collapse_at: (usize, usize),
     last_served: u64,
     stats: PeerPacingStats,
 }
@@ -484,6 +502,8 @@ impl PeerPacing {
             window_frames: pacing.window_frames,
             last_progress: now,
             intake: Arc::new(PeerIntake::default()),
+            live_collapse_at: (LIVE_COLLAPSE_FRAMES, LIVE_COLLAPSE_BYTES),
+            background_collapse_at: (BACKGROUND_COLLAPSE_FRAMES, BACKGROUND_COLLAPSE_BYTES),
             last_served: 0,
             stats: PeerPacingStats::default(),
         }
@@ -567,18 +587,21 @@ impl PeerPacing {
         let lane = self.classify(&message);
         let bytes = estimate_sealed_bytes(&message);
         self.push(lane, message, bytes, false);
+        let over = |at: (usize, usize)| {
+            self.lanes[lane.index()].len() > at.0 || self.lane_bytes[lane.index()] > at.1
+        };
         match lane {
-            Lane::Live
-                if self.lanes[lane.index()].len() > LIVE_COLLAPSE_FRAMES
-                    || self.lane_bytes[lane.index()] > LIVE_COLLAPSE_BYTES =>
-            {
+            Lane::Live if over(self.live_collapse_at) => {
                 self.collapse_live();
+                self.live_collapse_at =
+                    self.next_collapse_at(Lane::Live, (LIVE_COLLAPSE_FRAMES, LIVE_COLLAPSE_BYTES));
             }
-            Lane::BackgroundEvents
-                if self.lanes[lane.index()].len() > BACKGROUND_COLLAPSE_FRAMES
-                    || self.lane_bytes[lane.index()] > BACKGROUND_COLLAPSE_BYTES =>
-            {
+            Lane::BackgroundEvents if over(self.background_collapse_at) => {
                 self.collapse_background();
+                self.background_collapse_at = self.next_collapse_at(
+                    Lane::BackgroundEvents,
+                    (BACKGROUND_COLLAPSE_FRAMES, BACKGROUND_COLLAPSE_BYTES),
+                );
             }
             _ => {}
         }
@@ -600,107 +623,57 @@ impl PeerPacing {
         });
     }
 
+    fn next_collapse_at(&self, lane: Lane, floor: (usize, usize)) -> (usize, usize) {
+        (
+            floor
+                .0
+                .max(self.lanes[lane.index()].len().saturating_mul(2)),
+            floor.1.max(self.lane_bytes[lane.index()].saturating_mul(2)),
+        )
+    }
+
     fn take_lane(&mut self, lane: Lane) -> VecDeque<Queued> {
         let taken = std::mem::take(&mut self.lanes[lane.index()]);
         self.lane_bytes[lane.index()] = 0;
         taken
     }
 
-    /// Replaces every queued `agent_session` event with one marker per
-    /// session. The marker carries the outer sequence of the last event it
-    /// replaces, so the device's cursor sees the gap and asks for the
-    /// catch-up it asks for on any gap; its payload names the session and the
-    /// timeline sequence to catch up after. Notifications, other live
-    /// channels and resync notices stay as they were.
+    /// Collapses the live lane to what the device needs to recover from
+    /// everything in it, in one pass:
+    ///
+    /// - `agent_session` events become one marker per session. The marker
+    ///   carries the outer sequence of the last event it replaces, so the
+    ///   device's cursor sees the gap and asks for the catch-up it asks for
+    ///   on any gap; its payload names the session and the timeline sequence
+    ///   to catch up after. A marker from an earlier collapse folds in.
+    /// - `ResyncRequired` notices keep the latest per domain.
+    /// - `agent_notification` events keep the newest
+    ///   [`LIVE_KEPT_NOTIFICATIONS`].
+    /// - Any other channel (`runtime`, `terminal`, ...) keeps its latest
+    ///   event, without payload when it stands for more than one: a
+    ///   payload-less live event is a lag on that domain, which the device
+    ///   answers by refetching it.
+    ///
+    /// If so many sessions were live that their markers alone are a backlog
+    /// (over half the threshold), the markers fold into one for the whole
+    /// domain (no session named), which the device answers with a full
+    /// timeline refetch. What survives keeps its order.
     fn collapse_live(&mut self) {
-        struct Behind {
-            generation: u64,
-            last_outer_sequence: u64,
-            after_sequence: Option<u64>,
-            skipped: u64,
+        let items: Vec<Queued> = self.take_lane(Lane::Live).into();
+        let (mut kept, mut skipped, mut markers) = collapse_live_items(items, false);
+        if kept.len() > LIVE_COLLAPSE_FRAMES / 2 {
+            let (whole, more_skipped, whole_markers) = collapse_live_items(kept, true);
+            kept = whole;
+            skipped += more_skipped;
+            markers = whole_markers;
         }
-        let mut kept = VecDeque::new();
-        let mut behind: Vec<(Option<VibexSessionId>, Behind)> = Vec::new();
-        let mut skipped_total = 0_u64;
-        for queued in self.take_lane(Lane::Live) {
-            let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = &queued.message
-            else {
-                kept.push_back(queued);
-                continue;
-            };
-            if event.channel != "agent_session" {
-                kept.push_back(queued);
-                continue;
-            }
-            // A marker from an earlier collapse folds into the new one.
-            let (session_id, after_sequence, skipped) =
-                match RemoteRelayBehindV1::from_payload(event.payload.as_ref()) {
-                    Some(marker) => (
-                        marker.session_id,
-                        marker.after_sequence,
-                        marker.skipped_events,
-                    ),
-                    None => {
-                        skipped_total += 1;
-                        match timeline_position(event) {
-                            Some((session_id, sequence)) => {
-                                (Some(session_id), Some(sequence.saturating_sub(1)), 1)
-                            }
-                            None => (None, None, 1),
-                        }
-                    }
-                };
-            let index = match behind.iter().position(|(id, _)| *id == session_id) {
-                Some(index) => index,
-                None => {
-                    behind.push((
-                        session_id,
-                        Behind {
-                            generation: event.generation,
-                            last_outer_sequence: event.sequence,
-                            after_sequence,
-                            skipped: 0,
-                        },
-                    ));
-                    behind.len() - 1
-                }
-            };
-            let entry = &mut behind[index].1;
-            entry.generation = event.generation;
-            entry.last_outer_sequence = entry.last_outer_sequence.max(event.sequence);
-            entry.skipped += skipped;
-        }
-        // Markers keep their sequences ascending; nothing else in the lane is
-        // on this channel any more, so their place among the rest is free.
-        behind.sort_by_key(|(_, entry)| entry.last_outer_sequence);
-        let markers = behind.len() as u64;
-        for (session_id, entry) in behind {
-            let payload = RemoteRelayBehindV1 {
-                session_id,
-                after_sequence: entry.after_sequence,
-                skipped_events: entry.skipped,
-            }
-            .to_payload();
-            kept.push_back(Queued {
-                message: RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(RemoteEventV2 {
-                    event_id: EventId::new(),
-                    channel: "agent_session".to_string(),
-                    generation: entry.generation,
-                    sequence: entry.last_outer_sequence,
-                    correlation_id: None,
-                    payload: Some(payload),
-                    emitted_at_ms: unix_timestamp_ms(),
-                })),
-                bytes: 0,
-                intake: false,
-            });
-        }
-        self.restore_lane(Lane::Live, kept);
-        self.stats.live_events_collapsed += skipped_total;
+        self.restore_lane(Lane::Live, kept.into());
+        self.stats.live_collapses += 1;
+        self.stats.live_events_collapsed += skipped;
         self.stats.behind_markers += markers;
-        if skipped_total > 0 {
+        if skipped > 0 {
             tracing::info!(
-                skipped = skipped_total,
+                skipped,
                 markers,
                 "relay pacer collapsed live events for a slow peer"
             );
@@ -883,6 +856,155 @@ impl PeerPacing {
     }
 }
 
+/// One pass of [`PeerPacing::collapse_live`] over `items`, in linear time.
+/// `whole_domain`: every `agent_session` event folds into one marker that
+/// names no session. Returns what is kept, in order, the timeline events it
+/// replaced (markers folding in do not count again), and the markers made.
+fn collapse_live_items(items: Vec<Queued>, whole_domain: bool) -> (Vec<Queued>, u64, u64) {
+    struct Behind {
+        position: usize,
+        generation: u64,
+        last_outer_sequence: u64,
+        after_sequence: Option<u64>,
+        skipped: u64,
+    }
+    struct Latest {
+        position: usize,
+        queued: Queued,
+        count: usize,
+    }
+    let mut kept: Vec<(usize, Queued)> = Vec::new();
+    let mut behind: HashMap<Option<VibexSessionId>, Behind> = HashMap::new();
+    let mut resyncs: HashMap<String, (usize, Queued)> = HashMap::new();
+    let mut channels: HashMap<String, Latest> = HashMap::new();
+    let mut notifications: VecDeque<(usize, Queued)> = VecDeque::new();
+    let mut skipped_total = 0_u64;
+    for (position, queued) in items.into_iter().enumerate() {
+        let event = match &queued.message {
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) => event,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::ResyncRequired(resync),
+            )) => {
+                resyncs.insert(resync.domain.clone(), (position, queued));
+                continue;
+            }
+            _ => {
+                kept.push((position, queued));
+                continue;
+            }
+        };
+        match event.channel.as_str() {
+            "agent_session" => {}
+            "agent_notification" => {
+                notifications.push_back((position, queued));
+                if notifications.len() > LIVE_KEPT_NOTIFICATIONS {
+                    notifications.pop_front();
+                }
+                continue;
+            }
+            _ => {
+                match channels.get_mut(&event.channel) {
+                    Some(latest) => {
+                        latest.position = position;
+                        latest.count += 1;
+                        latest.queued = queued;
+                    }
+                    None => {
+                        channels.insert(
+                            event.channel.clone(),
+                            Latest {
+                                position,
+                                queued,
+                                count: 1,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+        let (session_id, after_sequence, skipped) =
+            match RemoteRelayBehindV1::from_payload(event.payload.as_ref()) {
+                Some(marker) => (
+                    marker.session_id,
+                    marker.after_sequence,
+                    marker.skipped_events,
+                ),
+                None => {
+                    skipped_total += 1;
+                    match timeline_position(event) {
+                        Some((session_id, sequence)) => {
+                            (Some(session_id), Some(sequence.saturating_sub(1)), 1)
+                        }
+                        None => (None, None, 1),
+                    }
+                }
+            };
+        let (session_id, after_sequence) = if whole_domain {
+            (None, None)
+        } else {
+            (session_id, after_sequence)
+        };
+        let entry = behind.entry(session_id).or_insert(Behind {
+            position,
+            generation: event.generation,
+            last_outer_sequence: event.sequence,
+            after_sequence,
+            skipped: 0,
+        });
+        entry.position = position;
+        entry.generation = event.generation;
+        entry.last_outer_sequence = entry.last_outer_sequence.max(event.sequence);
+        entry.skipped += skipped;
+    }
+    let markers = behind.len() as u64;
+    for (session_id, entry) in behind {
+        let payload = RemoteRelayBehindV1 {
+            session_id,
+            after_sequence: entry.after_sequence,
+            skipped_events: entry.skipped,
+        }
+        .to_payload();
+        kept.push((
+            entry.position,
+            Queued {
+                message: RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(RemoteEventV2 {
+                    event_id: EventId::new(),
+                    channel: "agent_session".to_string(),
+                    generation: entry.generation,
+                    sequence: entry.last_outer_sequence,
+                    correlation_id: None,
+                    payload: Some(payload),
+                    emitted_at_ms: unix_timestamp_ms(),
+                })),
+                bytes: 0,
+                intake: false,
+            },
+        ));
+    }
+    kept.extend(resyncs.into_values());
+    kept.extend(notifications);
+    for latest in channels.into_values() {
+        let mut queued = latest.queued;
+        if latest.count > 1
+            && let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) =
+                &mut queued.message
+        {
+            event.payload = None;
+            queued.bytes = 0;
+        }
+        kept.push((latest.position, queued));
+    }
+    // Each survivor sits where the last item it stands for sat, so every
+    // channel's sequences stay ascending.
+    kept.sort_unstable_by_key(|(position, _)| *position);
+    (
+        kept.into_iter().map(|(_, queued)| queued).collect(),
+        skipped_total,
+        markers,
+    )
+}
+
 /// The session and timeline sequence an `agent_session` event carries.
 fn timeline_position(event: &RemoteEventV2) -> Option<(VibexSessionId, u64)> {
     let payload = event.payload.as_ref()?;
@@ -900,8 +1022,8 @@ fn timeline_position(event: &RemoteEventV2) -> Option<(VibexSessionId, u64)> {
 mod tests {
     use super::*;
     use vibex_core::{
-        RemoteFlowAckTracker, RemoteOperationKind, RemotePing, RemoteRpcResponseV2,
-        RemoteRpcResultMetadata, RemoteTimeoutClass,
+        RemoteFlowAckTracker, RemoteOperationKind, RemotePing, RemoteResyncRequired,
+        RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteTimeoutClass,
     };
 
     fn official_limits() -> RelayAdvertisedLimits {
@@ -1422,6 +1544,103 @@ mod tests {
             .filter(|(_, behind)| behind.session_id.as_ref() == Some(b))
             .map(|(_, behind)| behind.skipped_events)
             .sum()
+    }
+
+    fn resync(domain: &str) -> RelayRemoteOutbound {
+        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+            RemoteControlMessageV2::ResyncRequired(RemoteResyncRequired {
+                domain: domain.to_string(),
+                generation: 3,
+                reason: "live event queue lagged".to_string(),
+                authoritative_operation: domain.to_string(),
+            }),
+        ))
+    }
+
+    /// A paused or slow peer flooded on every live channel, not only
+    /// `agent_session`: the lane stays bounded, collapsing is amortised
+    /// constant work per event (a collapse leaves at most half the
+    /// threshold, so the next one is at least that many events away), and
+    /// each channel keeps what its device needs to recover, in order.
+    #[test]
+    fn a_live_flood_on_any_channel_stays_bounded_and_collapses_in_linear_time() {
+        const EVENTS: usize = 20_000;
+        let mut peer = acked_peer(MIB);
+        let sessions: Vec<VibexSessionId> = (0..4).map(|_| VibexSessionId::new()).collect();
+        for index in 0..EVENTS {
+            let sequence = index as u64 + 1;
+            let message = match index % 5 {
+                0 => event("runtime", sequence, Some(serde_json::json!({ "n": index }))),
+                1 => event(
+                    "agent_notification",
+                    sequence,
+                    Some(serde_json::json!({ "n": index })),
+                ),
+                2 => resync("agent_session"),
+                3 => event("terminal", sequence, None),
+                _ => timeline(&sessions[index % 4], sequence, sequence),
+            };
+            assert_eq!(peer.enqueue(message), Lane::Live);
+            assert!(peer.lanes[Lane::Live.index()].len() <= LIVE_COLLAPSE_FRAMES);
+        }
+        let stats = peer.stats();
+        assert!(
+            stats.live_collapses <= (EVENTS / (LIVE_COLLAPSE_FRAMES / 2)) as u64,
+            "{} collapses for {EVENTS} events",
+            stats.live_collapses
+        );
+        assert!(stats.live_collapses > 0);
+        let mut last_sequence: HashMap<String, u64> = HashMap::new();
+        let mut runtime_lag = false;
+        let mut notifications = 0;
+        let mut resyncs = 0;
+        for (_, message) in drain(&mut peer) {
+            match message {
+                RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) => {
+                    let previous = last_sequence.insert(event.channel.clone(), event.sequence);
+                    assert!(
+                        previous.is_none_or(|previous| previous < event.sequence),
+                        "{} went back",
+                        event.channel
+                    );
+                    match event.channel.as_str() {
+                        "runtime" => runtime_lag |= event.payload.is_none(),
+                        "agent_notification" => notifications += 1,
+                        _ => {}
+                    }
+                }
+                RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                    RemoteControlMessageV2::ResyncRequired(_),
+                )) => resyncs += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(
+            runtime_lag,
+            "collapsed runtime events read as a runtime lag"
+        );
+        assert!(notifications <= LIVE_KEPT_NOTIFICATIONS + LIVE_COLLAPSE_FRAMES / 5 + 1);
+        assert!(resyncs <= 1 + LIVE_COLLAPSE_FRAMES / 5 + 1);
+    }
+
+    /// More live sessions than markers can reasonably stand for: they fold
+    /// into one marker for the whole domain.
+    #[test]
+    fn live_events_for_too_many_sessions_fold_into_one_domain_marker() {
+        let mut peer = acked_peer(MIB);
+        for index in 0..=LIVE_COLLAPSE_FRAMES as u64 {
+            peer.enqueue(timeline(&VibexSessionId::new(), index + 1, 10));
+        }
+        let queued = drain(&mut peer);
+        assert_eq!(queued.len(), 1);
+        let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = &queued[0].1 else {
+            panic!("a marker event");
+        };
+        let marker = RemoteRelayBehindV1::from_payload(event.payload.as_ref()).unwrap();
+        assert_eq!(marker.session_id, None);
+        assert_eq!(marker.after_sequence, None);
+        assert_eq!(marker.skipped_events, LIVE_COLLAPSE_FRAMES as u64 + 1);
+        assert_eq!(event.sequence, LIVE_COLLAPSE_FRAMES as u64 + 1);
     }
 
     /// What the forwarder does with a frame from the bulk outbound.
