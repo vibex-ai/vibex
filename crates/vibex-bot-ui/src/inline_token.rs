@@ -5,7 +5,7 @@
 //! as interactive colored inline pills across both Bot Markdown replies (final
 //! and streaming) and user message bubbles in Direct and Group chats.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use nsh_base::{
     button,
@@ -15,25 +15,38 @@ use nsh_base::{
     },
 };
 use nsh_core::{element::ImageSrc, prelude::*};
-use vibex_core::{BotAvatar, BotAvatarColor, BotExpressionState, BotStatusSnapshot};
+use vibex_core::{
+    BotAvatar, BotAvatarColor, BotExpressionState, BotStatusSnapshot, MessageAttachment,
+};
 use vibex_ui::{
     bot_avatar::{AvatarRenderPalette, render_bot_avatar_svg},
     inline_token::{
-        InlineScanOptions, InlineToken, InlineTokenKind, KnownInlineEntity, classify_markdown_link,
-        decode_inline_token_url, parse_bot_avatar_color_tag, scan_inline_tokens,
+        InlineScanOptions, InlineToken, InlineTokenKind, KnownInlineEntity, attachment_is_image,
+        classify_attachment, classify_markdown_link, decode_inline_token_url,
+        parse_bot_avatar_color_tag, scan_inline_tokens,
     },
 };
 
 use crate::{
-    bridge::{BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+    bridge::{
+        BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+    },
     icons,
     theme::{SpaceTheme, with_alpha},
 };
 
 pub const INLINE_TOKEN_CUSTOM_NODE: &str = "vibex-inline-token";
+pub const INLINE_ATTACHMENT_CUSTOM_NODE: &str = "vibex-inline-attachment";
+
+/// Thumbnail tile side length (px) above user message bubbles (matches project sessions).
+pub const USER_MESSAGE_ATTACHMENT_TILE_PX: f32 = 64.0;
+/// Gap (px) between adjacent thumbnail tiles above user message bubbles.
+pub const USER_MESSAGE_ATTACHMENT_GAP_PX: f32 = 8.0;
+/// Vertical gap (px) between the thumbnail strip and the user message bubble.
+pub const USER_MESSAGE_ATTACHMENT_BUBBLE_GAP_PX: f32 = 4.0;
 
 /// Precomputed Bot mascot visual metadata for inline `@Bot` token rendering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BotTokenVisual {
     pub id: String,
     pub name: String,
@@ -118,7 +131,7 @@ pub fn semantic_token_color(kind: InlineTokenKind, dark: bool) -> Hsla {
             if dark {
                 rgb(0x4ADE80).into()
             } else {
-                rgb(0x16A34A).into()
+                rgb(0x15803D).into()
             }
         }
         InlineTokenKind::Paste | InlineTokenKind::Command => {
@@ -231,6 +244,76 @@ fn custom_node_for_token(token: &InlineToken) -> CustomNode {
     node
 }
 
+fn attachment_display_label(attachment: &MessageAttachment, locale: BotSpaceLocale) -> String {
+    if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment) {
+        if quote.title.trim().is_empty() {
+            return locale.tr("UI Card", "智能卡片", "智能卡片").to_string();
+        }
+        return quote.title;
+    }
+    let trimmed = attachment.label.trim();
+    if trimmed.is_empty() {
+        if attachment_is_image(attachment) {
+            locale.tr("Image", "图片", "圖片").to_string()
+        } else {
+            locale.tr("Attachment", "附件", "附件").to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn custom_node_for_attachment(
+    attachment: &MessageAttachment,
+    locale: BotSpaceLocale,
+) -> CustomNode {
+    let kind = if vibex_core::parse_ui_surface_quote_attachment(attachment).is_some() {
+        InlineTokenKind::UiSurface
+    } else {
+        classify_attachment(attachment)
+    };
+    let label = attachment_display_label(attachment, locale);
+    let mut node = CustomNode::new(INLINE_ATTACHMENT_CUSTOM_NODE)
+        .with_text(label.clone())
+        .with_attribute("kind", kind.as_str())
+        .with_attribute("label", label);
+    if let Some(uri) = &attachment.uri {
+        node = node.with_attribute("uri", uri.clone());
+    }
+    if let Some(mime_type) = &attachment.mime_type {
+        node = node.with_attribute("mime_type", mime_type.clone());
+    }
+    node
+}
+
+pub fn attachment_from_custom_node(
+    node: &CustomNode,
+) -> Option<(InlineTokenKind, MessageAttachment)> {
+    if node.name != INLINE_ATTACHMENT_CUSTOM_NODE {
+        return None;
+    }
+    let kind = node
+        .attributes
+        .get("kind")
+        .and_then(|s| InlineTokenKind::parse(s))?;
+    let label = node
+        .attributes
+        .get("label")
+        .cloned()
+        .unwrap_or_else(|| node.text.clone());
+    let uri = node.attributes.get("uri").cloned();
+    let mime_type = node.attributes.get("mime_type").cloned();
+    Some((
+        kind,
+        MessageAttachment {
+            label,
+            mime_type,
+            uri,
+            inline_text_offset: None,
+        },
+    ))
+}
+
 pub fn token_from_custom_node(node: &CustomNode) -> Option<InlineToken> {
     if node.name != INLINE_TOKEN_CUSTOM_NODE {
         return None;
@@ -312,6 +395,54 @@ fn render_custom_inline_token(
     surface_fg: Hsla,
     bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    if let Some((kind, attachment)) = attachment_from_custom_node(node) {
+        let raw_color = semantic_token_color(kind, dark);
+        let low_contrast = hsla_contrast_ratio(raw_color, surface_bg) < 3.2;
+        let color = if low_contrast { surface_fg } else { raw_color };
+        let pill_bg = if low_contrast {
+            with_alpha(surface_fg, 0.16)
+        } else {
+            with_alpha(color, 0.14)
+        };
+        let pill_hover_bg = if low_contrast {
+            with_alpha(surface_fg, 0.24)
+        } else {
+            with_alpha(color, 0.22)
+        };
+        let label = attachment.label.clone();
+        let actionable = attachment
+            .uri
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let leading_icon = svg(token_icon_src(kind))
+            .size(px(13.0))
+            .flex_shrink_0()
+            .text_color(color);
+
+        let mut pill = button()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(5.0))
+            .bg(pill_bg)
+            .hover(move |s| s.bg(pill_hover_bg))
+            .child(leading_icon)
+            .child(
+                text(label)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color),
+            );
+        if actionable {
+            let b_click = bridge.clone();
+            pill = pill.cursor_pointer().on_press(move || {
+                b_click.send(BotSpaceCommand::PreviewAttachment(attachment.clone()));
+            });
+        }
+        return pill.into_element();
+    }
+
     let Some(token) = token_from_custom_node(node) else {
         return text(node.text.clone()).into_element();
     };
@@ -380,6 +511,469 @@ fn render_custom_inline_token(
     pill.into_element()
 }
 
+/// Ordered text and attachment segments of a user message (matching project sessions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserMessageInlineSegment {
+    Text(String),
+    Attachment(MessageAttachment),
+}
+
+/// Converts a UTF-16 code-unit offset (used by [`MessageAttachment::inline_text_offset`]
+/// and NSH `input()` selections) into a valid UTF-8 byte boundary in `text`.
+pub fn utf16_offset_to_byte_index(text: &str, offset: usize) -> usize {
+    if offset == 0 {
+        return 0;
+    }
+    let mut utf16_cursor = 0usize;
+    for (byte_index, ch) in text.char_indices() {
+        let next_utf16 = utf16_cursor + ch.len_utf16();
+        if offset < next_utf16 {
+            return byte_index;
+        }
+        if offset == next_utf16 {
+            return byte_index + ch.len_utf8();
+        }
+        utf16_cursor = next_utf16;
+    }
+    text.len()
+}
+
+/// Trims leading and trailing whitespace from `text` while keeping every
+/// [`MessageAttachment::inline_text_offset`] aligned to the trimmed string.
+pub fn trim_message_preserving_inline_offsets(
+    text: &str,
+    attachments: &mut [MessageAttachment],
+) -> String {
+    let trimmed_start = text.trim_start();
+    let leading_bytes = text.len() - trimmed_start.len();
+    let leading_utf16 = text[..leading_bytes].encode_utf16().count();
+    let trimmed = trimmed_start.trim_end().to_string();
+    let max_utf16 = trimmed.encode_utf16().count();
+    for att in attachments.iter_mut() {
+        if let Some(offset) = att.inline_text_offset {
+            let shifted = (offset as usize)
+                .saturating_sub(leading_utf16)
+                .min(max_utf16);
+            att.inline_text_offset = Some(u32::try_from(shifted).unwrap_or(u32::MAX));
+        }
+    }
+    trimmed
+}
+
+/// Shifts every positioned attachment's [`MessageAttachment::inline_text_offset`]
+/// forward by `delta_utf16` (for example when prepending a reply-quote header),
+/// clamping to `max_utf16`.
+pub fn shift_inline_attachment_offsets(
+    attachments: &mut [MessageAttachment],
+    delta_utf16: usize,
+    max_utf16: usize,
+) {
+    if delta_utf16 == 0 {
+        return;
+    }
+    for att in attachments.iter_mut() {
+        if let Some(offset) = att.inline_text_offset {
+            let shifted = (offset as usize).saturating_add(delta_utf16).min(max_utf16);
+            att.inline_text_offset = Some(u32::try_from(shifted).unwrap_or(u32::MAX));
+        }
+    }
+}
+
+/// Splits `text` and `attachments` into interleaved inline text and attachment
+/// segments using each attachment's UTF-16 `inline_text_offset`, matching the
+/// project-session desktop renderer.
+pub fn user_message_inline_segments(
+    text: &str,
+    attachments: &[MessageAttachment],
+) -> Vec<UserMessageInlineSegment> {
+    let mut positioned = attachments
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter_map(|(index, attachment)| {
+            attachment
+                .inline_text_offset
+                .map(|offset| (offset as usize, index, attachment))
+        })
+        .collect::<Vec<_>>();
+    positioned.sort_by_key(|(offset, index, _)| (*offset, *index));
+    let positioned_indexes = positioned
+        .iter()
+        .map(|(_, index, _)| *index)
+        .collect::<BTreeSet<_>>();
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+
+    for (offset, _, attachment) in positioned {
+        let attachment_byte = utf16_offset_to_byte_index(text, offset).max(cursor);
+        if attachment_byte > cursor {
+            segments.push(UserMessageInlineSegment::Text(
+                text[cursor..attachment_byte].to_string(),
+            ));
+        }
+        segments.push(UserMessageInlineSegment::Attachment(attachment));
+        cursor = attachment_byte;
+        if text[cursor..].starts_with(' ') {
+            cursor += 1;
+        }
+    }
+
+    if cursor < text.len() {
+        segments.push(UserMessageInlineSegment::Text(text[cursor..].to_string()));
+    }
+    for (index, attachment) in attachments.iter().cloned().enumerate() {
+        if !positioned_indexes.contains(&index) {
+            segments.push(UserMessageInlineSegment::Attachment(attachment));
+        }
+    }
+    if segments.is_empty() {
+        segments.push(UserMessageInlineSegment::Text(String::new()));
+    }
+    segments
+}
+
+/// Returns `attachments` in the exact display order they appear in the user
+/// message (positioned inline offsets first, then unpositioned attachments).
+pub fn user_message_attachments_in_display_order(
+    text: &str,
+    attachments: &[MessageAttachment],
+) -> Vec<MessageAttachment> {
+    user_message_inline_segments(text, attachments)
+        .into_iter()
+        .filter_map(|seg| match seg {
+            UserMessageInlineSegment::Attachment(att) => Some(att),
+            UserMessageInlineSegment::Text(_) => None,
+        })
+        .collect()
+}
+
+fn decode_percent_escapes(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_room_attachment_uri(uri: &str) -> String {
+    if uri.to_ascii_lowercase().starts_with("data:") {
+        return uri.to_string();
+    }
+    let mut out = String::with_capacity(uri.len());
+    for ch in uri.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn infer_mime_type_from_uri(uri: &str) -> Option<String> {
+    let lower = uri.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("data:") {
+        let meta = rest.split(',').next().unwrap_or("");
+        let mime = meta.split(';').next().unwrap_or("").trim();
+        if !mime.is_empty() {
+            return Some(mime.to_string());
+        }
+        return None;
+    }
+    let path_part = if lower.starts_with("http://") || lower.starts_with("https://") {
+        lower.split(['?', '#']).next().unwrap_or(&lower)
+    } else {
+        lower.as_str()
+    };
+    let ext = path_part.rsplit('.').next()?;
+    let mime = match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
+/// Resolves an image [`MessageAttachment`] to an NSH [`ImageSrc`] suitable for
+/// thumbnail painting. Normalizes `file://` URIs into plain local paths so
+/// filenames containing `#`, `?`, spaces, or CJK characters load reliably.
+pub fn attachment_preview_image_src(attachment: &MessageAttachment) -> Option<ImageSrc> {
+    if !attachment_is_image(attachment) {
+        return None;
+    }
+    let uri = attachment.uri.as_deref()?.trim();
+    if uri.is_empty() {
+        return None;
+    }
+    if uri.to_ascii_lowercase().starts_with("data:image/") {
+        return Some(ImageSrc::from(uri.to_string()));
+    }
+    let local = if let Some(rest) = uri
+        .strip_prefix("file://localhost/")
+        .or_else(|| uri.strip_prefix("file://"))
+    {
+        let decoded = decode_percent_escapes(rest);
+        if cfg!(windows) {
+            decoded.trim_start_matches('/').to_string()
+        } else if decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else if uri.starts_with('/') || vibex_ui::markdown::is_windows_drive_path(uri) {
+        decode_percent_escapes(uri)
+    } else {
+        return None;
+    };
+    if local.is_empty() {
+        return None;
+    }
+    Some(ImageSrc::from(local))
+}
+
+/// Formats a Group Room user message string by splicing `[label](uri)` links at
+/// each attachment's exact UTF-16 `inline_text_offset` position so persisted
+/// room messages round-trip inline attachment positions without DB schema changes.
+pub fn format_room_message_with_attachments(
+    trimmed: &str,
+    attachments: &[MessageAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return trimmed.to_string();
+    }
+    let segments = user_message_inline_segments(trimmed, attachments);
+    let mut out = String::with_capacity(trimmed.len() + attachments.len() * 48);
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        match seg {
+            UserMessageInlineSegment::Text(value) => {
+                out.push_str(value);
+            }
+            UserMessageInlineSegment::Attachment(att) => {
+                if out
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_whitespace())
+                {
+                    out.push(' ');
+                }
+                let raw_label = att.label.replace(['[', ']'], "");
+                let label = if raw_label.trim().is_empty() {
+                    if attachment_is_image(att) {
+                        "Image".to_string()
+                    } else {
+                        "Attachment".to_string()
+                    }
+                } else {
+                    raw_label
+                };
+                if let Some(uri) = att.uri.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    let encoded = encode_room_attachment_uri(uri);
+                    out.push('[');
+                    out.push_str(&label);
+                    out.push_str("](");
+                    out.push_str(&encoded);
+                    out.push(')');
+                } else {
+                    out.push_str(&label);
+                }
+                let next_needs_space = segments.get(seg_idx + 1).is_some_and(|next| match next {
+                    UserMessageInlineSegment::Text(v) => {
+                        v.chars().next().is_some_and(|ch| !ch.is_whitespace())
+                    }
+                    UserMessageInlineSegment::Attachment(_) => true,
+                });
+                if next_needs_space {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_room_attachment_link_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("vibex://")
+        || lower.starts_with("mailto:")
+    {
+        return false;
+    }
+    lower.starts_with("file://")
+        || lower.starts_with("data:image/")
+        || trimmed.starts_with('/')
+        || vibex_ui::markdown::is_windows_drive_path(trimmed)
+}
+
+/// Extracts persisted local/data-URI Markdown attachment links (`[label](uri)`)
+/// from a Group Room user message back into `(clean_text, attachments)` with
+/// exact UTF-16 `inline_text_offset`s. Works for both newly formatted inline
+/// room messages and legacy newline-appended room attachment lines.
+pub fn extract_room_user_message_attachments(raw_text: &str) -> (String, Vec<MessageAttachment>) {
+    let bytes = raw_text.as_bytes();
+    let mut matches: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if bytes[idx] == b'[' {
+            let label_start = idx + 1;
+            let mut cursor = label_start;
+            let mut closed_bracket = None;
+            while cursor < bytes.len() {
+                match bytes[cursor] {
+                    b']' => {
+                        closed_bracket = Some(cursor);
+                        break;
+                    }
+                    b'\n' | b'\r' | b'[' => break,
+                    _ => cursor += 1,
+                }
+            }
+            if let Some(rb) = closed_bracket
+                && bytes.get(rb + 1) == Some(&b'(')
+            {
+                let url_start = rb + 2;
+                let mut ucur = url_start;
+                let mut closed_paren = None;
+                while ucur < bytes.len() {
+                    match bytes[ucur] {
+                        b')' => {
+                            closed_paren = Some(ucur);
+                            break;
+                        }
+                        b'\n' | b'\r' => break,
+                        _ => ucur += 1,
+                    }
+                }
+                if let Some(rp) = closed_paren {
+                    let label = raw_text[label_start..rb].to_string();
+                    let target = raw_text[url_start..rp].trim().to_string();
+                    if is_room_attachment_link_target(&target) {
+                        matches.push((idx, rp + 1, label, target));
+                        idx = rp + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    if matches.is_empty() {
+        return (raw_text.to_string(), Vec::new());
+    }
+
+    let mut clean = String::with_capacity(raw_text.len());
+    let mut attachments = Vec::with_capacity(matches.len());
+    let mut cursor = 0usize;
+
+    for (m_idx, (start, end, label, target)) in matches.iter().enumerate() {
+        let mut range_start = *start;
+        let mut range_end = *end;
+
+        // Strip one leading space (or a legacy trailing `\n` before attachment-only suffix).
+        if range_start > cursor {
+            if bytes[range_start - 1] == b' ' {
+                range_start -= 1;
+            } else if bytes[range_start - 1] == b'\n' {
+                let rest_only_links_and_ws = {
+                    let mut check_cursor = range_end;
+                    let mut ok = true;
+                    for (next_start, next_end, _, _) in &matches[m_idx + 1..] {
+                        if !raw_text[check_cursor..*next_start].trim().is_empty() {
+                            ok = false;
+                            break;
+                        }
+                        check_cursor = *next_end;
+                    }
+                    ok && raw_text[check_cursor..].trim().is_empty()
+                };
+                if rest_only_links_and_ws {
+                    range_start -= 1;
+                }
+            }
+        }
+        if bytes.get(range_end) == Some(&b' ') {
+            range_end += 1;
+        }
+
+        if range_start > cursor {
+            clean.push_str(&raw_text[cursor..range_start]);
+        }
+        let inline_offset = u32::try_from(clean.encode_utf16().count()).unwrap_or(u32::MAX);
+        let decoded_uri = if target.to_ascii_lowercase().starts_with("data:") {
+            target.clone()
+        } else {
+            decode_percent_escapes(target)
+        };
+        let mime_type = infer_mime_type_from_uri(&decoded_uri);
+        attachments.push(MessageAttachment {
+            label: label.clone(),
+            mime_type,
+            uri: Some(decoded_uri),
+            inline_text_offset: Some(inline_offset),
+        });
+
+        let prev_non_ws = clean
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        let next_non_ws = raw_text[range_end..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace());
+        if prev_non_ws && next_non_ws {
+            clean.push(' ');
+        }
+        cursor = range_end;
+    }
+
+    if cursor < raw_text.len() {
+        clean.push_str(&raw_text[cursor..]);
+    }
+    let trimmed = trim_message_preserving_inline_offsets(&clean, &mut attachments);
+    (trimmed, attachments)
+}
+
 /// Transform a parsed Markdown [`Document`] so `vibex://` links, local
 /// file/image links, and inline placeholder/reference tokens become interactive
 /// [`Inline::Custom`] nodes.
@@ -412,20 +1006,114 @@ pub fn transform_document_inline_tokens(
 /// `vibex://session/...`, files, images, slash commands, and skills render as
 /// colored interactive tokens.
 pub fn build_user_message_document(body: &str, known: &[KnownInlineEntity]) -> Document {
-    let mut blocks = Vec::new();
-    for line in body.split('\n') {
-        let mut content = Vec::new();
-        split_text_into_inlines(line, known, true, false, &mut content);
-        if content.is_empty() {
-            content.push(Inline::Text {
+    build_user_message_document_with_attachments(body, &[], known, BotSpaceLocale::En)
+}
+
+/// Build a [`Document`] for a user message bubble with inline [`MessageAttachment`]
+/// chips spliced at their exact UTF-16 `inline_text_offset` positions alongside
+/// `@Bot`, `vibex://session/...`, slash commands, and file/image tokens.
+pub fn build_user_message_document_with_attachments(
+    body: &str,
+    attachments: &[MessageAttachment],
+    known: &[KnownInlineEntity],
+    locale: BotSpaceLocale,
+) -> Document {
+    if attachments.is_empty() {
+        let mut blocks = Vec::new();
+        for line in body.split('\n') {
+            let mut content = Vec::new();
+            split_text_into_inlines(line, known, true, false, &mut content);
+            if content.is_empty() {
+                content.push(Inline::Text {
+                    text: String::new(),
+                });
+            }
+            blocks.push(Block::Paragraph {
+                content,
+                align: Default::default(),
+            });
+        }
+        return Document::new(blocks);
+    }
+
+    let segments = user_message_inline_segments(body, attachments);
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current_line: Vec<Inline> = Vec::new();
+
+    let last_ends_non_ws = |inlines: &[Inline]| -> bool {
+        match inlines.last() {
+            Some(Inline::Text { text }) => text
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace()),
+            Some(Inline::Custom(_)) => true,
+            _ => false,
+        }
+    };
+
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        match segment {
+            UserMessageInlineSegment::Text(value) => {
+                if value.is_empty() {
+                    continue;
+                }
+                let mut lines = value.split('\n').peekable();
+                while let Some(line) = lines.next() {
+                    if !line.is_empty() {
+                        split_text_into_inlines(line, known, true, false, &mut current_line);
+                    }
+                    if lines.peek().is_some() {
+                        if current_line.is_empty() {
+                            current_line.push(Inline::Text {
+                                text: String::new(),
+                            });
+                        }
+                        blocks.push(Block::Paragraph {
+                            content: std::mem::take(&mut current_line),
+                            align: Default::default(),
+                        });
+                    }
+                }
+            }
+            UserMessageInlineSegment::Attachment(att) => {
+                if vibex_core::parse_ui_surface_quote_attachment(att).is_some()
+                    && !body.trim().is_empty()
+                {
+                    continue;
+                }
+                if last_ends_non_ws(&current_line) {
+                    current_line.push(Inline::Text {
+                        text: " ".to_string(),
+                    });
+                }
+                current_line.push(Inline::Custom(custom_node_for_attachment(att, locale)));
+                let next_needs_space = segments.get(seg_idx + 1).is_some_and(|next| match next {
+                    UserMessageInlineSegment::Text(v) => {
+                        v.chars().next().is_some_and(|ch| !ch.is_whitespace())
+                    }
+                    UserMessageInlineSegment::Attachment(_) => true,
+                });
+                if next_needs_space {
+                    current_line.push(Inline::Text {
+                        text: " ".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if !current_line.is_empty() || blocks.is_empty() {
+        if current_line.is_empty() {
+            current_line.push(Inline::Text {
                 text: String::new(),
             });
         }
         blocks.push(Block::Paragraph {
-            content,
+            content: current_line,
             align: Default::default(),
         });
     }
+
     Document::new(blocks)
 }
 
@@ -683,10 +1371,36 @@ pub fn render_user_message_with_tokens(
     known: &[KnownInlineEntity],
     bots: &[BotTokenVisual],
     theme: SpaceTheme,
+    appearance: &BotSpaceAppearance,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    render_user_message_with_tokens_and_attachments(
+        body,
+        &[],
+        known,
+        bots,
+        BotSpaceLocale::En,
+        theme,
+        appearance,
+        bridge,
+    )
+}
+
+/// Renders a user message bubble's body with interactive colored inline
+/// reference tokens AND inline attachment chips spliced at their exact UTF-16
+/// `inline_text_offset` positions.
+#[allow(clippy::too_many_arguments)]
+pub fn render_user_message_with_tokens_and_attachments(
+    body: &str,
+    attachments: &[MessageAttachment],
+    known: &[KnownInlineEntity],
+    bots: &[BotTokenVisual],
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
     _appearance: &BotSpaceAppearance,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
-    let doc = build_user_message_document(body, known);
+    let doc = build_user_message_document_with_attachments(body, attachments, known, locale);
     let bots_owned = Arc::new(bots.to_vec());
     let b_custom = bridge.clone();
     let b_link = bridge;
@@ -715,9 +1429,221 @@ pub fn render_user_message_with_tokens(
         })
 }
 
+/// Renders a right-aligned strip of rounded `64×64` image thumbnails above a
+/// user message bubble (matching project-session UX). Clicking any thumbnail
+/// dispatches [`BotSpaceCommand::PreviewAttachment`] to open the in-app image
+/// preview lightbox. Returns `None` when no previewable image attachments exist.
+pub fn render_user_message_thumbnail_strip(
+    text: &str,
+    attachments: &[MessageAttachment],
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> Option<AnyElement> {
+    let mut tiles: Vec<AnyElement> = Vec::new();
+    for att in user_message_attachments_in_display_order(text, attachments) {
+        let Some(src) = attachment_preview_image_src(&att) else {
+            continue;
+        };
+        let b_click = bridge.clone();
+        let att_click = att.clone();
+        let hover_border = theme.border_strong;
+        tiles.push(
+            button()
+                .on_press(move || {
+                    b_click.send(BotSpaceCommand::PreviewAttachment(att_click.clone()));
+                })
+                .size(px(USER_MESSAGE_ATTACHMENT_TILE_PX))
+                .flex_shrink_0()
+                .rounded(px(12.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.surface_subtle)
+                .cursor_pointer()
+                .hover(move |s| s.border_color(hover_border))
+                .child(
+                    image(src)
+                        .size(px(USER_MESSAGE_ATTACHMENT_TILE_PX))
+                        .object_fit(ResizeMode::Cover),
+                )
+                .into_element(),
+        );
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .pb(px(USER_MESSAGE_ATTACHMENT_BUBBLE_GAP_PX))
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(USER_MESSAGE_ATTACHMENT_GAP_PX));
+    for tile in tiles {
+        row = row.child(tile);
+    }
+    Some(row.into_element())
+}
+
+/// Builds a compact single-paragraph [`Document`] for a pre-send queued message
+/// with inline attachment chips at their exact `inline_text_offset` positions
+/// (collapsing newlines to spaces so long drafts stay compact in the queue tray).
+pub fn build_queue_item_document(
+    body: &str,
+    attachments: &[MessageAttachment],
+    locale: BotSpaceLocale,
+) -> Document {
+    let single_line = body.replace('\n', " ");
+    let segments = user_message_inline_segments(&single_line, attachments);
+    let mut content: Vec<Inline> = Vec::new();
+
+    let last_ends_non_ws = |inlines: &[Inline]| -> bool {
+        match inlines.last() {
+            Some(Inline::Text { text }) => text
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace()),
+            Some(Inline::Custom(_)) => true,
+            _ => false,
+        }
+    };
+
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        match segment {
+            UserMessageInlineSegment::Text(value) => {
+                if !value.is_empty() {
+                    content.push(Inline::Text {
+                        text: value.clone(),
+                    });
+                }
+            }
+            UserMessageInlineSegment::Attachment(att) => {
+                if last_ends_non_ws(&content) {
+                    content.push(Inline::Text {
+                        text: " ".to_string(),
+                    });
+                }
+                content.push(Inline::Custom(custom_node_for_attachment(att, locale)));
+                let next_needs_space = segments.get(seg_idx + 1).is_some_and(|next| match next {
+                    UserMessageInlineSegment::Text(v) => {
+                        v.chars().next().is_some_and(|ch| !ch.is_whitespace())
+                    }
+                    UserMessageInlineSegment::Attachment(_) => true,
+                });
+                if next_needs_space {
+                    content.push(Inline::Text {
+                        text: " ".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if content.is_empty() {
+        content.push(Inline::Text {
+            text: String::new(),
+        });
+    }
+    Document::new(vec![Block::Paragraph {
+        content,
+        align: Default::default(),
+    }])
+}
+
+/// Renders a pre-send queued message row's body with inline image/file
+/// placeholder chips at their exact `inline_text_offset` positions (clickable
+/// to open the in-app image preview lightbox), plus a compact mini-thumbnail
+/// strip when image attachments are present.
+pub fn render_queue_item_inline_content(
+    body: &str,
+    attachments: &[MessageAttachment],
+    surface_bg: Hsla,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let doc = build_queue_item_document(body, attachments, locale);
+    let b_custom = bridge.clone();
+    let b_link = bridge.clone();
+
+    let mut thumbs: Vec<AnyElement> = Vec::new();
+    for att in user_message_attachments_in_display_order(body, attachments) {
+        let Some(src) = attachment_preview_image_src(&att) else {
+            continue;
+        };
+        let b_click = bridge.clone();
+        let att_click = att.clone();
+        let hover_border = theme.border_strong;
+        thumbs.push(
+            button()
+                .on_press(move || {
+                    b_click.send(BotSpaceCommand::PreviewAttachment(att_click.clone()));
+                })
+                .size(px(28.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.surface_card)
+                .cursor_pointer()
+                .hover(move |s| s.border_color(hover_border))
+                .child(image(src).size(px(28.0)).object_fit(ResizeMode::Cover))
+                .into_element(),
+        );
+    }
+
+    let text_el = text_view()
+        .min_w(px(0.0))
+        .max_w(relative(1.0))
+        .document(Some(doc))
+        .selectable(false)
+        .text_size(px(12.0))
+        .line_height(px(18.0))
+        .text_color(theme.fg_secondary)
+        .render_custom(move |node: &CustomNode| {
+            render_custom_inline_token(node, &[], theme.dark, surface_bg, theme.fg, &b_custom)
+        })
+        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+            b_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
+        });
+
+    let mut col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .max_h(px(76.0))
+        .overflow_hidden()
+        .gap(px(4.0));
+
+    if !thumbs.is_empty() {
+        let mut thumb_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0));
+        for tile in thumbs {
+            thumb_row = thumb_row.child(tile);
+        }
+        col = col.child(thumb_row);
+    }
+
+    col.child(text_el)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn img_att(label: &str, uri: &str, offset: Option<u32>) -> MessageAttachment {
+        MessageAttachment {
+            label: label.to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some(uri.to_string()),
+            inline_text_offset: offset,
+        }
+    }
 
     #[test]
     fn user_message_document_detects_bot_session_and_command_tokens() {
@@ -806,5 +1732,167 @@ mod tests {
             inlines_plain_text(content),
             "https://example.com/a?x=1后续中文"
         );
+    }
+
+    #[test]
+    fn user_message_document_with_attachments_places_image_chips_at_exact_utf16_offsets() {
+        // "请看 " (2 CJK + 1 space) with emoji "🎉" (2 UTF-16 code units)
+        let body = "请看🎉 这里";
+        let emoji_end_utf16 = "请看🎉".encode_utf16().count() as u32;
+        assert_eq!(emoji_end_utf16, 4);
+        let att = img_att(
+            "粘贴的图片.png",
+            "file:///tmp/shot.png",
+            Some(emoji_end_utf16),
+        );
+        let doc = build_user_message_document_with_attachments(
+            body,
+            std::slice::from_ref(&att),
+            &[],
+            BotSpaceLocale::ZhCn,
+        );
+        let Block::Paragraph { content, .. } = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(inlines_plain_text(content), "请看🎉 粘贴的图片.png 这里");
+        let custom_atts: Vec<_> = content
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Custom(node) => attachment_from_custom_node(node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(custom_atts.len(), 1);
+        assert_eq!(custom_atts[0].0, InlineTokenKind::Image);
+        assert_eq!(custom_atts[0].1.label, "粘贴的图片.png");
+        assert_eq!(
+            custom_atts[0].1.uri.as_deref(),
+            Some("file:///tmp/shot.png")
+        );
+    }
+
+    #[test]
+    fn user_message_document_handles_image_only_message() {
+        let att = img_att("粘贴的图片.png", "file:///home/u/pic.png", Some(0));
+        let doc =
+            build_user_message_document_with_attachments("", &[att], &[], BotSpaceLocale::ZhCn);
+        let Block::Paragraph { content, .. } = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let custom_atts: Vec<_> = content
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Custom(node) => attachment_from_custom_node(node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(custom_atts.len(), 1);
+        assert_eq!(custom_atts[0].0, InlineTokenKind::Image);
+        assert_eq!(custom_atts[0].1.label, "粘贴的图片.png");
+    }
+
+    #[test]
+    fn room_message_format_and_extract_round_trips_inline_positions_and_special_chars() {
+        let att1 = img_att(
+            "粘贴的图片.png",
+            "file:///home/user/My Shots/pic (1).png",
+            Some(2),
+        );
+        let att2 = img_att("second.jpg", "file:///home/user/second.jpg", Some(6));
+        let formatted = format_room_message_with_attachments("看看 和对比 吧", &[att1, att2]);
+        assert_eq!(
+            formatted,
+            "看看 [粘贴的图片.png](file:///home/user/My%20Shots/pic%20%281%29.png) 和对比 [second.jpg](file:///home/user/second.jpg) 吧"
+        );
+
+        let (clean, extracted) = extract_room_user_message_attachments(&formatted);
+        assert_eq!(clean, "看看 和对比 吧");
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].label, "粘贴的图片.png");
+        assert_eq!(
+            extracted[0].uri.as_deref(),
+            Some("file:///home/user/My Shots/pic (1).png")
+        );
+        assert_eq!(extracted[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(extracted[0].inline_text_offset, Some(2));
+        assert_eq!(extracted[1].label, "second.jpg");
+        assert_eq!(extracted[1].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(extracted[1].inline_text_offset, Some(6));
+
+        let segments = user_message_inline_segments(&clean, &extracted);
+        assert_eq!(segments.len(), 5);
+        assert_eq!(
+            segments[0],
+            UserMessageInlineSegment::Text("看看".to_string())
+        );
+        assert!(matches!(
+            segments[1],
+            UserMessageInlineSegment::Attachment(_)
+        ));
+        assert_eq!(
+            segments[2],
+            UserMessageInlineSegment::Text("和对比".to_string())
+        );
+        assert!(matches!(
+            segments[3],
+            UserMessageInlineSegment::Attachment(_)
+        ));
+        assert_eq!(
+            segments[4],
+            UserMessageInlineSegment::Text("吧".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_room_user_message_attachments_handles_legacy_newline_and_ignores_web_links() {
+        let legacy = "看看 [Docs](https://example.com) 的截图\n[shot.png](file:///home/u/shot.png)";
+        let (clean, extracted) = extract_room_user_message_attachments(legacy);
+        assert_eq!(clean, "看看 [Docs](https://example.com) 的截图");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].label, "shot.png");
+        assert_eq!(extracted[0].uri.as_deref(), Some("file:///home/u/shot.png"));
+        assert_eq!(
+            extracted[0].inline_text_offset,
+            Some(clean.encode_utf16().count() as u32)
+        );
+    }
+
+    #[test]
+    fn queue_item_document_renders_inline_image_chips_at_exact_offsets() {
+        let att = img_att("粘贴的图片.png", "file:///a/b.png", Some(4));
+        let doc = build_queue_item_document("Look here", &[att], BotSpaceLocale::En);
+        let Block::Paragraph { content, .. } = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(inlines_plain_text(content), "Look 粘贴的图片.png here");
+        let custom_atts: Vec<_> = content
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Custom(node) => attachment_from_custom_node(node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(custom_atts.len(), 1);
+        assert_eq!(custom_atts[0].0, InlineTokenKind::Image);
+        assert_eq!(custom_atts[0].1.label, "粘贴的图片.png");
+    }
+
+    #[test]
+    fn attachment_preview_image_src_normalizes_file_uri_with_spaces_and_hash() {
+        let att = img_att("shot #1.png", "file:///home/u/my%20shot%20#1.png", None);
+        let src = attachment_preview_image_src(&att).expect("should resolve image src");
+        assert_eq!(src, ImageSrc::from("/home/u/my shot #1.png"));
+
+        let data_att = img_att("inline.png", "data:image/png;base64,AAAA", None);
+        let data_src = attachment_preview_image_src(&data_att).expect("should resolve data src");
+        assert_eq!(data_src, ImageSrc::from("data:image/png;base64,AAAA"));
+
+        let file_att = MessageAttachment {
+            label: "notes.txt".to_string(),
+            mime_type: Some("text/plain".to_string()),
+            uri: Some("file:///home/u/notes.txt".to_string()),
+            inline_text_offset: None,
+        };
+        assert!(attachment_preview_image_src(&file_att).is_none());
     }
 }
