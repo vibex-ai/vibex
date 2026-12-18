@@ -25671,36 +25671,73 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Cancels an in-flight runtime switch (SSH restore, WSL restore, or direct
-    /// connect) without disturbing the already-active authority.
-    fn cancel_remote_runtime_switch(&mut self, runtime_id: &str, cx: &mut Context<Self>) {
+    fn clear_pending_runtime_switch_for(&mut self, runtime_id: &str) -> bool {
         if self.runtime_switch_pending.as_deref() != Some(runtime_id) {
-            return;
+            return false;
         }
         self.boot_task = None;
         self.runtime_switch_pending = None;
-        self.runtime_note = None;
-        if self.runtime_registry.active_runtime_id() != runtime_id {
-            if let Some(profile) = self.ssh_profile_for_runtime(runtime_id)
-                && self
-                    .ssh_tunnel_spec
-                    .as_ref()
-                    .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, &profile))
-            {
-                self.ssh_tunnel = None;
-                self.ssh_tunnel_spec = None;
-                self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
-                self.ssh_tunnel_task = None;
-            }
-            if self.wsl_keepalive_runtime_id.as_deref() == Some(runtime_id) {
-                self.wsl_keepalive = None;
-                self.wsl_keepalive_runtime_id = None;
-                self.wsl_watch_generation = self.wsl_watch_generation.wrapping_add(1);
-                self.wsl_watch_task = None;
-            }
+        self.ssh_restore_fallback = None;
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = None;
+        self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
+        if !self
+            .runtime_pool
+            .state(runtime_id)
+            .is_some_and(RuntimeConnectionState::is_online)
+        {
+            self.runtime_pool.release_loopback_port(runtime_id);
         }
+        self.runtime_note = None;
         if self.runtime.is_some() && matches!(self.runtime_status, RuntimeStatus::Starting) {
             self.runtime_status = RuntimeStatus::Ready;
+        }
+        true
+    }
+
+    fn drop_legacy_transport_for_runtime(&mut self, runtime_id: &str) {
+        if let Some(profile) = self.ssh_profile_for_runtime(runtime_id)
+            && self
+                .ssh_tunnel_spec
+                .as_ref()
+                .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, &profile))
+        {
+            self.ssh_tunnel = None;
+            self.ssh_tunnel_spec = None;
+            self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
+            self.ssh_tunnel_task = None;
+        }
+        if self.wsl_keepalive_runtime_id.as_deref() == Some(runtime_id) {
+            self.wsl_keepalive = None;
+            self.wsl_keepalive_runtime_id = None;
+            self.wsl_watch_generation = self.wsl_watch_generation.wrapping_add(1);
+            self.wsl_watch_task = None;
+        }
+    }
+
+    /// Cancels an in-flight runtime switch or pooled background connect/reconnect
+    /// attempt without disturbing the already-active authority.
+    fn cancel_remote_runtime_switch(&mut self, runtime_id: &str, cx: &mut Context<Self>) {
+        let had_pending_switch = self.clear_pending_runtime_switch_for(runtime_id);
+        let pooled_in_flight =
+            self.runtime_pool
+                .state(runtime_id)
+                .is_some_and(RuntimeConnectionState::is_connecting_or_reconnecting)
+                || self.runtime_pool.slot(runtime_id).is_some_and(|slot| {
+                    slot.connect_task.is_some() || slot.reconnect_task.is_some()
+                });
+        if !had_pending_switch && !pooled_in_flight {
+            return;
+        }
+        if pooled_in_flight {
+            self.disconnect_pooled_runtime(runtime_id.to_string(), cx);
+            return;
+        }
+        if self.runtime_registry.active_runtime_id() != runtime_id {
+            self.drop_legacy_transport_for_runtime(runtime_id);
         }
         self.sync_connections_live_status(cx);
         cx.notify();
@@ -31699,6 +31736,7 @@ impl VibexWorkbench {
                             }
                         }
 
+                        tokio::task::yield_now().await;
                         let mut tunnel = match TunnelProcess::spawn(&spawn_spec) {
                             Ok(t) => t,
                             Err(e) => {
@@ -32352,6 +32390,7 @@ impl VibexWorkbench {
     }
 
     fn disconnect_pooled_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        self.clear_pending_runtime_switch_for(&runtime_id);
         if let Some(client) = self.runtime_pool.pause_runtime(&runtime_id) {
             gpui_tokio::Tokio::handle(cx).spawn(async move {
                 let _ = client.backend.disconnect().await;
@@ -32360,6 +32399,7 @@ impl VibexWorkbench {
             let kind = self.remote_runtime_kind_for(&runtime_id);
             self.runtime_pool.mark_paused(&runtime_id, kind);
         }
+        self.drop_legacy_transport_for_runtime(&runtime_id);
         self.sidebar_mirrors.mark_offline(&runtime_id);
         self.sidebar_store.disconnect_runtime(&runtime_id);
         let was_active = self.runtime_registry.active_runtime_id() == runtime_id
@@ -32378,24 +32418,18 @@ impl VibexWorkbench {
     /// Cancels an in-flight runtime switch (triggered via `Esc`) without
     /// disturbing the currently active workbench canvas.
     fn cancel_pending_runtime_switch(&mut self, cx: &mut Context<Self>) {
-        let Some(pending_id) = self.runtime_switch_pending.take() else {
+        let Some(pending_id) = self.runtime_switch_pending.clone() else {
             return;
         };
         if self.backend.is_none() {
             // Do not cancel the initial boot before any authority exists.
-            self.runtime_switch_pending = Some(pending_id);
             return;
         }
-        self.boot_task = None;
-        self.ssh_restore_fallback = None;
-        self.pending_scoped_session_focus = None;
-        self.pending_scoped_session_record_history = false;
-        self.pending_scoped_session_locate = false;
-        self.pending_scoped_new_session_runtime = None;
-        self.pending_scoped_new_session_project = None;
-        self.pending_scoped_new_project_menu = false;
-        self.runtime_pool.release_loopback_port(&pending_id);
-        self.runtime_note = None;
+        self.clear_pending_runtime_switch_for(&pending_id);
+        self.runtime_pool.cancel_in_flight_connect(&pending_id);
+        if self.runtime_registry.active_runtime_id() != pending_id {
+            self.drop_legacy_transport_for_runtime(&pending_id);
+        }
         self.runtime_status = RuntimeStatus::Ready;
         self.sync_connections_live_status(cx);
         cx.notify();
@@ -125865,17 +125899,47 @@ impl FoundationSettings {
                 });
             });
         } else if is_connecting {
-            if let Some(runtime_id) = runtime_id {
-                cx.defer(move |cx| {
-                    let _ = workbench.update(cx, |workbench, cx| {
-                        workbench.cancel_remote_runtime_switch(&runtime_id, cx);
+            cx.defer(move |cx| {
+                let _ = workbench.update(cx, |workbench, cx| {
+                    let resolved_runtime_id = runtime_id.or_else(|| match transport {
+                        ConnectionTransport::Ssh => workbench
+                            .ssh_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Wsl => workbench
+                            .wsl_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Direct => Some(id.clone()),
                     });
+                    if let Some(runtime_id) = resolved_runtime_id {
+                        workbench.cancel_remote_runtime_switch(&runtime_id, cx);
+                    }
                 });
-            }
+            });
         } else {
             cx.defer(move |cx| {
                 let _ = workbench.update(cx, |workbench, cx| {
-                    workbench.switch_to_runtime(LOCAL_RUNTIME_ID.to_string(), cx);
+                    let resolved_runtime_id = runtime_id.or_else(|| match transport {
+                        ConnectionTransport::Ssh => workbench
+                            .ssh_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Wsl => workbench
+                            .wsl_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Direct => Some(id.clone()),
+                    });
+                    if let Some(runtime_id) = resolved_runtime_id {
+                        workbench.disconnect_pooled_runtime(runtime_id, cx);
+                    } else {
+                        workbench.switch_to_runtime(LOCAL_RUNTIME_ID.to_string(), cx);
+                    }
                 });
             });
         }
@@ -164078,6 +164142,39 @@ Intro paragraph.
         assert!(
             source.contains("this.cancel_pending_runtime_switch(cx);"),
             "pressing Esc during an in-flight switch must cancel the pending switch cleanly"
+        );
+    }
+
+    #[test]
+    fn settings_connection_cancel_and_disconnect_stop_pooled_runtime_attempts() {
+        let source = include_str!("app.rs");
+
+        let cancel_fn = source
+            .split_once("    fn cancel_remote_runtime_switch(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Queues a saved profile"))
+            .map(|(body, _)| body)
+            .expect("cancel_remote_runtime_switch should remain inspectable");
+        assert!(
+            cancel_fn.contains("self.disconnect_pooled_runtime("),
+            "cancelling a connecting remote must also pause and stop pooled background connect/reconnect loops"
+        );
+        assert!(
+            cancel_fn.contains("is_connecting_or_reconnecting"),
+            "cancelling must detect Connecting and Reconnecting states in runtime_pool"
+        );
+
+        let disconnect_row_fn = source
+            .split_once("    fn disconnect_connection_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    // -----------------------------------------------------------------------\n    // Archived domain helpers"))
+            .map(|(body, _)| body)
+            .expect("disconnect_connection_row should remain inspectable");
+        assert!(
+            disconnect_row_fn.contains("workbench.cancel_remote_runtime_switch(&runtime_id, cx)"),
+            "clicking Cancel on a connecting row must cancel both foreground switches and pooled background attempts"
+        );
+        assert!(
+            disconnect_row_fn.contains("workbench.disconnect_pooled_runtime(runtime_id, cx)"),
+            "clicking Disconnect on a connected row must pause/disconnect that pooled runtime"
         );
     }
 

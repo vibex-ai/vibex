@@ -530,6 +530,29 @@ impl RuntimeConnectionPool {
         slot.state = RuntimeConnectionState::Paused;
     }
 
+    /// Stops an in-flight background connect or reconnect timer without
+    /// disturbing an online connection or an externally adopted tunnel.
+    pub fn cancel_in_flight_connect(&mut self, runtime_id: &str) -> bool {
+        let Some(slot) = self.remotes.get_mut(runtime_id) else {
+            return false;
+        };
+        if !slot.state.is_connecting_or_reconnecting()
+            && slot.connect_task.is_none()
+            && slot.reconnect_task.is_none()
+        {
+            return false;
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.connect_task = None;
+        slot.reconnect_task = None;
+        if slot.state.is_connecting_or_reconnecting() {
+            slot.state = RuntimeConnectionState::Offline {
+                last_error: slot.last_error.clone(),
+            };
+        }
+        true
+    }
+
     /// Explicitly pauses and disconnects a runtime (user clicked Disconnect or
     /// disabled auto-connect while offline). Returns the detached client so the
     /// caller can close its WebSocket cleanly on Tokio.
@@ -814,5 +837,54 @@ mod tests {
             pool.state("ssh-conflict"),
             Some(&RuntimeConnectionState::Paused)
         );
+    }
+
+    #[test]
+    fn pause_runtime_cancels_connecting_and_reconnecting_slots() {
+        let mut pool = RuntimeConnectionPool::new();
+        let gen1 = pool.mark_connecting("ssh-mac", RemoteRuntimeKind::Ssh, "connecting");
+        pool.reserve_external_port("ssh-mac", 49876);
+        assert_eq!(pool.allocated_port_for("ssh-mac"), Some(49876));
+
+        assert!(pool.pause_runtime("ssh-mac").is_none());
+        assert_ne!(pool.generation("ssh-mac"), gen1);
+        assert_eq!(pool.allocated_port_for("ssh-mac"), None);
+        assert_eq!(pool.state("ssh-mac"), Some(&RuntimeConnectionState::Paused));
+
+        let (attempt, _) = pool.mark_reconnecting(
+            "ssh-mac",
+            RemoteRuntimeKind::Ssh,
+            1_000,
+            Some("timeout".to_string()),
+        );
+        assert_eq!(attempt, 1);
+        assert!(
+            pool.state("ssh-mac")
+                .is_some_and(RuntimeConnectionState::is_connecting_or_reconnecting)
+        );
+
+        let gen_before_pause = pool.generation("ssh-mac");
+        assert!(pool.pause_runtime("ssh-mac").is_none());
+        assert_ne!(pool.generation("ssh-mac"), gen_before_pause);
+        assert_eq!(pool.state("ssh-mac"), Some(&RuntimeConnectionState::Paused));
+        assert_eq!(pool.slot("ssh-mac").map(|s| s.reconnect_attempt), Some(0));
+    }
+
+    #[test]
+    fn cancel_in_flight_connect_stops_connecting_without_disturbing_paused() {
+        let mut pool = RuntimeConnectionPool::new();
+        let gen_connecting = pool.mark_connecting("ssh-mac", RemoteRuntimeKind::Ssh, "connecting");
+        assert!(pool.cancel_in_flight_connect("ssh-mac"));
+        assert_ne!(pool.generation("ssh-mac"), gen_connecting);
+        assert!(matches!(
+            pool.state("ssh-mac"),
+            Some(RuntimeConnectionState::Offline { .. })
+        ));
+
+        pool.mark_paused("ssh-mac", RemoteRuntimeKind::Ssh);
+        let gen_paused = pool.generation("ssh-mac");
+        assert!(!pool.cancel_in_flight_connect("ssh-mac"));
+        assert_eq!(pool.generation("ssh-mac"), gen_paused);
+        assert_eq!(pool.state("ssh-mac"), Some(&RuntimeConnectionState::Paused));
     }
 }
