@@ -74,11 +74,11 @@ const MAX_FEEDBACK_HOLD: Duration = Duration::from_secs(60);
 /// [`PeerPacing::collapse_live`]).
 ///
 /// Must stay above the most timeline items one subscription's replay sends
-/// (`vibex_core::REMOTE_REPLAY_MAX_ITEMS`, 128, from the replay caches in
-/// #61 P3), so that a whole replay arriving at once never trips the collapse
-/// and is undone into a "behind" marker. Once both are on the same branch, a
-/// `const` assertion can tie the two together.
+/// ([`vibex_core::REMOTE_REPLAY_MAX_ITEMS`], 128, from the replay caches), so
+/// that a whole replay arriving at once never trips the collapse and is undone
+/// into a "behind" marker. The `const` assertion below holds the two apart.
 pub(crate) const LIVE_COLLAPSE_FRAMES: usize = 256;
+const _: () = assert!(LIVE_COLLAPSE_FRAMES > vibex_core::REMOTE_REPLAY_MAX_ITEMS as usize);
 pub(crate) const LIVE_COLLAPSE_BYTES: usize = 2 * MIB as usize;
 /// The newest `agent_notification` events a collapse keeps; older ones are
 /// dropped, as the gateway drops the notifications its own queue lagged on.

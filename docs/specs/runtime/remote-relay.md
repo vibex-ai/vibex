@@ -595,7 +595,8 @@ RelayClientStatus {
     same lane take turns.
   - Under pressure nothing is dropped without the device being told. Past
     256 frames or 2 MiB (above `REMOTE_REPLAY_MAX_ITEMS`, 128, so a whole
-    event replay never trips it), lane 3 collapses in one linear pass:
+    event replay never trips it; a compile-time assertion next to
+    `LIVE_COLLAPSE_FRAMES` keeps it above), lane 3 collapses in one linear pass:
     `agent_session` events into one marker event per session (channel
     `agent_session`, the outer `sequence` of the last event it replaces,
     payload `{"relayBehind": RemoteRelayBehindV1 { sessionId, afterSequence,
