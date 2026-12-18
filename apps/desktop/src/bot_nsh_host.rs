@@ -1175,6 +1175,7 @@ impl VibexWorkbench {
             remote_grants: self.bot_shell.selected_remote_grants.clone(),
             remote_delegations: self.bot_shell.selected_remote_delegations.clone(),
             remote_peer_bots: self.bot_shell.remote_peer_bots.clone(),
+            remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
             room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
         }
     }
@@ -1302,6 +1303,7 @@ impl VibexWorkbench {
         if self.runtime_catalog.is_none() {
             self.load_agent_runtime_catalog(cx);
         }
+        self.refresh_peer_catalog(cx);
         cx.notify();
     }
 
@@ -1350,6 +1352,7 @@ impl VibexWorkbench {
                 self.bot_shell.nsh_file_preview = None;
                 self.bot_shell.action_error = None;
                 self.bot_shell.space_target = Some(BotSpaceTarget::NewGroup);
+                self.refresh_peer_catalog(cx);
                 cx.notify();
             }
             BotSpaceCommand::OpenCreateBot => {
@@ -1407,6 +1410,12 @@ impl VibexWorkbench {
                     self.ui_state.workbench.active_tab = "agent".to_string();
                 }
                 self.select_session(session_id, cx);
+            }
+            BotSpaceCommand::OpenRemoteDelegation {
+                instance_id,
+                remote_session_id,
+            } => {
+                self.open_remote_delegation_session(instance_id, remote_session_id, cx);
             }
             BotSpaceCommand::ReleaseManagedSession { bot_id, session_id } => {
                 self.release_managed_session_from_ui(bot_id, session_id, cx);
@@ -1586,6 +1595,7 @@ impl VibexWorkbench {
                 autonomy_preset,
                 delegate_code_work,
                 allowed_project_ids,
+                remote_grants,
                 default_runtime,
             } => {
                 self.create_bot_from_nsh(
@@ -1597,6 +1607,7 @@ impl VibexWorkbench {
                     autonomy_preset,
                     delegate_code_work,
                     allowed_project_ids,
+                    remote_grants,
                     default_runtime,
                     cx,
                 );
@@ -1783,6 +1794,8 @@ impl VibexWorkbench {
                 bot_id,
                 instance_id,
                 grant_kind,
+                target_id,
+                allow_code_mutation,
                 grant_id,
                 grant,
             } => {
@@ -1790,6 +1803,8 @@ impl VibexWorkbench {
                     bot_id,
                     instance_id,
                     grant_kind,
+                    target_id,
+                    allow_code_mutation,
                     grant_id,
                     grant,
                     cx,
@@ -3485,6 +3500,7 @@ impl VibexWorkbench {
         autonomy_preset: vibex_core::BotAutonomyPreset,
         delegate_code_work: bool,
         allowed_project_ids: Vec<ProjectId>,
+        remote_grants: Vec<vibex_bot_ui::BotCreateRemoteGrantDraft>,
         default_runtime: Option<SessionRuntimeSelection>,
         cx: &mut Context<Self>,
     ) {
@@ -3575,8 +3591,22 @@ impl VibexWorkbench {
         self.bot_shell.action_error = None;
         cx.notify();
 
-        let runner =
-            gpui_tokio::Tokio::spawn(cx, async move { backend.bot().create_bot(request).await });
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let bot = backend.bot().create_bot(request).await?;
+            for draft in remote_grants {
+                let _ = backend
+                    .bot()
+                    .set_remote_grant(vibex_core::SetBotRemoteGrantRequest {
+                        bot_id: bot.id.clone(),
+                        instance_id: draft.instance_id,
+                        grant_kind: draft.grant_kind,
+                        target_id: draft.target_id,
+                        allow_code_mutation: draft.allow_code_mutation,
+                    })
+                    .await;
+            }
+            Ok::<_, vibex_backend::BackendError>(bot)
+        });
         self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -4338,6 +4368,8 @@ impl VibexWorkbench {
         bot_id: BotId,
         instance_id: String,
         grant_kind: vibex_core::BotRemoteGrantKind,
+        target_id: Option<String>,
+        allow_code_mutation: bool,
         grant_id: Option<String>,
         grant: bool,
         cx: &mut Context<Self>,
@@ -4354,9 +4386,8 @@ impl VibexWorkbench {
                         bot_id,
                         instance_id,
                         grant_kind,
-                        target_id: None,
-                        allow_code_mutation: grant_kind
-                            == vibex_core::BotRemoteGrantKind::WorkspaceProject,
+                        target_id,
+                        allow_code_mutation,
                     })
                     .await
                     .map(|_| ())
@@ -4376,6 +4407,51 @@ impl VibexWorkbench {
                 this.refresh_bot_detail(bid, cx);
             });
         }));
+    }
+
+    fn open_remote_delegation_session(
+        &mut self,
+        instance_id: String,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized_target = vibex_core::normalize_peer_instance_id(&instance_id);
+        let peer_server_id = self
+            .bot_shell
+            .peer_instances
+            .iter()
+            .find(|p| vibex_core::normalize_peer_instance_id(&p.instance_id) == normalized_target)
+            .map(|p| p.server_id.clone());
+        let matched_runtime_id = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .find(|rt| {
+                vibex_core::normalize_peer_instance_id(&rt.id) == normalized_target
+                    || rt.credential.expected_server_id == instance_id
+                    || peer_server_id.as_deref().is_some_and(|sid| {
+                        !sid.is_empty() && rt.credential.expected_server_id == sid
+                    })
+            })
+            .map(|rt| rt.id.clone());
+        let Some(runtime_id) = matched_runtime_id else {
+            self.bot_shell.action_error = Some(
+                text(
+                    "This remote instance is not connected in your desktop Connections list.",
+                    "该远程实例尚未添加到桌面端「连接」列表，无法直接跳转查看会话。",
+                    "該遠端實例尚未加入桌面端「連線」清單，無法直接跳轉檢視會話。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.bot_shell.nsh_subview = None;
+        self.exit_bot_mode(cx);
+        if self.ui_state.workbench.active_tab != "agent" {
+            self.ui_state.workbench.active_tab = "agent".to_string();
+        }
+        self.select_scoped_session(runtime_id, session_id, cx);
     }
 
     fn browse_nsh_workspace_dir(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
@@ -4481,7 +4557,7 @@ impl VibexWorkbench {
         };
         let trimmed = raw_title.trim().to_string();
         let title = if trimmed.is_empty() {
-            let names: Vec<String> = member_bot_ids
+            let mut names: Vec<String> = member_bot_ids
                 .iter()
                 .filter_map(|id| {
                     self.bot_shell
@@ -4492,6 +4568,20 @@ impl VibexWorkbench {
                 })
                 .take(3)
                 .collect();
+            if names.len() < 3
+                && let Some(refs) = member_refs.as_ref()
+            {
+                for r in refs.iter().filter(|r| !r.is_local()) {
+                    if names.len() >= 3 {
+                        break;
+                    }
+                    let label = r
+                        .cached_name
+                        .clone()
+                        .unwrap_or_else(|| r.bot_id.as_str().to_string());
+                    names.push(label);
+                }
+            }
             if names.is_empty() {
                 text("Bot Group", "Bot 群组", "Bot 群組").to_string()
             } else {

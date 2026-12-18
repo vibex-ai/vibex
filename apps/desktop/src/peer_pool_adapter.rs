@@ -7,16 +7,17 @@ use std::sync::{Arc, RwLock};
 
 use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BackendEvent, BackendEventSubscription,
-    MutationRequest, WorkspaceBackend,
+    BotBackend, BotEventSubscription, MutationRequest, WorkspaceBackend,
 };
 use vibex_core::{
-    AgentSession, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
+    AgentSession, BotEvent, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
     PeerInstanceSummary, PeerTransportKind, PeerTrustTier, PeerWorkspaceSummary,
     ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog, TimelineItem,
     TimelinePage, VibexError, VibexSessionId, normalize_peer_instance_id,
 };
 use vibex_desktop_runtime::{
-    PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerRuntimeClient, PeerRuntimePool,
+    PeerBotEventSubscription, PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerRuntimeClient,
+    PeerRuntimePool,
 };
 use vibex_remote_client::{RemoteConnectionState, WebRemoteBackend};
 
@@ -89,6 +90,16 @@ impl PeerEventSubscription for WebRemotePeerEventSubscription {
     }
 }
 
+struct WebRemotePeerBotEventSubscription {
+    inner: Box<dyn BotEventSubscription>,
+}
+
+impl PeerBotEventSubscription for WebRemotePeerBotEventSubscription {
+    fn next(&mut self) -> PeerFuture<'_, Option<BotEvent>> {
+        Box::pin(async move { self.inner.next().await.map_err(backend_error_to_vibex) })
+    }
+}
+
 impl PeerRuntimeClient for WebRemotePeerClient {
     fn instance_id(&self) -> &str {
         &self.instance_id
@@ -105,6 +116,10 @@ impl PeerRuntimeClient for WebRemotePeerClient {
                 | RemoteConnectionState::Degraded
                 | RemoteConnectionState::Syncing
         )
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        self.backend.server_capabilities()
     }
 
     fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>> {
@@ -225,6 +240,16 @@ impl PeerRuntimeClient for WebRemotePeerClient {
                 AgentBackend::subscribe(backend.as_ref()).map_err(backend_error_to_vibex)?;
             Ok(Box::new(WebRemotePeerEventSubscription { inner })
                 as Box<dyn PeerEventSubscription>)
+        })
+    }
+
+    fn subscribe_bot_events(&self) -> PeerFuture<'_, Box<dyn PeerBotEventSubscription>> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            let inner = BotBackend::subscribe_bot_events(backend.as_ref())
+                .map_err(backend_error_to_vibex)?;
+            Ok(Box::new(WebRemotePeerBotEventSubscription { inner })
+                as Box<dyn PeerBotEventSubscription>)
         })
     }
 
@@ -377,6 +402,11 @@ impl PeerRuntimePool for DesktopPeerPool {
                         .client
                         .as_ref()
                         .is_some_and(|client| client.is_online());
+                let capabilities = slot
+                    .client
+                    .as_ref()
+                    .map(|client| client.capabilities())
+                    .unwrap_or_default();
                 PeerInstanceSummary {
                     instance_id: slot.instance_id.clone(),
                     server_id: slot.server_id.clone(),
@@ -384,7 +414,7 @@ impl PeerRuntimePool for DesktopPeerPool {
                     transport_kind: slot.transport_kind,
                     trust_tier: PeerTrustTier::SameOwner,
                     online,
-                    capabilities: Vec::new(),
+                    capabilities,
                     last_seen_at_ms: slot.last_seen_at_ms,
                 }
             })

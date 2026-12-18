@@ -18,11 +18,12 @@ use vibex_core::{
     BotRemoteGrantKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
     BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
     BotTodayDigest, BotUpNextSuggestion, BotWaitId, DiscoverablePeerBotSummary,
-    DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PermissionResponseKind,
-    ProjectId, QualifiedBotRef, ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask,
-    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
-    SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
+    DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PeerWorkspaceSummary,
+    PermissionResponseKind, ProjectId, QualifiedBotRef, ResolveElicitationRequest,
+    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
+    VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -611,9 +612,20 @@ pub struct BotSpaceSnapshot {
     pub remote_delegations: Vec<BotRemoteDelegationRecord>,
     /// Discoverable peer Bots keyed by remote `instance_id`.
     pub remote_peer_bots: HashMap<String, Vec<DiscoverablePeerBotSummary>>,
+    /// Remote peer workspaces/projects keyed by remote `instance_id`.
+    pub remote_peer_workspaces: HashMap<String, Vec<PeerWorkspaceSummary>>,
     /// Remote federated room members that were unreachable on the latest send,
     /// keyed by `room_id`.
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
+}
+
+/// Remote instance grant drafted during Bot creation before a `BotId` exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotCreateRemoteGrantDraft {
+    pub instance_id: String,
+    pub grant_kind: BotRemoteGrantKind,
+    pub target_id: Option<String>,
+    pub allow_code_mutation: bool,
 }
 
 impl BotSpaceSnapshot {
@@ -989,6 +1001,7 @@ pub enum BotSpaceCommand {
         autonomy_preset: BotAutonomyPreset,
         delegate_code_work: bool,
         allowed_project_ids: Vec<ProjectId>,
+        remote_grants: Vec<BotCreateRemoteGrantDraft>,
         default_runtime: Option<SessionRuntimeSelection>,
     },
     SetBotRuntime {
@@ -1145,8 +1158,14 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         instance_id: String,
         grant_kind: BotRemoteGrantKind,
+        target_id: Option<String>,
         grant_id: Option<String>,
+        allow_code_mutation: bool,
         grant: bool,
+    },
+    OpenRemoteDelegation {
+        instance_id: String,
+        remote_session_id: VibexSessionId,
     },
     ResolveRemoteApproval {
         bot_id: BotId,

@@ -334,4 +334,9 @@ pub trait BotBackend: BackendBound {
         &self,
         instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>>;
+
+    fn list_peer_workspaces(
+        &self,
+        instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>>;
 }

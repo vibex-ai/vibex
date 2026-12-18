@@ -115,16 +115,16 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
-pub use peer_pool::{
-    NoopPeerRuntimePool, PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerPoolHandle,
-    PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
-};
 pub use forge_watcher::{
     RepoWatcherTickReport, StewardIngestReport, ingest_steward_events, poll_steward_repos_once,
 };
 pub use forge_webhook::{
     ForgeWebhookOutcome, ForgeWebhookProvider, ForgeWebhookRequest, ForgeWebhookSecrets,
     ForgeWebhookStatus, handle_forge_webhook, hmac_sha256_hex,
+};
+pub use peer_pool::{
+    NoopPeerRuntimePool, PeerBotEventSubscription, PeerEventSubscription, PeerFuture,
+    PeerLiveEvent, PeerPoolHandle, PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
 };
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};

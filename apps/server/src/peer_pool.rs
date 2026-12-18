@@ -9,13 +9,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BackendEvent, BackendEventSubscription,
-    MutationRequest, WorkspaceBackend,
+    BotBackend, BotEventSubscription, MutationRequest, WorkspaceBackend,
 };
 use vibex_core::{
-    AgentSession, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
+    AgentSession, BotEvent, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
     PeerInstanceRecord, PeerInstanceSummary, PeerWorkspaceSummary, RelayPeerId, RelayRoomId,
     RemoteAuthProof, RemoteClientType, ResolvePermissionRequest, SendAgentMessageRequest,
     SessionRuntimeOptionCatalog, TimelineItem, TimelinePage, VibexError, VibexSessionId,
@@ -23,8 +23,8 @@ use vibex_core::{
 };
 use vibex_db::{PeerInstanceRepository, open_database};
 use vibex_desktop_runtime::{
-    PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerPoolHandle, PeerRuntimeClient,
-    PeerRuntimePool,
+    PeerBotEventSubscription, PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerPoolHandle,
+    PeerRuntimeClient, PeerRuntimePool,
 };
 use vibex_remote_client::{
     AutoRemoteTransport, AutoRemoteTransportConfig, ClientDeviceIdentity, DirectCandidate,
@@ -51,33 +51,35 @@ fn backend_error_to_vibex(error: BackendError) -> VibexError {
 /// Optional JSON schema stored inside `peer_instances.endpoint_json` (or in a
 /// referenced credential file under `<home_dir>/peers/<credential_ref>.json`)
 /// allowing a headless `vibex-server` to dial a peer over Remote v2.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct HeadlessPeerEndpointConfig {
-    url: String,
-    auth: RemoteAuthProof,
+pub(crate) struct HeadlessPeerEndpointConfig {
+    pub url: String,
+    pub auth: RemoteAuthProof,
     #[serde(default)]
-    identity_private_key: Option<String>,
+    pub client_type: Option<RemoteClientType>,
     #[serde(default)]
-    expected_server_id: Option<String>,
+    pub identity_private_key: Option<String>,
     #[serde(default)]
-    expected_server_identity_public_key: Option<String>,
+    pub expected_server_id: Option<String>,
     #[serde(default)]
-    pinned_tls_certificate_der: Option<String>,
+    pub expected_server_identity_public_key: Option<String>,
     #[serde(default)]
-    allow_insecure_local_dev: bool,
+    pub pinned_tls_certificate_der: Option<String>,
     #[serde(default)]
-    relay: Option<HeadlessPeerRelayConfig>,
+    pub allow_insecure_local_dev: bool,
+    #[serde(default)]
+    pub relay: Option<HeadlessPeerRelayConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct HeadlessPeerRelayConfig {
-    url: String,
-    room_id: RelayRoomId,
-    local_peer_id: RelayPeerId,
-    pc_peer_id: RelayPeerId,
-    pc_public_key: String,
+pub(crate) struct HeadlessPeerRelayConfig {
+    pub url: String,
+    pub room_id: RelayRoomId,
+    pub local_peer_id: RelayPeerId,
+    pub pc_peer_id: RelayPeerId,
+    pub pc_public_key: String,
 }
 
 impl HeadlessPeerEndpointConfig {
@@ -108,7 +110,7 @@ impl HeadlessPeerEndpointConfig {
     fn build_backend(&self, record: &PeerInstanceRecord) -> Option<Arc<WebRemoteBackend>> {
         let mut config = RemoteClientConfig::new(self.url.clone(), self.auth.clone());
         config.client_id = "vibex-server-peer".to_string();
-        config.client_type = RemoteClientType::DesktopWeb;
+        config.client_type = self.client_type.unwrap_or(RemoteClientType::DesktopWeb);
         config.expected_server_id = self
             .expected_server_id
             .clone()
@@ -198,6 +200,16 @@ impl PeerEventSubscription for ServerPeerEventSubscription {
     }
 }
 
+struct ServerPeerBotEventSubscription {
+    inner: Box<dyn BotEventSubscription>,
+}
+
+impl PeerBotEventSubscription for ServerPeerBotEventSubscription {
+    fn next(&mut self) -> PeerFuture<'_, Option<BotEvent>> {
+        Box::pin(async move { self.inner.next().await.map_err(backend_error_to_vibex) })
+    }
+}
+
 impl PeerRuntimeClient for ServerPeerClient {
     fn instance_id(&self) -> &str {
         &self.instance_id
@@ -214,6 +226,10 @@ impl PeerRuntimeClient for ServerPeerClient {
                 | RemoteConnectionState::Degraded
                 | RemoteConnectionState::Syncing
         )
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        self.backend.server_capabilities()
     }
 
     fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>> {
@@ -336,6 +352,16 @@ impl PeerRuntimeClient for ServerPeerClient {
         })
     }
 
+    fn subscribe_bot_events(&self) -> PeerFuture<'_, Box<dyn PeerBotEventSubscription>> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            let inner = BotBackend::subscribe_bot_events(backend.as_ref())
+                .map_err(backend_error_to_vibex)?;
+            Ok(Box::new(ServerPeerBotEventSubscription { inner })
+                as Box<dyn PeerBotEventSubscription>)
+        })
+    }
+
     fn execute_bot_action(
         &self,
         action: vibex_core::RemoteBotAction,
@@ -403,6 +429,11 @@ impl PeerRuntimePool for ServerPeerPool {
                     .client
                     .as_ref()
                     .is_some_and(|client| client.is_online());
+                let capabilities = slot
+                    .client
+                    .as_ref()
+                    .map(|client| client.capabilities())
+                    .unwrap_or_default();
                 PeerInstanceSummary {
                     instance_id: slot.record.instance_id.clone(),
                     server_id: slot.record.server_id.clone(),
@@ -410,7 +441,7 @@ impl PeerRuntimePool for ServerPeerPool {
                     transport_kind: slot.record.transport_kind,
                     trust_tier: slot.record.trust_tier,
                     online,
-                    capabilities: Vec::new(),
+                    capabilities,
                     last_seen_at_ms: slot.last_seen_at_ms,
                 }
             })

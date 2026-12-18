@@ -36,11 +36,12 @@ use vibex_core::{
     REMOTE_CAPABILITY_EVENT_REPLAY_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1,
     REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
     REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
-    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
-    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
-    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
-    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
-    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH, REMOTE_PHONE_STREAM_ID_PREFIX,
+    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
+    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
+    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
+    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
+    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
@@ -113,11 +114,12 @@ const DEFAULT_PEER_AUTH_FAILURES_PER_WINDOW: u32 = 10;
 const DEFAULT_PEER_LIMIT_WINDOW_MS: u64 = 60_000;
 const DEFAULT_PEER_LIMIT_TRACKED_PEERS: usize = 4_096;
 const MAX_PEER_LIMIT_WINDOW_MS: u64 = 60 * 60 * 1000;
-const PEER_LIMITED_PATHS: [&str; 8] = [
+const PEER_LIMITED_PATHS: [&str; 9] = [
     "/api/v2/info",
     "/api/v2/pairing/claim",
     "/api/v2/pairing/code/claim",
     REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
     "/api/v2/ws-ticket",
     "/api/v2/pairing/lan",
     "/api/v2/pairing/lan/request",
@@ -3857,6 +3859,10 @@ fn build_gateway_router(state: GatewayState) -> Router {
             REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
             post(claim_compute_worker_pairing_code),
         )
+        .route(
+            REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
+            post(claim_peer_instance_pairing_code),
+        )
         .route("/api/v2/ws-ticket", post(issue_ws_ticket))
         .route("/ws/v2", get(ws_v2))
         .with_state(state.clone())
@@ -4284,6 +4290,38 @@ async fn claim_compute_worker_pairing_code(
         Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
     match RemoteTrustService::claim_compute_worker_pairing_code(&connection, request) {
+        Ok(response) => Json::<RemoteClaimPairingCodeResponse>(response).into_response(),
+        Err(error) => {
+            state
+                .peer_limiter
+                .record_auth_failure(&peer, &state.config.peer_limits, now_ms);
+            protocol_error_response(status_for_error(&error), error)
+        }
+    }
+}
+
+/// Claim a peer-instance pairing code. A peer Vibex runtime posts here instead
+/// of to `/api/v2/pairing/code/claim`, so which device role is claiming is
+/// decided by the endpoint rather than a client-supplied body field.
+async fn claim_peer_instance_pairing_code(
+    State(state): State<GatewayState>,
+    peer: Option<axum::Extension<PeerKey>>,
+    Json(request): Json<RemoteClaimPairingCodeRequest>,
+) -> Response {
+    let peer = peer_from_extensions(peer);
+    let now_ms = unix_timestamp_ms();
+    if let PeerLimitDecision::Limited { retry_after_ms } =
+        state
+            .peer_limiter
+            .check_auth_attempt(&peer, &state.config.peer_limits, now_ms)
+    {
+        return rate_limited_response(retry_after_ms);
+    }
+    let connection = match open_migrated_database(&state.db_path) {
+        Ok(connection) => connection,
+        Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    match RemoteTrustService::claim_peer_instance_pairing_code(&connection, request) {
         Ok(response) => Json::<RemoteClaimPairingCodeResponse>(response).into_response(),
         Err(error) => {
             state
@@ -9645,6 +9683,71 @@ mod tests {
         assert!(statuses[0].is_client_error() && statuses[0] != StatusCode::TOO_MANY_REQUESTS);
         assert!(statuses[1].is_client_error() && statuses[1] != StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn peer_instance_pairing_claim_is_peer_rate_limited() {
+        assert!(PEER_LIMITED_PATHS.contains(&REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH));
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:1428");
+        config.peer_limits.unauthenticated_requests_per_window = 2;
+        let router = test_gateway(&directory, config).router().unwrap();
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::post(REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH)
+                        .header(HOST, "127.0.0.1")
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from("{not json"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            statuses.push(response.status());
+        }
+        assert!(statuses[0].is_client_error() && statuses[0] != StatusCode::TOO_MANY_REQUESTS);
+        assert!(statuses[1].is_client_error() && statuses[1] != StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn peer_instance_pairing_claim_route_claims_peer_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:1428");
+        let gateway = test_gateway(&directory, config);
+        let connection = open_migrated_database(&directory.path().join("gateway.db")).unwrap();
+        let created = RemoteTrustService::create_peer_instance_pairing_code(
+            &connection,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(60_000),
+        )
+        .unwrap();
+        let router = gateway.router().unwrap();
+        let claim_body = serde_json::to_vec(&RemoteClaimPairingCodeRequest {
+            pairing_code: created.pairing_code.clone(),
+            display_name: "peer-host-b".to_string(),
+            public_key: Some("peer-test-pub-key".to_string()),
+        })
+        .unwrap();
+        let response = router
+            .oneshot(
+                HttpRequest::post(REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH)
+                    .header(HOST, "127.0.0.1")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(claim_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let claimed: RemoteClaimPairingCodeResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(!claimed.device.device_id.as_str().is_empty());
+        assert!(!claimed.auth_token.is_empty());
     }
 
     /// A role mismatch at hello is not something a refreshed grant fixes, so

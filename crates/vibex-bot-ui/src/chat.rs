@@ -17,11 +17,11 @@ use vibex_core::{
     BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
     BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
     BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, PlanStepPayload,
-    PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
-    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
-    VibexSessionId, is_bot_quiet_reply, is_hidden_system_user_message,
-    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
-    unix_timestamp_ms,
+    PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus, TimelineItem,
+    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -10102,6 +10102,7 @@ pub fn render_new_group_composer(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     selected_ids: Signal<Vec<BotId>>,
+    selected_remote_refs: Signal<Vec<QualifiedBotRef>>,
     filter_query: Signal<String>,
     group_title: Signal<String>,
     title_focused: Signal<bool>,
@@ -10109,6 +10110,8 @@ pub fn render_new_group_composer(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let selected = selected_ids.get();
+    let selected_remotes = selected_remote_refs.get();
+    let total_selected = selected.len() + selected_remotes.len();
     let query_raw = filter_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
     let title_raw = group_title.get();
@@ -10117,10 +10120,22 @@ pub fn render_new_group_composer(
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let peer_name_by_id: HashMap<&str, &str> = snap
+        .peer_instances
+        .iter()
+        .map(|p| (p.instance_id.as_str(), p.display_name.as_str()))
+        .collect();
+    let total_remote_bots: usize = snap
+        .peer_instances
+        .iter()
+        .filter_map(|p| snap.remote_peer_bots.get(&p.instance_id))
+        .map(Vec::len)
+        .sum();
+    let total_available = snap.statuses.len() + total_remote_bots;
 
     let b_close = bridge.clone();
     let b_create = bridge;
-    let can_create = !selected.is_empty();
+    let can_create = total_selected > 0;
 
     // Live group avatar preview built from currently selected Bots
     let hero_members: Vec<(BotAvatar, BotExpressionState)> = selected
@@ -10161,7 +10176,7 @@ pub fn render_new_group_composer(
             )
     };
 
-    let subtitle_text = if selected.is_empty() {
+    let subtitle_text = if total_selected == 0 {
         locale
             .tr(
                 "Pick Bots to collaborate in one shared thread",
@@ -10169,7 +10184,7 @@ pub fn render_new_group_composer(
                 "選擇多位 Bot 加入同一個群聊協作",
             )
             .to_string()
-    } else if selected.len() == 1 {
+    } else if total_selected == 1 {
         locale
             .tr(
                 "1 Bot selected · Add more or create right away",
@@ -10182,7 +10197,7 @@ pub fn render_new_group_composer(
             "{count} Bots selected · First selected leads by default",
             "已选 {count} 位 Bot · 首位默认作为主回复 Bot",
             "已選 {count} 位 Bot · 首位預設作為主回覆 Bot",
-            &[("count", selected.len().to_string())],
+            &[("count", total_selected.to_string())],
         )
     };
 
@@ -10237,7 +10252,7 @@ pub fn render_new_group_composer(
         .child(title_input_wrap);
 
     // Selected member chips (shown only once at least one Bot is chosen)
-    let selected_chips_el = if selected.is_empty() {
+    let selected_chips_el = if total_selected == 0 {
         None
     } else {
         let mut chips = view()
@@ -10284,7 +10299,7 @@ pub fn render_new_group_composer(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.fg),
                     );
-                if idx == 0 && selected.len() > 1 {
+                if idx == 0 && total_selected > 1 {
                     chip = chip.child(
                         view()
                             .px(px(5.0))
@@ -10306,6 +10321,57 @@ pub fn render_new_group_composer(
                 );
                 chips = chips.child(chip);
             }
+        }
+        for remote in &selected_remotes {
+            let inst_id = remote.instance_id.clone().unwrap_or_default();
+            let peer_label = peer_name_by_id
+                .get(inst_id.as_str())
+                .copied()
+                .unwrap_or(inst_id.as_str());
+            let bot_label = remote
+                .cached_name
+                .clone()
+                .unwrap_or_else(|| remote.bot_id.as_str().to_string());
+            let rm_inst = remote.instance_id.clone();
+            let rm_bot = remote.bot_id.clone();
+            chips = chips.child(
+                button()
+                    .on_press(move || {
+                        let mut next = selected_remote_refs.get();
+                        next.retain(|r| !(r.instance_id == rm_inst && r.bot_id == rm_bot));
+                        selected_remote_refs.set(next);
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .pl(px(8.0))
+                    .pr(px(8.0))
+                    .py(px(3.5))
+                    .rounded_full()
+                    .bg(theme.surface_card)
+                    .border_1()
+                    .border_color(with_alpha(theme.primary, 0.36))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(bot_label)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        text(format!("@{peer_label}"))
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        svg(icons::x_mark())
+                            .size(px(11.0))
+                            .text_color(theme.fg_muted),
+                    ),
+            );
         }
         Some(chips)
     };
@@ -10405,16 +10471,30 @@ pub fn render_new_group_composer(
                 .text_center(),
         );
 
-    // Selectable Bot rows inside a clean studio surface card
+    // Selectable Bot rows inside a clean studio surface card (Local + Remote grouped by instance)
     let mut picker_rows = view().w_full().gap(px(5.0));
     let mut matched_count = 0usize;
-    for st in &snap.statuses {
-        if !query.is_empty()
-            && !st.bot.name.to_ascii_lowercase().contains(&query)
-            && !st.bot.description.to_ascii_lowercase().contains(&query)
-        {
-            continue;
-        }
+    let has_remote_groups = total_remote_bots > 0;
+    let matching_local: Vec<&BotStatusSnapshot> = snap
+        .statuses
+        .iter()
+        .filter(|st| {
+            query.is_empty()
+                || st.bot.name.to_ascii_lowercase().contains(&query)
+                || st.bot.description.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+    if has_remote_groups && !matching_local.is_empty() {
+        picker_rows = picker_rows.child(
+            view().w_full().px(px(6.0)).pt(px(2.0)).pb(px(1.0)).child(
+                text(locale.tr("This Instance", "当前实例", "目前實例"))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg_muted),
+            ),
+        );
+    }
+    for st in matching_local {
         matched_count += 1;
         let is_sel = selected.contains(&st.bot.id);
         let pal = bot_palette(st.bot.avatar.tile_color, theme.dark);
@@ -10516,6 +10596,188 @@ pub fn render_new_group_composer(
         );
     }
 
+    for peer in &snap.peer_instances {
+        let Some(peer_bots) = snap.remote_peer_bots.get(&peer.instance_id) else {
+            continue;
+        };
+        let matching_remote: Vec<_> = peer_bots
+            .iter()
+            .filter(|pb| {
+                query.is_empty()
+                    || pb.name.to_ascii_lowercase().contains(&query)
+                    || pb.description.to_ascii_lowercase().contains(&query)
+                    || peer.display_name.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        if matching_remote.is_empty() {
+            continue;
+        }
+        picker_rows = picker_rows.child(
+            view()
+                .w_full()
+                .px(px(6.0))
+                .pt(px(8.0))
+                .pb(px(1.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(view().size(px(6.5)).rounded_full().bg(if peer.online {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                }))
+                .child(
+                    text(peer.display_name.clone())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(locale.tr("Remote", "远程", "遠端"))
+                        .text_size(px(9.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.72)),
+                ),
+        );
+        for pb in matching_remote {
+            matched_count += 1;
+            let inst_id = peer.instance_id.clone();
+            let pb_bot_id = pb.bot_id.clone();
+            let pb_name = pb.name.clone();
+            let is_sel = selected_remotes.iter().any(|r| {
+                r.instance_id.as_deref() == Some(inst_id.as_str()) && r.bot_id == pb_bot_id
+            });
+            let toggle_inst = inst_id.clone();
+            let toggle_bot = pb_bot_id.clone();
+            let toggle_name = pb_name.clone();
+            let accent = theme.primary;
+
+            picker_rows = picker_rows.child(
+                button()
+                    .on_press(move || {
+                        let mut next = selected_remote_refs.get();
+                        if let Some(pos) = next.iter().position(|r| {
+                            r.instance_id.as_deref() == Some(toggle_inst.as_str())
+                                && r.bot_id == toggle_bot
+                        }) {
+                            next.remove(pos);
+                        } else {
+                            next.push(QualifiedBotRef::remote(
+                                toggle_inst.clone(),
+                                toggle_bot.clone(),
+                                Some(toggle_name.clone()),
+                            ));
+                        }
+                        selected_remote_refs.set(next);
+                    })
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.5))
+                    .rounded(px(12.0))
+                    .bg(if is_sel {
+                        theme.surface_card
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        with_alpha(accent, 0.42)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(11.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        view()
+                            .size(px(36.0))
+                            .rounded_full()
+                            .bg(with_alpha(accent, 0.14))
+                            .border_1()
+                            .border_color(with_alpha(accent, 0.30))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(
+                                    pb_name
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.to_uppercase().to_string())
+                                        .unwrap_or_else(|| "B".to_string()),
+                                )
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        text(pb_name)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(format!("@{}", peer.display_name))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                text(
+                                    if pb.description.trim().is_empty() {
+                                        locale.tr("Remote Bot", "远程 Bot", "遠端 Bot")
+                                    } else {
+                                        pb.description.as_str()
+                                    }
+                                    .to_string(),
+                                )
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(if is_sel {
+                                accent
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .border_1()
+                            .border_color(if is_sel { accent } else { theme.border_strong })
+                            .items_center()
+                            .justify_center()
+                            .child(when(
+                                move || is_sel,
+                                move || {
+                                    svg(icons::check())
+                                        .size(px(11.5))
+                                        .text_color(contrast_fg(accent))
+                                },
+                            )),
+                    ),
+            );
+        }
+    }
+
     if matched_count == 0 {
         picker_rows = picker_rows.child(
             view().w_full().py(px(18.0)).items_center().child(
@@ -10586,7 +10848,7 @@ pub fn render_new_group_composer(
                         .items_center()
                         .justify_center()
                         .child(
-                            text(format!("{}/{}", selected.len(), snap.statuses.len()))
+                            text(format!("{}/{}", total_selected, total_available))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_muted),
@@ -10597,8 +10859,22 @@ pub fn render_new_group_composer(
 
     // Centered monochrome studio primary pill CTA
     let selected_for_create = selected.clone();
+    let member_refs_for_create = if selected_remotes.is_empty() {
+        None
+    } else {
+        let mut refs: Vec<QualifiedBotRef> = selected
+            .iter()
+            .map(|id| QualifiedBotRef {
+                instance_id: None,
+                bot_id: id.clone(),
+                cached_name: status_by_id.get(id).map(|s| s.bot.name.clone()),
+            })
+            .collect();
+        refs.extend(selected_remotes.iter().cloned());
+        Some(refs)
+    };
     let title_for_create = title_raw;
-    let cta_label = if selected.is_empty() {
+    let cta_label = if total_selected == 0 {
         locale
             .tr("Create Group", "创建群聊", "建立群聊")
             .to_string()
@@ -10607,7 +10883,7 @@ pub fn render_new_group_composer(
             "Create Group ({count})",
             "创建群聊 ({count})",
             "建立群聊 ({count})",
-            &[("count", selected.len().to_string())],
+            &[("count", total_selected.to_string())],
         )
     };
     let mut create_cta = button()
@@ -10617,11 +10893,12 @@ pub fn render_new_group_composer(
             b_create.send(BotSpaceCommand::CreateRoom {
                 title: title_for_create.trim().to_string(),
                 member_bot_ids: selected_for_create.clone(),
-                member_refs: None,
+                member_refs: member_refs_for_create.clone(),
                 lead_bot_id: lead,
                 reply_mode: Some(cur_reply_mode),
             });
             selected_ids.set(Vec::new());
+            selected_remote_refs.set(Vec::new());
             filter_query.set(String::new());
             group_title.set(String::new());
             title_focused.set(false);

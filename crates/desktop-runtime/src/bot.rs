@@ -1119,6 +1119,45 @@ impl BotHandle {
             .await
     }
 
+    pub async fn list_peer_workspaces(
+        &self,
+        instance_id: &str,
+    ) -> VibexResult<Vec<vibex_core::PeerWorkspaceSummary>> {
+        self.service.list_peer_workspaces(instance_id).await
+    }
+
+    pub fn get_peer_collaboration_status(
+        &self,
+        trace_id: &str,
+        idempotency_key: &str,
+    ) -> vibex_core::PeerCollaborationStatusResponse {
+        self.service
+            .get_peer_collaboration_status(trace_id, idempotency_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_peer_collaboration_status_for_test(
+        &self,
+        trace_id: &str,
+        idempotency_key: &str,
+        status: vibex_core::BotRemoteDelegationStatus,
+        summary: Option<String>,
+        target_session_id: Option<VibexSessionId>,
+    ) {
+        self.service.record_peer_collaboration_status(
+            trace_id,
+            idempotency_key,
+            status,
+            summary,
+            target_session_id,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_for_test(&self, event: BotEvent) {
+        self.service.emit(event);
+    }
+
     pub async fn send_peer_collaboration_to_remote(
         &self,
         request: BotPeerCollaborationRequest,
@@ -1633,6 +1672,15 @@ impl BotHandle {
                 )
                 .await?,
             )),
+            RemoteBotAction::ListPeerWorkspaces { instance_id } => encode(serde_json::to_value(
+                self.list_peer_workspaces(&instance_id).await?,
+            )),
+            RemoteBotAction::GetPeerCollaborationStatus {
+                trace_id,
+                idempotency_key,
+            } => encode(serde_json::to_value(
+                self.get_peer_collaboration_status(&trace_id, &idempotency_key),
+            )),
         }
     }
 }
@@ -1917,8 +1965,17 @@ struct BotService {
     bot_dispatch_gates: Mutex<HashMap<BotId, Arc<Semaphore>>>,
     session_dispatch_gates: Mutex<HashMap<(BotId, VibexSessionId), Arc<Semaphore>>>,
     recent_peer_dispatches: Mutex<HashMap<PeerDispatchDedupKey, RecentPeerDispatch>>,
+    peer_collab_statuses: Mutex<HashMap<(String, String), PeerCollaborationStatusEntry>>,
     forge: Mutex<Option<crate::ForgeHandle>>,
     peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
+}
+
+#[derive(Debug, Clone)]
+struct PeerCollaborationStatusEntry {
+    status: vibex_core::BotRemoteDelegationStatus,
+    summary: Option<String>,
+    target_session_id: Option<VibexSessionId>,
+    updated_at_ms: i64,
 }
 
 impl BotService {
@@ -1959,6 +2016,7 @@ impl BotService {
             bot_dispatch_gates: Mutex::new(HashMap::new()),
             session_dispatch_gates: Mutex::new(HashMap::new()),
             recent_peer_dispatches: Mutex::new(HashMap::new()),
+            peer_collab_statuses: Mutex::new(HashMap::new()),
             forge: Mutex::new(None),
             peer_pool: Mutex::new(None),
         }
@@ -8604,6 +8662,103 @@ impl BotService {
         pool.list_discoverable_peer_bots(instance_id).await
     }
 
+    async fn list_peer_workspaces(
+        &self,
+        instance_id: &str,
+    ) -> VibexResult<Vec<vibex_core::PeerWorkspaceSummary>> {
+        let pool = self.peer_pool().ok_or_else(|| {
+            VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_pool_unavailable",
+                "remote peer pool is not attached to this runtime",
+            )
+        })?;
+        pool.list_peer_workspaces(instance_id).await
+    }
+
+    fn record_peer_collaboration_status(
+        &self,
+        trace_id: &str,
+        idempotency_key: &str,
+        status: vibex_core::BotRemoteDelegationStatus,
+        summary: Option<String>,
+        target_session_id: Option<VibexSessionId>,
+    ) {
+        if trace_id.trim().is_empty() && idempotency_key.trim().is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.peer_collab_statuses.lock() else {
+            return;
+        };
+        let now_ms = unix_timestamp_ms();
+        map.insert(
+            (
+                trace_id.trim().to_string(),
+                idempotency_key.trim().to_string(),
+            ),
+            PeerCollaborationStatusEntry {
+                status,
+                summary,
+                target_session_id,
+                updated_at_ms: now_ms,
+            },
+        );
+        if map.len() > 512 {
+            let mut entries: Vec<((String, String), i64)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_at_ms))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_count = map.len().saturating_sub(384);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                map.remove(&k);
+            }
+        }
+    }
+
+    fn get_peer_collaboration_status(
+        &self,
+        trace_id: &str,
+        idempotency_key: &str,
+    ) -> vibex_core::PeerCollaborationStatusResponse {
+        let trace_key = trace_id.trim();
+        let idemp_key = idempotency_key.trim();
+        let Ok(map) = self.peer_collab_statuses.lock() else {
+            return vibex_core::PeerCollaborationStatusResponse::default();
+        };
+        let entry = map
+            .get(&(trace_key.to_string(), idemp_key.to_string()))
+            .or_else(|| {
+                if !idemp_key.is_empty() {
+                    map.iter()
+                        .find(|((_, k_idemp), _)| k_idemp == idemp_key)
+                        .map(|(_, v)| v)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if !trace_key.is_empty() {
+                    map.iter()
+                        .filter(|((k_trace, _), _)| k_trace == trace_key)
+                        .max_by_key(|(_, v)| v.updated_at_ms)
+                        .map(|(_, v)| v)
+                } else {
+                    None
+                }
+            });
+        match entry {
+            Some(found) => vibex_core::PeerCollaborationStatusResponse {
+                found: true,
+                status: found.status,
+                summary: found.summary.clone(),
+                target_session_id: found.target_session_id.clone(),
+                updated_at_ms: Some(found.updated_at_ms),
+            },
+            None => vibex_core::PeerCollaborationStatusResponse::default(),
+        }
+    }
+
     async fn send_peer_collaboration_to_remote(
         self: &Arc<Self>,
         mut request: BotPeerCollaborationRequest,
@@ -8680,7 +8835,49 @@ impl BotService {
         request.from_instance_id = Some(local_id);
         request.to_instance_id = Some(target_instance_id.clone());
 
-        let outcome: BotPeerCollaborationOutcome = pool
+        let delegation_kind = match request.kind {
+            BotPeerMessageKind::Handoff => vibex_core::BotRemoteDelegationKind::PeerHandoff,
+            BotPeerMessageKind::Consult => vibex_core::BotRemoteDelegationKind::PeerConsult,
+            BotPeerMessageKind::Status => vibex_core::BotRemoteDelegationKind::PeerStatus,
+        };
+        let parent_session_id = request
+            .from_session_id
+            .clone()
+            .or_else(|| source_bot.home_session_id.clone());
+        let instance_label = pool.peer_display_name(&target_instance_id);
+        let ledger_id = if let Some(parent_sid) = parent_session_id.as_ref() {
+            let title_trimmed = request.title.trim();
+            let ledger_title = (!title_trimmed.is_empty()).then_some(title_trimmed);
+            let new_ledger_id = format!("brc_{}", BotWaitId::new().as_str());
+            self.open()
+                .ok()
+                .and_then(|conn| {
+                    vibex_db::BotRemoteDelegationRepository::reserve_peer_collaboration(
+                        &conn,
+                        &vibex_db::CreatePeerCollaborationLedgerInput {
+                            id: &new_ledger_id,
+                            bot_id: &source_bot.id,
+                            parent_session_id: parent_sid,
+                            item_id: request.item_id.as_ref(),
+                            instance_id: &target_instance_id,
+                            instance_label: Some(&instance_label),
+                            delegation_kind,
+                            trace_id: &envelope.trace_id,
+                            idempotency_key: &envelope.idempotency_key,
+                            target_bot_id: &request.to_bot_id,
+                            target_bot_label: Some(request.to_bot_id.as_str()),
+                            title: ledger_title,
+                            initial_status: vibex_core::BotRemoteDelegationStatus::Dispatching,
+                        },
+                    )
+                    .ok()
+                })
+                .map(|(row, _)| row.id)
+        } else {
+            None
+        };
+
+        let rpc_result: VibexResult<BotPeerCollaborationOutcome> = pool
             .execute_bot_action(
                 &target_instance_id,
                 vibex_core::RemoteBotAction::ReceivePeerCollaboration {
@@ -8688,13 +8885,52 @@ impl BotService {
                     envelope,
                 },
             )
-            .await?;
+            .await;
 
-        if let Some(session_id) = request
-            .from_session_id
-            .as_ref()
-            .or(source_bot.home_session_id.as_ref())
-        {
+        let outcome = match rpc_result {
+            Ok(outcome) => {
+                if let Some(id) = ledger_id.as_deref()
+                    && let Ok(conn) = self.open()
+                {
+                    let next_status =
+                        if request.kind == BotPeerMessageKind::Status || !outcome.woke_target {
+                            vibex_core::BotRemoteDelegationStatus::Completed
+                        } else {
+                            vibex_core::BotRemoteDelegationStatus::Running
+                        };
+                    let _ = vibex_db::BotRemoteDelegationRepository::update_state(
+                        &conn,
+                        id,
+                        next_status,
+                        None,
+                        Some(outcome.note.as_str()),
+                        None,
+                    );
+                    if !next_status.is_terminal() {
+                        pool.ensure_pump(&target_instance_id);
+                    }
+                }
+                outcome
+            }
+            Err(err) => {
+                if let Some(id) = ledger_id.as_deref()
+                    && let Ok(conn) = self.open()
+                {
+                    let err_msg = err.to_string();
+                    let _ = vibex_db::BotRemoteDelegationRepository::update_state(
+                        &conn,
+                        id,
+                        vibex_core::BotRemoteDelegationStatus::Failed,
+                        None,
+                        None,
+                        Some(&err_msg),
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(session_id) = parent_session_id.as_ref() {
             let _ = self.append_bot_timeline_event(
                 session_id,
                 BotTimelineEventPayload {
@@ -8716,6 +8952,7 @@ impl BotService {
                 },
             );
         }
+        self.emit(BotEvent::BotUpdated { bot: source_bot });
 
         Ok(outcome)
     }
@@ -8866,6 +9103,16 @@ impl BotService {
                     Some(item.id.clone()),
                     target_bot.home_session_id.clone(),
                 );
+                let note = format!(
+                    "Recorded remote peer status from @{origin_instance_id} without waking target Bot."
+                );
+                self.record_peer_collaboration_status(
+                    &envelope.trace_id,
+                    &envelope.idempotency_key,
+                    vibex_core::BotRemoteDelegationStatus::Completed,
+                    Some(note.clone()),
+                    target_bot.home_session_id.clone(),
+                );
                 Ok(BotPeerCollaborationOutcome {
                     kind: BotPeerMessageKind::Status,
                     woke_target: false,
@@ -8873,13 +9120,20 @@ impl BotService {
                     target_session_id: target_bot.home_session_id,
                     delegation_id: None,
                     item_id: Some(item.id),
-                    note: format!(
-                        "Recorded remote peer status from @{origin_instance_id} without waking target Bot."
-                    ),
+                    note,
                 })
             }
             BotPeerMessageKind::Consult => {
                 if target_bot.paused {
+                    let note =
+                        "Target Bot is paused; remote read-only consult deferred.".to_string();
+                    self.record_peer_collaboration_status(
+                        &envelope.trace_id,
+                        &envelope.idempotency_key,
+                        vibex_core::BotRemoteDelegationStatus::Completed,
+                        Some(note.clone()),
+                        target_bot.home_session_id.clone(),
+                    );
                     return Ok(BotPeerCollaborationOutcome {
                         kind: BotPeerMessageKind::Consult,
                         woke_target: false,
@@ -8887,14 +9141,20 @@ impl BotService {
                         target_session_id: target_bot.home_session_id,
                         delegation_id: None,
                         item_id: request.item_id,
-                        note: "Target Bot is paused; remote read-only consult deferred."
-                            .to_string(),
+                        note,
                     });
                 }
                 self.record_recent_peer_dispatch(
                     dedup_key,
                     now_ms,
                     request.item_id.clone(),
+                    target_bot.home_session_id.clone(),
+                );
+                self.record_peer_collaboration_status(
+                    &envelope.trace_id,
+                    &envelope.idempotency_key,
+                    vibex_core::BotRemoteDelegationStatus::Running,
+                    None,
                     target_bot.home_session_id.clone(),
                 );
                 let delivery = if prefer_steer {
@@ -8936,6 +9196,18 @@ impl BotService {
                         .await
                     {
                         Ok(items) => {
+                            let summary =
+                                crate::peer_pool::extract_latest_assistant_summary(&items)
+                                    .unwrap_or_else(|| {
+                                        "Remote peer Bot consult completed.".to_string()
+                                    });
+                            service.record_peer_collaboration_status(
+                                &trace_id_owned,
+                                &idempotency_key_owned,
+                                vibex_core::BotRemoteDelegationStatus::Completed,
+                                Some(summary),
+                                target_home_session_id.clone(),
+                            );
                             if callback_ref.is_some() {
                                 service
                                     .send_remote_collaboration_callback(
@@ -8953,6 +9225,14 @@ impl BotService {
                             }
                         }
                         Err(err) => {
+                            let err_text = err.to_string();
+                            service.record_peer_collaboration_status(
+                                &trace_id_owned,
+                                &idempotency_key_owned,
+                                vibex_core::BotRemoteDelegationStatus::Failed,
+                                Some(err_text),
+                                target_home_session_id.clone(),
+                            );
                             tracing::warn!(
                                 target: "vibex_bot",
                                 target_bot_id = %target_bot_id.as_str(),
@@ -9002,6 +9282,15 @@ impl BotService {
                     target_bot.home_session_id.clone(),
                 );
                 if target_bot.paused {
+                    let note = "Recorded remote handoff item on paused target Bot without waking."
+                        .to_string();
+                    self.record_peer_collaboration_status(
+                        &envelope.trace_id,
+                        &envelope.idempotency_key,
+                        vibex_core::BotRemoteDelegationStatus::Completed,
+                        Some(note.clone()),
+                        target_bot.home_session_id.clone(),
+                    );
                     return Ok(BotPeerCollaborationOutcome {
                         kind: BotPeerMessageKind::Handoff,
                         woke_target: false,
@@ -9009,10 +9298,16 @@ impl BotService {
                         target_session_id: target_bot.home_session_id,
                         delegation_id: None,
                         item_id: Some(item.id),
-                        note: "Recorded remote handoff item on paused target Bot without waking."
-                            .to_string(),
+                        note,
                     });
                 }
+                self.record_peer_collaboration_status(
+                    &envelope.trace_id,
+                    &envelope.idempotency_key,
+                    vibex_core::BotRemoteDelegationStatus::Running,
+                    None,
+                    target_bot.home_session_id.clone(),
+                );
                 let delivery = if prefer_steer {
                     UserMessageDelivery::Steer
                 } else {
@@ -9054,6 +9349,18 @@ impl BotService {
                         .await
                     {
                         Ok(items) => {
+                            let summary =
+                                crate::peer_pool::extract_latest_assistant_summary(&items)
+                                    .unwrap_or_else(|| {
+                                        "Remote peer Bot handoff completed.".to_string()
+                                    });
+                            service.record_peer_collaboration_status(
+                                &trace_id_owned,
+                                &idempotency_key_owned,
+                                vibex_core::BotRemoteDelegationStatus::Completed,
+                                Some(summary),
+                                target_home_session_id.clone(),
+                            );
                             if callback_ref.is_some() {
                                 service
                                     .send_remote_collaboration_callback(
@@ -9071,6 +9378,14 @@ impl BotService {
                             }
                         }
                         Err(err) => {
+                            let err_text = err.to_string();
+                            service.record_peer_collaboration_status(
+                                &trace_id_owned,
+                                &idempotency_key_owned,
+                                vibex_core::BotRemoteDelegationStatus::Failed,
+                                Some(err_text),
+                                target_home_session_id.clone(),
+                            );
                             tracing::warn!(
                                 target: "vibex_bot",
                                 target_bot_id = %target_bot_id.as_str(),
@@ -9146,7 +9461,7 @@ impl BotService {
     async fn receive_peer_collaboration_result(
         &self,
         trace_id: String,
-        _idempotency_key: String,
+        idempotency_key: String,
         origin_instance_id: Option<PeerInstanceId>,
         from_bot_id: BotId,
         to_bot_id: BotId,
@@ -9169,6 +9484,50 @@ impl BotService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| sender_label.trim());
+
+        if let Ok(conn) = self.open() {
+            let existing = if !idempotency_key.trim().is_empty() {
+                vibex_db::BotRemoteDelegationRepository::get_by_idempotency_key(
+                    &conn,
+                    idempotency_key.trim(),
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+            .or_else(|| {
+                if !trace_id.trim().is_empty() {
+                    vibex_db::BotRemoteDelegationRepository::get_by_trace_id(&conn, trace_id.trim())
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            });
+            if let Some(row) = existing {
+                let next_status = if status.eq_ignore_ascii_case("completed") {
+                    vibex_core::BotRemoteDelegationStatus::Completed
+                } else if status.eq_ignore_ascii_case("canceled")
+                    || status.eq_ignore_ascii_case("cancelled")
+                {
+                    vibex_core::BotRemoteDelegationStatus::Canceled
+                } else {
+                    vibex_core::BotRemoteDelegationStatus::Failed
+                };
+                let summary_trimmed = summary.trim();
+                let last_error = (next_status == vibex_core::BotRemoteDelegationStatus::Failed)
+                    .then_some(summary_trimmed);
+                let _ = vibex_db::BotRemoteDelegationRepository::update_state(
+                    &conn,
+                    &row.id,
+                    next_status,
+                    None,
+                    (!summary_trimmed.is_empty()).then_some(summary_trimmed),
+                    last_error,
+                );
+            }
+        }
 
         let detail = format!(
             "[remote result ({status}) from {}@{} · trace={}]: {}",
@@ -10135,16 +10494,48 @@ impl BotService {
             .or_else(|| target_ref.cached_name.clone())
             .unwrap_or_else(|| target_ref.bot_id.as_str().to_string());
         let streaming_label = format!("{member_name} · @{instance_id}");
-        let mut emitted_streaming = false;
+        let emitted_streaming = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if !defer_typing_indicator {
             self.emit(BotEvent::RoomReplyStreaming {
                 room_id: room.id.clone(),
                 bot_id: target_ref.bot_id.clone(),
-                sender_label: streaming_label,
+                sender_label: streaming_label.clone(),
                 text: String::new(),
             });
-            emitted_streaming = true;
+            emitted_streaming.store(true, std::sync::atomic::Ordering::Release);
         }
+
+        let relay_task = match pool.subscribe_peer_bot_events(&instance_id).await {
+            Ok(mut bot_sub) => {
+                let relay_service = Arc::clone(self);
+                let relay_room_id = room.id.clone();
+                let relay_bot_id = target_ref.bot_id.clone();
+                let relay_label = streaming_label.clone();
+                let relay_emitted = Arc::clone(&emitted_streaming);
+                Some(tokio::spawn(async move {
+                    while let Ok(Some(event)) = bot_sub.next().await {
+                        if let BotEvent::RoomReplyStreaming {
+                            room_id: ev_room_id,
+                            bot_id: ev_bot_id,
+                            text,
+                            ..
+                        } = event
+                            && ev_room_id == relay_room_id
+                            && ev_bot_id == relay_bot_id
+                        {
+                            relay_emitted.store(true, std::sync::atomic::Ordering::Release);
+                            relay_service.emit(BotEvent::RoomReplyStreaming {
+                                room_id: ev_room_id,
+                                bot_id: ev_bot_id,
+                                sender_label: relay_label.clone(),
+                                text,
+                            });
+                        }
+                    }
+                }))
+            }
+            Err(_) => None,
+        };
 
         let lead_name = members
             .iter()
@@ -10184,6 +10575,9 @@ impl BotService {
         let result = pool
             .execute_bot_action::<RemoteRoomTurnReply>(&instance_id, action)
             .await;
+        if let Some(task) = relay_task {
+            task.abort();
+        }
 
         match result {
             Ok(reply) => {
@@ -10266,7 +10660,7 @@ impl BotService {
                 if let Some(guard) = initial_guard.take() {
                     guard.finish(false);
                 }
-                if emitted_streaming {
+                if emitted_streaming.load(std::sync::atomic::Ordering::Acquire) {
                     self.emit(BotEvent::RoomReplyCompleted {
                         room_id: room.id.clone(),
                         bot_id: target_ref.bot_id.clone(),
@@ -10412,17 +10806,63 @@ impl BotService {
             text
         );
 
-        let items = self
-            .send_bot_message(
+        let mut accumulator = RoomStreamAccumulator::new(false);
+        let mut timeline_open = true;
+        let items = {
+            let sender_tag = format!("{sender_display}@{verified_host}");
+            let send_fut = self.send_bot_message(
                 &target_bot_id,
                 Some(target_session_id.clone()),
                 room_text,
                 Vec::new(),
-                &format!("{sender_display}@{verified_host}"),
+                &sender_tag,
                 "remote_bot_room",
                 effective_authority,
-            )
-            .await?;
+            );
+            tokio::pin!(send_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = timeline_rx.recv(), if timeline_open => {
+                        match res {
+                            Ok(live) => accumulator.handle_live_event(
+                                &live,
+                                &target_session_id,
+                                seq_before,
+                                &room_id,
+                                &target_bot,
+                                &self.events,
+                            ),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => {
+                                timeline_open = false;
+                            }
+                        }
+                    }
+                    result = &mut send_fut => break result?,
+                }
+            }
+        };
+        if timeline_open {
+            loop {
+                match timeline_rx.try_recv() {
+                    Ok(live) => accumulator.handle_live_event(
+                        &live,
+                        &target_session_id,
+                        seq_before,
+                        &room_id,
+                        &target_bot,
+                        &self.events,
+                    ),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        timeline_open = false;
+                        break;
+                    }
+                }
+            }
+        }
 
         let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
             TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
@@ -10435,27 +10875,23 @@ impl BotService {
             immediate
         } else {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-            let mut captured = None;
-            let mut streamed = String::new();
-            let mut timeline_open = true;
             let mut session_open = true;
             while timeline_open || session_open {
                 let settled = tokio::select! {
                     res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
                         match res {
-                            Ok(Ok(live)) if live.session_id == target_session_id && live.sequence > seq_before => {
-                                match &live.item.payload {
-                                    TimelinePayload::AgentMessage(msg) if msg.is_final && !msg.text.trim().is_empty() => {
-                                        captured = Some(msg.text.clone());
-                                    }
-                                    TimelinePayload::AgentMessage(msg) if !msg.text.is_empty() => {
-                                        streamed.push_str(&msg.text);
-                                    }
-                                    _ => {}
-                                }
+                            Ok(Ok(live)) => {
+                                accumulator.handle_live_event(
+                                    &live,
+                                    &target_session_id,
+                                    seq_before,
+                                    &room_id,
+                                    &target_bot,
+                                    &self.events,
+                                );
                                 false
                             }
-                            Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => false,
+                            Ok(Err(broadcast::error::RecvError::Lagged(_))) => false,
                             Ok(Err(broadcast::error::RecvError::Closed)) => {
                                 timeline_open = false;
                                 false
@@ -10486,7 +10922,8 @@ impl BotService {
                     break;
                 }
             }
-            captured
+            accumulator
+                .captured_final
                 .or_else(|| {
                     open_database(&self.db_path)
                         .ok()
@@ -10509,7 +10946,7 @@ impl BotService {
                                 })
                         })
                 })
-                .unwrap_or(streamed)
+                .unwrap_or(accumulator.streamed_text)
         };
 
         let quiet = reply_text.trim().is_empty() || is_bot_quiet_reply(&reply_text);

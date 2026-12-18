@@ -2401,6 +2401,13 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
         disconnected_future!()
     }
+
+    fn list_peer_workspaces(
+        &self,
+        _instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
+        disconnected_future!()
+    }
 }
 
 impl crate::ForgeBackend for DisconnectedBackend {

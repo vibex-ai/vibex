@@ -2476,6 +2476,16 @@ pub enum RemoteBotAction {
         allow_quiet: bool,
         envelope: crate::PeerCollaborationEnvelope,
     },
+    /// Lists workspaces exposed by a connected peer instance for per-project grant UI.
+    ListPeerWorkspaces {
+        instance_id: crate::PeerInstanceId,
+    },
+    /// Queries the status/result of a previously received cross-instance collaboration
+    /// by `trace_id` / `idempotency_key` so an orchestrator can reconcile after reconnect.
+    GetPeerCollaborationStatus {
+        trace_id: String,
+        idempotency_key: String,
+    },
 }
 
 impl RemoteBotAction {
@@ -2501,10 +2511,12 @@ impl RemoteBotAction {
                 | Self::ListBotRoomMessages { .. }
                 | Self::ListBotRoutines { .. }
                 | Self::ListPeerInstances
+                | Self::ListPeerWorkspaces { .. }
                 | Self::ListRemoteGrants { .. }
                 | Self::ListRemoteDelegations { .. }
                 | Self::ReadRemoteDelegationTimeline { .. }
                 | Self::ListDiscoverablePeerBots
+                | Self::GetPeerCollaborationStatus { .. }
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..
@@ -2521,6 +2533,7 @@ impl RemoteBotAction {
                 | Self::ReceivePeerCollaboration { .. }
                 | Self::ReceivePeerCollaborationResult { .. }
                 | Self::ExecuteRemoteRoomTurn { .. }
+                | Self::GetPeerCollaborationStatus { .. }
         )
     }
 }

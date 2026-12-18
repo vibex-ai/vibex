@@ -7364,6 +7364,21 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn list_peer_workspaces(
+        &self,
+        instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_peer_workspaces(&instance_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 impl crate::ForgeBackend for NativeBackend {

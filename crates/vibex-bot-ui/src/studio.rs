@@ -10,8 +10,8 @@ use nsh_core::{
     prelude::*,
 };
 use vibex_core::{
-    BotAutonomyPreset, BotAvatarColor, BotId, BotReplyStyle, BotSilhouetteSpec, ProjectId,
-    SessionRuntimeSelection,
+    BotAutonomyPreset, BotAvatarColor, BotId, BotRemoteGrantKind, BotReplyStyle, BotSilhouetteSpec,
+    ProjectId, REMOTE_CAPABILITY_PEER_FEDERATION_V1, SessionRuntimeSelection,
 };
 use vibex_ui::bot_avatar::{
     AvatarMood, AvatarMotionState, AvatarRenderPalette, DEFAULT_AVATAR_DEPTH, compute_pose,
@@ -21,8 +21,9 @@ use vibex_ui::bot_avatar::{
 use crate::{
     avatar::{AvatarLiveClock, claim_avatar_orbit_drag, paint_avatar_frame_into, with_orbit_state},
     bridge::{
-        BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
-        BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+        BotCreateRemoteGrantDraft, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget,
+        BotFilePreviewSnapshot, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand,
+        BotSpaceLocale, BotSpaceSnapshot,
     },
     carousel::{AvatarCarouselSignals, bot_adoption_stage, preset_label},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
@@ -47,6 +48,7 @@ pub enum AdoptionTray {
     ReplyStyle,
     Autonomy,
     Projects,
+    RemoteInstances,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +67,7 @@ pub struct BotCreateSignals {
     pub autonomy: Signal<BotAutonomyPreset>,
     pub delegate_code: Signal<bool>,
     pub allowed_projects: Signal<Vec<ProjectId>>,
+    pub remote_grants: Signal<Vec<BotCreateRemoteGrantDraft>>,
     pub default_runtime: Signal<Option<SessionRuntimeSelection>>,
     pub runtime_picker: BotRuntimePickerSignals,
     pub open_tray: Signal<Option<AdoptionTray>>,
@@ -95,6 +98,7 @@ impl BotCreateSignals {
             autonomy: signal(BotAutonomyPreset::StandardEngineering),
             delegate_code: signal(true),
             allowed_projects: signal(Vec::new()),
+            remote_grants: signal(Vec::new()),
             default_runtime: signal(None),
             runtime_picker: BotRuntimePickerSignals::new(),
             open_tray: signal(None),
@@ -124,6 +128,7 @@ impl BotCreateSignals {
         self.autonomy.set(BotAutonomyPreset::StandardEngineering);
         self.delegate_code.set(true);
         self.allowed_projects.set(Vec::new());
+        self.remote_grants.set(Vec::new());
         self.default_runtime.set(None);
         self.runtime_picker.reset();
         self.open_tray.set(None);
@@ -353,6 +358,7 @@ pub fn render_create_bot_studio(
     let cur_autonomy = sig.autonomy.get();
     let cur_delegate = sig.delegate_code.get();
     let cur_projects = sig.allowed_projects.get();
+    let cur_remote_grants = sig.remote_grants.get();
     let cur_tray = sig.open_tray.get();
     let cur_pet_whisper = sig.pet_whisper.get();
 
@@ -833,6 +839,43 @@ pub fn render_create_bot_studio(
             ));
         }
 
+        if !snap.peer_instances.is_empty() {
+            let remote_label = if cur_remote_grants.is_empty() {
+                locale
+                    .tr("Remote · None", "远程实例 · 无", "遠端實例 · 無")
+                    .to_string()
+            } else {
+                locale.tr_fmt(
+                    "Remote · {count}",
+                    "远程实例 · {count} 项",
+                    "遠端實例 · {count} 項",
+                    &[("count", cur_remote_grants.len().to_string())],
+                )
+            };
+            pref_bar = pref_bar.child(quiet_chip(
+                remote_label,
+                if cur_remote_grants.is_empty() {
+                    None
+                } else {
+                    Some(pal.accent)
+                },
+                Some(icons::cpu()),
+                cur_tray == Some(AdoptionTray::RemoteInstances),
+                theme,
+                move || {
+                    let next = if sig
+                        .open_tray
+                        .with_untracked(|t| *t == Some(AdoptionTray::RemoteInstances))
+                    {
+                        None
+                    } else {
+                        Some(AdoptionTray::RemoteInstances)
+                    };
+                    sig.open_tray.set(next);
+                },
+            ));
+        }
+
         // Shared single inline progressive-disclosure tray (only when a pref pill is open;
         // AdoptionTray::Runtime renders as a floating two-column overlay at the studio root).
         let active_tray_el = match cur_tray {
@@ -992,6 +1035,236 @@ pub fn render_create_bot_studio(
                         .child(scroll().w_full().max_h(px(176.0)).child(rows)),
                 )
             }
+            Some(AdoptionTray::RemoteInstances) => {
+                let mut rows = view().w_full().gap(px(6.0));
+                for peer in &snap.peer_instances {
+                    let instance_id = peer.instance_id.clone();
+                    let worker_grant = cur_remote_grants.iter().find(|g| {
+                        g.instance_id == instance_id
+                            && g.grant_kind == BotRemoteGrantKind::WorkspaceProject
+                            && g.target_id.is_none()
+                    });
+                    let worker_enabled = worker_grant.is_some();
+                    let worker_allow_write = worker_grant.is_some_and(|g| g.allow_code_mutation);
+                    let collab_enabled = cur_remote_grants.iter().any(|g| {
+                        g.instance_id == instance_id
+                            && g.grant_kind == BotRemoteGrantKind::PeerBot
+                            && g.target_id.is_none()
+                    });
+                    let peer_supports_federation = peer.capabilities.is_empty()
+                        || peer
+                            .capabilities
+                            .iter()
+                            .any(|c| c == REMOTE_CAPABILITY_PEER_FEDERATION_V1);
+
+                    let iid_worker = instance_id.clone();
+                    let iid_write = instance_id.clone();
+                    let iid_collab = instance_id.clone();
+
+                    let mut header = view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(view().size(px(7.0)).rounded_full().bg(if peer.online {
+                                    theme.success
+                                } else {
+                                    theme.fg_muted
+                                }))
+                                .child(
+                                    text(peer.display_name.clone())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(if peer.online {
+                                locale.tr("Online", "在线", "在線")
+                            } else {
+                                locale.tr("Offline", "离线", "離線")
+                            })
+                            .text_size(px(10.5))
+                            .text_color(if peer.online {
+                                theme.success
+                            } else {
+                                theme.fg_muted
+                            }),
+                        );
+                    if !peer_supports_federation {
+                        header = header.child(badge_pill(
+                            locale.tr("Upgrade peer", "需升级对端", "需升級對端"),
+                            with_alpha(theme.warning, 0.14),
+                            theme.warning,
+                        ));
+                    }
+
+                    let mut worker_right = view().flex_row().items_center().gap(px(6.0));
+                    if worker_enabled {
+                        worker_right = worker_right.child(pill_button(
+                            if worker_allow_write {
+                                locale.tr("Code Write", "允许写代码", "允許寫程式碼")
+                            } else {
+                                locale.tr("Read-only", "仅只读", "僅唯讀")
+                            },
+                            None,
+                            if worker_allow_write {
+                                with_alpha(theme.warning, 0.16)
+                            } else {
+                                theme.surface_subtle
+                            },
+                            theme.surface_hover,
+                            if worker_allow_write {
+                                theme.warning
+                            } else {
+                                theme.fg_secondary
+                            },
+                            Some(theme.border_subtle),
+                            move || {
+                                let mut next = sig.remote_grants.get();
+                                if let Some(entry) = next.iter_mut().find(|g| {
+                                    g.instance_id == iid_write
+                                        && g.grant_kind == BotRemoteGrantKind::WorkspaceProject
+                                        && g.target_id.is_none()
+                                }) {
+                                    entry.allow_code_mutation = !entry.allow_code_mutation;
+                                }
+                                sig.remote_grants.set(next);
+                            },
+                        ));
+                    }
+                    worker_right = worker_right.child(toggle_switch(
+                        worker_enabled,
+                        pal.accent,
+                        theme,
+                        move || {
+                            let mut next = sig.remote_grants.get();
+                            if let Some(pos) = next.iter().position(|g| {
+                                g.instance_id == iid_worker
+                                    && g.grant_kind == BotRemoteGrantKind::WorkspaceProject
+                                    && g.target_id.is_none()
+                            }) {
+                                next.remove(pos);
+                            } else {
+                                next.push(BotCreateRemoteGrantDraft {
+                                    instance_id: iid_worker.clone(),
+                                    grant_kind: BotRemoteGrantKind::WorkspaceProject,
+                                    target_id: None,
+                                    allow_code_mutation: false,
+                                });
+                            }
+                            sig.remote_grants.set(next);
+                        },
+                    ));
+
+                    let mut card = view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(theme.surface_card)
+                        .gap(px(6.0))
+                        .child(header)
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    text(locale.tr(
+                                        "Remote Workers",
+                                        "远程代码 Worker",
+                                        "遠端程式碼 Worker",
+                                    ))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_secondary),
+                                )
+                                .child(worker_right),
+                        );
+
+                    let collab_control = if peer_supports_federation {
+                        toggle_switch(collab_enabled, pal.accent, theme, move || {
+                            let mut next = sig.remote_grants.get();
+                            if let Some(pos) = next.iter().position(|g| {
+                                g.instance_id == iid_collab
+                                    && g.grant_kind == BotRemoteGrantKind::PeerBot
+                                    && g.target_id.is_none()
+                            }) {
+                                next.remove(pos);
+                            } else {
+                                next.push(BotCreateRemoteGrantDraft {
+                                    instance_id: iid_collab.clone(),
+                                    grant_kind: BotRemoteGrantKind::PeerBot,
+                                    target_id: None,
+                                    allow_code_mutation: false,
+                                });
+                            }
+                            sig.remote_grants.set(next);
+                        })
+                        .into_element()
+                    } else {
+                        text(locale.tr("Unsupported", "不支持", "不支援"))
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted)
+                            .into_element()
+                    };
+
+                    card = card.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(locale.tr(
+                                    "Bot Collaboration",
+                                    "跨实例 Bot 协作",
+                                    "跨實例 Bot 協作",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(
+                                    if peer_supports_federation {
+                                        theme.fg_secondary
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                ),
+                            )
+                            .child(collab_control),
+                    );
+                    rows = rows.child(card);
+                }
+                Some(
+                    view()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(14.0))
+                        .bg(theme.surface_subtle)
+                        .gap(px(8.0))
+                        .child(
+                            text(locale.tr(
+                                "Explicitly authorize remote Vibex instances this Bot may delegate to. Off by default.",
+                                "按需授权该 Bot 可委派的远程 Vibex 实例；默认全部关闭，可在创建后随时调整。",
+                                "按需授權該 Bot 可委派的遠端 Vibex 實例；預設全部關閉，可在建立後隨時調整。",
+                            ))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(scroll().w_full().max_h(px(210.0)).child(rows)),
+                )
+            }
             Some(AdoptionTray::ColorPicker) => None,
         };
 
@@ -1006,6 +1279,7 @@ pub fn render_create_bot_studio(
         let submit_desc = cur_desc.trim().to_string();
         let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
         let submit_projects = cur_projects;
+        let submit_remote_grants = cur_remote_grants;
         let submit_runtime = resolved_runtime.clone();
 
         let adopt_cta = button()
@@ -1027,6 +1301,7 @@ pub fn render_create_bot_studio(
                     autonomy_preset: cur_autonomy,
                     delegate_code_work: cur_delegate,
                     allowed_project_ids: submit_projects.clone(),
+                    remote_grants: submit_remote_grants.clone(),
                     default_runtime: submit_runtime.clone(),
                 });
             })

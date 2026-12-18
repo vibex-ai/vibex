@@ -27,13 +27,14 @@ use nsh_core::prelude::*;
 use vibex_core::{BotId, BotRoomReplyMode};
 
 pub use crate::bridge::{
-    BotBrandIcon, BotComposerQueueItem, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget,
-    BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMentionSessionChoice,
-    BotPredictedInput, BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup,
-    BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
-    BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice, BotWorkspaceFileItem,
-    DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH, MIN_BOT_CHAT_PANE_WIDTH,
-    MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba, clamp_bot_inspector_width,
+    BotBrandIcon, BotComposerQueueItem, BotCreateRemoteGrantDraft, BotCreatingSnapshot,
+    BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot,
+    BotIdleCandidate, BotMentionSessionChoice, BotPredictedInput, BotProjectChoice,
+    BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup, BotSpaceAppearance, BotSpaceBridge,
+    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotWorkspaceChoice, BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
+    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
+    clamp_bot_inspector_width,
 };
 
 use crate::{
@@ -275,6 +276,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let last_stage_key = stored(Option::<MainStageKey>::None);
     let doc_signals = BotDocEditorSignals::new();
     let new_group_selected = signal(Vec::<BotId>::new());
+    let new_group_remote_refs = signal(Vec::<vibex_core::QualifiedBotRef>::new());
     let new_group_filter = signal(String::new());
     let new_group_title = signal(String::new());
     let new_group_title_focused = signal(false);
@@ -695,6 +697,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                         theme,
                         b.clone(),
                         new_group_selected,
+                        new_group_remote_refs,
                         new_group_filter,
                         new_group_title,
                         new_group_title_focused,

@@ -297,6 +297,7 @@ pub use pairing_code_link::{
     PAIRING_CODE_LINK_SCHEMA_VERSION, PAIRING_CODE_LINK_SCHEME, RemotePairingCodeLink,
     certificate_fingerprint, is_local_network_address, url_host_is_local_network,
 };
+pub use peer::*;
 pub use permission::{
     ApprovalResponder, PermissionActionDetail, PermissionMode, PermissionRequest,
     PermissionRequestStatus, PermissionResolution, PermissionResponseKind,
@@ -651,7 +652,6 @@ pub use remote::{
     RemoteWorkbenchTemporarySessionRootResponse, RemoteWorkspaceDirectoryEntry,
     RemoteWorkspaceDirectoryListing, RemoteWorktreeLifecycle, redact_agent_snapshot_for_remote,
 };
-pub use peer::*;
 pub use remote_v2::*;
 pub use runtime::{
     AGENT_ACCOUNT_LABEL, AcpAdapterId, ActiveWorkKind, AgentRuntimeRouteKey,

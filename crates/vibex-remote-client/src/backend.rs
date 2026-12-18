@@ -413,6 +413,14 @@ impl WebRemoteBackend {
         })
     }
 
+    /// Capabilities advertised by the connected remote runtime during hello.
+    pub fn server_capabilities(&self) -> Vec<String> {
+        self.transport
+            .server_info()
+            .map(|info| info.capabilities)
+            .unwrap_or_default()
+    }
+
     pub fn from_direct(transport: DirectWebSocketTransport) -> Self {
         let auth = transport.config().auth.clone();
         Self::new(Arc::new(transport), auth)
@@ -10309,6 +10317,13 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         _instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
         self.bot_rpc(vibex_core::RemoteBotAction::ListDiscoverablePeerBots)
+    }
+
+    fn list_peer_workspaces(
+        &self,
+        instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerWorkspaces { instance_id })
     }
 }
 

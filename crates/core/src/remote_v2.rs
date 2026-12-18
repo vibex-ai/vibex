@@ -912,6 +912,11 @@ pub const REMOTE_CAPABILITY_PEER_FEDERATION_PREFIX: &str = "peer_federation.";
 /// entry point, not the claim body, says which kind of device is claiming.
 pub const REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH: &str = "/api/v2/pairing/worker/claim";
 
+/// Where a federated peer Vibex runtime claims a pairing code minted for
+/// `RemoteDeviceRole::PeerInstance`. Keeping a distinct entry point ensures
+/// client or compute-worker codes can never be claimed as peer runtimes.
+pub const REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH: &str = "/api/v2/pairing/peer/claim";
+
 /// Reverse device RPC namespace served by a phone with virtual-screen control.
 pub const REMOTE_DEVICE_RPC_PHONE_PREFIX: &str = "device.phone.";
 

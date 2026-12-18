@@ -25,6 +25,7 @@ use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
 mod im_cli;
 mod operator_cli;
+mod peer_cli;
 mod peer_pool;
 mod webhook;
 mod worker;
@@ -353,6 +354,34 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    if arguments.first().is_some_and(|argument| argument == "peer") {
+        if arguments[1..]
+            .iter()
+            .any(|arg| arg == "--help" || arg == "-h")
+        {
+            peer_cli::print_help();
+            return Ok(());
+        }
+        let command = match peer_cli::PeerCommand::parse(&arguments[1..]) {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("error_code={}", error.code);
+                eprintln!("error: {}", error.message);
+                eprintln!("run vibex-server peer --help for the peer command list");
+                std::process::exit(2);
+            }
+        };
+        let config = headless_config()?;
+        config_check(&config)?;
+        return run_async(async move {
+            if let Err(error) = peer_cli::run(&config, command).await {
+                eprintln!("error_code={}", error.code);
+                eprintln!("error: {}", error.message);
+                std::process::exit(2);
+            }
+            Ok(())
+        });
+    }
     let command = Command::parse(arguments)?;
     match command {
         Command::Help => print_help(),
@@ -368,23 +397,37 @@ fn main() -> Result<(), Box<dyn Error>> {
             ttl_ms,
             json,
             compute_worker,
+            peer_instance,
         } => {
             let config = headless_config()?;
             config_check(&config)?;
-            let response = if compute_worker {
-                create_compute_worker_pairing_code(&config, ttl_ms)?
+            let (response, device_role) = if compute_worker {
+                (
+                    create_compute_worker_pairing_code(&config, ttl_ms)?,
+                    Some(vibex_core::RemoteDeviceRole::ComputeWorker),
+                )
+            } else if peer_instance {
+                (
+                    create_peer_instance_pairing_code(&config, permission, ttl_ms)?,
+                    Some(vibex_core::RemoteDeviceRole::PeerInstance),
+                )
             } else {
-                create_pairing_code(&config, permission, ttl_ms)?
+                (create_pairing_code(&config, permission, ttl_ms)?, None)
             };
             let certificate = pinned_certificate_for_config(&config)?;
             if json {
-                print_pairing_json(&config, &response, certificate, compute_worker)?;
+                print_pairing_json(&config, &response, certificate, device_role)?;
             } else {
                 print_pairing_entry(&config, None, &response, certificate);
                 if compute_worker {
                     println!("role=compute_worker");
                     println!(
                         "pairing_hint=on the worker machine: vibex-server worker pair --link <pairing_link>"
+                    );
+                } else if peer_instance {
+                    println!("role=peer_instance");
+                    println!(
+                        "pairing_hint=on the peer runtime: vibex-server peer add <pairing_link>"
                     );
                 }
                 println!("warning=one-time code; it is not stored in plaintext");
@@ -445,6 +488,9 @@ enum Command {
         /// Mint a code that pairs a compute worker instead of a client. It is
         /// a separate action so a client code can never bind a worker.
         compute_worker: bool,
+        /// Mint a code that pairs a peer Vibex runtime for cross-instance Bot
+        /// delegation and federation.
+        peer_instance: bool,
     },
     Revoke {
         device_id: String,
@@ -535,6 +581,13 @@ impl Command {
             "config-check" => Ok(Self::ConfigCheck),
             "pairing-code" => {
                 let compute_worker = args.iter().any(|arg| arg == "--compute-worker");
+                let peer_instance = args.iter().any(|arg| arg == "--peer-instance");
+                if compute_worker && peer_instance {
+                    return Err(VibexError::validation(
+                        "server_pairing_role_conflict",
+                        "--compute-worker and --peer-instance cannot be combined",
+                    ));
+                }
                 if compute_worker && option_value(&args, "--permission").is_some() {
                     return Err(VibexError::validation(
                         "server_pairing_permission_conflict",
@@ -560,6 +613,7 @@ impl Command {
                     ttl_ms,
                     json: args.iter().any(|arg| arg == "--json"),
                     compute_worker,
+                    peer_instance,
                 })
             }
             "revoke" => {
@@ -894,6 +948,24 @@ fn create_compute_worker_pairing_code(
     RemoteTrustService::create_compute_worker_pairing_code(&connection, ttl_ms)
 }
 
+/// Mints a code that pairs a peer Vibex runtime for cross-instance Bot
+/// delegation and federation.
+pub(crate) fn create_peer_instance_pairing_code(
+    config: &DesktopRuntimeConfig,
+    permission: RemoteDevicePermissionLevel,
+    ttl_ms: Option<u32>,
+) -> Result<vibex_core::RemoteCreatePairingCodeResponse, VibexError> {
+    std::fs::create_dir_all(&config.home_dir).map_err(|_| {
+        VibexError::storage(
+            "server_home_create_failed",
+            "headless runtime home could not be created",
+        )
+    })?;
+    let mut connection = open_database(&config.database_path)?;
+    apply_migrations(&mut connection)?;
+    RemoteTrustService::create_peer_instance_pairing_code(&connection, permission, ttl_ms)
+}
+
 /// Prints the one-time code together with everything a client needs to reach
 /// this runtime: the certificate fingerprint, the copyable `vibex://` pairing
 /// link, and a scannable rendering of that link.
@@ -902,7 +974,7 @@ fn create_compute_worker_pairing_code(
 /// goes from this console to the operator's screen. A client that pairs from it
 /// pins the certificate before its first request, so nothing about the trust
 /// decision depends on the network.
-fn print_pairing_entry(
+pub(crate) fn print_pairing_entry(
     config: &DesktopRuntimeConfig,
     bound: Option<SocketAddr>,
     response: &vibex_core::RemoteCreatePairingCodeResponse,
@@ -946,11 +1018,11 @@ fn print_pairing_entry(
     }
 }
 
-fn print_pairing_json(
+pub(crate) fn print_pairing_json(
     config: &DesktopRuntimeConfig,
     response: &vibex_core::RemoteCreatePairingCodeResponse,
     certificate: Option<String>,
-    compute_worker: bool,
+    device_role: Option<vibex_core::RemoteDeviceRole>,
 ) -> Result<(), VibexError> {
     let link = pairing_link(config, None, &response.pairing_code, certificate)?;
     let encoded_link = link.encode()?;
@@ -964,8 +1036,7 @@ fn print_pairing_json(
         tls_certificate_der: link.tls_certificate_der.clone(),
         endpoint: link.server_url.clone(),
         expires_at_ms: response.pairing.expires_at_ms,
-        device_role: compute_worker
-            .then_some(vibex_core::RemoteDeviceRole::ComputeWorker.wire_name()),
+        device_role: device_role.map(|role| role.wire_name()),
     };
     println!(
         "{}",
@@ -1060,7 +1131,7 @@ fn default_route_ip() -> Option<IpAddr> {
 /// Certificate the runtime terminates TLS with when it serves its own pinned
 /// certificate. Loading the identity here keeps `pairing-code` working without
 /// a running runtime.
-fn pinned_certificate_for_config(
+pub(crate) fn pinned_certificate_for_config(
     config: &DesktopRuntimeConfig,
 ) -> Result<Option<String>, VibexError> {
     if config.remote_gateway.tls_policy != vibex_remote::RemoteGatewayTlsPolicy::PinnedCertificate {
@@ -1958,7 +2029,7 @@ fn home_ensure_gateway(config: &DesktopRuntimeConfig, json: bool) -> Result<(), 
 fn print_help() {
     println!("vibex-server {VERSION}");
     println!(
-        "Usage: vibex-server [serve|status|stop|home|pairing-code|revoke|config-check|tui|worker]"
+        "Usage: vibex-server [serve|status|stop|home|pairing-code|revoke|config-check|tui|worker|peer]"
     );
     println!("  --agent-delegation-mcp                run the Agent delegation MCP stdio sidecar");
     println!("  --browser-mcp                         run the embedded browser MCP stdio sidecar");
@@ -1973,6 +2044,8 @@ fn print_help() {
     println!("                                       mint a one-time code plus its pairing link");
     println!("  pairing-code --compute-worker [--ttl-ms N] [--json]");
     println!("                                       mint a code that pairs a compute worker only");
+    println!("  pairing-code --peer-instance [--permission full-control] [--ttl-ms N] [--json]");
+    println!("                                       mint a code that pairs a peer Vibex runtime");
     println!("  status [--json]                      report runtime state and loopback health");
     println!("  stop                                 stop the runtime owned by this home");
     println!("  home inspect [--json]                inspect who owns VIBEX_HOME and its activity");
@@ -1985,6 +2058,7 @@ fn print_help() {
     );
     println!("  revoke DEVICE_ID [--reason TEXT]     revoke a paired device");
     worker::print_help();
+    peer_cli::print_help();
     im_cli::print_help();
     operator_cli::print_help();
     println!("  config-check                          validate VIBEX_* deployment settings");
@@ -2128,6 +2202,31 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(conflict.code, "server_pairing_permission_conflict");
+    }
+
+    #[test]
+    fn peer_instance_pairing_code_parses_and_rejects_compute_worker_conflict() {
+        assert!(matches!(
+            Command::parse(vec![
+                "pairing-code".to_string(),
+                "--peer-instance".to_string(),
+                "--json".to_string(),
+            ])
+            .unwrap(),
+            Command::PairingCode {
+                compute_worker: false,
+                peer_instance: true,
+                json: true,
+                ..
+            }
+        ));
+        let conflict = Command::parse(vec![
+            "pairing-code".to_string(),
+            "--compute-worker".to_string(),
+            "--peer-instance".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(conflict.code, "server_pairing_role_conflict");
     }
 
     #[test]

@@ -277,8 +277,51 @@ impl BotRemoteDelegationStatus {
     }
 }
 
-/// Authoritative local ledger entry tracking one worker session delegated to a
-/// remote Vibex instance.
+/// Kind of cross-instance entry tracked in `bot_remote_delegations`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRemoteDelegationKind {
+    /// Phase 1 delegated worker session executing on a remote workspace.
+    #[default]
+    Worker,
+    /// Phase 2 cross-instance Bot-to-Bot `Handoff` tracked for reconnect reconciliation.
+    PeerHandoff,
+    /// Phase 2 cross-instance Bot-to-Bot `Consult` tracked for trace observability.
+    PeerConsult,
+    /// Phase 2 cross-instance Bot-to-Bot `Status` note tracked for trace observability.
+    PeerStatus,
+}
+
+impl BotRemoteDelegationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::PeerHandoff => "peer_handoff",
+            Self::PeerConsult => "peer_consult",
+            Self::PeerStatus => "peer_status",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "worker" => Some(Self::Worker),
+            "peer_handoff" => Some(Self::PeerHandoff),
+            "peer_consult" => Some(Self::PeerConsult),
+            "peer_status" => Some(Self::PeerStatus),
+            _ => None,
+        }
+    }
+
+    pub const fn is_peer_collaboration(self) -> bool {
+        matches!(
+            self,
+            Self::PeerHandoff | Self::PeerConsult | Self::PeerStatus
+        )
+    }
+}
+
+/// Authoritative local ledger entry tracking one worker session or peer
+/// collaboration handoff/consult delegated to a remote Vibex instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotRemoteDelegationRecord {
@@ -306,6 +349,29 @@ pub struct BotRemoteDelegationRecord {
     pub last_synced_at_ms: i64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub delegation_kind: BotRemoteDelegationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bot_id: Option<BotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bot_label: Option<String>,
+}
+
+/// Peer status response returned by `RemoteBotAction::GetPeerCollaborationStatus`
+/// so an orchestrator can reconcile in-flight cross-instance handoffs after reconnect.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerCollaborationStatusResponse {
+    pub found: bool,
+    pub status: BotRemoteDelegationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 /// Category of an approval surfaced from a remote worker back to the

@@ -20,9 +20,10 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use vibex_core::{
     AgentSession, AgentSessionState, BotEvent, BotRemoteApprovalKind, BotRemoteApprovalStatus,
-    BotRemoteDelegationRecord, BotRemoteDelegationStatus, CreateAgentSessionRequest,
-    DiscoverablePeerBotSummary, FetchTimelineRequest, PeerInstanceSummary, PeerWorkspaceSummary,
-    PermissionRequest, PermissionRequestStatus, RemoteBotAction, RequestId,
+    BotRemoteDelegationKind, BotRemoteDelegationRecord, BotRemoteDelegationStatus,
+    CreateAgentSessionRequest, DiscoverablePeerBotSummary, FetchTimelineRequest,
+    PeerCollaborationStatusResponse, PeerInstanceSummary, PeerWorkspaceSummary, PermissionRequest,
+    PermissionRequestStatus, REMOTE_CAPABILITY_BOT_EVENTS_V1, RemoteBotAction, RequestId,
     ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog, TimelineItem,
     TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId,
     normalize_peer_instance_id,
@@ -65,6 +66,11 @@ pub trait PeerEventSubscription: Send + Sync {
     fn next(&mut self) -> PeerFuture<'_, Option<PeerLiveEvent>>;
 }
 
+/// Async stream of live [`BotEvent`]s pushed over `bot_events.v1` from one remote Vibex instance.
+pub trait PeerBotEventSubscription: Send + Sync {
+    fn next(&mut self) -> PeerFuture<'_, Option<BotEvent>>;
+}
+
 /// Minimal remote Vibex runtime client used by `VibexUseService` and
 /// `BotService` to discover workspaces, dispatch workers, read timelines,
 /// interrupt/cancel runs, and resolve remote approval cards.
@@ -72,6 +78,10 @@ pub trait PeerRuntimeClient: Send + Sync {
     fn instance_id(&self) -> &str;
     fn display_name(&self) -> String;
     fn is_online(&self) -> bool;
+    /// Negotiated server capabilities advertised by this remote peer during hello.
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>>;
     fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog>;
@@ -88,6 +98,15 @@ pub trait PeerRuntimeClient: Send + Sync {
     fn resolve_permission(&self, request: ResolvePermissionRequest)
     -> PeerFuture<'_, TimelineItem>;
     fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>>;
+    fn subscribe_bot_events(&self) -> PeerFuture<'_, Box<dyn PeerBotEventSubscription>> {
+        Box::pin(async {
+            Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_bot_events_unsupported",
+                "remote peer client does not support bot_events.v1 subscriptions",
+            ))
+        })
+    }
     fn execute_bot_action(&self, action: RemoteBotAction) -> PeerFuture<'_, serde_json::Value>;
 }
 
@@ -235,6 +254,9 @@ impl PeerPoolHandle {
                     if existing.server_id.trim().is_empty() {
                         existing.server_id = live.server_id.clone();
                     }
+                    if !live.capabilities.is_empty() {
+                        existing.capabilities = live.capabilities.clone();
+                    }
                     if live.last_seen_at_ms.is_some() {
                         existing.last_seen_at_ms = live.last_seen_at_ms;
                     }
@@ -320,6 +342,81 @@ impl PeerPoolHandle {
     ) -> VibexResult<Vec<DiscoverablePeerBotSummary>> {
         self.execute_bot_action(instance_id, RemoteBotAction::ListDiscoverablePeerBots)
             .await
+    }
+
+    /// Lists workspaces exposed by a connected remote peer instance.
+    pub async fn list_peer_workspaces(
+        &self,
+        instance_id: &str,
+    ) -> VibexResult<Vec<PeerWorkspaceSummary>> {
+        let Some(normalized) = normalize_peer_instance_id(instance_id)
+            .map_err(|msg| VibexError::validation("peer_instance_invalid", msg))?
+        else {
+            return Err(VibexError::validation(
+                "peer_instance_invalid",
+                "remote peer instance id must be non-empty",
+            ));
+        };
+        let Some(client) = self.get_peer(&normalized) else {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_instance_offline",
+                format!("remote peer instance '{normalized}' is not connected"),
+            ));
+        };
+        if !client.is_online() {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_instance_offline",
+                format!("remote peer instance '{normalized}' is currently offline"),
+            ));
+        }
+        client.list_workspaces().await
+    }
+
+    /// Subscribes to live [`BotEvent`] push frames from a connected remote peer
+    /// instance when it supports `bot_events.v1`.
+    pub async fn subscribe_peer_bot_events(
+        &self,
+        instance_id: &str,
+    ) -> VibexResult<Box<dyn PeerBotEventSubscription>> {
+        let Some(normalized) = normalize_peer_instance_id(instance_id)
+            .map_err(|msg| VibexError::validation("peer_instance_invalid", msg))?
+        else {
+            return Err(VibexError::validation(
+                "peer_instance_invalid",
+                "remote peer instance id must be non-empty",
+            ));
+        };
+        let Some(client) = self.get_peer(&normalized) else {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_instance_offline",
+                format!("remote peer instance '{normalized}' is not connected"),
+            ));
+        };
+        if !client.is_online() {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_instance_offline",
+                format!("remote peer instance '{normalized}' is currently offline"),
+            ));
+        }
+        let caps = client.capabilities();
+        if !caps.is_empty()
+            && !caps
+                .iter()
+                .any(|cap| cap == REMOTE_CAPABILITY_BOT_EVENTS_V1)
+        {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_bot_events_unsupported",
+                format!(
+                    "remote peer '{normalized}' does not advertise {REMOTE_CAPABILITY_BOT_EVENTS_V1}"
+                ),
+            ));
+        }
+        client.subscribe_bot_events().await
     }
 
     /// Ensures a background [`PeerEventPump`] is running for `instance_id` if a
@@ -459,20 +556,84 @@ impl PeerPoolHandle {
                 }
             };
 
+            let peer_caps = client.capabilities();
+            let lacks_bot_events = !peer_caps.is_empty()
+                && !peer_caps
+                    .iter()
+                    .any(|cap| cap == REMOTE_CAPABILITY_BOT_EVENTS_V1);
+            let mut poll_interval = tokio::time::interval(Duration::from_secs(5));
+            poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick since we just reconciled above.
+            poll_interval.tick().await;
+
             loop {
-                match subscription.next().await {
-                    Ok(Some(event)) => {
-                        let reconnect = matches!(event, PeerLiveEvent::Reconnected);
-                        handle_peer_live_event(
-                            &self.db_path,
-                            &instance_id,
-                            client.as_ref(),
-                            event,
-                            self.current_callbacks().as_ref(),
-                            &self.progress_notify,
-                        )
-                        .await;
-                        if reconnect {
+                tokio::select! {
+                    next_evt = subscription.next() => {
+                        match next_evt {
+                            Ok(Some(event)) => {
+                                let reconnect = matches!(event, PeerLiveEvent::Reconnected);
+                                handle_peer_live_event(
+                                    &self.db_path,
+                                    &instance_id,
+                                    client.as_ref(),
+                                    event,
+                                    self.current_callbacks().as_ref(),
+                                    &self.progress_notify,
+                                )
+                                .await;
+                                if reconnect {
+                                    let _ = reconcile_peer_delegations(
+                                        &self.db_path,
+                                        &instance_id,
+                                        client.as_ref(),
+                                        self.current_callbacks().as_ref(),
+                                        &self.progress_notify,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(None) => {
+                                mark_instance_disconnected(
+                                    &self.db_path,
+                                    &instance_id,
+                                    &self.progress_notify,
+                                );
+                                break;
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "vibex_bot_peer",
+                                    instance_id = %instance_id,
+                                    error = %error,
+                                    "peer event stream error"
+                                );
+                                mark_instance_disconnected(
+                                    &self.db_path,
+                                    &instance_id,
+                                    &self.progress_notify,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    _ = poll_interval.tick() => {
+                        let active_rows = open_database(&self.db_path)
+                            .ok()
+                            .and_then(|conn| {
+                                BotRemoteDelegationRepository::list_active_for_instance(
+                                    &conn,
+                                    &instance_id,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or_default();
+                        if active_rows.is_empty() {
+                            return;
+                        }
+                        let has_peer_collab = active_rows
+                            .iter()
+                            .any(|row| row.delegation_kind.is_peer_collaboration());
+                        if lacks_bot_events || has_peer_collab {
                             let _ = reconcile_peer_delegations(
                                 &self.db_path,
                                 &instance_id,
@@ -482,43 +643,19 @@ impl PeerPoolHandle {
                             )
                             .await;
                         }
-                        // Exit early once all delegations on this peer settle.
-                        let still_active = open_database(&self.db_path)
+                    }
+                }
+
+                // Exit early once all delegations on this peer settle.
+                let still_active = open_database(&self.db_path)
+                    .ok()
+                    .and_then(|conn| {
+                        BotRemoteDelegationRepository::list_active_for_instance(&conn, &instance_id)
                             .ok()
-                            .and_then(|conn| {
-                                BotRemoteDelegationRepository::list_active_for_instance(
-                                    &conn,
-                                    &instance_id,
-                                )
-                                .ok()
-                            })
-                            .is_some_and(|rows| !rows.is_empty());
-                        if !still_active {
-                            return;
-                        }
-                    }
-                    Ok(None) => {
-                        mark_instance_disconnected(
-                            &self.db_path,
-                            &instance_id,
-                            &self.progress_notify,
-                        );
-                        break;
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "vibex_bot_peer",
-                            instance_id = %instance_id,
-                            error = %error,
-                            "peer event stream error"
-                        );
-                        mark_instance_disconnected(
-                            &self.db_path,
-                            &instance_id,
-                            &self.progress_notify,
-                        );
-                        break;
-                    }
+                    })
+                    .is_some_and(|rows| !rows.is_empty());
+                if !still_active {
+                    return;
                 }
             }
 
@@ -819,7 +956,9 @@ async fn apply_remote_session_state(
         Ok(Some(row)) => row,
         _ => return,
     };
-    if delegation.status.is_terminal() {
+    if delegation.status.is_terminal()
+        || delegation.delegation_kind != BotRemoteDelegationKind::Worker
+    {
         return;
     }
 
@@ -933,6 +1072,57 @@ async fn reconcile_peer_delegations(
     };
     let mut reconciled = 0usize;
     for delegation in delegations {
+        if delegation.delegation_kind.is_peer_collaboration() {
+            let trace_id = delegation.trace_id.clone().unwrap_or_default();
+            let idempotency_key = delegation.idempotency_key.clone();
+            if trace_id.is_empty() && idempotency_key.is_empty() {
+                continue;
+            }
+            let Ok(value) = client
+                .execute_bot_action(RemoteBotAction::GetPeerCollaborationStatus {
+                    trace_id,
+                    idempotency_key,
+                })
+                .await
+            else {
+                continue;
+            };
+            let Ok(resp) = serde_json::from_value::<PeerCollaborationStatusResponse>(value) else {
+                continue;
+            };
+            if !resp.found {
+                continue;
+            }
+            let next_summary = resp.summary.as_deref().or(delegation.summary.as_deref());
+            let last_error = if resp.status == BotRemoteDelegationStatus::Failed {
+                resp.summary
+                    .as_deref()
+                    .or(delegation.last_error.as_deref())
+                    .or(Some("remote peer collaboration failed"))
+            } else {
+                None
+            };
+            if let Ok(conn) = open_database(db_path)
+                && let Ok(updated) = BotRemoteDelegationRepository::update_state(
+                    &conn,
+                    &delegation.id,
+                    resp.status,
+                    None,
+                    next_summary,
+                    last_error,
+                )
+            {
+                reconciled += 1;
+                if updated.status.is_terminal()
+                    && !delegation.status.is_terminal()
+                    && let Some(cb) = callbacks
+                {
+                    (cb.wake_parent_on_terminal)(updated);
+                }
+            }
+            continue;
+        }
+
         let Some(remote_sid) = delegation.remote_session_id.clone() else {
             continue;
         };
@@ -1771,6 +1961,40 @@ mod tests {
             })
         }
 
+        fn capabilities(&self) -> Vec<String> {
+            vec![
+                vibex_core::REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
+                vibex_core::REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+            ]
+        }
+
+        fn subscribe_bot_events(&self) -> PeerFuture<'_, Box<dyn PeerBotEventSubscription>> {
+            struct LoopbackBotEventSub {
+                rx: tokio::sync::broadcast::Receiver<BotEvent>,
+            }
+            impl PeerBotEventSubscription for LoopbackBotEventSub {
+                fn next(&mut self) -> PeerFuture<'_, Option<BotEvent>> {
+                    Box::pin(async move {
+                        loop {
+                            match self.rx.recv().await {
+                                Ok(event) => return Ok(Some(event)),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    })
+                }
+            }
+            let rx = self.target_bots.subscribe_events();
+            Box::pin(async move {
+                Ok(Box::new(LoopbackBotEventSub { rx }) as Box<dyn PeerBotEventSubscription>)
+            })
+        }
+
         fn execute_bot_action(&self, action: RemoteBotAction) -> PeerFuture<'_, serde_json::Value> {
             let online = self.is_online();
             let bots = self.target_bots.clone();
@@ -1787,6 +2011,7 @@ mod tests {
                 if let (
                     Some(reply_text),
                     RemoteBotAction::ExecuteRemoteRoomTurn {
+                        room_id,
                         target_bot_id,
                         turn_id,
                         ..
@@ -1794,6 +2019,14 @@ mod tests {
                 ) = (override_reply, &action)
                 {
                     let bot = bots.get_bot(target_bot_id)?;
+                    let chunk: String = reply_text.chars().take(12).collect();
+                    bots.emit_for_test(BotEvent::RoomReplyStreaming {
+                        room_id: room_id.clone(),
+                        bot_id: bot.id.clone(),
+                        sender_label: bot.name.clone(),
+                        text: chunk,
+                    });
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                     return serde_json::to_value(vibex_core::RemoteRoomTurnReply {
                         turn_id: turn_id.clone(),
                         bot_id: bot.id,
@@ -1829,9 +2062,7 @@ mod tests {
                     transport_kind: PeerTransportKind::Direct,
                     trust_tier: PeerTrustTier::SameOwner,
                     online: peer.is_online(),
-                    capabilities: vec![
-                        vibex_core::REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
-                    ],
+                    capabilities: peer.capabilities(),
                     last_seen_at_ms: Some(1_700_000_000_000),
                 })
                 .collect()
@@ -2314,6 +2545,388 @@ mod tests {
             Some("peer-b")
         );
         assert_eq!(offline_outcome.unreachable_members[0].bot_id, bot_b.id);
+
+        let _ = runtime_a.shutdown().await;
+        let _ = runtime_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_room_turn_relays_live_streaming_chunks_over_bot_events() {
+        let dir_a = tempfile::tempdir().expect("tempdir A");
+        let dir_b = tempfile::tempdir().expect("tempdir B");
+        let runtime_a = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(dir_a.path()))
+            .await
+            .expect("boot runtime A");
+        let runtime_b = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(dir_b.path()))
+            .await
+            .expect("boot runtime B");
+        let bots_a = runtime_a.bots();
+        let bots_b = runtime_b.bots();
+
+        let bot_a = bots_a
+            .create_bot(CreateBotRequest {
+                name: "HostLead".to_string(),
+                description: Some("Host room lead".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot A");
+        let bot_b = bots_b
+            .create_bot(CreateBotRequest {
+                name: "StreamPeer".to_string(),
+                description: Some("Remote streaming member".to_string()),
+                template_id: Some(BotTemplateId::PrReviewer),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot B");
+
+        // Pause local bot_a so only remote StreamPeer responds.
+        let _ = bots_a.pause_bot(&bot_a.id).await.expect("pause bot_a");
+
+        bots_a
+            .upsert_peer_instance(UpsertPeerInstanceRequest {
+                instance_id: "peer-b".to_string(),
+                server_id: "srv_peer_b".to_string(),
+                display_name: "Peer B".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::json!({ "url": "https://peer-b.local:7777" }),
+                credential_ref: "cred_b".to_string(),
+                trust_tier: PeerTrustTier::SameOwner,
+                enabled: true,
+            })
+            .expect("register peer-b");
+
+        let pool_a = Arc::new(LoopbackPeerPool {
+            peers: vec![Arc::new(LoopbackPeerClient {
+                instance_id: "peer-b".to_string(),
+                display_name: "Peer B".to_string(),
+                online: Arc::new(AtomicBool::new(true)),
+                target_bots: bots_b.clone(),
+                sender_label: "host-a".to_string(),
+                room_turn_reply_override: Some("Streaming reply from peer B!".to_string()),
+            })],
+        });
+        runtime_a.attach_peer_pool(pool_a);
+
+        // Verify peer capabilities propagate through PeerPoolHandle::list_peers().
+        let listed = runtime_a.peer_pool().list_peers();
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0]
+                .capabilities
+                .iter()
+                .any(|c| c == vibex_core::REMOTE_CAPABILITY_BOT_EVENTS_V1)
+        );
+        assert!(
+            listed[0]
+                .capabilities
+                .iter()
+                .any(|c| c == vibex_core::REMOTE_CAPABILITY_PEER_FEDERATION_V1)
+        );
+
+        let room = bots_a
+            .create_bot_room(vibex_core::CreateBotRoomRequest {
+                title: "Live Streaming Room".to_string(),
+                member_bot_ids: Vec::new(),
+                member_refs: Some(vec![
+                    vibex_core::QualifiedBotRef::local(bot_a.id.clone()),
+                    vibex_core::QualifiedBotRef::remote(
+                        "peer-b".to_string(),
+                        bot_b.id.clone(),
+                        Some(bot_b.name.clone()),
+                    ),
+                ]),
+                lead_bot_id: Some(bot_a.id.clone()),
+                group_id: None,
+                reply_mode: Some(vibex_core::BotRoomReplyMode::All),
+            })
+            .expect("create room");
+
+        let mut events_a = bots_a.subscribe_events();
+        let _ = bots_a
+            .route_bot_room_message(
+                &room.id,
+                "Owner",
+                "@StreamPeer please stream your review".to_string(),
+                Vec::new(),
+            )
+            .await
+            .expect("route remote room turn");
+
+        let mut saw_non_empty_chunk = false;
+        let mut saw_completed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(saw_non_empty_chunk && saw_completed) {
+            match tokio::time::timeout(Duration::from_millis(500), events_a.recv()).await {
+                Ok(Ok(BotEvent::RoomReplyStreaming {
+                    room_id,
+                    bot_id,
+                    sender_label,
+                    text,
+                })) if room_id == room.id && bot_id == bot_b.id => {
+                    if !text.is_empty() {
+                        assert!(sender_label.contains("@peer-b"));
+                        assert!(text.starts_with("Streaming"));
+                        saw_non_empty_chunk = true;
+                    }
+                }
+                Ok(Ok(BotEvent::RoomReplyCompleted { room_id, bot_id }))
+                    if room_id == room.id && bot_id == bot_b.id =>
+                {
+                    saw_completed = true;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            saw_non_empty_chunk,
+            "expected live non-empty RoomReplyStreaming chunk relayed over bot_events.v1"
+        );
+        assert!(
+            saw_completed,
+            "expected RoomReplyCompleted for remote member"
+        );
+
+        let _ = runtime_a.shutdown().await;
+        let _ = runtime_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cross_instance_handoff_persists_ledger_and_reconciles_on_reconnect() {
+        let dir_a = tempfile::tempdir().expect("tempdir A");
+        let dir_b = tempfile::tempdir().expect("tempdir B");
+        let config_a = DesktopRuntimeConfig::isolated_test(dir_a.path());
+        let db_path_a = config_a.database_path.clone();
+        let runtime_a = DesktopRuntime::start(config_a)
+            .await
+            .expect("boot runtime A");
+        let runtime_b = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(dir_b.path()))
+            .await
+            .expect("boot runtime B");
+        let bots_a = runtime_a.bots();
+        let bots_b = runtime_b.bots();
+
+        let bot_a = bots_a
+            .create_bot(CreateBotRequest {
+                name: "PlannerA".to_string(),
+                description: Some("Source Bot".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot A");
+        let bot_b = bots_b
+            .create_bot(CreateBotRequest {
+                name: "ExecutorB".to_string(),
+                description: Some("Target Bot".to_string()),
+                template_id: Some(BotTemplateId::PrReviewer),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot B");
+
+        let parent_sid = match bot_a.home_session_id.clone() {
+            Some(sid) => sid,
+            None => {
+                let mut conn = open_database(&db_path_a).expect("open db A");
+                let now_ms = vibex_core::unix_timestamp_ms();
+                let (project, workspace) = vibex_db::WorkspaceRepository::ensure(
+                    &conn,
+                    dir_a.path(),
+                    vibex_core::WorkspaceMode::CurrentCheckout,
+                )
+                .expect("ensure workspace A");
+                let sid = VibexSessionId::new();
+                let session = AgentSession {
+                    id: sid.clone(),
+                    project_id: project.id,
+                    workspace_id: workspace.id,
+                    workspace_root: workspace.root_path,
+                    workspace_mode: workspace.mode,
+                    agent_id: AgentId::parse("codex").expect("agent id"),
+                    title: "PlannerA Home".to_string(),
+                    state: AgentSessionState::Idle,
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    last_message_at_ms: now_ms,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    transport: SessionTransport::Acp,
+                    terminal: None,
+                };
+                vibex_db::TimelineRepository::insert_session_and_append_many(
+                    &mut conn,
+                    &session,
+                    &[],
+                )
+                .expect("insert parent session");
+                sid
+            }
+        };
+
+        bots_a
+            .upsert_peer_instance(UpsertPeerInstanceRequest {
+                instance_id: "peer-b".to_string(),
+                server_id: "srv_peer_b".to_string(),
+                display_name: "Peer B".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::json!({ "url": "https://peer-b.local:7777" }),
+                credential_ref: "cred_b".to_string(),
+                trust_tier: PeerTrustTier::SameOwner,
+                enabled: true,
+            })
+            .expect("register peer-b");
+        bots_a
+            .set_remote_grant(SetBotRemoteGrantRequest {
+                bot_id: bot_a.id.clone(),
+                instance_id: "peer-b".to_string(),
+                grant_kind: BotRemoteGrantKind::PeerBot,
+                target_id: None,
+                allow_code_mutation: false,
+            })
+            .expect("grant peer-b");
+
+        let peer_online = Arc::new(AtomicBool::new(true));
+        let pool_a = Arc::new(LoopbackPeerPool {
+            peers: vec![Arc::new(LoopbackPeerClient {
+                instance_id: "peer-b".to_string(),
+                display_name: "Peer B".to_string(),
+                online: Arc::clone(&peer_online),
+                target_bots: bots_b.clone(),
+                sender_label: "host-a".to_string(),
+                room_turn_reply_override: None,
+            })],
+        });
+        runtime_a.attach_peer_pool(pool_a);
+
+        // Send a cross-instance Handoff from A to B with a known trace_id & idempotency_key.
+        let envelope = vibex_core::PeerCollaborationEnvelope::new_root(
+            "trace-reconcile-42".to_string(),
+            "idemp-reconcile-42".to_string(),
+            "host-a".to_string(),
+            bot_a.id.clone(),
+            bot_a.name.clone(),
+            vibex_core::BotInputAuthority::OwnerRoutine,
+            None,
+        );
+        let outcome = bots_a
+            .send_peer_collaboration_to_remote(
+                vibex_core::BotPeerCollaborationRequest {
+                    from_bot_id: bot_a.id.clone(),
+                    from_session_id: Some(parent_sid),
+                    to_bot_id: bot_b.id.clone(),
+                    kind: vibex_core::BotPeerMessageKind::Handoff,
+                    title: "Audit DB migration".to_string(),
+                    message: "Verify migration 105 idempotency".to_string(),
+                    item_id: None,
+                    prefer_steer: false,
+                    from_instance_id: None,
+                    to_instance_id: Some("peer-b".to_string()),
+                    envelope: Some(envelope),
+                },
+                vibex_core::BotInputAuthority::OwnerRoutine,
+                None,
+            )
+            .await
+            .expect("send cross-instance handoff");
+        assert!(outcome.woke_target);
+
+        // Verify durable ledger row exists with PeerHandoff + trace_id + Running status.
+        let ledger_before = bots_a
+            .list_remote_delegations(Some(&bot_a.id), true)
+            .expect("list delegations");
+        let handoff_row = ledger_before
+            .iter()
+            .find(|r| r.trace_id.as_deref() == Some("trace-reconcile-42"))
+            .expect("handoff row persisted in bot_remote_delegations");
+        assert_eq!(
+            handoff_row.delegation_kind,
+            BotRemoteDelegationKind::PeerHandoff
+        );
+        assert_eq!(handoff_row.target_bot_id.as_ref(), Some(&bot_b.id));
+
+        // Simulate disconnect on Host A, then completion on Peer B while offline.
+        {
+            let conn = open_database(&db_path_a).expect("open db A");
+            BotRemoteDelegationRepository::update_state(
+                &conn,
+                &handoff_row.id,
+                BotRemoteDelegationStatus::Disconnected,
+                None,
+                None,
+                None,
+            )
+            .expect("mark disconnected");
+        }
+        bots_b.record_peer_collaboration_status_for_test(
+            "trace-reconcile-42",
+            &handoff_row.idempotency_key,
+            BotRemoteDelegationStatus::Completed,
+            Some("Migration 105 verified idempotent.".to_string()),
+            None,
+        );
+
+        // Reconnect and reconcile: Host A pulls final status via GetPeerCollaborationStatus.
+        let reconciled = runtime_a
+            .peer_pool()
+            .reconcile_instance("peer-b")
+            .await
+            .expect("reconcile peer-b");
+        assert_eq!(reconciled, 1);
+
+        let ledger_after = bots_a
+            .list_remote_delegations(Some(&bot_a.id), true)
+            .expect("list delegations after reconcile");
+        let updated = ledger_after
+            .iter()
+            .find(|r| r.id == handoff_row.id)
+            .expect("handoff row still present");
+        assert_eq!(updated.status, BotRemoteDelegationStatus::Completed);
+        assert_eq!(
+            updated.summary.as_deref(),
+            Some("Migration 105 verified idempotent.")
+        );
 
         let _ = runtime_a.shutdown().await;
         let _ = runtime_b.shutdown().await;

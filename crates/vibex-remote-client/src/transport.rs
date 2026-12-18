@@ -378,6 +378,8 @@ impl RemoteClientConfig {
             vibex_core::REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string(),
             // Opt in to live `BotEvent` push frames on the `"bot"` channel.
             vibex_core::REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
+            // Opt in to cross-instance peer Bot federation RPCs.
+            vibex_core::REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
         ];
         for cap in extra_client_capabilities()
             .into_iter()
@@ -1013,6 +1015,7 @@ pub fn claim_pairing_code_link_with_identity(
 enum PairingClaimant {
     Client,
     ComputeWorker,
+    PeerInstance,
 }
 
 impl PairingClaimant {
@@ -1020,6 +1023,7 @@ impl PairingClaimant {
         match self {
             Self::Client => "/api/v2/pairing/code/claim",
             Self::ComputeWorker => vibex_core::REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+            Self::PeerInstance => vibex_core::REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
         }
     }
 }
@@ -1052,6 +1056,37 @@ pub fn claim_compute_worker_pairing_code(
             pinned_certificate_der,
             previous_identity,
             PairingClaimant::ComputeWorker,
+        )
+        .await
+    })
+}
+
+/// Pair this runtime as a `PeerInstance` with a code minted by another Vibex
+/// runtime (`vibex-server pairing-code --peer-instance` or `vibex-server peer pair`).
+///
+/// The claim posts to `/api/v2/pairing/peer/claim`, which enforces that the
+/// code was minted for `RemoteDeviceRole::PeerInstance` and rejects mismatched
+/// roles without consuming the code.
+pub fn claim_peer_instance_pairing_code(
+    base_url: impl Into<String>,
+    pairing_code: impl Into<String>,
+    display_name: impl Into<String>,
+    allow_insecure_local_dev: bool,
+    pinned_certificate_der: Option<Vec<u8>>,
+    previous_identity: Option<ClientDeviceIdentity>,
+) -> BackendFuture<'static, PairingCodeClientBundle> {
+    let base_url = base_url.into();
+    let pairing_code = pairing_code.into();
+    let display_name = display_name.into();
+    Box::pin(async move {
+        complete_pairing_code_claim(
+            base_url,
+            pairing_code,
+            display_name,
+            allow_insecure_local_dev,
+            pinned_certificate_der,
+            previous_identity,
+            PairingClaimant::PeerInstance,
         )
         .await
     })

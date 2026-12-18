@@ -9,10 +9,10 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{
     BotId, BotItemId, BotRemoteApprovalKind, BotRemoteApprovalRecord, BotRemoteApprovalStatus,
-    BotRemoteDelegationRecord, BotRemoteDelegationStatus, BotRemoteGrant, BotRemoteGrantKind,
-    PeerInstanceRecord, PeerTransportKind, PeerTrustTier, SetBotRemoteGrantRequest,
-    UpsertPeerInstanceRequest, VibexError, VibexResult, VibexSessionId, WorkspaceId,
-    normalize_peer_instance_id, unix_timestamp_ms,
+    BotRemoteDelegationKind, BotRemoteDelegationRecord, BotRemoteDelegationStatus, BotRemoteGrant,
+    BotRemoteGrantKind, PeerInstanceRecord, PeerTransportKind, PeerTrustTier,
+    SetBotRemoteGrantRequest, UpsertPeerInstanceRequest, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, normalize_peer_instance_id, unix_timestamp_ms,
 };
 
 use crate::{migration_applied, parse_id_sql, parse_optional_id_sql, storage_err};
@@ -67,7 +67,11 @@ CREATE TABLE IF NOT EXISTS bot_remote_delegations (
     last_error TEXT,
     last_synced_at_ms INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    delegation_kind TEXT NOT NULL DEFAULT 'worker',
+    trace_id TEXT,
+    target_bot_id TEXT,
+    target_bot_label TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_bot_status
@@ -75,6 +79,9 @@ CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_bot_status
 
 CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_instance_remote_sess
     ON bot_remote_delegations(instance_id, remote_session_id);
+
+CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_trace_id
+    ON bot_remote_delegations(trace_id);
 
 CREATE TABLE IF NOT EXISTS bot_remote_approvals (
     local_approval_id TEXT PRIMARY KEY,
@@ -95,6 +102,31 @@ CREATE INDEX IF NOT EXISTS idx_bot_remote_approvals_bot_status
     ON bot_remote_approvals(bot_id, status, created_at_ms DESC);
 "#;
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> VibexResult<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(storage_err(
+            "migration_inspect_failed",
+            "failed to inspect peer table columns",
+        ))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage_err(
+            "migration_inspect_failed",
+            "failed to read peer table columns",
+        ))?;
+    for row in rows {
+        if row.map_err(storage_err(
+            "migration_inspect_failed",
+            "failed to decode peer table column",
+        ))? == column
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn apply_bot_cross_instance_orchestration(
     conn: &mut Connection,
     applied: &mut Vec<String>,
@@ -102,6 +134,42 @@ pub(crate) fn apply_bot_cross_instance_orchestration(
     const VERSION: i64 = 105;
     const NAME: &str = "bot_cross_instance_orchestration";
     if migration_applied(conn, VERSION)? {
+        // Idempotent column backfill for databases migrated before P2 handoff
+        // trace columns were added.
+        let additions = [
+            (
+                "delegation_kind",
+                "ALTER TABLE bot_remote_delegations ADD COLUMN delegation_kind TEXT NOT NULL DEFAULT 'worker'",
+            ),
+            (
+                "trace_id",
+                "ALTER TABLE bot_remote_delegations ADD COLUMN trace_id TEXT",
+            ),
+            (
+                "target_bot_id",
+                "ALTER TABLE bot_remote_delegations ADD COLUMN target_bot_id TEXT",
+            ),
+            (
+                "target_bot_label",
+                "ALTER TABLE bot_remote_delegations ADD COLUMN target_bot_label TEXT",
+            ),
+        ];
+        for (col, ddl) in additions {
+            if !table_has_column(conn, "bot_remote_delegations", col)? {
+                conn.execute(ddl, []).map_err(storage_err(
+                    "migration_apply_failed",
+                    "failed to backfill bot_remote_delegations collaboration column",
+                ))?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_trace_id ON bot_remote_delegations(trace_id)",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to create bot_remote_delegations trace_id index",
+        ))?;
         return Ok(());
     }
 
@@ -533,6 +601,13 @@ fn bot_remote_grant_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteGrant> 
 // BotRemoteDelegationRepository
 // ---------------------------------------------------------------------------
 
+const REMOTE_DELEGATION_SELECT_COLS: &str =
+    "id, bot_id, parent_session_id, item_id, instance_id, instance_label,
+    remote_workspace_id, remote_session_id, remote_last_sequence,
+    idempotency_key, status, title, summary, last_error,
+    last_synced_at_ms, created_at_ms, updated_at_ms,
+    delegation_kind, trace_id, target_bot_id, target_bot_label";
+
 pub struct CreateBotRemoteDelegationInput<'a> {
     pub id: &'a str,
     pub bot_id: &'a BotId,
@@ -543,6 +618,22 @@ pub struct CreateBotRemoteDelegationInput<'a> {
     pub remote_workspace_id: &'a WorkspaceId,
     pub idempotency_key: &'a str,
     pub title: Option<&'a str>,
+}
+
+pub struct CreatePeerCollaborationLedgerInput<'a> {
+    pub id: &'a str,
+    pub bot_id: &'a BotId,
+    pub parent_session_id: &'a VibexSessionId,
+    pub item_id: Option<&'a BotItemId>,
+    pub instance_id: &'a str,
+    pub instance_label: Option<&'a str>,
+    pub delegation_kind: BotRemoteDelegationKind,
+    pub trace_id: &'a str,
+    pub idempotency_key: &'a str,
+    pub target_bot_id: &'a BotId,
+    pub target_bot_label: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub initial_status: BotRemoteDelegationStatus,
 }
 
 pub struct BotRemoteDelegationRepository;
@@ -564,8 +655,9 @@ impl BotRemoteDelegationRepository {
                 id, bot_id, parent_session_id, item_id, instance_id, instance_label,
                 remote_workspace_id, remote_session_id, remote_last_sequence,
                 idempotency_key, status, title, summary, last_error,
-                last_synced_at_ms, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, NULL, NULL, ?11, ?11, ?11)",
+                last_synced_at_ms, created_at_ms, updated_at_ms,
+                delegation_kind, trace_id, target_bot_id, target_bot_label
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, NULL, NULL, ?11, ?11, ?11, 'worker', NULL, NULL, NULL)",
             params![
                 input.id,
                 input.bot_id.as_str(),
@@ -594,33 +686,79 @@ impl BotRemoteDelegationRepository {
         Ok((record, true))
     }
 
-    pub fn get(conn: &Connection, id: &str) -> VibexResult<Option<BotRemoteDelegationRecord>> {
-        conn.query_row(
-            "SELECT id, bot_id, parent_session_id, item_id, instance_id, instance_label,
-                    remote_workspace_id, remote_session_id, remote_last_sequence,
-                    idempotency_key, status, title, summary, last_error,
-                    last_synced_at_ms, created_at_ms, updated_at_ms
-             FROM bot_remote_delegations WHERE id = ?1",
-            params![id],
-            bot_remote_delegation_from_row,
+    /// Reserves a cross-instance Bot-to-Bot collaboration trace/handoff ledger row
+    /// in `bot_remote_delegations`, keyed by `idempotency_key` and indexed by `trace_id`.
+    pub fn reserve_peer_collaboration(
+        conn: &Connection,
+        input: &CreatePeerCollaborationLedgerInput<'_>,
+    ) -> VibexResult<(BotRemoteDelegationRecord, bool)> {
+        if let Some(existing) = Self::get_by_idempotency_key(conn, input.idempotency_key)? {
+            return Ok((existing, false));
+        }
+        let now = unix_timestamp_ms();
+        let placeholder_workspace_id =
+            WorkspaceId::parse("workspace_peer_collab").unwrap_or_else(|_| WorkspaceId::new());
+        conn.execute(
+            "INSERT INTO bot_remote_delegations (
+                id, bot_id, parent_session_id, item_id, instance_id, instance_label,
+                remote_workspace_id, remote_session_id, remote_last_sequence,
+                idempotency_key, status, title, summary, last_error,
+                last_synced_at_ms, created_at_ms, updated_at_ms,
+                delegation_kind, trace_id, target_bot_id, target_bot_label
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, NULL, NULL, ?11, ?11, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                input.id,
+                input.bot_id.as_str(),
+                input.parent_session_id.as_str(),
+                input.item_id.map(BotItemId::as_str),
+                input.instance_id,
+                input.instance_label,
+                placeholder_workspace_id.as_str(),
+                input.idempotency_key,
+                input.initial_status.as_str(),
+                input.title,
+                now,
+                input.delegation_kind.as_str(),
+                input.trace_id,
+                input.target_bot_id.as_str(),
+                input.target_bot_label,
+            ],
         )
-        .optional()
         .map_err(storage_err(
-            "bot_remote_delegation_get_failed",
-            "failed to load bot remote delegation",
-        ))
+            "bot_remote_delegation_insert_failed",
+            "failed to reserve peer collaboration ledger row",
+        ))?;
+
+        let record = Self::get(conn, input.id)?.ok_or_else(|| {
+            VibexError::storage(
+                "bot_remote_delegation_missing",
+                "peer collaboration ledger row disappeared after insert",
+            )
+        })?;
+        Ok((record, true))
+    }
+
+    pub fn get(conn: &Connection, id: &str) -> VibexResult<Option<BotRemoteDelegationRecord>> {
+        let sql = format!(
+            "SELECT {REMOTE_DELEGATION_SELECT_COLS} FROM bot_remote_delegations WHERE id = ?1"
+        );
+        conn.query_row(&sql, params![id], bot_remote_delegation_from_row)
+            .optional()
+            .map_err(storage_err(
+                "bot_remote_delegation_get_failed",
+                "failed to load bot remote delegation",
+            ))
     }
 
     pub fn get_by_idempotency_key(
         conn: &Connection,
         idempotency_key: &str,
     ) -> VibexResult<Option<BotRemoteDelegationRecord>> {
+        let sql = format!(
+            "SELECT {REMOTE_DELEGATION_SELECT_COLS} FROM bot_remote_delegations WHERE idempotency_key = ?1"
+        );
         conn.query_row(
-            "SELECT id, bot_id, parent_session_id, item_id, instance_id, instance_label,
-                    remote_workspace_id, remote_session_id, remote_last_sequence,
-                    idempotency_key, status, title, summary, last_error,
-                    last_synced_at_ms, created_at_ms, updated_at_ms
-             FROM bot_remote_delegations WHERE idempotency_key = ?1",
+            &sql,
             params![idempotency_key],
             bot_remote_delegation_from_row,
         )
@@ -631,19 +769,35 @@ impl BotRemoteDelegationRepository {
         ))
     }
 
+    pub fn get_by_trace_id(
+        conn: &Connection,
+        trace_id: &str,
+    ) -> VibexResult<Option<BotRemoteDelegationRecord>> {
+        let sql = format!(
+            "SELECT {REMOTE_DELEGATION_SELECT_COLS} FROM bot_remote_delegations
+             WHERE trace_id = ?1
+             ORDER BY updated_at_ms DESC LIMIT 1"
+        );
+        conn.query_row(&sql, params![trace_id], bot_remote_delegation_from_row)
+            .optional()
+            .map_err(storage_err(
+                "bot_remote_delegation_get_failed",
+                "failed to look up remote delegation by trace_id",
+            ))
+    }
+
     pub fn get_by_remote_session(
         conn: &Connection,
         instance_id: &str,
         remote_session_id: &VibexSessionId,
     ) -> VibexResult<Option<BotRemoteDelegationRecord>> {
-        conn.query_row(
-            "SELECT id, bot_id, parent_session_id, item_id, instance_id, instance_label,
-                    remote_workspace_id, remote_session_id, remote_last_sequence,
-                    idempotency_key, status, title, summary, last_error,
-                    last_synced_at_ms, created_at_ms, updated_at_ms
-             FROM bot_remote_delegations
+        let sql = format!(
+            "SELECT {REMOTE_DELEGATION_SELECT_COLS} FROM bot_remote_delegations
              WHERE instance_id = ?1 AND remote_session_id = ?2
-             ORDER BY updated_at_ms DESC LIMIT 1",
+             ORDER BY updated_at_ms DESC LIMIT 1"
+        );
+        conn.query_row(
+            &sql,
             params![instance_id, remote_session_id.as_str()],
             bot_remote_delegation_from_row,
         )
@@ -672,10 +826,7 @@ impl BotRemoteDelegationRepository {
             format!("WHERE {}", conditions.join(" AND "))
         };
         let sql = format!(
-            "SELECT id, bot_id, parent_session_id, item_id, instance_id, instance_label,
-                    remote_workspace_id, remote_session_id, remote_last_sequence,
-                    idempotency_key, status, title, summary, last_error,
-                    last_synced_at_ms, created_at_ms, updated_at_ms
+            "SELECT {REMOTE_DELEGATION_SELECT_COLS}
              FROM bot_remote_delegations
              {where_clause}
              ORDER BY updated_at_ms DESC"
@@ -719,21 +870,17 @@ impl BotRemoteDelegationRepository {
         conn: &Connection,
         instance_id: &str,
     ) -> VibexResult<Vec<BotRemoteDelegationRecord>> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, bot_id, parent_session_id, item_id, instance_id, instance_label,
-                        remote_workspace_id, remote_session_id, remote_last_sequence,
-                        idempotency_key, status, title, summary, last_error,
-                        last_synced_at_ms, created_at_ms, updated_at_ms
-                 FROM bot_remote_delegations
-                 WHERE instance_id = ?1
-                   AND status NOT IN ('completed', 'failed', 'canceled')
-                 ORDER BY updated_at_ms DESC",
-            )
-            .map_err(storage_err(
-                "bot_remote_delegation_list_failed",
-                "failed to prepare active remote delegations query",
-            ))?;
+        let sql = format!(
+            "SELECT {REMOTE_DELEGATION_SELECT_COLS}
+             FROM bot_remote_delegations
+             WHERE instance_id = ?1
+               AND status NOT IN ('completed', 'failed', 'canceled')
+             ORDER BY updated_at_ms DESC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(storage_err(
+            "bot_remote_delegation_list_failed",
+            "failed to prepare active remote delegations query",
+        ))?;
         let rows = stmt
             .query_map(params![instance_id], bot_remote_delegation_from_row)
             .map_err(storage_err(
@@ -844,6 +991,7 @@ impl BotRemoteDelegationRepository {
 
 fn bot_remote_delegation_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteDelegationRecord> {
     let status_raw: String = row.get(10)?;
+    let kind_raw: Option<String> = row.get(17)?;
     Ok(BotRemoteDelegationRecord {
         id: row.get(0)?,
         bot_id: parse_id_sql(row.get::<_, String>(1)?, BotId::parse)?,
@@ -865,6 +1013,13 @@ fn bot_remote_delegation_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteDe
         last_synced_at_ms: row.get(14)?,
         created_at_ms: row.get(15)?,
         updated_at_ms: row.get(16)?,
+        delegation_kind: kind_raw
+            .as_deref()
+            .and_then(BotRemoteDelegationKind::parse)
+            .unwrap_or_default(),
+        trace_id: row.get(18)?,
+        target_bot_id: parse_optional_id_sql(row.get::<_, Option<String>>(19)?, BotId::parse)?,
+        target_bot_label: row.get(20)?,
     })
 }
 

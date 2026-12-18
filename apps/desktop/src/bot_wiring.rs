@@ -325,6 +325,7 @@ pub(super) struct BotShellState {
     pub selected_remote_grants: Vec<vibex_core::BotRemoteGrant>,
     pub selected_remote_delegations: Vec<vibex_core::BotRemoteDelegationRecord>,
     pub remote_peer_bots: HashMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
+    pub remote_peer_workspaces: HashMap<String, Vec<vibex_core::PeerWorkspaceSummary>>,
     pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
     /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
     /// the direct topic's `VibexSessionId`.
@@ -2098,17 +2099,23 @@ impl VibexWorkbench {
                 bot_api.get_today_digest(Some(bot_id.clone()), Some(24)),
                 bot_api.list_peer_instances(),
                 bot_api.list_remote_grants(bot_id.clone()),
-                bot_api.list_remote_delegations(Some(bot_id), false),
+                bot_api.list_remote_delegations(Some(bot_id), true),
             );
             let peer_instances = peer_instances.unwrap_or_default();
             let mut remote_peer_bots = HashMap::new();
+            let mut remote_peer_workspaces = HashMap::new();
             for peer in &peer_instances {
-                if peer.online
-                    && let Ok(bots) = bot_api
-                        .list_remote_discoverable_peer_bots(peer.instance_id.clone())
-                        .await
-                {
-                    remote_peer_bots.insert(peer.instance_id.clone(), bots);
+                if peer.online {
+                    let (bots, workspaces) = tokio::join!(
+                        bot_api.list_remote_discoverable_peer_bots(peer.instance_id.clone()),
+                        bot_api.list_peer_workspaces(peer.instance_id.clone()),
+                    );
+                    if let Ok(bots) = bots {
+                        remote_peer_bots.insert(peer.instance_id.clone(), bots);
+                    }
+                    if let Ok(workspaces) = workspaces {
+                        remote_peer_workspaces.insert(peer.instance_id.clone(), workspaces);
+                    }
                 }
             }
             (
@@ -2122,6 +2129,7 @@ impl VibexWorkbench {
                 remote_grants.unwrap_or_default(),
                 remote_delegations.unwrap_or_default(),
                 remote_peer_bots,
+                remote_peer_workspaces,
             )
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
@@ -2136,6 +2144,7 @@ impl VibexWorkbench {
                 remote_grants,
                 remote_delegations,
                 remote_peer_bots,
+                remote_peer_workspaces,
             )) = runner.await
             else {
                 return;
@@ -2157,6 +2166,7 @@ impl VibexWorkbench {
                 this.bot_shell.recompute_unread_bot_count(&requested_id);
                 this.bot_shell.peer_instances = peer_instances;
                 this.bot_shell.remote_peer_bots = remote_peer_bots;
+                this.bot_shell.remote_peer_workspaces = remote_peer_workspaces;
                 if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
                     this.bot_shell.selected_memory = memory;
                     this.bot_shell.linked_sessions = sessions;
@@ -2170,6 +2180,46 @@ impl VibexWorkbench {
                 }
             });
         }));
+    }
+
+    pub(super) fn refresh_peer_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let bot_api = backend.bot();
+            let peer_instances = bot_api.list_peer_instances().await.unwrap_or_default();
+            let mut remote_peer_bots = HashMap::new();
+            let mut remote_peer_workspaces = HashMap::new();
+            for peer in &peer_instances {
+                if peer.online {
+                    let (bots, workspaces) = tokio::join!(
+                        bot_api.list_remote_discoverable_peer_bots(peer.instance_id.clone()),
+                        bot_api.list_peer_workspaces(peer.instance_id.clone()),
+                    );
+                    if let Ok(bots) = bots {
+                        remote_peer_bots.insert(peer.instance_id.clone(), bots);
+                    }
+                    if let Ok(workspaces) = workspaces {
+                        remote_peer_workspaces.insert(peer.instance_id.clone(), workspaces);
+                    }
+                }
+            }
+            (peer_instances, remote_peer_bots, remote_peer_workspaces)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((peer_instances, remote_peer_bots, remote_peer_workspaces)) = runner.await
+            else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.peer_instances = peer_instances;
+                this.bot_shell.remote_peer_bots = remote_peer_bots;
+                this.bot_shell.remote_peer_workspaces = remote_peer_workspaces;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn refresh_bot_home_sessions(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
