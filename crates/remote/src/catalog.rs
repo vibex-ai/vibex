@@ -203,6 +203,16 @@ impl RemoteCatalogLog {
         }
     }
 
+    /// Whether a client at `(epoch, since)` can still be answered with a
+    /// delta: a resubscription that carries this position needs no resync,
+    /// because its own `ListSessionsSince` will read what it missed.
+    pub(crate) fn answers_delta(&self, epoch: u64, since: u64) -> bool {
+        matches!(
+            self.plan(Some(epoch), Some(since)),
+            CatalogDeltaPlan::Delta { .. }
+        )
+    }
+
     /// Decides how to answer a client at `(epoch, since)`.
     ///
     /// The revision is taken before the catalogue is read, so a change that

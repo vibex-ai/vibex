@@ -1672,14 +1672,25 @@ pub struct RemoteAgentCatchUpRequest {
     pub auth: RemoteAuthProof,
     pub cursors: Vec<RemoteAgentTimelineCursor>,
     pub limit: Option<u32>,
+    /// Most timeline bytes the whole answer may carry, across every cursor.
+    /// The server clamps it to `REMOTE_TIMELINE_PAGE_MAX_BYTES` and always
+    /// sends at least one item when one is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentCatchUpResponse {
     pub events: Vec<RemoteLiveEventEnvelope>,
+    /// Where each cursor continues from. A cursor the byte budget did not
+    /// reach comes back unchanged.
     pub next_cursors: Vec<RemoteAgentTimelineCursor>,
     pub compacted: bool,
+    /// Whether some cursor has more to read from `next_cursors`. `None` from
+    /// a server too old to say; a reader then continues until a page is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

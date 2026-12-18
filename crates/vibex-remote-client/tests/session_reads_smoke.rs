@@ -176,9 +176,11 @@ async fn session_reads_do_not_bundle_every_timeline(pinned_lan: bool) {
         RemoteConnectionState::Online
     );
 
-    // Explicit legacy preview requests still honor their requested limit.
-    // If such a frame is oversized, retain the read failure that explains
-    // the disconnect instead of losing it behind the pending RPC error.
+    // An explicit legacy preview request used to bundle all nine 2 MiB
+    // histories into one 18 MiB frame, past the socket's limit, and drop the
+    // connection. The previews now share one server-side budget: the first
+    // carries its (single, oversized) item, the rest come back omitted, and
+    // the connection stays up.
     let payload = serde_json::to_value(RemoteAgentRequest::ListSessions(
         RemoteAgentSessionListRequest {
             auth,
@@ -187,27 +189,29 @@ async fn session_reads_do_not_bundle_every_timeline(pinned_lan: bool) {
         },
     ))
     .unwrap();
-    backend
+    let response = backend
         .transport()
         .request(RemoteRpcRequestV2::new(
             RemoteOperationKind::AgentSession,
             Some(payload),
         ))
         .await
-        .expect_err("explicit previews exceed the frame budget");
-    let state = backend.connection_state();
-    assert_eq!(state.state, RemoteConnectionState::Offline);
+        .expect("bounded previews fit one frame");
+    let listed: vibex_core::RemoteAgentSessionListResponse =
+        serde_json::from_value(response.payload.unwrap()).unwrap();
+    assert_eq!(listed.sessions.len(), 9);
     assert_eq!(
-        state.last_error_code.as_deref(),
-        Some("remote_socket_read_failed")
+        listed
+            .sessions
+            .iter()
+            .filter(|summary| !summary.latest_timeline.items.is_empty())
+            .count(),
+        1
     );
-    assert!(
-        state
-            .last_error_message
-            .unwrap()
-            .contains("Message too long")
+    assert_eq!(
+        backend.connection_state().state,
+        RemoteConnectionState::Online
     );
-    backend.connect().await.unwrap();
     assert_eq!(backend.list_sessions(false).await.unwrap().len(), 9);
     backend.transport().heartbeat().await.unwrap();
     backend.disconnect().await.unwrap();

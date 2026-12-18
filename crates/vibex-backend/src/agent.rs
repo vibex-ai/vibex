@@ -147,6 +147,17 @@ impl SessionCatalogSync {
     }
 }
 
+/// A committed root-session catalogue and the position it is current at, as a
+/// client keeps it across restarts so its first sync after a cold start is a
+/// delta (`catalog_delta_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCatalogSnapshot {
+    pub catalog_epoch: u64,
+    pub revision: u64,
+    pub sessions: Vec<AgentSession>,
+}
+
 pub trait BackendEventSubscription: BackendBound {
     fn next(&mut self) -> BackendFuture<'_, Option<BackendEvent>>;
 }
@@ -306,6 +317,20 @@ pub trait AgentBackend: BackendBound {
 
     /// Forgets the catalogue revision, so the next sync reads everything.
     fn reset_session_catalog(&self) {}
+
+    /// The catalogue as of its last committed sync, for a caller that keeps
+    /// it on disk. A revision whose apply was never committed is not in it,
+    /// so a persisted position never claims more than the caller installed.
+    fn committed_session_catalog(&self) -> Option<SessionCatalogSnapshot> {
+        None
+    }
+
+    /// Installs a catalogue the caller kept from an earlier run, as committed,
+    /// so the next sync asks only for what changed since. A backend without
+    /// catalogue revisions ignores it.
+    fn seed_session_catalog(&self, snapshot: SessionCatalogSnapshot) {
+        let _ = snapshot;
+    }
 
     /// Subscribes as the consumer of [`Self::sync_session_catalog`]: a backend
     /// with catalogue revisions may drop a `sidebar` event naming a revision

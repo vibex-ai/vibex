@@ -16,7 +16,7 @@
 
 use std::sync::Mutex;
 
-use vibex_backend::SessionCatalogSync;
+use vibex_backend::{SessionCatalogSnapshot, SessionCatalogSync};
 use vibex_core::{AgentSession, RemoteAgentSessionsSinceResponse, RemoteSidebarEventPayload};
 
 #[derive(Debug)]
@@ -73,6 +73,37 @@ impl SessionCatalogMirror {
                     && state.revision >= payload.revision
             })
         })
+    }
+
+    /// The catalogue as of its last committed apply. An apply still pending
+    /// its caller's commit is not reported: the mirror itself would not sync
+    /// from it either.
+    pub fn committed_snapshot(&self) -> Option<SessionCatalogSnapshot> {
+        let inner = self.inner.lock().ok()?;
+        let state = inner.state.as_ref().filter(|state| state.committed())?;
+        Some(SessionCatalogSnapshot {
+            catalog_epoch: state.epoch,
+            revision: state.revision,
+            sessions: state.sessions.clone(),
+        })
+    }
+
+    /// Installs a catalogue kept from an earlier run, as committed. A mirror
+    /// that already holds a catalogue keeps it: what this connection read is
+    /// newer than anything on disk.
+    pub fn seed(&self, snapshot: SessionCatalogSnapshot) {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.state.is_none()
+        {
+            let mut sessions = snapshot.sessions;
+            sort_like_list_sessions(&mut sessions);
+            inner.state = Some(MirrorState {
+                epoch: snapshot.catalog_epoch,
+                revision: snapshot.revision,
+                sessions,
+                pending: None,
+            });
+        }
     }
 
     /// Forgets the catalogue, so the next sync reads it whole.
@@ -392,5 +423,56 @@ mod tests {
         mirror.commit(whole.commit_token.unwrap());
         assert_eq!(mirror.cursor(), (Some(7), Some(13)));
         assert!(mirror.holds(&payload(7, 13)));
+    }
+
+    /// What a caller persists is the committed catalogue only: an apply
+    /// still waiting for its caller's commit never advances it.
+    #[test]
+    fn only_a_committed_apply_is_reported_for_persistence() {
+        let mirror = SessionCatalogMirror::default();
+        assert_eq!(mirror.committed_snapshot(), None);
+        commit(
+            &mirror,
+            response(1, 5, true, vec![session("session_a", 1)], &[]),
+        );
+        let persisted = mirror.committed_snapshot().unwrap();
+        assert_eq!((persisted.catalog_epoch, persisted.revision), (1, 5));
+
+        let pending = mirror
+            .apply(response(1, 6, false, vec![session("session_b", 2)], &[]))
+            .unwrap();
+        assert_eq!(mirror.committed_snapshot(), None, "pending apply");
+        mirror.commit(pending.commit_token.unwrap());
+        let persisted = mirror.committed_snapshot().unwrap();
+        assert_eq!(persisted.revision, 6);
+        assert_eq!(persisted.sessions.len(), 2);
+    }
+
+    /// A catalogue kept from an earlier run is held as committed, so the next
+    /// sync is a delta from it; a mirror that already read this connection's
+    /// catalogue keeps its own.
+    #[test]
+    fn a_seeded_catalogue_is_synced_by_delta() {
+        let mirror = SessionCatalogMirror::default();
+        mirror.seed(SessionCatalogSnapshot {
+            catalog_epoch: 4,
+            revision: 10,
+            sessions: vec![session("session_a", 1), session("session_b", 3)],
+        });
+        assert_eq!(mirror.cursor(), (Some(4), Some(10)));
+        assert!(mirror.holds(&payload(4, 10)));
+        let delta = commit(
+            &mirror,
+            response(4, 11, false, vec![session("session_c", 5)], &["session_a"]),
+        )
+        .unwrap();
+        assert_eq!(ids(&delta), vec!["session_c", "session_b"]);
+
+        mirror.seed(SessionCatalogSnapshot {
+            catalog_epoch: 4,
+            revision: 2,
+            sessions: Vec::new(),
+        });
+        assert_eq!(mirror.cursor(), (Some(4), Some(11)));
     }
 }

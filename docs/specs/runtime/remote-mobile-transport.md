@@ -212,6 +212,35 @@ CredentialStore / ClientIdentityStore
   handshake queues ahead of every other event are answered by the reconnect's
   own catalog and transcript reads, not re-read again. A lag never flips the
   connection banner to connecting.
+- Against a runtime with `event_replay_v1`, a reconnect names the open
+  session's position in the handshake (`set_replay_timelines`, only for a
+  settled window: one with a turn in flight is re-read from its turn boundary
+  as before). The runtime replays what it missed as live events, so the
+  reconnect reads no transcript: it costs one `ListSessionsSince`. A
+  `replay_out_of_range` resync from that handshake is not covered by the
+  reconnect's reads and re-reads the open transcript.
+- Mobile keeps a cache per paired runtime in files under the app's data
+  directory (`remote-cache/<host>/`; the key-value storage is capped at 5 MB
+  for everything the app keeps):
+  - `catalog.json`: the committed catalogue (`SessionCatalogSnapshot`: epoch,
+    revision, rows), the workspace list and the sidebar organisation. It is
+    written only after a catalogue pass commits, so the revision on disk never
+    runs ahead of what the phone installed; a pass dropped or left
+    uncommitted leaves the previous file.
+  - `timeline/`: the newest transcript window of up to 30 sessions, at most
+    20 MB together, evicted least recently used first (opening a window counts
+    as a use), indexed by `timeline-index.json` beside the directory. The
+    single `vibex.mobile.timeline.v1` storage entry it replaces is removed on
+    start. The open window's live growth is written back at most every 5 s.
+  - A catalogue pass drops the windows of sessions its listing no longer has
+    (deleted while the phone was away). Removing a paired runtime, or the
+    runtime revoking the phone, deletes its whole directory.
+  - A cold start renders the list, the workspace list, the sidebar and the
+    first session's window from this cache before the runtime answers, and
+    seeds the backend's mirror with the kept revision. The connection loop
+    then treats it like a reconnect: one `ListSessionsSince` delta and one
+    transcript delta (or replay) for the open session. The open session's
+    desktop draft and token usage are read once connected, as an open would.
 - Resume, screen-on, and user-present wakes dedup the socket probe and the
   foreground catalog read in separate 5 s windows: a background screen-on
   `ProbeOnly` wake does not suppress an unlock 1–4 s later (`RefreshOnly` when
