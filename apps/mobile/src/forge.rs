@@ -12,13 +12,13 @@ use nsh_core::prelude::*;
 use vibex_backend::{BotBackend, ForgeBackend};
 use vibex_core::{
     AutomationRuleMode, BindRepoStewardInput, BotRecord, BotTemplateId, BranchForgeStatus,
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState, CheckRollupState,
-    CiRunListQuery, CreateBotRequest, CreateChangeRequestInput, CreateIssueInput,
-    DispatchIssueToBotInput, ForgeAutomationRun, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow, IssueListQuery, MergeChangeRequestInput,
-    MergeCleanupDecisionInput, MergeCleanupStatus, MergeMethod, PostCommentInput, RedactedLogTail,
-    RepoAutomationPolicy, RepoStewardBinding, RerunCiInput, ReviewEvent, SubmitReviewInput,
-    WorkspaceId,
+    CancelCiRunInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
+    CheckRollupState, CiRunListQuery, CiTriageAction, CreateBotRequest, CreateChangeRequestInput,
+    CreateIssueInput, DispatchIssueToBotInput, ForgeAutomationRun, ForgeCapabilities,
+    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow,
+    IssueListQuery, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupStatus,
+    MergeMethod, PostCommentInput, RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding,
+    RerunCiInput, ReviewEvent, SubmitReviewInput, TriageCiRunInput, WorkspaceId,
 };
 use vibex_mobile_ui::{
     copy,
@@ -675,6 +675,7 @@ impl ForgeController {
                                     status_label: check_state_label(run.status).to_string(),
                                     tone: check_state_tone(run.status),
                                     is_failing: run.status == CheckRollupState::Failing,
+                                    is_pending: run.status == CheckRollupState::Pending,
                                 })
                                 .collect();
                             if append {
@@ -2210,6 +2211,98 @@ impl ForgeController {
                                     ForgeDetailKind::Pr(pr) => ctrl_clone.open_pr_detail(pr.number),
                                     _ => ctrl_clone.refresh_active_tab(),
                                 }
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_triage_ci: {
+                let ctrl = self.clone();
+                Rc::new(move |run_id| {
+                    let ws_id = ctrl.cache.borrow().workspace_id.clone();
+                    let repo = ctrl.cache.borrow().repo.clone();
+                    let row = ctrl
+                        .ci_runs
+                        .get_untracked()
+                        .into_iter()
+                        .find(|r| r.run_id == run_id);
+                    let input = TriageCiRunInput {
+                        workspace_id: ws_id,
+                        repo,
+                        run_id,
+                        branch: row.as_ref().map(|r| r.head_branch.clone()),
+                        head_sha: None,
+                        workflow_name: row.as_ref().map(|r| r.workflow_name.clone()),
+                        pr_number: None,
+                        event_name: None,
+                        auto_execute: true,
+                    };
+                    ctrl.busy.set(true);
+                    ctrl.error.set(None);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.triage_ci_run(input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(outcome)) => {
+                                ctrl_clone.notice.set(Some(outcome.summary.into()));
+                                if outcome.action_taken == CiTriageAction::AutoReranFlake {
+                                    ctrl_clone.refresh_active_tab();
+                                }
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_cancel_ci: {
+                let ctrl = self.clone();
+                Rc::new(move |run_id| {
+                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
+                        ctrl.error.set(Some(
+                            copy::text(
+                                "Repository metadata is not loaded yet.",
+                                "仓库信息尚未加载完成。",
+                                "儲存庫資訊尚未載入完成。",
+                            )
+                            .into(),
+                        ));
+                        return;
+                    };
+                    let input = CancelCiRunInput { repo, run_id };
+                    let key = ctrl.next_idempotency_key("cancel_ci");
+                    ctrl.busy.set(true);
+                    ctrl.error.set(None);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.cancel_ci_run(key, input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(_)) => {
+                                ctrl_clone.notice.set(Some(
+                                    copy::text(
+                                        "CI run cancellation requested",
+                                        "已请求取消运行中的 CI",
+                                        "已請求取消執行中的 CI",
+                                    )
+                                    .into(),
+                                ));
+                                ctrl_clone.refresh_active_tab();
                             }
                             Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
                             Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),

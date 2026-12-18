@@ -4103,6 +4103,7 @@ impl BotService {
                             | "forge_approve_pr_merge"
                             | "forge_cleanup_worktree"
                             | "forge_rerun_ci_flake"
+                            | "forge_cancel_ci_run"
                             | "forge_dispatch_workflow"
                             | "forge_default_branch_ci_fix"
                     ) {
@@ -4268,6 +4269,26 @@ impl BotService {
                                 });
                         if let Some(input) = input {
                             let _ = forge.rerun_ci(&idempotency_key, input).await;
+                        }
+                    }
+                    "forge_cancel_ci_run" => {
+                        let input =
+                            serde_json::from_value::<vibex_core::CancelCiRunInput>(payload.clone())
+                                .ok()
+                                .or_else(|| {
+                                    let repo = payload.get("repo").and_then(|v| {
+                                        serde_json::from_value::<vibex_core::ForgeRepoRef>(
+                                            v.clone(),
+                                        )
+                                        .ok()
+                                        .or_else(|| v.as_str().and_then(parse_bot_watch_repo_ref))
+                                    })?;
+                                    let run_id =
+                                        payload.get("runId").and_then(serde_json::Value::as_u64)?;
+                                    Some(vibex_core::CancelCiRunInput { repo, run_id })
+                                });
+                        if let Some(input) = input {
+                            let _ = forge.cancel_ci_run(&idempotency_key, input).await;
                         }
                     }
                     "forge_dispatch_workflow" => {
