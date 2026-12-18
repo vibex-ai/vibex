@@ -690,6 +690,15 @@ Large files, screenshots, and logs should use chunked transfer. Chunks must be
 authenticated, ordered, resumable where practical, and scoped to an authorized
 request id.
 
+Project Port (`project_port.v1`, advertised by the gateway) is the reference
+chunked transfer: `project_port_export_start` / `project_port_release` are
+mutations (idempotency key, per-call audit, `FullControl`), while
+`project_port_export_status` / `project_port_download_chunk` are read-only
+RPCs whose transfer is bound to the device and grant revision that started it.
+Chunks are 512 KiB raw with a per-chunk SHA-256 (under 1 MiB per response) and
+a receiver keeps at most three in flight. See
+[Workspace Snapshot §11](./workspace-snapshot-compute-port.md).
+
 ## Audit Logs
 
 Audit remote actions that can affect local state:

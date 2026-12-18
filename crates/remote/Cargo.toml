@@ -31,6 +31,7 @@ vibex-fs = { path = "../fs" }
 vibex-git = { path = "../git" }
 vibex-terminal = { path = "../terminal" }
 vibex-relay = { path = "../relay" }
+vibex-workspace-snapshot = { path = "../workspace-snapshot" }
 x25519-dalek.workspace = true
 
 [dev-dependencies]

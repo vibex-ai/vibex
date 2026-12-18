@@ -748,6 +748,86 @@ mod tests {
     }
 
     #[test]
+    fn project_port_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "The machine this import came from is no longer paired.",
+            "Source machine",
+            "This window has no local runtime to import into.",
+            "No other machine is paired yet. Pair one in Remote access first.",
+            "Unfinished imports",
+            "{project} from {machine}",
+            "{machine} runs an older Vibex that cannot send projects. Update it to import its projects.",
+            "No projects to import on this machine.",
+            "Include agent sessions",
+            "Files to copy",
+            "{count} files · {size}",
+            "Stashes",
+            "Agent sessions",
+            "Excluded files",
+            "{count} possible secrets will be copied. Check these files before you continue:",
+            "Enter an absolute folder path.",
+            "This folder already exists and is not empty. Choose another folder.",
+            "Target folder on this machine",
+            "Restoring files and Git history…",
+            "Importing sessions {done} of {total}",
+            "Downloading {done} of {total}",
+            "Paused. You can resume later, even after restarting Vibex.",
+            "Closing this dialog pauses the import.",
+            "This import is still restoring files in the background. Try again in a moment.",
+            "Project imported to {path}",
+            "{count} sessions imported",
+            "{count} sessions could not be imported",
+            "Some restored files differ from the source. Review the project before you use it.",
+            "Symlinks skipped: {count}",
+            "Start Import",
+            "Connecting to {machine}…",
+            "Packing the project on {machine}…",
+            "Import Project from Another Machine",
+            "Import Project from Another Machine…",
+            "Import to This Machine…",
+        ];
+        let placeholders = [
+            "{count}",
+            "{size}",
+            "{done}",
+            "{total}",
+            "{path}",
+            "{machine}",
+            "{project}",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for project port key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                for placeholder in placeholders {
+                    if key.contains(placeholder) {
+                        assert!(
+                            translated.contains(placeholder),
+                            "{key:?} must preserve {placeholder} for {locale:?}: {translated:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn composer_rephrase_copy_rows_cover_all_shipped_languages() {
         let added_locales = [
             Locale::Ja,

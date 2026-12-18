@@ -10855,6 +10855,7 @@ dependencies = [
  "vibex-tui",
  "vibex-ui",
  "vibex-usage-ui",
+ "vibex-workspace-snapshot",
  "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
@@ -11248,6 +11249,7 @@ dependencies = [
  "vibex-git",
  "vibex-relay",
  "vibex-terminal",
+ "vibex-workspace-snapshot",
  "x25519-dalek",
 ]
 
@@ -11453,6 +11455,7 @@ dependencies = [
 name = "vibex-workspace-snapshot"
 version = "0.1.17"
 dependencies = [
+ "base64 0.22.1",
  "globset",
  "icu_normalizer",
  "serde",

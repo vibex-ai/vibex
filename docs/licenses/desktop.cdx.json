@@ -49708,6 +49708,7 @@
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:mdns-sd@0.21.0:c19b7c6f923b580a",
+        "cargo:notify@9.0.0:c19b7c6f923b580a",
         "cargo:reqwest@0.13.4:c19b7c6f923b580a",
         "cargo:rusqlite@0.37.0:c19b7c6f923b580a",
         "cargo:rustls@0.23.46:c19b7c6f923b580a",
@@ -49825,6 +49826,7 @@
         "cargo:vibex-tui@0.1.17:97b7354da06442ef",
         "cargo:vibex-ui@0.1.17:5b03b27578a01810",
         "cargo:vibex-usage-ui@0.1.17:34cce9d969297145",
+        "cargo:vibex-workspace-snapshot@0.1.17:eabb7a4afba03402",
         "cargo:windows-sys@0.59.0:c19b7c6f923b580a",
         "cargo:windows@0.62.2:c19b7c6f923b580a",
         "font:vibex-desktop-ibm-plex-sans:550b0b7d6dee90b4",
@@ -50072,6 +50074,7 @@
         "cargo:vibex-git@0.1.17:b6ca7a78bc73d037",
         "cargo:vibex-relay@0.1.17:0c0a0267098c7864",
         "cargo:vibex-terminal@0.1.17:73363de7836b4dd0",
+        "cargo:vibex-workspace-snapshot@0.1.17:eabb7a4afba03402",
         "cargo:x25519-dalek@2.0.1:c19b7c6f923b580a"
       ]
     },
@@ -50193,6 +50196,7 @@
     {
       "ref": "cargo:vibex-workspace-snapshot@0.1.17:eabb7a4afba03402",
       "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:globset@0.4.18:c19b7c6f923b580a",
         "cargo:icu_normalizer@2.4.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",

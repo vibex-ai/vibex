@@ -30,6 +30,8 @@ mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
+#[path = "project_port/mod.rs"]
+mod project_port;
 #[path = "remote_read_pacing.rs"]
 mod remote_read_pacing;
 #[path = "session_clone.rs"]
@@ -77319,6 +77321,11 @@ impl VibexWorkbench {
         let hierarchy_entity = entity.clone();
         let batch_entity = entity.clone();
         let archived_entity = entity.clone();
+        let port_entity = entity.clone();
+        let port_available = entity
+            .upgrade()
+            .map(|this| this.read_with(cx, |this, _| this.has_project_port_sources()))
+            .unwrap_or(false);
         let import_entity = entity;
         let hierarchy_label = if state.hierarchy_mode == SidebarHierarchyMode::Detailed {
             locale::text("Switch to session view", "切换为会话视图", "切換為會話視圖")
@@ -77404,6 +77411,21 @@ impl VibexWorkbench {
                     });
                 }),
         )
+        .when(port_available, |menu| {
+            menu.item(
+                PopupMenuItem::new(locale::text(
+                    "Import Project from Another Machine…",
+                    "从其他设备导入项目…",
+                    "從其他裝置匯入專案…",
+                ))
+                .icon(sidebar_icon("icons/vibex/monitor.svg"))
+                .on_click(move |_, window, cx| {
+                    let _ = port_entity.update(cx, |this, cx| {
+                        this.open_project_port_dialog(None, window, cx)
+                    });
+                }),
+            )
+        })
         .item(
             PopupMenuItem::new(locale::text(
                 "Archived sessions",
@@ -77454,6 +77476,14 @@ impl VibexWorkbench {
                 .upgrade()
                 .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
                 .unwrap_or(false);
+        let port_entity = entity.clone();
+        // The dialog ports from the focused runtime, so only offer it on that runtime's menu.
+        let can_port_here = is_focal
+            && entity
+                .upgrade()
+                .map(|this| this.read_with(cx, |this, _| this.can_port_active_project_here()))
+                .unwrap_or(false);
+        let port_project_id = target.project_id.clone();
         let delete_entity = entity;
         let rename_rt = runtime_id.clone();
         let appearance_rt = runtime_id.clone();
@@ -77629,6 +77659,21 @@ impl VibexWorkbench {
                                 window,
                                 cx,
                             )
+                        });
+                    }),
+                )
+            })
+            .when(can_port_here, |menu| {
+                menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Import to This Machine…",
+                        "导入到本机…",
+                        "匯入到本機…",
+                    ))
+                    .icon(sidebar_icon("icons/vibex/import.svg"))
+                    .on_click(move |_, window, cx| {
+                        let _ = port_entity.update(cx, |this, cx| {
+                            this.open_project_port_dialog(Some(port_project_id.clone()), window, cx)
                         });
                     }),
                 )

@@ -36,6 +36,11 @@ pub const WORKSPACE_SNAPSHOT_MAX_BUNDLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const WORKSPACE_SNAPSHOT_MAX_FILE_COUNT: u64 = 200_000;
 /// Maximum serialized manifest size.
 pub const WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Most alternative spellings recorded for one root (see
+/// [`SnapshotRoot::aliases`]).
+pub const WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES: usize = 8;
+/// Longest alias accepted, in bytes.
+pub const WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES: usize = 4096;
 /// Untracked/ignored files at or below this size have their content scanned
 /// for secrets.
 pub const WORKSPACE_SNAPSHOT_SECRET_SCAN_MAX_BYTES: u64 = 1024 * 1024;
@@ -131,6 +136,13 @@ pub struct SnapshotRoot {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_worktree_name: Option<String>,
+    /// Other absolute spellings of `path` on the source: the path the source
+    /// runtime registered the workspace under when it differs from what git
+    /// reports (a symlinked directory such as macOS `/var`, or a Windows 8.3
+    /// short name). Sessions refer to the root by these, so the path rewrite
+    /// maps them too. Never used for a filesystem operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,6 +484,7 @@ mod tests {
                     branch: Some("main".to_string()),
                     head: None,
                     managed_worktree_name: None,
+                    aliases: Vec::new(),
                 }],
             },
             git: None,

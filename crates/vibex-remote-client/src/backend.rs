@@ -3410,6 +3410,122 @@ impl SidebarBackend for WebRemoteBackend {
 }
 
 impl WorkspaceBackend for WebRemoteBackend {
+    fn supports_project_port(&self) -> bool {
+        self.transport.server_info().is_some_and(|info| {
+            info.capabilities.iter().any(|capability| {
+                capability == vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1
+            })
+        })
+    }
+
+    fn project_port_export_start(
+        &self,
+        request: MutationRequest<vibex_core::project_port::ProjectPortExportStartRequest>,
+    ) -> BackendFuture<'_, vibex_core::project_port::ProjectPortTransferStatus> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteWorkbenchRequest::ProjectPortExportStart(
+                vibex_core::remote::RemoteProjectPortExportStartRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            // Returns once packing has started; a retry with the same key is
+            // answered from the gateway's idempotency record, so a dropped
+            // response cannot start a second export.
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::remote::RemoteProjectPortTransferResponse>(value)?.transfer)
+        })
+    }
+
+    fn project_port_export_status(
+        &self,
+        transfer_id: String,
+    ) -> BackendFuture<'_, vibex_core::project_port::ProjectPortTransferStatus> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteWorkbenchRequest::ProjectPortExportStatus(
+                vibex_core::remote::RemoteProjectPortTransferRequest {
+                    auth: this.auth(),
+                    request: vibex_core::project_port::ProjectPortTransferRequest { transfer_id },
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::remote::RemoteProjectPortTransferResponse>(value)?.transfer)
+        })
+    }
+
+    fn project_port_download_chunk(
+        &self,
+        request: vibex_core::project_port::ProjectPortChunkRequest,
+    ) -> BackendFuture<'_, vibex_core::project_port::ProjectPortChunk> {
+        let this = self.clone();
+        Box::pin(async move {
+            // A read: no request id or mutation contract, so a retry after a
+            // dropped response simply reads the same chunk again.
+            let payload = RemoteWorkbenchRequest::ProjectPortDownloadChunk(
+                vibex_core::remote::RemoteProjectPortChunkRequest {
+                    auth: this.auth(),
+                    request,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::remote::RemoteProjectPortChunkResponse>(value)?.chunk)
+        })
+    }
+
+    fn project_port_release(&self, request: MutationRequest<String>) -> BackendFuture<'_, bool> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteWorkbenchRequest::ProjectPortRelease(
+                vibex_core::remote::RemoteProjectPortTransferRequest {
+                    auth: this.auth(),
+                    request: vibex_core::project_port::ProjectPortTransferRequest {
+                        transfer_id: request.payload,
+                    },
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::remote::RemoteProjectPortReleaseResponse>(value)?.released)
+        })
+    }
+
     fn list_workspaces(&self) -> BackendFuture<'_, Vec<WorkspaceSummary>> {
         let this = self.clone();
         Box::pin(async move {
@@ -11363,6 +11479,72 @@ mod tests {
         assert_eq!(second["data"]["catalogEpoch"], 5);
         assert_eq!(second["data"]["sinceRevision"], 3);
         assert!(requests[1].is_priority());
+    }
+
+    /// An older runtime that does not advertise `project_port.v1` never sees
+    /// the RPCs: the client hides the feature instead of probing it.
+    #[tokio::test]
+    async fn project_port_is_offered_only_by_a_runtime_that_advertises_it() {
+        let transport = Arc::new(MockTransport::with_responses([
+            rpc_ok(serde_json::json!({
+                "transfer": {
+                    "transferId": "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21",
+                    "state": "packing",
+                    "expiresAtMs": 1,
+                },
+            })),
+            rpc_ok(serde_json::json!({
+                "chunk": {
+                    "transferId": "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21",
+                    "partId": "manifest", "chunkIndex": 0, "chunkCount": 1,
+                    "sha256": "00", "dataBase64": "",
+                },
+            })),
+        ]));
+        transport.set_server_info(full_control_server_info(&["agent"]));
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        assert!(!backend.supports_project_port());
+
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities =
+            vec![vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1.to_string()];
+        transport.set_server_info(info);
+        assert!(backend.supports_project_port());
+
+        let started = backend
+            .project_port_export_start(MutationRequest::new(
+                vibex_core::project_port::ProjectPortExportStartRequest {
+                    project_id: vibex_core::ProjectId::new(),
+                    selection: Default::default(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            started.state,
+            vibex_core::project_port::ProjectPortExportState::Packing
+        );
+        backend
+            .project_port_download_chunk(vibex_core::project_port::ProjectPortChunkRequest {
+                transfer_id: started.transfer_id,
+                part_id: "manifest".to_string(),
+                chunk_index: 0,
+            })
+            .await
+            .unwrap();
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].payload.as_ref().unwrap()["type"],
+            "project_port_export_start"
+        );
+        // Starting is a mutation with an idempotency key; a chunk is a read.
+        assert!(requests[0].mutation.is_some());
+        assert_eq!(
+            requests[1].payload.as_ref().unwrap()["type"],
+            "project_port_download_chunk"
+        );
+        assert!(requests[1].mutation.is_none());
     }
 
     /// A `sidebar` event naming a revision this connection already holds would

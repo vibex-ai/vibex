@@ -2,11 +2,11 @@
 
 > Design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
 > complete project between machines), indexed under "Remote, Relay & SSH
-> Runtime" in `docs/specs/README.md`. Status: **#45 Phases 1–2 & #46 Phase 1
+> Runtime" in `docs/specs/README.md`. Status: **#45 Phases 1–2 & #46 Phases 1–2
 > implemented** (worker role/pairing/`device.exec.status`, see §B.8; ephemeral
 > job engine, wipe receipts and the `vibex_remote_*` tools, see §B.9; local →
-> local snapshot + multi-root path rewriting, see §10); everything else is still
-> a proposal.
+> local snapshot + multi-root path rewriting, see §10; chunked remote transfer
+> and the desktop import dialog, see §11); everything else is still a proposal.
 
 Related references: [Remote Protocol v2](./remote-protocol.md), [Remote Domain APIs](./remote-domain-apis.md),
 [Remote Relay](./remote-relay.md), [Vibex Use](./vibex-use.md), [Worktree Coordinator](./worktree-coordinator.md),
@@ -1191,3 +1191,141 @@ rather than an enumerated field list. For Claude, `toolUseResult` is rewritten
 too. Deferred: `workspaceBySourceRoot` (sessions still land in the single
 target workspace and their native transcript is placed under it), and the
 hidden root-map `SystemNotice`, which needs a hidden notice variant first.
+
+---
+
+## 11. Phase 2 Implementation Notes (#46)
+
+What shipped, and where it deliberately differs from §A.3 and §C. Phase 2 pulls
+a project from a paired runtime into the desktop's own runtime ("Import Project
+from Another Machine"); the receiving side is always the machine in front of
+the user.
+
+**Capability and RPCs.** The gateway advertises `project_port.v1`
+(`REMOTE_CAPABILITY_PROJECT_PORT_V1`, replacing the `workspace_snapshot.v1`
+name of §C.4: the capability covers the port RPC family, not the snapshot
+format). Four `RemoteWorkbenchRequest` variants, DTOs in
+`crates/core/src/project_port.rs`:
+
+| RPC | Classification | Authorization | Audit |
+| --- | --- | --- | --- |
+| `project_port_export_start { projectId, selection }` → transfer status | mutation (not cancellable), idempotency key required | `MutateFile` + `FullControl` | per-call permission row + `mutation_allowed/denied` ("Project export: <name>") |
+| `project_port_export_status { transferId }` → `{ state: packing\|ready\|failed, snapshotId?, manifestPart?, error?, expiresAtMs }` | read-only, cancellable | `ReadProject` + `FullControl` + transfer binding | aggregated read |
+| `project_port_download_chunk { transferId, partId, chunkIndex }` → `{ chunkCount, sha256, dataBase64 }` | read-only, cancellable | as status | aggregated read |
+| `project_port_release { transferId }` → `{ released }` | mutation, idempotency key required | `MutateFile` + `FullControl` + binding | per-call rows |
+
+`FullControl` is the only level holding `MutateFile` + `MutateGit`, so the §C.2
+gate is "authorize the class, then require `FullControl`"; reads use
+`ReadProject` so a 2 GiB download is not 4,000 per-call audit rows, while the
+transfer they read was created by an audited, `FullControl` export. A transfer
+is bound to `(device_id, grant_revision)`: another device, or the same device
+after a re-pairing, gets `snapshot_transfer_scope_denied`. Temporary-session
+and Bot home projects are refused (`project_port_project_unsupported`).
+
+**Export is asynchronous.** `ExportWorkspaceSnapshot` of §C.2 became start +
+status: packing a large repository can outlast the 120 s RPC ceiling, so the
+start RPC returns at once and the client polls. `PreviewWorkspaceSnapshot` is
+not an RPC: the receiver downloads the manifest (pseudo part `manifest`, the
+§A limit of 16 MiB) and computes the preview from the *validated* manifest, so
+nothing the dialog shows comes from an unchecked source summary.
+
+**Source staging** (`SnapshotExports`, `crates/workspace-snapshot/src/export.rs`):
+`<home>/snapshot-staging/exports/<transferId>/snapshot/` (manifest + parts),
+git staging repos in `<home>/snapshot-staging/git/`. A ready transfer writes
+`transfer.json` (owner, timestamps, manifest geometry), so a restarted source
+serves it again. The lease is activity-based as in §A.3: every status or chunk
+read refreshes it (written to disk at most every 30 s), idle TTL 15 min,
+absolute cap 24 h; expired transfers and orphaned directories are swept on
+every export start. The sweep decides about each directory under the lock an
+export start holds while it creates and registers its directory, so it never
+deletes a concurrent start's transfer, and it adopts an unexpired
+`transfer.json` it does not know yet. At most 2 open exports per device and 4
+per runtime (`project_port_export_busy`), counting the transfers a restarted
+source finds on disk.
+
+**Chunks.** 512 KiB raw (§A.3), each with its own SHA-256; a chunk response is
+~0.7 MiB of base64 + envelope, under 1 MiB. The receiver keeps at most **3**
+chunks in flight (not 4): three E2EE-encoded responses stay under the Relay's
+4 MiB per-connection queue with room for ordinary traffic.
+
+**Receiver: hostile manifest.** `validate_incoming_manifest` runs before any part
+is requested and again (with the restore checks) before restore: schema major,
+ids, exactly one primary root, at most 256 roots and 1,024 stashes, every
+overlay/deletion path for the target OS (traversal, absolute, `.git` and its
+NTFS/HFS+ aliases, reserved names, case and NFC collisions, a file that would
+also be a directory, i.e. writes through a symlink), the capped limits
+including deduplicated write amplification (`check_manifest_limits`, the
+manifest-only pass `PartStore::open` now shares), and the download geometry:
+chunk size at most 512 KiB, chunk counts consistent with sizes, no part named
+`manifest`, the only bundle is the one the git section names, every blob in a
+pack is unique and used by a file entry, and a pack carries no bytes beyond its
+frames. The download is therefore bounded by what restore may write.
+
+**Receiver: resume.** `ImportStaging` (`<home>/snapshot-staging/imports/<importId>/`)
+appends verified chunks to `parts/<id>.partial`; progress is the partial file
+itself (trimmed to whole chunks on reopen), which replaces the chunk bitmap of
+§A.3 because chunks are written in order. A chunk is checked for position,
+length and hash before it is written (`snapshot_chunk_out_of_order`,
+`snapshot_chunk_corrupt`, refetched up to 3 times); a part becomes
+`parts/<id>` only after its manifest SHA-256 matches, and a mismatch drops only
+that part (`snapshot_part_corrupt`, refetched once). There is no
+`SnapshotHaveQuery`: the receiver drives the pull and asks only for what it
+lacks. When the source's transfer expired, the receiver starts a new export,
+and parts already verified survive when the new manifest names identical
+bytes (same id, SHA-256, size and chunk size). The free-space precheck
+(`snapshot_disk_insufficient`) needs 2× what is left to download plus what
+restore writes, per volume, before the first part chunk.
+
+**Desktop journal and dialog** (`apps/desktop/src/project_port/`). The engine
+records every step in `job.json` next to the staging (`port_jobs` of §C.3):
+`preparing` (export + manifest, stops at the preview) → `downloading` →
+`restoring` (`restore_workspace_snapshot`, then the primary root is registered
+as a `CurrentCheckout` workspace) → `sessions` → `completed`, after which the
+source transfer is released and local staging deleted. A restore cannot be
+cancelled, so it runs on a blocking thread that records the restored layout in
+`job.json` itself and holds a process-wide claim on the import until then:
+closing the dialog mid-restore lets it finish, and resume or discard are refused
+(`project_port_import_busy`) while it runs. Discarding releases the transfer
+`job.json` names, which a resumed run may have renewed. The dialog: pick a paired
+machine (or open it from a remote project's context menu) → pick a project
+(hidden with an explanation when the machine lacks `project_port.v1`) → preview
+(files and bytes, download size, branches, stashes, worktrees, sessions,
+exclusions, possible secrets by path, conflicts with the target folder per the
+§C.3 matrix, including each worktree's default `<target parent>/<basename>`)
+→ target folder → progress with pause/cancel → summary (restored roots, sessions
+imported/failed, unverified files, skipped symlinks). Closing the dialog pauses
+the import; unfinished imports are listed for resume or discard the next time
+it opens, also after a restart.
+
+**Sessions.** After the files are restored, the project's root sessions
+(terminal sessions excluded) are exported with the existing
+`ExportSessionCloneBundle` (`ReadAgentSession`; native artifacts over its
+chunked download) three at a time and imported into the restored workspace
+with `rootMap` = `RestoreReport::path_rewrite_map()`, so every source root,
+worktrees included, maps onto its restored root. Root paths in the manifest are
+the ones git reports, which resolve symlinks and Windows 8.3 short names, while
+sessions name their root by the path the source runtime registered (macOS
+`/var/...` vs `/private/var/...`, `C:\Users\RUNNER~1\...`). The source passes
+its registered workspace paths to the packer (`PackOptions::root_aliases`); each
+one that resolves to a root on the source and is spelled differently is recorded
+as `SnapshotRoot.aliases` (additive, at most 8 per root, absolute for the
+source's path style, no control characters, never used for a filesystem
+operation), and the rewrite map maps every alias onto its root's target too.
+Targets are the paths the user chose, which is also how the receiver registers
+the workspace, so both sides of each pair use the spelling its sessions use. They import without a mapped
+runtime selection (the user picks one on first send); Provider/Model
+synchronisation stays in the Session Clone dialog. A session that fails is
+counted and reported, never failing the port. Imported ids are journaled per
+batch; a crash between an import and its journal write can import that batch
+twice.
+
+**Not in Phase 2.** Pushing to a remote target (§C.2
+`PrepareWorkspaceImport`/`Upload`/`Commit`); registering managed worktrees
+through `WorktreeCoordinator` (worktrees are restored as git worktrees next to
+the primary and only the primary is registered); per-file untracked/ignored
+toggles and secret exclusion in the preview (findings are shown, the default
+selection applies); editing worktree targets; `workspaceBySourceRoot`; same-repo
+adopt; Move mode (§C.3, kept for Phase 3: it needs a remote CAS archive RPC and
+a "moved" project marker migration); binary-frame chunks; Phase 4 transports.
+A crash after restore renamed the project into place but before the journal
+recorded it resumes into `port_target_conflict`; the restored copy is intact.

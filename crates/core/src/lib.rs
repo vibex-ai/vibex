@@ -39,6 +39,7 @@ pub mod path_rewrite;
 pub mod permission;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
+pub mod project_port;
 pub mod provider;
 pub mod provider_presets;
 pub mod provider_projection;

@@ -179,7 +179,7 @@ struct LoadedSourceCloneData {
     source_legacy_profiles: Vec<ProviderProfileSummary>,
 }
 
-struct EphemeralTargetLease {
+pub(super) struct EphemeralTargetLease {
     remote: Option<Arc<vibex_remote_client::WebRemoteBackend>>,
     /// Ephemeral SSH tunnel owned by this lease when cloning to an inactive SSH host.
     _tunnel: Option<TunnelProcess>,
@@ -1387,10 +1387,13 @@ async fn list_bindings_for_model_providers(
     Ok(bindings)
 }
 
-async fn connect_target_instance(
-    instance: CloneTargetInstance,
-) -> Result<ConnectedTargetState, String> {
-    let (backend, ephemeral_lease) = match &instance.kind {
+/// Connects to an instance's backend: the embedded runtime directly, or a
+/// paired runtime over a fresh connection (through an ephemeral SSH tunnel
+/// when the host is not reachable yet). The lease keeps that connection open.
+pub(super) async fn connect_instance_backend(
+    instance: &CloneTargetInstance,
+) -> Result<(BackendFacade, Option<Arc<EphemeralTargetLease>>), String> {
+    Ok(match &instance.kind {
         CloneTargetKind::Local { runtime } => {
             let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
             (facade, None)
@@ -1492,7 +1495,13 @@ async fn connect_target_instance(
             });
             (facade, Some(lease))
         }
-    };
+    })
+}
+
+async fn connect_target_instance(
+    instance: CloneTargetInstance,
+) -> Result<ConnectedTargetState, String> {
+    let (backend, ephemeral_lease) = connect_instance_backend(&instance).await?;
 
     let workspaces = backend
         .workspace()
