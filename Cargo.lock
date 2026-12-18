@@ -11293,6 +11293,7 @@ dependencies = [
 name = "vibex-server"
 version = "0.1.17"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "libc",
  "qrcode",
@@ -11300,7 +11301,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "tower",
  "vibex-agent",
  "vibex-backend",
  "vibex-browser",

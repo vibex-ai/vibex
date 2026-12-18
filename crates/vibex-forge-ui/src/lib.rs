@@ -127,6 +127,12 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let create_body_draft = signal(String::new());
     let dispatch_workflow_id = signal(String::new());
     let dispatch_git_ref = signal("main".to_string());
+    let dispatch_inputs_draft = signal(String::new());
+    let release_tag_draft = signal(String::new());
+    let release_target_draft = signal(String::new());
+    let release_title_draft = signal(String::new());
+    let release_notes_draft = signal(String::new());
+    let release_prerelease_draft = signal(false);
 
     let last_pr = stored(Option::<u64>::None);
     let last_issue = stored(Option::<u64>::None);
@@ -135,6 +141,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_board_id = stored(Option::<String>::None);
     let last_create_mode = stored(CreateComposerMode::None);
     let last_dispatch_open = stored(false);
+    let last_release_draft_open = stored(false);
     let last_drafted_pr_rev = stored(0_u64);
     let last_steward_sync = stored((
         Option::<String>::None,
@@ -228,6 +235,17 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 .filter(|b| !b.trim().is_empty())
                 .unwrap_or_else(|| "main".to_string());
             dispatch_git_ref.set(default_ref);
+            dispatch_inputs_draft.set(String::new());
+        }
+        let release_draft_open = snap_ref.create_release_draft_open;
+        let prev_release_draft_open =
+            last_release_draft_open.with(|slot| std::mem::replace(slot, release_draft_open));
+        if release_draft_open && !prev_release_draft_open {
+            release_tag_draft.set(String::new());
+            release_target_draft.set(String::new());
+            release_title_draft.set(String::new());
+            release_notes_draft.set(String::new());
+            release_prerelease_draft.set(false);
         }
     });
 
@@ -422,7 +440,8 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let has_modal = snap.create_mode != CreateComposerMode::None
             || snap.pending_merge.is_some()
             || snap.pending_fork_preview.is_some()
-            || snap.dispatch_workflow_open;
+            || snap.dispatch_workflow_open
+            || snap.create_release_draft_open;
 
         if !has_popover && !has_modal {
             return stack.into_element();
@@ -469,6 +488,19 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 b_overlays.clone(),
                 dispatch_workflow_id,
                 dispatch_git_ref,
+                dispatch_inputs_draft,
+            ));
+        }
+        if snap.create_release_draft_open {
+            stack = stack.child(overlays::render_create_release_draft_modal(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                release_tag_draft,
+                release_target_draft,
+                release_title_draft,
+                release_notes_draft,
+                release_prerelease_draft,
             ));
         }
         stack.into_element()

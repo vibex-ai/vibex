@@ -154,14 +154,12 @@ impl AgentAuthContextService {
                     .current_agent_account_catalog_fingerprint(&updated)
                     .unwrap_or_else(|_| "tier0-local-fast-path".to_string());
                 let now = unix_timestamp_ms();
-                let lightweight_models = crate::native_config_watch::user_home_dir()
-                    .map(|home| {
-                        crate::lightweight_models::discover_lightweight_models(
-                            &updated.agent_id,
-                            &home,
-                        )
-                    })
-                    .unwrap_or_default();
+                let lightweight_models =
+                    crate::lightweight_models::discover_lightweight_models_with_env(
+                        &updated.agent_id,
+                        home,
+                        host_env,
+                    );
                 let has_lightweight = !lightweight_models.is_empty();
                 let provisional = AgentAuthModelCatalogSnapshot {
                     auth_context_id: updated.id.clone(),

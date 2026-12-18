@@ -4,27 +4,63 @@
 //!
 //! Supported native config sources:
 //! - OpenCode: `~/.config/opencode/opencode.json` (`model`, `small_model`, `provider.*.models`)
-//! - Hermes: `~/.hermes/config.yaml` / `~/.hermes/settings.json` (`model`, `models`)
-//! - Pi: `~/.pi/agent/settings.json` (`defaultModel`, `model`, `models`)
+//! - Hermes: `${HERMES_HOME:-~/.hermes}/{config.yaml,settings.json}` (`model`, `models`)
+//! - Pi: `${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json` (`defaultModel`, `model`, `models`)
 //! - Cursor: `~/.cursor/cli-config.json` (`model`, `models`)
+//! - DeepSeek Harness: `${DSH_HOME:-~/.dsh}/{acp-standalone-model.json,settings.yaml}`
+//! - Cline: `~/.cline/data/globalState.json` (`actModeApiModelId`, `planModeApiModelId`)
+//! - CodeBuddy Code: `~/.codebuddy/settings.json` (`model`, `defaultModel`, `models`)
+//! - Gemini CLI: `~/.gemini/settings.json` (`model.name` or `model`)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use vibex_core::{AgentAuthModelDescriptor, AgentId};
+use vibex_core::{AgentAuthModelDescriptor, AgentId, ShellEnvSource};
+
+use crate::shell_env::HostShellEnvSnapshot;
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn empty_host_env() -> HostShellEnvSnapshot {
+    HostShellEnvSnapshot {
+        source: ShellEnvSource::FallbackProcessEnv,
+        search_paths: Vec::new(),
+        vars: BTreeMap::new(),
+    }
+}
 
 /// Reads configured model descriptors directly from local native CLI config
 /// files without spawning any subprocess or ACP session.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn discover_lightweight_models(
     agent_id: &AgentId,
     home_dir: &Path,
 ) -> Vec<AgentAuthModelDescriptor> {
+    discover_lightweight_models_with_env(agent_id, home_dir, &empty_host_env())
+}
+
+/// Variant of [`discover_lightweight_models`] that also honors host-shell
+/// directory overrides (`PI_CODING_AGENT_DIR`, `DSH_HOME`, `HERMES_HOME`,
+/// `XDG_CONFIG_HOME`).
+pub fn discover_lightweight_models_with_env(
+    agent_id: &AgentId,
+    home_dir: &Path,
+    host_env: &HostShellEnvSnapshot,
+) -> Vec<AgentAuthModelDescriptor> {
+    let env_dir = |key: &str| {
+        host_env
+            .get(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     let mut ids = BTreeSet::new();
     match agent_id.as_str() {
         "opencode" => {
+            let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
             let paths = [
+                xdg_config.join("opencode").join("opencode.json"),
                 home_dir
                     .join(".config")
                     .join("opencode")
@@ -40,19 +76,22 @@ pub fn discover_lightweight_models(
             }
         }
         "hermes" => {
-            let json_path = home_dir.join(".hermes").join("settings.json");
+            let hermes_dir = env_dir("HERMES_HOME").unwrap_or_else(|| home_dir.join(".hermes"));
+            let json_path = hermes_dir.join("settings.json");
             if let Ok(raw) = fs::read_to_string(&json_path)
                 && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
-            let yaml_path = home_dir.join(".hermes").join("config.yaml");
+            let yaml_path = hermes_dir.join("config.yaml");
             if let Ok(raw) = fs::read_to_string(&yaml_path) {
                 extract_simple_yaml_models(&raw, &mut ids);
             }
         }
         "pi" => {
-            let path = home_dir.join(".pi").join("agent").join("settings.json");
+            let pi_dir = env_dir("PI_CODING_AGENT_DIR")
+                .unwrap_or_else(|| home_dir.join(".pi").join("agent"));
+            let path = pi_dir.join("settings.json");
             if let Ok(raw) = fs::read_to_string(&path)
                 && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
@@ -65,6 +104,58 @@ pub fn discover_lightweight_models(
                 && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
+            }
+        }
+        "deepseek-harness" => {
+            let dsh_dir = env_dir("DSH_HOME").unwrap_or_else(|| home_dir.join(".dsh"));
+            let standalone = dsh_dir.join("acp-standalone-model.json");
+            if let Ok(raw) = fs::read_to_string(&standalone)
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                for key in ["model", "model_id", "modelId"] {
+                    if let Some(model) = value.get(key).and_then(Value::as_str) {
+                        push_model_id(&mut ids, model);
+                    }
+                }
+            }
+            let yaml_path = dsh_dir.join("settings.yaml");
+            if let Ok(raw) = fs::read_to_string(&yaml_path) {
+                extract_simple_yaml_models(&raw, &mut ids);
+            }
+        }
+        "cline" => {
+            let path = home_dir
+                .join(".cline")
+                .join("data")
+                .join("globalState.json");
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                for key in ["actModeApiModelId", "planModeApiModelId"] {
+                    if let Some(model) = value.get(key).and_then(Value::as_str) {
+                        push_model_id(&mut ids, model);
+                    }
+                }
+            }
+        }
+        "codebuddy-code" => {
+            let path = home_dir.join(".codebuddy").join("settings.json");
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                extract_generic_json_models(&value, &mut ids);
+            }
+        }
+        "gemini" => {
+            let path = home_dir.join(".gemini").join("settings.json");
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                && let Some(model) = value
+                    .get("model")
+                    .and_then(|m| m.get("name").or(Some(m)))
+                    .and_then(Value::as_str)
+            {
+                push_model_id(&mut ids, model);
             }
         }
         _ => {}
@@ -263,6 +354,85 @@ mod tests {
                 .map(|m| m.model_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["cursor-fast"]
+        );
+    }
+
+    #[test]
+    fn reads_deepseek_cline_codebuddy_and_gemini_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // DeepSeek Harness (`DSH_HOME` override)
+        let custom_dsh = dir.path().join("custom-dsh");
+        fs::create_dir_all(&custom_dsh).expect("mkdir dsh");
+        fs::write(
+            custom_dsh.join("acp-standalone-model.json"),
+            r#"{"model":"deepseek-reasoner"}"#,
+        )
+        .expect("write dsh standalone");
+        fs::write(
+            custom_dsh.join("settings.yaml"),
+            "default_model: deepseek-chat\n",
+        )
+        .expect("write dsh yaml");
+        let mut dsh_env = empty_host_env();
+        dsh_env.vars.insert(
+            "DSH_HOME".to_string(),
+            custom_dsh.to_string_lossy().to_string(),
+        );
+        let dsh = discover_lightweight_models_with_env(
+            &AgentId::parse("deepseek-harness").unwrap(),
+            dir.path(),
+            &dsh_env,
+        );
+        assert_eq!(
+            dsh.iter().map(|m| m.model_id.as_str()).collect::<Vec<_>>(),
+            vec!["deepseek-chat", "deepseek-reasoner"]
+        );
+
+        // Cline
+        let cline_state = dir
+            .path()
+            .join(".cline")
+            .join("data")
+            .join("globalState.json");
+        fs::create_dir_all(cline_state.parent().expect("parent")).expect("mkdir cline");
+        fs::write(
+            &cline_state,
+            r#"{"actModeApiModelId":"claude-sonnet-4-6","planModeApiModelId":"claude-opus-4-6"}"#,
+        )
+        .expect("write cline");
+        let cline = discover_lightweight_models(&AgentId::parse("cline").unwrap(), dir.path());
+        assert_eq!(
+            cline
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-opus-4-6", "claude-sonnet-4-6"]
+        );
+
+        // CodeBuddy Code
+        let cb_settings = dir.path().join(".codebuddy").join("settings.json");
+        fs::create_dir_all(cb_settings.parent().expect("parent")).expect("mkdir codebuddy");
+        fs::write(&cb_settings, r#"{"defaultModel":"hunyuan-turbo"}"#).expect("write cb");
+        let cb =
+            discover_lightweight_models(&AgentId::parse("codebuddy-code").unwrap(), dir.path());
+        assert_eq!(
+            cb.iter().map(|m| m.model_id.as_str()).collect::<Vec<_>>(),
+            vec!["hunyuan-turbo"]
+        );
+
+        // Gemini CLI
+        let gemini_settings = dir.path().join(".gemini").join("settings.json");
+        fs::create_dir_all(gemini_settings.parent().expect("parent")).expect("mkdir gemini");
+        fs::write(&gemini_settings, r#"{"model":{"name":"gemini-2.5-pro"}}"#)
+            .expect("write gemini");
+        let gemini = discover_lightweight_models(&AgentId::parse("gemini").unwrap(), dir.path());
+        assert_eq!(
+            gemini
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-2.5-pro"]
         );
     }
 }

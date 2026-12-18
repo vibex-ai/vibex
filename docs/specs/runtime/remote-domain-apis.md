@@ -313,6 +313,8 @@ crates/vibex-remote-client/src/catalog.rs
 | Flagged projection read fails, or the pass is cancelled or superseded | Not committed; next pass reads whole. |
 | A workspace or project deletion soft-deletes sessions | Each id is recorded as removed; the client mirror drops it. |
 | The pooled sidebar pump and the focal overview share a transport | Only the focal consumer skips held events. |
+| A host-side project rename | Recorded as a workspace change, like a remote `RenameProject`. |
+| A client keeps the catalogue across restarts | It persists only the committed snapshot (`AgentBackend::committed_session_catalog`) and seeds it back (`seed_session_catalog`); a seed never replaces a catalogue the connection already read. |
 
 ### 5. Good / Base / Bad Cases
 
@@ -554,7 +556,7 @@ RemoteAgentRequest =
   catch_up(RemoteAgentCatchUpRequest)
 
 RemoteAgentTimelineCursor { session_id, after_sequence }
-RemoteAgentCatchUpResponse { events, next_cursors, compacted }
+RemoteAgentCatchUpResponse { events, next_cursors, compacted, has_more? }
 ```
 
 Dispatch paths:

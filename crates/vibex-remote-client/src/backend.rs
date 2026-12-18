@@ -404,6 +404,15 @@ impl WebRemoteBackend {
         })
     }
 
+    /// Whether the connected runtime replays what a resubscription missed.
+    pub fn supports_event_replay(&self) -> bool {
+        self.transport.server_info().is_some_and(|info| {
+            info.capabilities
+                .iter()
+                .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1)
+        })
+    }
+
     pub fn from_direct(transport: DirectWebSocketTransport) -> Self {
         let auth = transport.config().auth.clone();
         Self::new(Arc::new(transport), auth)
@@ -429,7 +438,10 @@ impl WebRemoteBackend {
     /// window. The authority already exposes a bounded catch-up page, so the
     /// client asks from the last sequence it rendered and applies the delta.
     /// `compacted` means the authority no longer holds that range; the caller
-    /// then replaces the projection instead of patching it.
+    /// then replaces the projection instead of patching it. So does a backlog
+    /// longer than eight bounded pages (`agent_timeline_catch_up_truncated`):
+    /// a newest window is cheaper than walking it, and returning what was read
+    /// would look like the whole delta.
     pub async fn catch_up_timeline(
         &self,
         session_id: VibexSessionId,
@@ -438,6 +450,7 @@ impl WebRemoteBackend {
     ) -> BackendResult<Vec<TimelineLiveEvent>> {
         let mut after_sequence = after_sequence.max(0);
         let mut events = Vec::new();
+        let mut complete = false;
         for _ in 0..8 {
             let payload = RemoteAgentRequest::CatchUp(vibex_core::RemoteAgentCatchUpRequest {
                 auth: self.auth(),
@@ -446,6 +459,7 @@ impl WebRemoteBackend {
                     after_sequence,
                 }],
                 limit: Some(limit),
+                max_bytes: Some(vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES),
             });
             let value = self
                 .rpc(
@@ -481,10 +495,24 @@ impl WebRemoteBackend {
                 .first()
                 .map(|cursor| cursor.after_sequence)
                 .unwrap_or(after_sequence);
-            if next <= after_sequence || page_len < limit as usize {
+            // A runtime that bounds the answer by bytes says whether more is
+            // due; an older one only clamps each page, so a short page is not
+            // proof of the end and only an empty one is.
+            let more = response.has_more.unwrap_or(page_len > 0);
+            if !more {
+                complete = true;
+                break;
+            }
+            if next <= after_sequence {
                 break;
             }
             after_sequence = next;
+        }
+        if !complete {
+            return Err(BackendError::conflict(
+                "agent_timeline_catch_up_truncated",
+                "the missed timeline is longer than one catch-up reads",
+            ));
         }
         Ok(events)
     }
@@ -506,6 +534,7 @@ impl WebRemoteBackend {
                 topics,
                 session_ids,
                 cursors: Vec::new(),
+                replay: None,
             })
             .await?;
         Ok(())
@@ -1624,6 +1653,14 @@ impl AgentBackend for WebRemoteBackend {
 
     fn reset_session_catalog(&self) {
         self.session_catalog.reset();
+    }
+
+    fn committed_session_catalog(&self) -> Option<vibex_backend::SessionCatalogSnapshot> {
+        self.session_catalog.committed_snapshot()
+    }
+
+    fn seed_session_catalog(&self, snapshot: vibex_backend::SessionCatalogSnapshot) {
+        self.session_catalog.seed(snapshot);
     }
 
     fn session_catalog_delta(&self) -> bool {

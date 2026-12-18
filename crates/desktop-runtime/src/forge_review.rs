@@ -59,8 +59,44 @@ pub const AI_REVIEW_DRAFT_PREFIX: &str = "[AI Review]";
 pub type ForgeAiCompleteFuture<'a> =
     Pin<Box<dyn Future<Output = VibexResult<HelperCompletion>> + Send + 'a>>;
 
-/// Pluggable one-shot text completion backend used by M4 PR review and PR
-/// description drafting. Production wires [`RuntimeForgeAiCompleter`]; tests
+/// Specialist review / drafting role used for multi-model routing in Phase 4
+/// (`DeepMultiExpert` cross-model review & conditional `Judge` arbitration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReviewExpertRole {
+    Standard,
+    LogicCorrectness,
+    SecurityDataSafety,
+    EdgeCasesTests,
+    Judge,
+    PrDraft,
+}
+
+impl ReviewExpertRole {
+    pub const fn as_focus_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::LogicCorrectness => "logic_correctness",
+            Self::SecurityDataSafety => "security_data_safety",
+            Self::EdgeCasesTests => "edge_cases_tests",
+            Self::Judge => "judge",
+            Self::PrDraft => "pr_draft",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::LogicCorrectness => "logic",
+            Self::SecurityDataSafety => "security",
+            Self::EdgeCasesTests => "edge",
+            Self::Judge => "judge",
+            Self::PrDraft => "draft",
+        }
+    }
+}
+
+/// Pluggable one-shot text completion backend used by M4/Phase-4 PR review and
+/// PR description drafting. Production wires [`RuntimeForgeAiCompleter`]; tests
 /// can inject deterministic mock responders.
 pub trait ForgeAiCompleter: Send + Sync {
     fn complete<'a>(
@@ -69,10 +105,25 @@ pub trait ForgeAiCompleter: Send + Sync {
         user: &'a str,
         max_tokens: u32,
     ) -> ForgeAiCompleteFuture<'a>;
+
+    /// Role-aware completion hook enabling multi-model cross-expert review
+    /// (e.g., Codex/GPT for logic, Claude for security, Gemini for edge cases,
+    /// and a principal model for Judge reconciliation). Defaults to
+    /// [`Self::complete`] for single-model backends and mocks.
+    fn complete_for_role<'a>(
+        &'a self,
+        _role: ReviewExpertRole,
+        system: &'a str,
+        user: &'a str,
+        max_tokens: u32,
+    ) -> ForgeAiCompleteFuture<'a> {
+        self.complete(system, user, max_tokens)
+    }
 }
 
 /// Production [`ForgeAiCompleter`] backed by the runtime's local Model Gateway
-/// (preferred) or first enabled saved Provider profile.
+/// (preferred) and/or enabled saved Provider profiles, supporting multi-model
+/// cross-expert routing when multiple distinct models are configured.
 pub struct RuntimeForgeAiCompleter {
     db_path: PathBuf,
     gateway: Arc<ModelGatewayService>,
@@ -92,7 +143,10 @@ impl RuntimeForgeAiCompleter {
         }
     }
 
-    fn resolve_target(&self) -> Option<HelperTarget> {
+    fn resolve_candidate_targets(&self) -> Vec<(String, HelperTarget)> {
+        let mut candidates: Vec<(String, HelperTarget)> = Vec::new();
+        let mut seen_labels: HashSet<String> = HashSet::new();
+
         if self.gateway.base_url().is_some()
             && let Ok(conn) = open_database(&self.db_path)
             && let Ok(routes) = ModelRouteRepository::list_enabled(&conn)
@@ -104,16 +158,30 @@ impl RuntimeForgeAiCompleter {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return Some(HelperTarget::Gateway {
-                        model: format!("group/{}/{}", route.id.as_str(), agent_model_id),
-                    });
+                    let label = agent_model_id.to_ascii_lowercase();
+                    if seen_labels.insert(label) {
+                        candidates.push((
+                            agent_model_id.to_string(),
+                            HelperTarget::Gateway {
+                                model: format!("group/{}/{}", route.id.as_str(), agent_model_id),
+                            },
+                        ));
+                    }
                 }
-                if let Some(member) = route.members.first()
-                    && !member.model_id.trim().is_empty()
-                {
-                    return Some(HelperTarget::Gateway {
-                        model: format!("group/{}/{}", route.id.as_str(), member.model_id.trim()),
-                    });
+                for member in &route.members {
+                    let model_id = member.model_id.trim();
+                    if model_id.is_empty() {
+                        continue;
+                    }
+                    let label = model_id.to_ascii_lowercase();
+                    if seen_labels.insert(label) {
+                        candidates.push((
+                            model_id.to_string(),
+                            HelperTarget::Gateway {
+                                model: format!("group/{}/{}", route.id.as_str(), model_id),
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -123,28 +191,108 @@ impl RuntimeForgeAiCompleter {
                 if profile.status != ModelProviderProfileStatus::Enabled {
                     continue;
                 }
-                let model = profile
+                let mut profile_models: Vec<&str> = Vec::new();
+                if let Some(default_model) = profile
                     .default_model_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        profile
-                            .configured_models
-                            .first()
-                            .map(|m| m.id.trim())
-                            .filter(|s| !s.is_empty())
-                    });
-                if let Some(model) = model {
-                    return Some(HelperTarget::Provider {
-                        profile_id: profile.id,
-                        model: model.to_string(),
-                    });
+                {
+                    profile_models.push(default_model);
+                }
+                for configured in &profile.configured_models {
+                    let id = configured.id.trim();
+                    if !id.is_empty() && !profile_models.contains(&id) {
+                        profile_models.push(id);
+                    }
+                }
+                for model in profile_models {
+                    let label = model.to_ascii_lowercase();
+                    if seen_labels.insert(label) {
+                        candidates.push((
+                            model.to_string(),
+                            HelperTarget::Provider {
+                                profile_id: profile.id.clone(),
+                                model: model.to_string(),
+                            },
+                        ));
+                    }
                 }
             }
         }
-        None
+        candidates
     }
+
+    fn resolve_target(&self, role: ReviewExpertRole) -> Option<HelperTarget> {
+        let candidates = self.resolve_candidate_targets();
+        select_target_for_role(&candidates, role).cloned()
+    }
+}
+
+/// Deterministic multi-model router for `DeepMultiExpert` review roles.
+///
+/// When multiple distinct models are available:
+/// - `LogicCorrectness` prefers Codex / GPT / OpenAI / DeepSeek / Qwen models
+/// - `SecurityDataSafety` prefers Claude / Anthropic models (distinct from Logic)
+/// - `EdgeCasesTests` prefers Gemini / Google / a distinct third model
+/// - `Judge` prefers the strongest reasoning / flagship model (Opus / Pro / o3 / GPT-5)
+/// - `PrDraft` prefers fast/lightweight models (Haiku / Mini / Flash / Nano)
+///
+/// Falls back cleanly to round-robin or the single configured model when fewer
+/// models are present.
+pub(crate) fn select_target_for_role(
+    candidates: &[(String, HelperTarget)],
+    role: ReviewExpertRole,
+) -> Option<&HelperTarget> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 || role == ReviewExpertRole::Standard {
+        return Some(&candidates[0].1);
+    }
+
+    let pick_by_patterns = |patterns: &[&str], exclude_idx: &[usize]| -> Option<usize> {
+        for pat in patterns {
+            if let Some((idx, _)) = candidates.iter().enumerate().find(|(idx, (name, _))| {
+                !exclude_idx.contains(idx) && name.to_ascii_lowercase().contains(pat)
+            }) {
+                return Some(idx);
+            }
+        }
+        None
+    };
+
+    let pick_first_unused = |exclude_idx: &[usize]| -> usize {
+        (0..candidates.len())
+            .find(|idx| !exclude_idx.contains(idx))
+            .unwrap_or(0)
+    };
+
+    let logic_idx =
+        pick_by_patterns(&["codex", "gpt-5", "gpt-4", "o3", "deepseek", "qwen"], &[]).unwrap_or(0);
+    let security_idx = pick_by_patterns(&["claude", "sonnet", "opus", "anthropic"], &[logic_idx])
+        .unwrap_or_else(|| pick_first_unused(&[logic_idx]));
+    let edge_idx = pick_by_patterns(
+        &["gemini", "grok", "mistral", "llama", "deepseek"],
+        &[logic_idx, security_idx],
+    )
+    .unwrap_or_else(|| pick_first_unused(&[logic_idx, security_idx]));
+
+    let chosen_idx = match role {
+        ReviewExpertRole::Standard => 0,
+        ReviewExpertRole::LogicCorrectness => logic_idx,
+        ReviewExpertRole::SecurityDataSafety => security_idx,
+        ReviewExpertRole::EdgeCasesTests => edge_idx,
+        ReviewExpertRole::Judge => {
+            pick_by_patterns(&["opus", "o3", "o1", "pro", "sonnet", "gpt-5"], &[])
+                .unwrap_or(security_idx)
+        }
+        ReviewExpertRole::PrDraft => {
+            pick_by_patterns(&["haiku", "mini", "flash", "nano", "lite"], &[]).unwrap_or(0)
+        }
+    };
+
+    candidates.get(chosen_idx).map(|(_, target)| target)
 }
 
 impl ForgeAiCompleter for RuntimeForgeAiCompleter {
@@ -154,9 +302,19 @@ impl ForgeAiCompleter for RuntimeForgeAiCompleter {
         user: &'a str,
         max_tokens: u32,
     ) -> ForgeAiCompleteFuture<'a> {
+        self.complete_for_role(ReviewExpertRole::Standard, system, user, max_tokens)
+    }
+
+    fn complete_for_role<'a>(
+        &'a self,
+        role: ReviewExpertRole,
+        system: &'a str,
+        user: &'a str,
+        max_tokens: u32,
+    ) -> ForgeAiCompleteFuture<'a> {
         let system = system.to_string();
         let user = user.to_string();
-        let target = self.resolve_target();
+        let target = self.resolve_target(role);
         let gateway = Arc::clone(&self.gateway);
         let providers = Arc::clone(&self.providers);
         Box::pin(async move {
@@ -280,14 +438,13 @@ pub async fn run_ai_pr_review(
     }
 
     let reviewed_paths: Vec<String> = diff_files.iter().map(|f| f.path.clone()).collect();
-    let diff_bundle = build_bounded_review_prompt(&detail, &diff_files);
 
     let (summary, verdict, findings, judge_invoked, used_ai_model, tokens_used) = if let Some(
         completer,
     ) =
         forge.ai_completer()
     {
-        match run_ai_review_passes(completer.as_ref(), &diff_bundle, strictness).await {
+        match run_ai_review_passes(completer.as_ref(), &detail, &diff_files, strictness).await {
             Ok(result) => result,
             Err(err) => {
                 tracing::debug!(
@@ -527,7 +684,12 @@ pub async fn draft_change_request_description(
             readiness.potential_risks,
         );
         completer
-            .complete(PR_DRAFT_SYSTEM_PROMPT, &user_prompt, 1024)
+            .complete_for_role(
+                ReviewExpertRole::PrDraft,
+                PR_DRAFT_SYSTEM_PROMPT,
+                &user_prompt,
+                1024,
+            )
             .await
             .ok()
     } else {
@@ -605,7 +767,7 @@ Return STRICT JSON only (no prose outside JSON):
 
 const JUDGE_SYNTHESIS_SYSTEM_PROMPT: &str = "\
 You are the Principal Review Judge reconciling findings from 3 specialist read-only PR reviewers \
-(logic/correctness, security/data-safety, edge-cases/tests).
+(logic/correctness, security/data-safety, edge-cases/tests), potentially produced by distinct AI models.
 Remove false positives, merge duplicate findings on the same location, keep only concrete high-signal issues, \
 and return STRICT JSON only with the same schema: {\"summary\":\"...\",\"verdict\":\"clean\"|\"concerns\"|\"blocking\",\"findings\":[...]}.";
 
@@ -625,13 +787,20 @@ type AiReviewPassTuple = (
 
 async fn run_ai_review_passes(
     completer: &dyn ForgeAiCompleter,
-    diff_bundle: &str,
+    detail: &ChangeRequestDetail,
+    diff_files: &[ForgeDiffFile],
     strictness: ReviewStrictness,
 ) -> VibexResult<AiReviewPassTuple> {
     match strictness {
         ReviewStrictness::Standard => {
+            let diff_bundle = build_bounded_review_prompt(detail, diff_files);
             let completion = completer
-                .complete(STANDARD_REVIEW_SYSTEM_PROMPT, diff_bundle, 2048)
+                .complete_for_role(
+                    ReviewExpertRole::Standard,
+                    STANDARD_REVIEW_SYSTEM_PROMPT,
+                    &diff_bundle,
+                    2048,
+                )
                 .await?;
             let tokens =
                 completion.input_tokens.unwrap_or(0) + completion.output_tokens.unwrap_or(0);
@@ -656,30 +825,56 @@ async fn run_ai_review_passes(
                 "{STANDARD_REVIEW_SYSTEM_PROMPT}\nSpecialist focus: EDGE CASES, ERROR HANDLING, RESOURCE CLEANUP, AND CRITICAL MISSING TESTS."
             );
 
+            // Shard/prioritize large diffs by domain affinity so each specialist
+            // inspects its highest-signal files within the per-pass token budget.
+            let logic_bundle =
+                build_expert_review_prompt(detail, diff_files, ReviewExpertRole::LogicCorrectness);
+            let sec_bundle = build_expert_review_prompt(
+                detail,
+                diff_files,
+                ReviewExpertRole::SecurityDataSafety,
+            );
+            let edge_bundle =
+                build_expert_review_prompt(detail, diff_files, ReviewExpertRole::EdgeCasesTests);
+
             let (r_logic, r_sec, r_edge) = tokio::join!(
-                completer.complete(&logic_sys, diff_bundle, 1536),
-                completer.complete(&sec_sys, diff_bundle, 1536),
-                completer.complete(&edge_sys, diff_bundle, 1536),
+                completer.complete_for_role(
+                    ReviewExpertRole::LogicCorrectness,
+                    &logic_sys,
+                    &logic_bundle,
+                    1536,
+                ),
+                completer.complete_for_role(
+                    ReviewExpertRole::SecurityDataSafety,
+                    &sec_sys,
+                    &sec_bundle,
+                    1536,
+                ),
+                completer.complete_for_role(
+                    ReviewExpertRole::EdgeCasesTests,
+                    &edge_sys,
+                    &edge_bundle,
+                    1536,
+                ),
             );
 
             let mut total_tokens = 0_u64;
-            let mut model_name: Option<String> = None;
+            let mut expert_models: Vec<(&'static str, String)> = Vec::new();
             let mut combined: Vec<AiPrReviewFinding> = Vec::new();
             let mut summaries: Vec<String> = Vec::new();
             let mut succeeded = 0_usize;
 
-            for (focus, res) in [
-                ("logic_correctness", r_logic),
-                ("security_data_safety", r_sec),
-                ("edge_cases_tests", r_edge),
+            for (role, res) in [
+                (ReviewExpertRole::LogicCorrectness, r_logic),
+                (ReviewExpertRole::SecurityDataSafety, r_sec),
+                (ReviewExpertRole::EdgeCasesTests, r_edge),
             ] {
                 if let Ok(comp) = res {
+                    let focus = role.as_focus_str();
                     succeeded += 1;
                     total_tokens +=
                         comp.input_tokens.unwrap_or(0) + comp.output_tokens.unwrap_or(0);
-                    if model_name.is_none() {
-                        model_name = Some(comp.model.clone());
-                    }
+                    expert_models.push((role.short_label(), comp.model.clone()));
                     if let Ok(parsed) = parse_ai_review_json(&comp.text, Some(focus)) {
                         if !parsed.summary.trim().is_empty() {
                             summaries.push(format!("[{focus}] {}", parsed.summary.trim()));
@@ -708,23 +903,36 @@ async fn run_ai_review_passes(
 
             if needs_judge {
                 let judge_input = serde_json::json!({
+                    "expertModels": expert_models
+                        .iter()
+                        .map(|(r, m)| serde_json::json!({ "role": r, "model": m }))
+                        .collect::<Vec<_>>(),
                     "expertSummaries": summaries,
                     "candidateFindings": deduped,
                 })
                 .to_string();
                 if let Ok(judge_comp) = completer
-                    .complete(JUDGE_SYNTHESIS_SYSTEM_PROMPT, &judge_input, 2048)
+                    .complete_for_role(
+                        ReviewExpertRole::Judge,
+                        JUDGE_SYNTHESIS_SYSTEM_PROMPT,
+                        &judge_input,
+                        2048,
+                    )
                     .await
                 {
                     total_tokens += judge_comp.input_tokens.unwrap_or(0)
                         + judge_comp.output_tokens.unwrap_or(0);
                     if let Ok(judged) = parse_ai_review_json(&judge_comp.text, Some("judge")) {
+                        let provenance = format_expert_model_provenance(
+                            &expert_models,
+                            Some(judge_comp.model.as_str()),
+                        );
                         return Ok((
                             judged.summary,
                             judged.verdict,
                             dedup_findings(judged.findings),
                             true,
-                            Some(judge_comp.model),
+                            provenance,
                             total_tokens,
                         ));
                     }
@@ -740,15 +948,50 @@ async fn run_ai_review_passes(
             } else {
                 summaries.join(" | ")
             };
+            let provenance = format_expert_model_provenance(&expert_models, None);
             Ok((
                 summary,
                 verdict.to_string(),
                 deduped,
                 false,
-                model_name,
+                provenance,
                 total_tokens,
             ))
         }
+    }
+}
+
+/// Formats model provenance cleanly:
+/// - If all participating passes resolved to the same model, returns that model id.
+/// - If distinct models participated across roles, returns a compact multi-model
+///   attribution string such as `multi-expert(logic:gpt-5.4-codex, security:claude-sonnet-4-6, edge:gemini-2.5-pro; judge:claude-opus-4-6)`.
+pub(crate) fn format_expert_model_provenance(
+    expert_models: &[(&'static str, String)],
+    judge_model: Option<&str>,
+) -> Option<String> {
+    let mut distinct: HashSet<&str> = HashSet::new();
+    for (_, m) in expert_models {
+        if !m.trim().is_empty() {
+            distinct.insert(m.trim());
+        }
+    }
+    if let Some(j) = judge_model.map(str::trim).filter(|s| !s.is_empty()) {
+        distinct.insert(j);
+    }
+    if distinct.is_empty() {
+        return None;
+    }
+    if distinct.len() == 1 {
+        return distinct.into_iter().next().map(str::to_string);
+    }
+    let experts = expert_models
+        .iter()
+        .map(|(role, model)| format!("{role}:{}", model.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match judge_model.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(judge) => Some(format!("multi-expert({experts}; judge:{judge})")),
+        None => Some(format!("multi-expert({experts})")),
     }
 }
 
@@ -913,12 +1156,107 @@ fn extract_json_object(raw: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded Prompt Assembly & Structural Hunk Fallback Analyzer
+// Bounded Prompt Assembly & Domain-Affinity Specialist Sharding
 // ---------------------------------------------------------------------------
+
+/// Prioritizes diff files for a specific specialist role so large PRs that
+/// exceed `MAX_REVIEW_DIFF_BYTES` surface the highest-signal files for each
+/// expert rather than truncating identically in alphabetical order.
+pub(crate) fn prioritize_diff_files_for_role(
+    diff_files: &[ForgeDiffFile],
+    role: ReviewExpertRole,
+) -> Vec<&ForgeDiffFile> {
+    let mut ranked: Vec<(u8, usize, &ForgeDiffFile)> = diff_files
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (file_affinity_rank(f, role), idx, f))
+        .collect();
+    ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    ranked.into_iter().map(|(_, _, f)| f).collect()
+}
+
+fn file_affinity_rank(file: &ForgeDiffFile, role: ReviewExpertRole) -> u8 {
+    let lower = file.path.to_ascii_lowercase();
+    let patch_lower = file.patch.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_test = lower.contains("test")
+        || lower.contains("spec")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with(".test.ts");
+    let is_security_sensitive = lower.contains("auth")
+        || lower.contains("crypto")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("webhook")
+        || lower.contains("permission")
+        || lower.contains("policy")
+        || lower.contains("security")
+        || lower.contains("sql")
+        || lower.contains("db")
+        || lower.contains("http")
+        || lower.contains("gateway")
+        || patch_lower.contains("unsafe")
+        || patch_lower.contains("hmac")
+        || patch_lower.contains("command::new");
+    let is_edge_or_config = is_test
+        || lower.contains("migration")
+        || lower.contains("config")
+        || lower.contains("error")
+        || lower.contains("retry")
+        || lower.contains("cleanup")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml");
+
+    match role {
+        ReviewExpertRole::SecurityDataSafety => {
+            if is_security_sensitive {
+                0
+            } else if !is_test {
+                1
+            } else {
+                2
+            }
+        }
+        ReviewExpertRole::EdgeCasesTests => {
+            if is_edge_or_config {
+                0
+            } else {
+                1
+            }
+        }
+        ReviewExpertRole::LogicCorrectness => {
+            if !is_test && !lower.ends_with(".md") {
+                0
+            } else if is_test {
+                1
+            } else {
+                2
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn build_expert_review_prompt(
+    detail: &ChangeRequestDetail,
+    diff_files: &[ForgeDiffFile],
+    role: ReviewExpertRole,
+) -> String {
+    let ordered = prioritize_diff_files_for_role(diff_files, role);
+    build_bounded_review_prompt_refs(detail, &ordered)
+}
 
 fn build_bounded_review_prompt(
     detail: &ChangeRequestDetail,
     diff_files: &[ForgeDiffFile],
+) -> String {
+    let refs: Vec<&ForgeDiffFile> = diff_files.iter().collect();
+    build_bounded_review_prompt_refs(detail, &refs)
+}
+
+fn build_bounded_review_prompt_refs(
+    detail: &ChangeRequestDetail,
+    diff_files: &[&ForgeDiffFile],
 ) -> String {
     let pr = &detail.summary;
     let mut out = format!(
@@ -1744,5 +2082,225 @@ mod tests {
         assert!(drafted.body.contains("Skipped / Degraded Checks"));
         assert!(drafted.body.contains("Potential Risks"));
         assert!(drafted.body.contains("Closes #42"));
+    }
+
+    #[test]
+    fn select_target_for_role_assigns_distinct_models_across_experts_and_judge() {
+        let candidates = vec![
+            (
+                "gpt-5.4-codex".to_string(),
+                HelperTarget::Gateway {
+                    model: "group/r1/gpt-5.4-codex".to_string(),
+                },
+            ),
+            (
+                "claude-sonnet-4-6".to_string(),
+                HelperTarget::Gateway {
+                    model: "group/r2/claude-sonnet-4-6".to_string(),
+                },
+            ),
+            (
+                "gemini-2.5-pro".to_string(),
+                HelperTarget::Gateway {
+                    model: "group/r3/gemini-2.5-pro".to_string(),
+                },
+            ),
+            (
+                "claude-opus-4-6".to_string(),
+                HelperTarget::Gateway {
+                    model: "group/r4/claude-opus-4-6".to_string(),
+                },
+            ),
+            (
+                "claude-haiku-4-5".to_string(),
+                HelperTarget::Gateway {
+                    model: "group/r5/claude-haiku-4-5".to_string(),
+                },
+            ),
+        ];
+
+        assert_eq!(
+            select_target_for_role(&candidates, ReviewExpertRole::LogicCorrectness),
+            Some(&candidates[0].1)
+        );
+        assert_eq!(
+            select_target_for_role(&candidates, ReviewExpertRole::SecurityDataSafety),
+            Some(&candidates[1].1)
+        );
+        assert_eq!(
+            select_target_for_role(&candidates, ReviewExpertRole::EdgeCasesTests),
+            Some(&candidates[2].1)
+        );
+        assert_eq!(
+            select_target_for_role(&candidates, ReviewExpertRole::Judge),
+            Some(&candidates[3].1)
+        );
+        assert_eq!(
+            select_target_for_role(&candidates, ReviewExpertRole::PrDraft),
+            Some(&candidates[4].1)
+        );
+
+        // Single-model fallback stays valid for every role.
+        let single = vec![candidates[0].clone()];
+        assert_eq!(
+            select_target_for_role(&single, ReviewExpertRole::SecurityDataSafety),
+            Some(&single[0].1)
+        );
+    }
+
+    #[test]
+    fn prioritize_diff_files_for_role_surfaces_domain_relevant_files_first() {
+        let files = vec![
+            ForgeDiffFile {
+                path: "README.md".to_string(),
+                previous_path: None,
+                status: "modified".to_string(),
+                additions: 5,
+                deletions: 1,
+                patch: Some("@@ -1,1 +1,2 @@\n+docs".to_string()),
+                truncated: false,
+                viewed: false,
+            },
+            ForgeDiffFile {
+                path: "crates/desktop-runtime/tests/retry_edge_test.rs".to_string(),
+                previous_path: None,
+                status: "added".to_string(),
+                additions: 30,
+                deletions: 0,
+                patch: Some("@@ -0,0 +1,5 @@\n+#[test]".to_string()),
+                truncated: false,
+                viewed: false,
+            },
+            ForgeDiffFile {
+                path: "crates/desktop-runtime/src/auth_webhook.rs".to_string(),
+                previous_path: None,
+                status: "modified".to_string(),
+                additions: 40,
+                deletions: 4,
+                patch: Some("@@ -1,1 +1,5 @@\n+verify_hmac()".to_string()),
+                truncated: false,
+                viewed: false,
+            },
+        ];
+
+        let sec_order: Vec<&str> =
+            prioritize_diff_files_for_role(&files, ReviewExpertRole::SecurityDataSafety)
+                .into_iter()
+                .map(|f| f.path.as_str())
+                .collect();
+        assert_eq!(sec_order[0], "crates/desktop-runtime/src/auth_webhook.rs");
+
+        let edge_order: Vec<&str> =
+            prioritize_diff_files_for_role(&files, ReviewExpertRole::EdgeCasesTests)
+                .into_iter()
+                .map(|f| f.path.as_str())
+                .collect();
+        assert_eq!(
+            edge_order[0],
+            "crates/desktop-runtime/tests/retry_edge_test.rs"
+        );
+    }
+
+    struct MultiModelRoleMockCompleter {
+        seen_roles: std::sync::Mutex<Vec<ReviewExpertRole>>,
+    }
+
+    impl ForgeAiCompleter for MultiModelRoleMockCompleter {
+        fn complete<'a>(
+            &'a self,
+            _system: &'a str,
+            _user: &'a str,
+            _max_tokens: u32,
+        ) -> ForgeAiCompleteFuture<'a> {
+            Box::pin(async move {
+                Ok(HelperCompletion {
+                    text: r#"{"summary":"ok","verdict":"clean","findings":[]}"#.to_string(),
+                    model: "fallback-model".to_string(),
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                })
+            })
+        }
+
+        fn complete_for_role<'a>(
+            &'a self,
+            role: ReviewExpertRole,
+            _system: &'a str,
+            _user: &'a str,
+            _max_tokens: u32,
+        ) -> ForgeAiCompleteFuture<'a> {
+            self.seen_roles.lock().unwrap().push(role);
+            let (model, text) = match role {
+                ReviewExpertRole::LogicCorrectness => (
+                    "gpt-5.4-codex",
+                    r#"{"summary":"state machine sound","verdict":"clean","findings":[]}"#,
+                ),
+                ReviewExpertRole::SecurityDataSafety => (
+                    "claude-sonnet-4-6",
+                    r#"{"summary":"unsafe ptr risk","verdict":"blocking","findings":[{"filePath":"crates/desktop-runtime/src/forge.rs","lineNumber":12,"severity":"high","category":"security","title":"Raw pointer UB","body":"Null pointer read"}]}"#,
+                ),
+                ReviewExpertRole::EdgeCasesTests => (
+                    "gemini-2.5-pro",
+                    r#"{"summary":"missing error test","verdict":"concerns","findings":[{"filePath":"crates/desktop-runtime/src/forge.rs","lineNumber":11,"severity":"medium","category":"tests","title":"Missing boundary test","body":"Add test"}]}"#,
+                ),
+                ReviewExpertRole::Judge => (
+                    "claude-opus-4-6",
+                    r#"{"summary":"Confirmed 1 high security issue across 3 models.","verdict":"blocking","findings":[{"filePath":"crates/desktop-runtime/src/forge.rs","lineNumber":12,"severity":"high","category":"security","title":"Raw pointer UB","body":"Confirmed null pointer UB"}]}"#,
+                ),
+                _ => (
+                    "gpt-5.4-codex",
+                    r#"{"summary":"ok","verdict":"clean","findings":[]}"#,
+                ),
+            };
+            let model = model.to_string();
+            let text = text.to_string();
+            Box::pin(async move {
+                Ok(HelperCompletion {
+                    text,
+                    model,
+                    input_tokens: Some(250),
+                    output_tokens: Some(60),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn deep_multi_expert_records_multi_model_provenance_across_distinct_models() {
+        let ai = Arc::new(MultiModelRoleMockCompleter {
+            seen_roles: std::sync::Mutex::new(Vec::new()),
+        });
+        let (_dir, forge, mock, _ws_id) = setup_forge_with_mock(Some(ai.clone()));
+        push_pr_detail_and_diff(&mock, 99, "sha_multimodel_1", false);
+
+        let outcome = run_ai_pr_review(
+            &forge,
+            RunAiPrReviewInput {
+                workspace_id: None,
+                repo: Some(sample_repo()),
+                pr_number: 99,
+                strictness: Some(ReviewStrictness::DeepMultiExpert),
+                force_re_review: false,
+                publish_mode: Some(AutomationRuleMode::DraftOrAsk),
+                changed_files_filter: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.judge_invoked);
+        assert_eq!(outcome.findings.len(), 1);
+        let model_tag = outcome.used_ai_model.as_deref().unwrap_or("");
+        assert!(model_tag.starts_with("multi-expert("));
+        assert!(model_tag.contains("logic:gpt-5.4-codex"));
+        assert!(model_tag.contains("security:claude-sonnet-4-6"));
+        assert!(model_tag.contains("edge:gemini-2.5-pro"));
+        assert!(model_tag.contains("judge:claude-opus-4-6"));
+
+        let seen = ai.seen_roles.lock().unwrap();
+        assert!(seen.contains(&ReviewExpertRole::LogicCorrectness));
+        assert!(seen.contains(&ReviewExpertRole::SecurityDataSafety));
+        assert!(seen.contains(&ReviewExpertRole::EdgeCasesTests));
+        assert!(seen.contains(&ReviewExpertRole::Judge));
     }
 }

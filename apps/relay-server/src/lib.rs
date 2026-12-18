@@ -28,6 +28,15 @@ use vibex_core::{
 
 pub type RelayServerRouter = Router;
 const RELAY_CAPABILITY_WS_PING_V1: &str = "ws_ping_v1";
+/// A connection's limit refusals count against its address at most once per
+/// this interval, however many of its frames were refused in it.
+const CONNECTION_VIOLATION_INTERVAL_MS: i64 = 1_000;
+/// A PC hears that the Relay refused one of its frames at most once per this
+/// interval.
+const SENDER_FEEDBACK_INTERVAL_MS: i64 = 1_000;
+/// Longest `retry_after_ms` the Relay suggests for one refused frame.
+const MAX_FRAME_RETRY_AFTER_MS: u64 = 60_000;
+const UTC_DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone)]
 pub struct RelayServerConfig {
@@ -862,6 +871,19 @@ impl TokenBucket {
         self.tokens_milli -= cost;
         true
     }
+
+    /// Milliseconds until `bytes` tokens are available, right after a
+    /// refused `consume` (which refilled the bucket up to that moment).
+    fn ms_until_available(&self, bytes: usize) -> u64 {
+        if self.rate_bytes_per_sec == 0 {
+            return u64::MAX;
+        }
+        let missing = (bytes as u128)
+            .saturating_mul(1000)
+            .saturating_sub(self.tokens_milli);
+        // milli-bytes / (bytes/sec) == ms
+        u64::try_from(missing.div_ceil(self.rate_bytes_per_sec as u128)).unwrap_or(u64::MAX)
+    }
 }
 
 struct ClientIpLimitEntry {
@@ -1374,6 +1396,42 @@ struct RateWindow {
     count: usize,
 }
 
+/// Lets one event through per interval. Clones share the same clock, so a
+/// connection's reader and writer tasks draw from one budget.
+#[derive(Debug, Clone)]
+struct IntervalGate {
+    last_ms: std::sync::Arc<AtomicI64>,
+    interval_ms: i64,
+}
+
+impl IntervalGate {
+    fn new(interval_ms: i64) -> Self {
+        Self {
+            last_ms: std::sync::Arc::new(AtomicI64::new(i64::MIN)),
+            interval_ms,
+        }
+    }
+
+    /// Takes this interval's slot. False when it was already taken.
+    fn try_acquire(&self, now_ms: i64) -> bool {
+        let mut last = self.last_ms.load(Ordering::Acquire);
+        loop {
+            if last != i64::MIN && now_ms.saturating_sub(last) < self.interval_ms {
+                return false;
+            }
+            match self.last_ms.compare_exchange_weak(
+                last,
+                now_ms,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => last = observed,
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RelayServerError {
     status: StatusCode,
@@ -1381,6 +1439,10 @@ struct RelayServerError {
     message: &'static str,
     correlation_id: Option<CorrelationId>,
     retryable: bool,
+    /// Sent as `retryAfterMs` and, on HTTP, as `Retry-After` (seconds).
+    retry_after_ms: Option<u64>,
+    /// Sent as `bannedUntilMs` on address bans.
+    banned_until_ms: Option<i64>,
 }
 
 pub fn build_router(config: RelayServerConfig) -> RelayServerRouter {
@@ -1662,17 +1724,31 @@ impl RelayServerState {
         });
     }
 
+    /// Counts one violation against `ip`. With a connection's `gate`, only
+    /// the first violation that connection causes in each second counts: a
+    /// burst of refused frames is one event, not one strike per frame.
     fn record_ip_violation_entry(
         ip: IpAddr,
         entry: &mut ClientIpLimitEntry,
         now: i64,
         config: &RelayServerConfig,
         reason: &'static str,
+        gate: Option<&IntervalGate>,
     ) {
         let Some(threshold) = config.ip_penalty_threshold else {
             return;
         };
         if entry.is_banned(now) {
+            return;
+        }
+        if let Some(gate) = gate
+            && !gate.try_acquire(now)
+        {
+            debug!(
+                client_ip = %ip,
+                reason,
+                "relay violation already counted for this connection this second"
+            );
             return;
         }
         if let Some(expired_at) = entry.last_ban_expired_at_ms
@@ -1707,6 +1783,26 @@ impl RelayServerState {
     }
 
     fn record_client_ip_violation(&self, ip: Option<IpAddr>, reason: &'static str) {
+        self.record_ip_violation(ip, reason, None);
+    }
+
+    /// Like `record_client_ip_violation`, but at most once per second for
+    /// the connection that owns `gate`.
+    fn record_connection_violation(
+        &self,
+        ip: Option<IpAddr>,
+        gate: &IntervalGate,
+        reason: &'static str,
+    ) {
+        self.record_ip_violation(ip, reason, Some(gate));
+    }
+
+    fn record_ip_violation(
+        &self,
+        ip: Option<IpAddr>,
+        reason: &'static str,
+        gate: Option<&IntervalGate>,
+    ) {
         let Some(ip) = ip else {
             return;
         };
@@ -1726,7 +1822,7 @@ impl RelayServerState {
             .entry(ip)
             .or_insert_with(|| ClientIpLimitEntry::new(now, config));
         entry.last_seen_at_ms = now;
-        Self::record_ip_violation_entry(ip, entry, now, config, reason);
+        Self::record_ip_violation_entry(ip, entry, now, config, reason, gate);
     }
 
     /// Rejects requests from temporarily banned IPs or IPs that have already
@@ -1742,7 +1838,7 @@ impl RelayServerState {
         if let Some(entry) = limits.entries.get_mut(&ip) {
             if let Some(until) = entry.banned_until_ms {
                 if now < until {
-                    return Err(ip_temporarily_banned_error());
+                    return Err(ip_temporarily_banned_error(now, until));
                 }
                 entry.banned_until_ms = None;
                 entry.last_ban_expired_at_ms = Some(until);
@@ -1751,7 +1847,7 @@ impl RelayServerState {
             if let Some(daily_limit) = config.max_traffic_bytes_per_ip_per_day
                 && entry.daily_traffic_bytes >= daily_limit
             {
-                return Err(ip_daily_traffic_limit_error());
+                return Err(ip_daily_traffic_limit_error(now));
             }
         }
         Ok(())
@@ -1763,6 +1859,26 @@ impl RelayServerState {
         &self,
         ip: Option<IpAddr>,
         bytes: usize,
+    ) -> Result<(), RelayServerError> {
+        self.charge_ip_traffic(ip, bytes, None)
+    }
+
+    /// `charge_client_ip_traffic` for a WebSocket connection: violations it
+    /// causes count at most once per second for that connection.
+    fn charge_connection_ip_traffic(
+        &self,
+        ip: Option<IpAddr>,
+        bytes: usize,
+        gate: &IntervalGate,
+    ) -> Result<(), RelayServerError> {
+        self.charge_ip_traffic(ip, bytes, Some(gate))
+    }
+
+    fn charge_ip_traffic(
+        &self,
+        ip: Option<IpAddr>,
+        bytes: usize,
+        gate: Option<&IntervalGate>,
     ) -> Result<(), RelayServerError> {
         let Some(ip) = ip else {
             return Ok(());
@@ -1793,7 +1909,7 @@ impl RelayServerState {
         entry.last_seen_at_ms = now;
         if let Some(until) = entry.banned_until_ms {
             if now < until {
-                return Err(ip_temporarily_banned_error());
+                return Err(ip_temporarily_banned_error(now, until));
             }
             entry.banned_until_ms = None;
             entry.last_ban_expired_at_ms = Some(until);
@@ -1801,8 +1917,8 @@ impl RelayServerState {
         entry.refresh_day(&current_day);
         if let Some(daily_limit) = config.max_traffic_bytes_per_ip_per_day {
             if entry.daily_traffic_bytes >= daily_limit {
-                Self::record_ip_violation_entry(ip, entry, now, config, "ip_daily_traffic");
-                return Err(ip_daily_traffic_limit_error());
+                Self::record_ip_violation_entry(ip, entry, now, config, "ip_daily_traffic", gate);
+                return Err(ip_daily_traffic_limit_error(now));
             }
             let next_total = entry.daily_traffic_bytes.saturating_add(bytes as u64);
             entry.daily_traffic_bytes = next_total;
@@ -1817,30 +1933,35 @@ impl RelayServerState {
                         "relay client ip daily traffic limit reached"
                     );
                 }
-                Self::record_ip_violation_entry(ip, entry, now, config, "ip_daily_traffic");
-                return Err(ip_daily_traffic_limit_error());
+                Self::record_ip_violation_entry(ip, entry, now, config, "ip_daily_traffic", gate);
+                return Err(ip_daily_traffic_limit_error(now));
             }
         }
         if let Some(bucket) = entry.sustained_bucket.as_mut()
             && !bucket.consume(bytes, now)
         {
-            Self::record_ip_violation_entry(ip, entry, now, config, "ip_sustained_bandwidth");
+            let wait_ms = bucket.ms_until_available(bytes);
+            Self::record_ip_violation_entry(ip, entry, now, config, "ip_sustained_bandwidth", gate);
             return Err(RelayServerError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::BandwidthLimit,
                 "relay sustained bandwidth limit for this address exceeded",
-            ));
+            )
+            .retry_after_ms(wait_ms.min(MAX_FRAME_RETRY_AFTER_MS)));
         }
         Ok(())
     }
 
     /// Charges `bytes` against the per-room daily cumulative traffic cap (UTC
     /// day), when configured.
+    ///
+    /// Running out is not a violation by the caller's address: a room's
+    /// allowance is spent by every peer in it, and counting each refused
+    /// retry turned one used-up allowance into a ban for the whole network.
     fn charge_room_daily_traffic(
         &self,
         room_id: &RelayRoomId,
         bytes: usize,
-        client_ip: Option<IpAddr>,
     ) -> Result<(), RelayServerError> {
         let Some(limit) = self.config().max_traffic_bytes_per_room_per_day else {
             return Ok(());
@@ -1861,26 +1982,34 @@ impl RelayServerState {
             }
             let used = table.bytes_by_room.entry(room_id.clone()).or_insert(0);
             if *used >= limit {
-                Some(*used)
+                // Already refused earlier today: a client retrying.
+                Some((*used, false))
             } else {
                 *used = used.saturating_add(bytes as u64);
-                (*used >= limit).then_some(*used)
+                (*used >= limit).then_some((*used, true))
             }
         };
-        if let Some(used_bytes) = exceeded {
-            warn!(
-                room_id = room_id.as_str(),
-                used_bytes,
-                limit_bytes = limit,
-                period = current_day.as_str(),
-                "relay room daily traffic limit reached"
-            );
-            self.record_client_ip_violation(client_ip, "room_daily_traffic");
-            return Err(RelayServerError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                RelayErrorCode::BandwidthLimit,
-                vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
-            ));
+        if let Some((used_bytes, just_reached)) = exceeded {
+            // Warn once per room per day, when the allowance runs out; older
+            // clients retry a refused room every few seconds.
+            if just_reached {
+                warn!(
+                    room_id = room_id.as_str(),
+                    used_bytes,
+                    limit_bytes = limit,
+                    period = current_day.as_str(),
+                    "relay room daily traffic limit reached"
+                );
+            } else {
+                debug!(
+                    room_id = room_id.as_str(),
+                    used_bytes,
+                    limit_bytes = limit,
+                    period = current_day.as_str(),
+                    "relay room daily traffic limit still reached"
+                );
+            }
+            return Err(room_daily_traffic_limit_error(now));
         }
         Ok(())
     }
@@ -1921,7 +2050,7 @@ impl RelayServerState {
         entry.last_seen_at_ms = now;
         if let Some(until) = entry.banned_until_ms {
             if now < until {
-                return Err(ip_temporarily_banned_error());
+                return Err(ip_temporarily_banned_error(now, until));
             }
             entry.banned_until_ms = None;
             entry.last_ban_expired_at_ms = Some(until);
@@ -1930,7 +2059,7 @@ impl RelayServerState {
         if let Some(daily_limit) = config.max_traffic_bytes_per_ip_per_day
             && entry.daily_traffic_bytes >= daily_limit
         {
-            return Err(ip_daily_traffic_limit_error());
+            return Err(ip_daily_traffic_limit_error(now));
         }
         if !allow_window(
             &mut entry.connection_window,
@@ -1938,15 +2067,20 @@ impl RelayServerState {
             config.ip_rate_limit_window_ms,
             config.max_connection_attempts_per_ip_per_window,
         ) {
-            Self::record_ip_violation_entry(ip, entry, now, config, "ip_connection_rate");
+            Self::record_ip_violation_entry(ip, entry, now, config, "ip_connection_rate", None);
             return Err(RelayServerError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::RateLimit,
                 "relay connection attempts from this address are rate limited",
-            ));
+            )
+            .retry_after_ms(rate_window_retry_after_ms(
+                &entry.connection_window,
+                now,
+                config.ip_rate_limit_window_ms,
+            )));
         }
         if entry.active_connections >= config.max_connections_per_ip {
-            Self::record_ip_violation_entry(ip, entry, now, config, "ip_connection_limit");
+            Self::record_ip_violation_entry(ip, entry, now, config, "ip_connection_limit", None);
             return Err(RelayServerError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::ConnectionLimit,
@@ -1979,7 +2113,7 @@ impl RelayServerState {
         entry.last_seen_at_ms = now;
         if let Some(until) = entry.banned_until_ms {
             if now < until {
-                return Err(ip_temporarily_banned_error());
+                return Err(ip_temporarily_banned_error(now, until));
             }
             entry.banned_until_ms = None;
             entry.last_ban_expired_at_ms = Some(until);
@@ -1990,12 +2124,17 @@ impl RelayServerState {
             config.ip_rate_limit_window_ms,
             config.max_room_creates_per_ip_per_window,
         ) {
-            Self::record_ip_violation_entry(ip, entry, now, config, "ip_room_create_rate");
+            Self::record_ip_violation_entry(ip, entry, now, config, "ip_room_create_rate", None);
             return Err(RelayServerError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::RateLimit,
                 "relay room creation from this address is rate limited",
-            ));
+            )
+            .retry_after_ms(rate_window_retry_after_ms(
+                &entry.room_window,
+                now,
+                config.ip_rate_limit_window_ms,
+            )));
         }
         Ok(())
     }
@@ -2320,11 +2459,13 @@ impl RelayServerState {
             && let Some(bucket) = room.sustained_bucket.as_mut()
             && !bucket.consume(encoded.len(), now)
         {
+            let wait_ms = bucket.ms_until_available(encoded.len());
             return Err(RelayServerError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 RelayErrorCode::BandwidthLimit,
                 "relay room sustained bandwidth limit exceeded",
-            ));
+            )
+            .retry_after_ms(wait_ms.min(MAX_FRAME_RETRY_AFTER_MS)));
         }
         tracing::debug!(
             target: "vibex_relay_server::route",
@@ -2354,7 +2495,8 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::QueueLimit,
                         "relay device control queue is full",
-                    ));
+                    )
+                    .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64));
                 }
             } else {
                 if !allow_bandwidth(
@@ -2367,7 +2509,12 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::BandwidthLimit,
                         "relay device bandwidth limit exceeded",
-                    ));
+                    )
+                    .retry_after_ms(bandwidth_window_retry_after_ms(
+                        &route.bandwidth_window,
+                        now,
+                        self.config().rate_limit_window_ms,
+                    )));
                 }
                 let size = encoded.len();
                 if !reserve_queue_bytes(
@@ -2379,7 +2526,8 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::QueueLimit,
                         "relay device queue limit exceeded",
-                    ));
+                    )
+                    .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64));
                 }
                 if route.sender.try_send(encoded).is_err() {
                     release_queue_bytes(&route.queued_bytes, size);
@@ -2387,7 +2535,8 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::QueueLimit,
                         "relay device queue is full",
-                    ));
+                    )
+                    .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64));
                 }
             }
         } else if message.recipient_peer_id == room.pc_peer_id {
@@ -2402,7 +2551,8 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::QueueLimit,
                         "relay PC control queue is full",
-                    ));
+                    )
+                    .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64));
                 }
             } else {
                 if !allow_bandwidth(
@@ -2415,7 +2565,12 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::BandwidthLimit,
                         "relay PC bandwidth limit exceeded",
-                    ));
+                    )
+                    .retry_after_ms(bandwidth_window_retry_after_ms(
+                        &room.bandwidth_window,
+                        now,
+                        self.config().rate_limit_window_ms,
+                    )));
                 }
                 let size = encoded.len();
                 if !reserve_queue_bytes(
@@ -2433,7 +2588,8 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::QueueLimit,
                         "relay PC queue limit exceeded",
-                    ));
+                    )
+                    .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64));
                 }
                 let source_device = room
                     .peers
@@ -2457,7 +2613,8 @@ impl RelayServerState {
                         StatusCode::TOO_MANY_REQUESTS,
                         RelayErrorCode::QueueLimit,
                         "relay PC queue is full",
-                    ));
+                    )
+                    .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64));
                 }
             }
         } else {
@@ -2604,12 +2761,14 @@ impl RelayServerState {
             if let Some(bucket) = room.sustained_bucket.as_mut()
                 && !bucket.consume(size, now)
             {
+                let wait_ms = bucket.ms_until_available(size);
                 room.pending.remove(&correlation_id);
                 return Err(RelayServerError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     RelayErrorCode::BandwidthLimit,
                     "relay room sustained bandwidth limit exceeded",
                 )
+                .retry_after_ms(wait_ms.min(MAX_FRAME_RETRY_AFTER_MS))
                 .with_correlation_id(correlation_id));
             }
             if !reserve_queue_bytes(
@@ -2623,6 +2782,7 @@ impl RelayServerState {
                     RelayErrorCode::QueueLimit,
                     "relay PC queue byte limit exceeded",
                 )
+                .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64)
                 .with_correlation_id(correlation_id));
             }
             if room
@@ -2640,6 +2800,7 @@ impl RelayServerState {
                     RelayErrorCode::QueueLimit,
                     "relay PC queue is full or closed",
                 )
+                .retry_after_ms(SENDER_FEEDBACK_INTERVAL_MS as u64)
                 .with_correlation_id(correlation_id));
             }
 
@@ -2861,7 +3022,19 @@ impl RelayServerError {
             message,
             correlation_id: None,
             retryable: false,
+            retry_after_ms: None,
+            banned_until_ms: None,
         }
+    }
+
+    const fn retry_after_ms(mut self, retry_after_ms: u64) -> Self {
+        self.retry_after_ms = Some(retry_after_ms);
+        self
+    }
+
+    const fn banned_until_ms(mut self, banned_until_ms: i64) -> Self {
+        self.banned_until_ms = Some(banned_until_ms);
+        self
     }
 
     fn with_correlation_id(mut self, correlation_id: CorrelationId) -> Self {
@@ -2875,7 +3048,10 @@ impl RelayServerError {
     }
 
     fn relay_error(&self) -> RelayError {
-        let mut error = RelayError::new(self.code, self.message).retryable(self.retryable);
+        let mut error = RelayError::new(self.code, self.message)
+            .retryable(self.retryable)
+            .with_retry_after_ms(self.retry_after_ms)
+            .with_banned_until_ms(self.banned_until_ms);
         if let Some(correlation_id) = self.correlation_id.clone() {
             error = error.with_correlation_id(correlation_id);
         }
@@ -2885,7 +3061,14 @@ impl RelayServerError {
 
 impl IntoResponse for RelayServerError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.relay_error())).into_response()
+        let retry_after_secs = self.retry_after_ms.map(|ms| ms.div_ceil(1000).max(1));
+        let mut response = (self.status, Json(self.relay_error())).into_response();
+        if let Some(seconds) = retry_after_secs {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 
@@ -2897,20 +3080,54 @@ const fn traffic_limit_exceeded_error() -> RelayServerError {
     )
 }
 
-fn ip_temporarily_banned_error() -> RelayServerError {
+fn ip_temporarily_banned_error(now: i64, banned_until_ms: i64) -> RelayServerError {
     RelayServerError::new(
         StatusCode::TOO_MANY_REQUESTS,
         RelayErrorCode::RateLimit,
         vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
     )
+    .retry_after_ms(u64::try_from(banned_until_ms.saturating_sub(now)).unwrap_or(0))
+    .banned_until_ms(banned_until_ms)
 }
 
-fn ip_daily_traffic_limit_error() -> RelayServerError {
+fn ip_daily_traffic_limit_error(now: i64) -> RelayServerError {
     RelayServerError::new(
         StatusCode::TOO_MANY_REQUESTS,
         RelayErrorCode::BandwidthLimit,
         vibex_core::RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE,
     )
+    .retry_after_ms(ms_until_next_utc_day(now))
+}
+
+fn room_daily_traffic_limit_error(now: i64) -> RelayServerError {
+    RelayServerError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        RelayErrorCode::BandwidthLimit,
+        vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+    )
+    .retry_after_ms(ms_until_next_utc_day(now))
+}
+
+/// Daily allowances reset at 00:00 UTC.
+fn ms_until_next_utc_day(now: i64) -> u64 {
+    let next = now
+        .div_euclid(UTC_DAY_MS)
+        .saturating_add(1)
+        .saturating_mul(UTC_DAY_MS);
+    u64::try_from(next.saturating_sub(now)).unwrap_or(0)
+}
+
+/// Time left in a fixed bandwidth window that refused a frame.
+fn bandwidth_window_retry_after_ms(window: &RateWindow, now: i64, window_ms: i64) -> u64 {
+    rate_window_retry_after_ms(window, now, window_ms).min(MAX_FRAME_RETRY_AFTER_MS)
+}
+
+/// Time left in a fixed rate window that refused an event (at least 1 ms).
+fn rate_window_retry_after_ms(window: &RateWindow, now: i64, window_ms: i64) -> u64 {
+    let ends_at = window.started_at_ms.saturating_add(window_ms);
+    u64::try_from(ends_at.saturating_sub(now))
+        .unwrap_or(0)
+        .max(1)
 }
 
 const fn room_expired_error() -> RelayServerError {
@@ -3370,7 +3587,7 @@ async fn pair(
     if let Err(err) = state.charge_client_ip_traffic(client_ip, request_bytes) {
         return err.into_response();
     }
-    if let Err(err) = state.charge_room_daily_traffic(&room_id, request_bytes, client_ip) {
+    if let Err(err) = state.charge_room_daily_traffic(&room_id, request_bytes) {
         return err.into_response();
     }
     if !state.record_traffic_bytes(request_bytes) {
@@ -3391,7 +3608,7 @@ async fn pair(
             if let Err(err) = state.charge_client_ip_traffic(client_ip, response_bytes) {
                 return err.into_response();
             }
-            if let Err(err) = state.charge_room_daily_traffic(&room_id, response_bytes, client_ip) {
+            if let Err(err) = state.charge_room_daily_traffic(&room_id, response_bytes) {
                 return err.into_response();
             }
             if !state.record_traffic_bytes(response_bytes) {
@@ -3488,7 +3705,7 @@ async fn command(
     if let Err(err) = state.charge_client_ip_traffic(client_ip, request_bytes) {
         return err.into_response();
     }
-    if let Err(err) = state.charge_room_daily_traffic(&room_id, request_bytes, client_ip) {
+    if let Err(err) = state.charge_room_daily_traffic(&room_id, request_bytes) {
         return err.into_response();
     }
     if !state.record_traffic_bytes(request_bytes) {
@@ -3508,7 +3725,7 @@ async fn command(
             if let Err(err) = state.charge_client_ip_traffic(client_ip, response_bytes) {
                 return err.into_response();
             }
-            if let Err(err) = state.charge_room_daily_traffic(&room_id, response_bytes, client_ip) {
+            if let Err(err) = state.charge_room_daily_traffic(&room_id, response_bytes) {
                 return err.into_response();
             }
             if !state.record_traffic_bytes(response_bytes) {
@@ -3533,6 +3750,9 @@ async fn command(
 
 async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Option<IpAddr>) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
+    // Shared by this connection's reader and writer: however many of its
+    // frames hit a limit, it costs its address at most one violation a second.
+    let violations = IntervalGate::new(CONNECTION_VIOLATION_INTERVAL_MS);
     let first_frame = match timeout(
         Duration::from_millis(state.config().bridge_timeout_ms.max(1) as u64),
         ws_receiver.next(),
@@ -3561,7 +3781,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
             return;
         }
     };
-    if let Err(err) = state.charge_client_ip_traffic(client_ip, first_text.len()) {
+    if let Err(err) = state.charge_connection_ip_traffic(client_ip, first_text.len(), &violations) {
         send_error_and_close(&mut ws_sender, err).await;
         return;
     }
@@ -3572,13 +3792,19 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     let registration = match parse_registration(&first_text) {
         Ok(registration) => registration,
         Err(err) => {
-            state.record_client_ip_violation(client_ip, "ws_invalid_registration");
+            state.record_connection_violation(client_ip, &violations, "ws_invalid_registration");
             send_error_and_close(&mut ws_sender, err).await;
             return;
         }
     };
     let (room_id, peer_id, role, hello) = registration;
-    if let Err(err) = state.charge_room_daily_traffic(&room_id, first_text.len(), client_ip) {
+    // Only a PC that asked for refusal notices gets them; see
+    // `RELAY_CAPABILITY_SENDER_FEEDBACK_V1`.
+    let wants_sender_feedback = hello
+        .capabilities
+        .iter()
+        .any(|cap| cap == vibex_core::RELAY_CAPABILITY_SENDER_FEEDBACK_V1);
+    if let Err(err) = state.charge_room_daily_traffic(&room_id, first_text.len()) {
         send_error_and_close(&mut ws_sender, err).await;
         return;
     }
@@ -3590,7 +3816,10 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
             room_id,
             peer_id,
             hello,
-            client_ip,
+            ConnectionAccounting {
+                client_ip,
+                violations,
+            },
         )
         .await;
         return;
@@ -3637,6 +3866,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     let mut writer_exhausted = state.subscribe_traffic_exhausted();
     let mut writer_room_disconnect = room_disconnect.clone();
     let writer_active_devices = active_device_connections.clone();
+    let writer_violations = violations.clone();
     let mut writer = tokio::spawn(async move {
         let _done_signal = writer_done_tx;
         let drain_data_queue =
@@ -3669,9 +3899,9 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                     };
                     let bytes = encoded.len();
                     if let Err(err) = writer_state
-                        .charge_client_ip_traffic(client_ip, bytes)
+                        .charge_connection_ip_traffic(client_ip, bytes, &writer_violations)
                         .and_then(|()| {
-                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
+                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes)
                         })
                     {
                         control_rx.close();
@@ -3715,9 +3945,9 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                         }
                     }
                     if let Err(err) = writer_state
-                        .charge_client_ip_traffic(client_ip, bytes)
+                        .charge_connection_ip_traffic(client_ip, bytes, &writer_violations)
                         .and_then(|()| {
-                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
+                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes)
                         })
                     {
                         release_queue_bytes(&queued_bytes, bytes);
@@ -3754,6 +3984,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     });
 
     let mut reader_exhausted = state.subscribe_traffic_exhausted();
+    let feedback = wants_sender_feedback.then(|| IntervalGate::new(SENDER_FEEDBACK_INTERVAL_MS));
     let mut idle_sleep = pc_idle_timeout.map(|period| Box::pin(tokio::time::sleep(period)));
     loop {
         tokio::select! {
@@ -3798,9 +4029,9 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                         }
                         if let Ok(text) = frame_text(frame) {
                             if let Err(err) = state
-                                .charge_client_ip_traffic(client_ip, text.len())
+                                .charge_connection_ip_traffic(client_ip, text.len(), &violations)
                                 .and_then(|()| {
-                                    state.charge_room_daily_traffic(&room_id, text.len(), client_ip)
+                                    state.charge_room_daily_traffic(&room_id, text.len())
                                 })
                             {
                                 if let Ok(encoded) = serde_json::to_string(
@@ -3819,14 +4050,22 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                                 &connection_id,
                                 &control_tx,
                                 text.as_str(),
-                                client_ip,
+                                PcSenderContext {
+                                    client_ip,
+                                    violations: &violations,
+                                    feedback: feedback.as_ref(),
+                                },
                             )
                             .await
                             {
                                 break;
                             }
                         } else {
-                            state.record_client_ip_violation(client_ip, "ws_invalid_frame");
+                            state.record_connection_violation(
+                                client_ip,
+                                &violations,
+                                "ws_invalid_frame",
+                            );
                         }
                     }
                     Err(_) => break,
@@ -3857,8 +4096,12 @@ async fn handle_device_socket_parts(
     room_id: RelayRoomId,
     peer_id: RelayPeerId,
     hello: RelayHandshakeHello,
-    client_ip: Option<IpAddr>,
+    connection: ConnectionAccounting,
 ) {
+    let ConnectionAccounting {
+        client_ip,
+        violations,
+    } = connection;
     let (control_tx, mut control_rx) = mpsc::channel::<String>(64);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(128);
     let queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
@@ -3907,6 +4150,7 @@ async fn handle_device_socket_parts(
     let writer_room_id = room_id.clone();
     let writer_pc_peer_id = pc_peer_id.clone();
     let writer_peer_id = peer_id.clone();
+    let writer_violations = violations.clone();
     let mut writer = tokio::spawn(async move {
         let _done_signal = writer_done_tx;
         let drain_data_queue =
@@ -3968,9 +4212,9 @@ async fn handle_device_socket_parts(
                     };
                     let bytes = encoded.len();
                     if let Err(err) = writer_state
-                        .charge_client_ip_traffic(client_ip, bytes)
+                        .charge_connection_ip_traffic(client_ip, bytes, &writer_violations)
                         .and_then(|()| {
-                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
+                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes)
                         })
                     {
                         control_rx.close();
@@ -4014,9 +4258,9 @@ async fn handle_device_socket_parts(
                     };
                     let bytes = encoded.len();
                     if let Err(err) = writer_state
-                        .charge_client_ip_traffic(client_ip, bytes)
+                        .charge_connection_ip_traffic(client_ip, bytes, &writer_violations)
                         .and_then(|()| {
-                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
+                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes)
                         })
                     {
                         release_queue_bytes(&queued_bytes, bytes);
@@ -4129,9 +4373,9 @@ async fn handle_device_socket_parts(
                             sleep.as_mut().reset(tokio::time::Instant::now() + period);
                         }
                         if let Err(err) = state
-                            .charge_client_ip_traffic(client_ip, text.len())
+                            .charge_connection_ip_traffic(client_ip, text.len(), &violations)
                             .and_then(|()| {
-                                state.charge_room_daily_traffic(&room_id, text.len(), client_ip)
+                                state.charge_room_daily_traffic(&room_id, text.len())
                             })
                         {
                             if let Ok(encoded) = serde_json::to_string(&RelayPeerMessage {
@@ -4160,8 +4404,9 @@ async fn handle_device_socket_parts(
                                         | RelayErrorCode::RateLimit
                                         | RelayErrorCode::QueueLimit
                                 ) {
-                                    state.record_client_ip_violation(
+                                    state.record_connection_violation(
                                         client_ip,
+                                        &violations,
                                         error.code.as_str(),
                                     );
                                 }
@@ -4183,7 +4428,11 @@ async fn handle_device_socket_parts(
                                 break "route_failed";
                             }
                         } else {
-                            state.record_client_ip_violation(client_ip, "ws_invalid_peer_frame");
+                            state.record_connection_violation(
+                                client_ip,
+                                &violations,
+                                "ws_invalid_peer_frame",
+                            );
                         }
                     }
                     Ok(Message::Binary(bytes)) => {
@@ -4194,9 +4443,11 @@ async fn handle_device_socket_parts(
                         }
                         state.touch_device(&room_id, &peer_id, &connection_id).await;
                         if bytes.len() > state.config().max_body_bytes
-                            || state.charge_client_ip_traffic(client_ip, bytes.len()).is_err()
                             || state
-                                .charge_room_daily_traffic(&room_id, bytes.len(), client_ip)
+                                .charge_connection_ip_traffic(client_ip, bytes.len(), &violations)
+                                .is_err()
+                            || state
+                                .charge_room_daily_traffic(&room_id, bytes.len())
                                 .is_err()
                             || !state.record_traffic_bytes(bytes.len())
                         {
@@ -4248,14 +4499,80 @@ async fn pc_peer_for_room(state: &RelayServerState, room_id: &RelayRoomId) -> Op
         .map(|room| room.pc_peer_id.clone())
 }
 
+/// Whose address a WebSocket connection's traffic and violations are charged
+/// to, and the gate that limits those violations to one a second.
+struct ConnectionAccounting {
+    client_ip: Option<IpAddr>,
+    violations: IntervalGate,
+}
+
+/// What `handle_pc_text` needs to account for and answer the PC's refused
+/// frames.
+struct PcSenderContext<'a> {
+    client_ip: Option<IpAddr>,
+    /// At most one violation a second for this connection.
+    violations: &'a IntervalGate,
+    /// At most one refusal notice a second for this connection; `None` when
+    /// the PC did not advertise `RELAY_CAPABILITY_SENDER_FEEDBACK_V1`.
+    feedback: Option<&'a IntervalGate>,
+}
+
+/// A refusal that a slower sender could avoid. It is the sender's frame that
+/// was refused, so it is the sender (never the receiver) that is told and
+/// whose address it counts against.
+fn is_sender_limit(code: RelayErrorCode) -> bool {
+    matches!(
+        code,
+        RelayErrorCode::BandwidthLimit | RelayErrorCode::RateLimit | RelayErrorCode::QueueLimit
+    )
+}
+
+/// Tells the PC that the Relay refused a frame it sent to `device_peer_id`,
+/// at most once per `SENDER_FEEDBACK_INTERVAL_MS`.
+///
+/// The notice is a peer message from that device, like `peer_not_found`,
+/// because a bare `Error` frame ends a desktop's Relay connection. It goes
+/// only to PCs that advertise `RELAY_CAPABILITY_SENDER_FEEDBACK_V1`: older
+/// desktops answer a peer `Error` with an `InvalidFrame` error addressed to
+/// the device, and a device ends its session on any `Error` frame.
+fn send_pc_sender_feedback(
+    state: &RelayServerState,
+    room_id: &RelayRoomId,
+    device_peer_id: &RelayPeerId,
+    pc_peer_id: &RelayPeerId,
+    control_tx: &mpsc::Sender<String>,
+    feedback: &IntervalGate,
+    error: &RelayServerError,
+) {
+    if !feedback.try_acquire(state.now_ms()) {
+        return;
+    }
+    warn!(
+        room_id = room_id.as_str(),
+        recipient_peer_id = device_peer_id.as_str(),
+        code = error.code.as_str(),
+        retry_after_ms = error.retry_after_ms,
+        "relay refused a PC frame; telling the PC"
+    );
+    if let Ok(encoded) = serde_json::to_string(&RelayPeerMessage {
+        room_id: room_id.clone(),
+        sender_peer_id: device_peer_id.clone(),
+        recipient_peer_id: pc_peer_id.clone(),
+        message: RelayControlMessage::Error(error.relay_error().retryable(true)),
+    }) {
+        let _ = control_tx.try_send(encoded);
+    }
+}
+
 async fn handle_pc_text(
     state: &RelayServerState,
     room_id: &RelayRoomId,
     connection_id: &RelayConnectionId,
     control_tx: &mpsc::Sender<String>,
     text: &str,
-    client_ip: Option<IpAddr>,
+    sender: PcSenderContext<'_>,
 ) -> bool {
+    let client_ip = sender.client_ip;
     if let Ok(peer_message) = serde_json::from_str::<RelayPeerMessage>(text) {
         if peer_message.room_id == *room_id {
             if !state.is_pc_connection(room_id, connection_id).await {
@@ -4272,13 +4589,34 @@ async fn handle_pc_text(
             if state.is_pc_peer(room_id, &sender_peer_id).await
                 && let Err(error) = state.route_peer_message(peer_message).await
             {
-                if matches!(
-                    error.code,
-                    RelayErrorCode::BandwidthLimit
-                        | RelayErrorCode::RateLimit
-                        | RelayErrorCode::QueueLimit
-                ) {
-                    state.record_client_ip_violation(client_ip, error.code.as_str());
+                if is_sender_limit(error.code) {
+                    // The frame is dropped. A PC that asked is told, at most
+                    // once a second, so it can slow down. The receiving
+                    // device's address is never charged: a sender could
+                    // otherwise get an innocent receiver's network banned.
+                    state.record_connection_violation(
+                        client_ip,
+                        sender.violations,
+                        error.code.as_str(),
+                    );
+                    debug!(
+                        room_id = room_id.as_str(),
+                        recipient_peer_id = recipient_peer_id.as_str(),
+                        code = error.code.as_str(),
+                        "relay PC frame refused at a limit"
+                    );
+                    if !is_error_frame && let Some(feedback) = sender.feedback {
+                        send_pc_sender_feedback(
+                            state,
+                            room_id,
+                            &recipient_peer_id,
+                            &sender_peer_id,
+                            control_tx,
+                            feedback,
+                            &error,
+                        );
+                    }
+                    return true;
                 }
                 if error.code == RelayErrorCode::PeerNotFound {
                     if is_error_frame {
@@ -4324,7 +4662,7 @@ async fn handle_pc_text(
     }
 
     let Ok(message) = serde_json::from_str::<RelayControlMessage>(text) else {
-        state.record_client_ip_violation(client_ip, "ws_invalid_json");
+        state.record_connection_violation(client_ip, sender.violations, "ws_invalid_json");
         warn!(
             room_id = room_id.as_str(),
             "relay websocket ignored invalid JSON frame"
@@ -4711,7 +5049,11 @@ mod tests {
                 &pc_connection,
                 &pc_control_tx,
                 &hb_text,
-                None
+                PcSenderContext {
+                    client_ip: None,
+                    violations: &IntervalGate::new(CONNECTION_VIOLATION_INTERVAL_MS),
+                    feedback: None,
+                },
             )
             .await
         );
@@ -5760,6 +6102,12 @@ mod tests {
         let _second = state.reserve_client_ip_connection(Some(ip)).unwrap();
         let refused = expect_refused(state.reserve_client_ip_connection(Some(ip)));
         assert_eq!(refused.code, RelayErrorCode::RateLimit);
+        // The refusal names the rest of the attempt window.
+        assert!(
+            refused
+                .retry_after_ms
+                .is_some_and(|ms| (1..=60_000).contains(&ms))
+        );
 
         // The attempt window is per address.
         state
@@ -5779,6 +6127,11 @@ mod tests {
         let refused = state.reserve_client_ip_room(Some(ip)).unwrap_err();
         assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.code, RelayErrorCode::RateLimit);
+        assert!(
+            refused
+                .retry_after_ms
+                .is_some_and(|ms| (1..=60_000).contains(&ms))
+        );
 
         state
             .reserve_client_ip_room(Some("203.0.113.8".parse().unwrap()))
@@ -6333,20 +6686,12 @@ mod tests {
         assert!(state.charge_client_ip_traffic(Some(good_ip), 200).is_ok());
 
         // Abuser room hits per-room daily quota, while good room is unaffected.
-        assert!(
-            state
-                .charge_room_daily_traffic(&abuser_room, 200, Some(good_ip))
-                .is_ok()
-        );
+        assert!(state.charge_room_daily_traffic(&abuser_room, 200).is_ok());
         let room_err = state
-            .charge_room_daily_traffic(&abuser_room, 250, Some(good_ip))
+            .charge_room_daily_traffic(&abuser_room, 250)
             .unwrap_err();
         assert_eq!(room_err.code, RelayErrorCode::BandwidthLimit);
-        assert!(
-            state
-                .charge_room_daily_traffic(&good_room, 200, Some(good_ip))
-                .is_ok()
-        );
+        assert!(state.charge_room_daily_traffic(&good_room, 200).is_ok());
 
         // Next UTC day resets both per-IP and per-room counters.
         state
@@ -6354,11 +6699,7 @@ mod tests {
             .clock_offset_ms
             .store(24 * 60 * 60 * 1000, Ordering::Release);
         assert!(state.ensure_client_ip_allowed(Some(abuser_ip)).is_ok());
-        assert!(
-            state
-                .charge_room_daily_traffic(&abuser_room, 100, Some(abuser_ip))
-                .is_ok()
-        );
+        assert!(state.charge_room_daily_traffic(&abuser_room, 100).is_ok());
     }
 
     #[tokio::test]
@@ -7059,6 +7400,456 @@ mod tests {
         assert!(
             unexpected.is_err(),
             "Relay must not reply to PC Error frame targeting absent peer, got {unexpected:?}"
+        );
+    }
+
+    fn penalty_count(state: &RelayServerState, ip: IpAddr) -> usize {
+        state
+            .client_ip_limits()
+            .entries
+            .get(&ip)
+            .map_or(0, |entry| entry.penalty_window.count)
+    }
+
+    async fn next_text(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        wait: Duration,
+    ) -> Option<String> {
+        match timeout(wait, socket.next()).await {
+            Ok(Some(Ok(ClientMessage::Text(text)))) => Some(text.to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn interval_gate_lets_one_event_through_per_interval() {
+        let gate = IntervalGate::new(1_000);
+        let shared = gate.clone();
+        assert!(gate.try_acquire(10_000));
+        assert!(!shared.try_acquire(10_000), "clones share one budget");
+        assert!(!gate.try_acquire(10_999));
+        assert!(shared.try_acquire(11_000));
+        assert!(!gate.try_acquire(11_500));
+    }
+
+    /// A room's daily allowance is spent by every peer in it. Refusing the
+    /// PC's hello once it is used up must not count against the PC's
+    /// address, or a desktop that retries talks its whole network into a ban.
+    #[tokio::test]
+    async fn room_daily_allowance_refusals_are_not_address_violations() {
+        let mut config = test_config();
+        config.max_traffic_bytes_per_room_per_day = Some(1);
+        config.ip_penalty_threshold = Some(2);
+        config.max_connection_attempts_per_ip_per_window = 64;
+        let state = RelayServerState::new(config);
+        let url = spawn_ws_server(build_router_with_state(state.clone())).await;
+        let room_id = RelayRoomId::new();
+        let desktop_ip = "203.0.113.30";
+
+        for attempt in 0..5 {
+            let (mut pc, _) = connect_forwarded(&url, desktop_ip)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "attempt {attempt}: a used-up room allowance banned the address: {error}"
+                    )
+                });
+            register_pc(&mut pc, room_id.clone()).await;
+            let text = next_text(&mut pc, Duration::from_secs(2))
+                .await
+                .expect("the hello must be refused with an Error frame");
+            let RelayControlMessage::Error(error) = serde_json::from_str(&text).unwrap() else {
+                panic!("expected an Error frame, got {text}");
+            };
+            assert_eq!(error.code, RelayErrorCode::BandwidthLimit);
+            assert_eq!(
+                error.refusal(),
+                vibex_core::RelayRefusal::DailyAllowanceExhausted
+            );
+            let retry_after_ms = error.retry_after_ms.expect("the refusal names the reset");
+            assert!(retry_after_ms > 0 && retry_after_ms <= UTC_DAY_MS as u64);
+            assert_eq!(error.banned_until_ms, None);
+        }
+
+        let desktop_ip: IpAddr = desktop_ip.parse().unwrap();
+        assert_eq!(penalty_count(&state, desktop_ip), 0);
+        assert!(state.ensure_client_ip_allowed(Some(desktop_ip)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ban_and_daily_allowance_429s_carry_retry_hints() {
+        let mut config = test_config();
+        config.ip_penalty_threshold = Some(1);
+        config.ip_ban_base_ms = 600_000;
+        config.max_traffic_bytes_per_room_per_day = Some(1);
+        let state = RelayServerState::new(config);
+        let router = build_router_with_state(state.clone());
+        let url = spawn_ws_server(router.clone()).await;
+
+        // Ban: the refused upgrade carries Retry-After and both hints.
+        let banned_ip = "198.51.100.20";
+        state.record_client_ip_violation(Some(banned_ip.parse().unwrap()), "test_violation");
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+            connect_forwarded(&url, banned_ip).await
+        else {
+            panic!("a banned address must be refused at the upgrade");
+        };
+        assert_eq!(response.status().as_u16(), 429);
+        let retry_after: u64 = response
+            .headers()
+            .get("retry-after")
+            .expect("a ban carries Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((590..=600).contains(&retry_after), "{retry_after}");
+        let body: RelayError = serde_json::from_slice(response.body().as_ref().unwrap()).unwrap();
+        assert_eq!(body.refusal(), vibex_core::RelayRefusal::NetworkBlocked);
+        let retry_after_ms = body.retry_after_ms.expect("retryAfterMs on a ban");
+        assert!(
+            (590_000..=600_000).contains(&retry_after_ms),
+            "{retry_after_ms}"
+        );
+        let banned_until_ms = body.banned_until_ms.expect("bannedUntilMs on a ban");
+        assert!((banned_until_ms - body.created_at_ms - retry_after_ms as i64).abs() < 1_000);
+
+        // Address daily allowance: Retry-After and retryAfterMs name the
+        // 00:00 UTC reset; no ban fields. (Running out of an address's own
+        // allowance still counts as a violation, so this uses a Relay
+        // without a penalty box to see the daily refusal rather than a ban.)
+        let mut daily_config = test_config();
+        daily_config.max_traffic_bytes_per_ip_per_day = Some(100);
+        let daily_state = RelayServerState::new(daily_config);
+        let daily_ip: IpAddr = "198.51.100.21".parse().unwrap();
+        assert!(
+            daily_state
+                .charge_client_ip_traffic(Some(daily_ip), 200)
+                .is_err()
+        );
+        let refused = daily_state
+            .ensure_client_ip_allowed(Some(daily_ip))
+            .unwrap_err()
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let header_secs: u64 = refused.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body: serde_json::Value = json_body(refused).await;
+        let retry_after_ms = body["retryAfterMs"].as_u64().unwrap();
+        assert!(retry_after_ms > 0 && retry_after_ms <= UTC_DAY_MS as u64);
+        assert_eq!(header_secs, retry_after_ms.div_ceil(1000).max(1));
+        assert!(body.get("bannedUntilMs").is_none());
+
+        // Room daily allowance over the HTTP bridge: same hints.
+        let room_id = RelayRoomId::new();
+        let refused = post_pair(
+            router,
+            room_id.clone(),
+            RelayControlMessage::Hello(RelayHandshakeHello::new(
+                room_id,
+                RelayPeerId::new(),
+                "device-public",
+            )),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key(header::RETRY_AFTER));
+        let body: RelayError = json_body(refused).await;
+        assert_eq!(
+            body.refusal(),
+            vibex_core::RelayRefusal::DailyAllowanceExhausted
+        );
+        assert!(
+            body.retry_after_ms
+                .is_some_and(|ms| ms <= UTC_DAY_MS as u64)
+        );
+        assert_eq!(body.banned_until_ms, None);
+    }
+
+    /// A PC whose frames hit a full device queue is told at most once a
+    /// second, and that connection's refusals count against its address at
+    /// most once a second, however many frames were refused.
+    #[tokio::test]
+    async fn refused_pc_frames_are_reported_and_counted_at_most_once_per_second() {
+        let mut config = test_config();
+        // Every encrypted frame is larger than this, so each one overflows.
+        config.max_queue_bytes_per_connection = 16;
+        config.ip_penalty_threshold = Some(10);
+        config.ip_penalty_window_ms = 60_000;
+        let state = RelayServerState::new(config);
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+        let (pc_control_tx, mut pc_control_rx) = mpsc::channel(64);
+        let (pc_data_tx, _pc_data_rx) = mpsc::channel(4);
+        let (pc_connection, _room_disconnect) = state
+            .register_room(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                PcRoomChannels {
+                    control_sender: pc_control_tx.clone(),
+                    data_sender: pc_data_tx,
+                    queued_bytes: std::sync::Arc::new(AtomicUsize::new(0)),
+                    active_device_connections: std::sync::Arc::new(std::sync::Mutex::new(
+                        HashMap::new(),
+                    )),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let (device_control_tx, _device_control_rx) = mpsc::channel(4);
+        let (device_data_tx, mut device_data_rx) = mpsc::channel(4);
+        state
+            .register_device(
+                room_id.clone(),
+                device_peer_id.clone(),
+                device_control_tx,
+                device_data_tx,
+                std::sync::Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .unwrap();
+        let frame_text = serde_json::to_string(&RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: pc_peer_id.clone(),
+            recipient_peer_id: device_peer_id.clone(),
+            message: RelayControlMessage::Encrypted(RelayEncryptedFrame {
+                sender_peer_id: pc_peer_id.clone(),
+                recipient_peer_id: device_peer_id.clone(),
+                ..encrypted_frame(room_id.clone(), RelayFrameKind::Event, "Y2lwaGVy")
+            }),
+        })
+        .unwrap();
+        let desktop_ip: IpAddr = "203.0.113.40".parse().unwrap();
+        let violations = IntervalGate::new(CONNECTION_VIOLATION_INTERVAL_MS);
+        let feedback = IntervalGate::new(SENDER_FEEDBACK_INTERVAL_MS);
+        let mut notices = Vec::new();
+
+        for second in 0..2_i64 {
+            state
+                .inner
+                .clock_offset_ms
+                .store(second * 1_001, Ordering::Release);
+            for _ in 0..20 {
+                assert!(
+                    handle_pc_text(
+                        &state,
+                        &room_id,
+                        &pc_connection,
+                        &pc_control_tx,
+                        &frame_text,
+                        PcSenderContext {
+                            client_ip: Some(desktop_ip),
+                            violations: &violations,
+                            feedback: Some(&feedback),
+                        },
+                    )
+                    .await,
+                    "a refused frame must not end the PC connection"
+                );
+            }
+            while let Ok(raw) = pc_control_rx.try_recv() {
+                notices.push(serde_json::from_str::<RelayPeerMessage>(&raw).unwrap());
+            }
+            assert_eq!(notices.len(), second as usize + 1, "one notice per second");
+            assert_eq!(
+                penalty_count(&state, desktop_ip),
+                second as usize + 1,
+                "one violation per connection per second"
+            );
+        }
+
+        for notice in &notices {
+            // Addressed from the device, so an old desktop treats it as a
+            // peer error rather than a refusal of its own connection.
+            assert_eq!(notice.room_id, room_id);
+            assert_eq!(notice.sender_peer_id, device_peer_id);
+            assert_eq!(notice.recipient_peer_id, pc_peer_id);
+            let RelayControlMessage::Error(error) = &notice.message else {
+                panic!("expected an Error notice, got {:?}", notice.message);
+            };
+            assert_eq!(error.code, RelayErrorCode::QueueLimit);
+            assert_eq!(
+                error.retry_after_ms,
+                Some(SENDER_FEEDBACK_INTERVAL_MS as u64)
+            );
+            assert!(error.retryable);
+        }
+        assert!(
+            device_data_rx.try_recv().is_err(),
+            "refused frames are dropped"
+        );
+        assert!(state.ensure_client_ip_allowed(Some(desktop_ip)).is_ok());
+
+        // A PC that did not advertise the capability gets no notice, but its
+        // refusals are deduplicated the same way.
+        let legacy_violations = IntervalGate::new(CONNECTION_VIOLATION_INTERVAL_MS);
+        for _ in 0..20 {
+            assert!(
+                handle_pc_text(
+                    &state,
+                    &room_id,
+                    &pc_connection,
+                    &pc_control_tx,
+                    &frame_text,
+                    PcSenderContext {
+                        client_ip: Some(desktop_ip),
+                        violations: &legacy_violations,
+                        feedback: None,
+                    },
+                )
+                .await
+            );
+        }
+        assert!(pc_control_rx.try_recv().is_err());
+        assert_eq!(penalty_count(&state, desktop_ip), 3);
+    }
+
+    /// Queue overflow is charged to the connection whose frame was refused,
+    /// never to the slow receiver's address. The receiver keeps its
+    /// connection (backpressure only); a device whose frame overflows the
+    /// PC's queue is still told `queue_limit` and disconnected, as before.
+    #[tokio::test]
+    async fn queue_overflow_never_charges_the_receiver_address() {
+        let mut config = test_config();
+        config.max_queue_bytes_per_connection = 16;
+        config.ip_penalty_threshold = Some(5);
+        config.ip_penalty_window_ms = 60_000;
+        let state = RelayServerState::new(config);
+        let router = build_router_with_state(state.clone());
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+        let desktop_ip: IpAddr = "203.0.113.50".parse().unwrap();
+        let phone_ip: IpAddr = "203.0.113.60".parse().unwrap();
+
+        let (mut pc, _) = connect_forwarded(&url, "203.0.113.50").await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc_hello.capabilities = vec![vibex_core::RELAY_CAPABILITY_SENDER_FEEDBACK_V1.to_string()];
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        let (mut device, _) = connect_forwarded(&url, "203.0.113.60").await.unwrap();
+        let mut device_hello =
+            RelayHandshakeHello::new(room_id.clone(), device_peer_id.clone(), "device-pub");
+        device_hello.role = RelayPeerRole::Device;
+        device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(device_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let hello = next_text(&mut pc, Duration::from_secs(2))
+            .await
+            .expect("the device hello reaches the PC");
+        assert!(matches!(
+            serde_json::from_str::<RelayPeerMessage>(&hello)
+                .unwrap()
+                .message,
+            RelayControlMessage::Hello(_)
+        ));
+
+        // PC -> device overflows the device queue.
+        let to_device = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: pc_peer_id.clone(),
+            recipient_peer_id: device_peer_id.clone(),
+            message: RelayControlMessage::Encrypted(RelayEncryptedFrame {
+                sender_peer_id: pc_peer_id.clone(),
+                recipient_peer_id: device_peer_id.clone(),
+                ..encrypted_frame(room_id.clone(), RelayFrameKind::Event, "Y2lwaGVy")
+            }),
+        };
+        for _ in 0..5 {
+            pc.send(ClientMessage::Text(
+                serde_json::to_string(&to_device).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        }
+        let notice = next_text(&mut pc, Duration::from_secs(2))
+            .await
+            .expect("the PC is told its frame was refused");
+        let notice: RelayPeerMessage = serde_json::from_str(&notice).unwrap();
+        assert_eq!(notice.sender_peer_id, device_peer_id);
+        assert!(matches!(
+            notice.message,
+            RelayControlMessage::Error(ref error) if error.code == RelayErrorCode::QueueLimit
+        ));
+        assert_eq!(penalty_count(&state, desktop_ip), 1);
+        assert_eq!(
+            penalty_count(&state, phone_ip),
+            0,
+            "the receiver is never charged"
+        );
+        assert!(
+            timeout(Duration::from_millis(150), device.next())
+                .await
+                .is_err(),
+            "the slow receiver keeps its connection; its frames are refused upstream"
+        );
+
+        // Device -> PC overflows the PC queue: the device (the sender) is told
+        // queue_limit and disconnected, as before; the PC is not charged.
+        let to_pc = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: device_peer_id.clone(),
+            recipient_peer_id: pc_peer_id.clone(),
+            message: RelayControlMessage::Encrypted(RelayEncryptedFrame {
+                sender_peer_id: device_peer_id.clone(),
+                recipient_peer_id: pc_peer_id.clone(),
+                ..encrypted_frame(room_id.clone(), RelayFrameKind::Command, "Y2lwaGVy")
+            }),
+        };
+        device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&to_pc).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let refusal = next_text(&mut device, Duration::from_secs(2))
+            .await
+            .expect("the device is told its frame was refused");
+        let refusal: RelayPeerMessage = serde_json::from_str(&refusal).unwrap();
+        let RelayControlMessage::Error(error) = refusal.message else {
+            panic!("expected a queue_limit Error");
+        };
+        assert_eq!(error.code, RelayErrorCode::QueueLimit);
+        assert!(error.retry_after_ms.is_some());
+        let closed = timeout(Duration::from_secs(2), async {
+            loop {
+                match device.next().await {
+                    Some(Ok(ClientMessage::Close(_))) | Some(Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the overflowing device connection is closed"
+        );
+        assert_eq!(penalty_count(&state, phone_ip), 1);
+        assert_eq!(
+            penalty_count(&state, desktop_ip),
+            1,
+            "the receiving PC is not charged"
         );
     }
 }

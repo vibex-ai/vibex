@@ -40,6 +40,16 @@ pub const HELPER_MAX_TIMEOUT: Duration = Duration::from_secs(300);
 /// The largest reply a helper call may ask for.
 pub const HELPER_MAX_OUTPUT_TOKENS: u32 = 32_768;
 
+/// Built-in Agents that support non-interactive one-shot Helper AI execution
+/// via [`HelperTarget::AgentAccount`].
+pub const HELPER_AGENT_ACCOUNT_IDS: &[&str] = &["claude", "codex", "gemini", "opencode"];
+
+/// Returns whether `agent_id` supports one-shot Helper AI execution using its
+/// locally installed CLI account.
+pub fn supports_helper_agent_account(agent_id: &AgentId) -> bool {
+    HELPER_AGENT_ACCOUNT_IDS.contains(&agent_id.as_str())
+}
+
 /// Where a helper call is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]

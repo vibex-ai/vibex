@@ -103,6 +103,9 @@ impl RemoteTransport for CountingTransport {
     fn cursors(&self) -> Vec<RemoteStreamCursor> {
         self.inner.cursors()
     }
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        self.inner.set_replay_timelines(cursors);
+    }
     fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
         self.inner.rpc_gate()
     }
@@ -408,5 +411,102 @@ async fn a_workspace_deletion_removes_its_sessions_from_the_client_catalogue() {
         remaining, expected,
         "no zombie rows of the deleted workspace"
     );
+    harness.stop().await;
+}
+
+fn append_agent_messages(root: &std::path::Path, session: &VibexSessionId, count: usize) {
+    let mut conn = open_database(&root.join("vibex.db")).unwrap();
+    for index in 0..count {
+        vibex_db::TimelineRepository::append(
+            &mut conn,
+            session,
+            vibex_core::TimelineSource::Agent,
+            vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: format!("message {index}"),
+                is_final: true,
+            }),
+            None,
+            None,
+            vibex_core::TimelineRedactionState::None,
+        )
+        .unwrap();
+    }
+}
+
+/// A reconnect against a runtime with `event_replay_v1`: the open timeline's
+/// missed items arrive as live events with no resync, the catalogue position
+/// needs none either, and catching the catalogue up is one small read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_replays_the_open_timeline_and_reads_one_catalogue_delta() {
+    let harness = Harness::start(RemoteDevicePermissionLevel::ReadOnly).await;
+    let rows = harness.seed("replay", 3);
+    append_agent_messages(&harness.root, &rows[0].id, 3);
+    let backend = &harness.backend;
+    assert!(synced(backend).await.full);
+    let full_bytes = harness.calls.lock().unwrap().last().unwrap().1;
+    backend
+        .transport()
+        .set_replay_timelines(vec![vibex_core::RemoteAgentTimelineCursor {
+            session_id: rows[0].id.clone(),
+            after_sequence: 3,
+        }]);
+
+    backend.disconnect().await.unwrap();
+    append_agent_messages(&harness.root, &rows[0].id, 2);
+    harness
+        .manager
+        .rename_session(RenameAgentSessionRequest {
+            session_id: rows[1].id.clone(),
+            title: "Renamed while away".to_string(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let reads_before = harness.calls.lock().unwrap().len();
+    backend.connect().await.unwrap();
+    let mut events = backend.subscribe().unwrap();
+    let mut replayed = Vec::new();
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(800), events.next()).await {
+        match event.unwrap() {
+            Some(BackendEvent::Timeline(live)) => {
+                assert_eq!(live.session_id, rows[0].id);
+                replayed.push(live.sequence);
+            }
+            // The catalogue moved while the client was away, so a `sidebar`
+            // resync is expected; the replayed timeline must not resync.
+            Some(BackendEvent::Lagged {
+                stream: vibex_backend::BackendEventStream::Timeline,
+                ..
+            }) => panic!("a replayed reconnect must not resync the timeline"),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert_eq!(replayed, vec![4, 5]);
+    let delta = synced(backend).await;
+    assert!(!delta.full && delta.sessions_changed);
+    assert!(
+        delta
+            .sessions
+            .iter()
+            .any(|session| session.title == "Renamed while away")
+    );
+    let reads = harness.calls.lock().unwrap()[reads_before..].to_vec();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(kind, _)| kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["list_sessions_since"],
+        "the whole reconnect costs one read"
+    );
+    eprintln!(
+        "reconnect: {} B in one ListSessionsSince delta (a whole read is {full_bytes} B), \
+         {} missed timeline items replayed with the handshake",
+        reads[0].1,
+        replayed.len()
+    );
+
     harness.stop().await;
 }

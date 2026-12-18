@@ -64,6 +64,7 @@ macro_rules! intents {
 intents! {
     // ---- global ---------------------------------------------------------
     OpenCommandPalette => { scope: Global, id: "command_palette", label: label_command_palette, help: help_command_palette },
+    OpenBotNeedsYou => { scope: Global, id: "bot_needs_you", label: label_bot_needs_you, help: help_bot_needs_you },
     ToggleHelp => { scope: Global, id: "help", label: label_help, help: help_help },
     OpenSettings => { scope: Global, id: "open_settings", label: label_open_settings, help: help_open_settings },
     RequestQuit => { scope: Global, id: "quit", label: label_quit, help: help_quit },
@@ -314,6 +315,7 @@ impl Intent {
         matches!(
             self,
             Intent::OpenCommandPalette
+                | Intent::OpenBotNeedsYou
                 | Intent::ToggleHelp
                 | Intent::OpenSettings
                 | Intent::GotoSessions
@@ -334,6 +336,7 @@ impl Intent {
             Intent::ToggleHelp
                 | Intent::OpenSettings
                 | Intent::OpenCommandPalette
+                | Intent::OpenBotNeedsYou
                 | Intent::Back
                 | Intent::FocusNext
                 | Intent::FocusPrevious

@@ -348,7 +348,7 @@ impl ImChannelService {
                     }
                 }
                 TimelinePayload::AgentMessage(message) if message.is_final => {
-                    if is_noop_turn {
+                    if is_noop_turn || vibex_core::is_bot_quiet_reply(&message.text) {
                         let _ = self
                             .finish_live_turn(
                                 &binding,

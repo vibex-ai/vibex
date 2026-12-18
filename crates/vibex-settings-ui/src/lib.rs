@@ -40,7 +40,7 @@ pub use bridge::{
     ArchivedTypeFilter, BrowserProfileSourceItem, BrowserProfileSourcesSnapshot,
     BrowserSettingsSnapshot, ComputerCapabilityRow, ComputerReadinessKind,
     ComputerSettingsSnapshot, ConnectionRowSnapshot, ConnectionRowStatus, ConnectionTransport,
-    ConnectionsProbeSnapshot, ConnectionsSnapshot, HelperAiCatalogSnapshot,
+    ConnectionsProbeSnapshot, ConnectionsSnapshot, HelperAiAgentItem, HelperAiCatalogSnapshot,
     HelperAiGatewayModelItem, HelperAiProviderItem, HelperAiTestSnapshot, ImChannelRow,
     ImChannelsSnapshot, ImPairedIdentityRow, ImRecentSessionOption, ImReplyLanguage,
     ImSessionBindingRow, LocalClientsStatusSnapshot, NAV_GROUPS, OperatorAccessSnapshot,

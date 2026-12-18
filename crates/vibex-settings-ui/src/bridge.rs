@@ -438,13 +438,22 @@ pub struct HelperAiProviderItem {
     pub models: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperAiAgentItem {
+    pub id: String,
+    pub label: String,
+    pub models: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HelperAiCatalogSnapshot {
     pub loaded: bool,
     pub providers_loaded: bool,
+    pub agents_loaded: bool,
     pub gateway_running: bool,
     pub gateway_models: Vec<HelperAiGatewayModelItem>,
     pub providers: Vec<HelperAiProviderItem>,
+    pub agents: Vec<HelperAiAgentItem>,
     pub error: Option<String>,
 }
 
@@ -1321,6 +1330,8 @@ pub enum SettingsCommand {
     SetHelperAiGatewayModel(Option<String>),
     SetHelperAiProviderProfile(Option<String>),
     SetHelperAiProviderModel(Option<String>),
+    SetHelperAiAgentId(Option<String>),
+    SetHelperAiAgentModel(Option<String>),
     SetHelperAiTemperatureTenths(u8),
     SetHelperAiMaxOutputTokens(u32),
     SetHelperAiTimeoutSecs(u16),

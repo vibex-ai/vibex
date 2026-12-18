@@ -688,11 +688,7 @@ fn map_bot_session_row(row: &Row<'_>) -> rusqlite::Result<BotSessionLink> {
 }
 
 fn normalize_home_session_preview(raw: &str) -> Option<String> {
-    let cleaned = raw.replace("[[NEXT]]", " ").replace("[[next]]", " ");
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() || vibex_core::is_bot_quiet_reply(&collapsed) {
-        return None;
-    }
+    let collapsed = vibex_core::sanitize_bot_preview_text(raw)?;
     let mut out = String::new();
     let mut chars = collapsed.chars();
     for _ in 0..96 {
@@ -909,6 +905,14 @@ impl BotSessionRepository {
                                      t.kind = 'user_message'
                                      AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
                                      AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
+                                     AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Routine: %'
+                                     AND NOT (
+                                         LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) LIKE '[From %'
+                                         AND (
+                                             COALESCE(json_extract(t.payload_json, '$.data.text'), '') LIKE '% · authority=owner_routine]%'
+                                             OR COALESCE(json_extract(t.payload_json, '$.data.text'), '') LIKE '% · authority=info_only]%'
+                                         )
+                                     )
                                  )
                                  OR (
                                      t.kind = 'agent_message'
@@ -1007,6 +1011,14 @@ impl BotSessionRepository {
                         t.kind = 'user_message'
                         AND COALESCE(json_extract(t.payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
                         AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
+                        AND LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) NOT LIKE '[From Routine: %'
+                        AND NOT (
+                            LTRIM(COALESCE(json_extract(t.payload_json, '$.data.text'), '')) LIKE '[From %'
+                            AND (
+                                COALESCE(json_extract(t.payload_json, '$.data.text'), '') LIKE '% · authority=owner_routine]%'
+                                OR COALESCE(json_extract(t.payload_json, '$.data.text'), '') LIKE '% · authority=info_only]%'
+                            )
+                        )
                     ) OR (
                         t.kind = 'agent_message'
                         AND COALESCE(json_extract(t.payload_json, '$.data.isFinal'), 1) != 0

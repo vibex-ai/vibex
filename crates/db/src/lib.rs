@@ -9729,7 +9729,18 @@ impl TimelineRepository {
         conn.query_row(
             "
             SELECT COUNT(*) FROM agent_timeline_items
-            WHERE session_id = ?1 AND kind = ?2
+            WHERE session_id = ?1
+                AND kind = ?2
+                AND COALESCE(json_extract(payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
+                AND LTRIM(COALESCE(json_extract(payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
+                AND LTRIM(COALESCE(json_extract(payload_json, '$.data.text'), '')) NOT LIKE '[From Routine: %'
+                AND NOT (
+                    LTRIM(COALESCE(json_extract(payload_json, '$.data.text'), '')) LIKE '[From %'
+                    AND (
+                        COALESCE(json_extract(payload_json, '$.data.text'), '') LIKE '% · authority=owner_routine]%'
+                        OR COALESCE(json_extract(payload_json, '$.data.text'), '') LIKE '% · authority=info_only]%'
+                    )
+                )
             ",
             params![session_id.as_str(), user_message],
             |row| row.get::<_, i64>(0),
@@ -9768,6 +9779,16 @@ impl TimelineRepository {
                 WHERE session_id = ?1
                     AND kind = ?2
                     AND (?3 IS NULL OR sequence < ?3)
+                    AND COALESCE(json_extract(payload_json, '$.data.provenance.kind'), '') != 'system_continuation'
+                    AND LTRIM(COALESCE(json_extract(payload_json, '$.data.text'), '')) NOT LIKE '[From Worker Coordinator · %'
+                    AND LTRIM(COALESCE(json_extract(payload_json, '$.data.text'), '')) NOT LIKE '[From Routine: %'
+                    AND NOT (
+                        LTRIM(COALESCE(json_extract(payload_json, '$.data.text'), '')) LIKE '[From %'
+                        AND (
+                            COALESCE(json_extract(payload_json, '$.data.text'), '') LIKE '% · authority=owner_routine]%'
+                            OR COALESCE(json_extract(payload_json, '$.data.text'), '') LIKE '% · authority=info_only]%'
+                        )
+                    )
                 ORDER BY sequence DESC
                 LIMIT ?4
                 ",

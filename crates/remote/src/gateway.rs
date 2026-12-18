@@ -32,14 +32,14 @@ use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_CAPABILITY_CATALOG_DELTA_V1, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
-    REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
-    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
-    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
-    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
-    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
-    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
-    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_CAPABILITY_CATALOG_DELTA_V1, REMOTE_CAPABILITY_EVENT_REPLAY_V1,
+    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
+    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
+    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
+    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
+    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
+    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
+    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
@@ -53,7 +53,7 @@ use vibex_core::{
     RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2,
     RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
     RemoteWsTicketRequest, RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId,
-    TerminalId, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    TerminalId, TimelineLiveEvent, VibexError, VibexResult, VibexSessionId, WorkspaceId,
     remote_device_capabilities_for_role, remote_device_rpc_capability_requirement,
     remote_device_rpc_target_role, remote_permissions_for_device, remote_permissions_for_level,
     unix_timestamp_ms,
@@ -77,6 +77,7 @@ use super::{
     RemotePairingRouteSource, RemoteRecoverySource, RemoteRequestEnvelope, RemoteResponseEnvelope,
     RemoteServiceConfig, RemoteTrustService, build_router_with_dispatcher,
     file_service_for_workspace, open_migrated_database, remote_timeline_event,
+    replay_agent_timelines,
 };
 
 const DEFAULT_WS_TICKET_TTL_MS: u32 = 30_000;
@@ -1955,13 +1956,28 @@ impl RemoteGateway {
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(request)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
-                Ok(vec![RemoteJsonMessageV2::Control(
-                    RemoteControlMessageV2::Subscribed(update_device_subscriptions(
-                        subscriptions,
-                        request,
-                        &ticket.auth,
-                    )),
-                )])
+                // A replay needs the answer on the session's outbound queue,
+                // the one the pump feeds, so it can be released strictly
+                // after it. The legacy bridge has no such queue: it resyncs.
+                let (accepted, replay) = subscribe_with_replay(
+                    &state,
+                    subscriptions,
+                    request,
+                    &ticket.auth,
+                    session_outbound.is_some(),
+                )
+                .await;
+                let answer =
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(accepted));
+                match (replay, session_outbound) {
+                    (Some(replay), Some(outbound)) => {
+                        let queued = outbound.send(RelayRemoteOutbound::Json(answer)).await;
+                        replay.release();
+                        queued.map_err(|_| gateway_state_error())?;
+                        Ok(Vec::new())
+                    }
+                    _ => Ok(vec![answer]),
+                }
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Attach(request)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
@@ -5212,12 +5228,18 @@ async fn handle_control(
         }
         RemoteControlMessageV2::Pong(_) => {}
         RemoteControlMessageV2::Subscribe(request) => {
-            let accepted = update_device_subscriptions(subscriptions, request, &ticket.auth);
+            let (accepted, replay) =
+                subscribe_with_replay(state, subscriptions, request, &ticket.auth, true).await;
             let _ = send_json(
                 outbound,
                 RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(accepted)),
             )
             .await;
+            // The pump writes to this same queue, so the replay can only
+            // follow the answer.
+            if let Some(replay) = replay {
+                replay.release();
+            }
         }
         RemoteControlMessageV2::Attach(request) => {
             let action = match request.kind {
@@ -5437,6 +5459,49 @@ pub struct GatewaySubscriptions {
     /// The client's hello advertised `sidebar_event_payload_v1`. Every other
     /// connection gets `sidebar` events without a payload, as it always did.
     sidebar_event_payload: bool,
+    /// Hands replayed timeline items to this connection's timeline pump, so
+    /// they are numbered in the same `agent_session` sequence as live events.
+    /// `None` while no pump runs (no agent sessions, or no read grant).
+    timeline_replay: Option<mpsc::UnboundedSender<ReplayBatch>>,
+    /// Live events of the sessions a replay is reading, held back by the
+    /// pump until the replay batch is released after `Subscribed`.
+    replay_hold: Option<ReplayHold>,
+    /// Numbers holds, so the pump ends only the hold of the batch it sends.
+    next_replay_id: u64,
+}
+
+/// A released replay: the hold it ends, and its rows.
+type ReplayBatch = (u64, Vec<TimelineLiveEvent>);
+
+/// What the timeline pump holds while a replay is read.
+#[derive(Default)]
+struct ReplayHold {
+    /// The replay whose release ends this hold. A replay that starts while
+    /// an earlier one is still on its way to the pump joins its hold and
+    /// takes over its id: the hold then ends with the later batch.
+    id: u64,
+    sessions: HashSet<VibexSessionId>,
+    held: Vec<TimelineLiveEvent>,
+    /// The live receiver lagged while holding: what was held is not whole,
+    /// and the lag resync goes out after the replay, not ahead of
+    /// `Subscribed`.
+    lagged: bool,
+}
+
+/// A replay read and ready to go, released only once the `Subscribed` answer
+/// is on the connection's outbound queue.
+pub(crate) struct PendingReplay {
+    pump: mpsc::UnboundedSender<ReplayBatch>,
+    id: u64,
+    events: Vec<TimelineLiveEvent>,
+}
+
+impl PendingReplay {
+    /// Hands the batch (possibly empty) to the pump, which also ends the hold
+    /// on the replayed sessions' live events, unless a later replay joined it.
+    fn release(self) {
+        let _ = self.pump.send((self.id, self.events));
+    }
 }
 
 impl GatewaySubscriptions {
@@ -5481,6 +5546,133 @@ fn update_device_subscriptions(
         request.cursors.clear();
     }
     update_subscriptions(subscriptions, request, auth.permission_level)
+}
+
+/// Applies a subscription and answers what its `replay` cursors ask for
+/// (`event_replay_v1`).
+///
+/// Without `replay` this is [`update_device_subscriptions`]: every topic the
+/// client held a cursor for is answered with `ResyncRequired`. With it:
+/// - `agent_session` is not resynced only when the client named the sessions
+///   it holds (`timelines` not empty) and at least one is in scope. Each such
+///   session gets the items it gained after its cursor, through the
+///   connection's timeline pump, as ordinary live events. A position the
+///   server cannot answer whole (see [`replay_agent_timelines`]) gets one
+///   `ResyncRequired` with [`vibex_core::REMOTE_REPLAY_OUT_OF_RANGE`]. Without
+///   timelines the handoff resync stays: nothing else would tell the client.
+/// - `sidebar` is not resynced only when the client's catalogue revision is
+///   the current one. Behind it, the handoff resync stays, so a client whose
+///   route changed under it (Auto) still learns to read `ListSessionsSince`;
+///   outside the change log it is answered with an out-of-range resync.
+/// - Other topics keep their resync: they carry no replayable state.
+///
+/// Ordering: the replayed sessions' live events are held by the pump from
+/// before the subscription takes effect until the batch is released, and the
+/// batch is released (by the caller, through [`PendingReplay::release`]) only
+/// after `Subscribed` is on the same outbound queue. So the client sees the
+/// answer, then the replay, then the live events that followed it. The
+/// out-of-range answers travel in `Subscribed` itself.
+async fn subscribe_with_replay(
+    state: &GatewayState,
+    subscriptions: &Arc<Mutex<GatewaySubscriptions>>,
+    mut request: RemoteSubscribeRequestV2,
+    auth: &RemoteAuthContext,
+    can_order: bool,
+) -> (RemoteSubscriptionAcceptedV2, Option<PendingReplay>) {
+    let replay = request.replay.take();
+    let wants_timeline = request.topics.iter().any(|topic| topic == "agent_session");
+    // Hold the named sessions' live events before the subscription can start
+    // forwarding them.
+    let pump = replay
+        .as_ref()
+        .filter(|replay| can_order && wants_timeline && !replay.timelines.is_empty())
+        .and_then(|replay| {
+            let mut active = subscriptions.lock().ok()?;
+            let pump = active.timeline_replay.clone()?;
+            active.next_replay_id = active.next_replay_id.wrapping_add(1);
+            let id = active.next_replay_id;
+            // An earlier replay's batch may still be on its way to the pump:
+            // its hold is kept (what it holds must still follow that batch)
+            // and now ends with this one.
+            let hold = active.replay_hold.get_or_insert_with(ReplayHold::default);
+            hold.id = id;
+            hold.sessions.extend(
+                replay
+                    .timelines
+                    .iter()
+                    .map(|cursor| cursor.session_id.clone()),
+            );
+            Some((pump, id))
+        });
+    let mut accepted = update_device_subscriptions(subscriptions, request, auth);
+    let Some(replay) = replay else {
+        return (accepted, None);
+    };
+    let subscribed = |topic: &str| accepted.topics.iter().any(|accepted| accepted == topic);
+    let timeline = subscribed("agent_session");
+    let sidebar = subscribed("sidebar");
+    let catalog = state.dispatcher.catalog_log();
+    let catalog_current = replay.catalog.is_some_and(|cursor| {
+        cursor.catalog_epoch == catalog.epoch() && cursor.revision == catalog.revision()
+    });
+    let catalog_in_range = replay.catalog.is_some_and(|cursor| {
+        catalog_current || catalog.answers_delta(cursor.catalog_epoch, cursor.revision)
+    });
+    let cursors = subscriptions
+        .lock()
+        .map(|subscriptions| {
+            replay
+                .timelines
+                .iter()
+                .filter(|cursor| subscriptions.wants_timeline_session(&cursor.session_id))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let replaying = timeline && !cursors.is_empty() && pump.is_some();
+    let out_of_range = |domain: &str| RemoteResyncRequired {
+        domain: domain.to_string(),
+        generation: state.session_epoch,
+        reason: vibex_core::REMOTE_REPLAY_OUT_OF_RANGE.to_string(),
+        authoritative_operation: domain.to_string(),
+    };
+    accepted.resync_required.retain(|resync| {
+        resync.generation == 0
+            || !((replaying && resync.domain == "agent_session")
+                || (catalog_current && resync.domain == "sidebar"))
+    });
+    if sidebar
+        && replay.catalog.is_some()
+        && !catalog_in_range
+        && !accepted
+            .resync_required
+            .iter()
+            .any(|resync| resync.domain == "sidebar")
+    {
+        accepted.resync_required.push(out_of_range("sidebar"));
+    }
+    let manager = state.dispatcher.state.agent_manager.clone();
+    let pending = match (replaying, manager, pump) {
+        (true, Some(manager), Some((pump, id))) => {
+            let replay = replay_agent_timelines(&manager, &cursors).await;
+            if replay.out_of_range {
+                accepted.resync_required.push(out_of_range("agent_session"));
+            }
+            Some(PendingReplay {
+                pump,
+                id,
+                events: replay.events,
+            })
+        }
+        // Nothing to replay: end any hold right away, so held events flow.
+        (_, _, Some((pump, id))) => Some(PendingReplay {
+            pump,
+            id,
+            events: Vec::new(),
+        }),
+        _ => None,
+    };
+    (accepted, pending)
 }
 
 fn update_subscriptions(
@@ -5687,14 +5879,77 @@ fn spawn_timeline_events(
     };
     let mut events = agent_manager.subscribe();
     let generation = state.session_epoch;
+    let (replay_sender, mut replayed) = mpsc::unbounded_channel::<ReplayBatch>();
+    if let Ok(mut subscriptions) = subscriptions.lock() {
+        subscriptions.timeline_replay = Some(replay_sender);
+    }
     tokio::spawn(async move {
         let mut domain_sequence = 0_u64;
         loop {
-            match events.recv().await {
+            let received = tokio::select! {
+                biased;
+                Some((id, batch)) = replayed.recv() => {
+                    // The replay, then what was held while it was read. A
+                    // hold a later replay joined stays until that one's
+                    // batch: its rows then follow both.
+                    let (held, lagged) = subscriptions
+                        .lock()
+                        .ok()
+                        .and_then(|mut subscriptions| {
+                            subscriptions
+                                .replay_hold
+                                .take_if(|hold| hold.id == id)
+                        })
+                        .map(|hold| (hold.held, hold.lagged))
+                        .unwrap_or_default();
+                    let held = held_after_replay(&batch, held);
+                    for event in batch.into_iter().chain(held) {
+                        let wanted = subscriptions
+                            .lock()
+                            .map(|subscriptions| {
+                                subscriptions.wants_timeline_session(&event.session_id)
+                            })
+                            .unwrap_or(false);
+                        let Ok(event) = remote_timeline_event(event) else {
+                            continue;
+                        };
+                        if wanted
+                            && send_json(
+                                &outbound,
+                                RemoteJsonMessageV2::Event(timeline_domain_event(
+                                    event,
+                                    generation,
+                                    &mut domain_sequence,
+                                )),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if lagged
+                        && send_json(&outbound, timeline_lag_resync(generation))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                received = events.recv() => received,
+            };
+            match received {
                 Ok(event) => {
                     let wanted = subscriptions
                         .lock()
-                        .map(|subscriptions| {
+                        .map(|mut subscriptions| {
+                            if let Some(hold) = subscriptions.replay_hold.as_mut()
+                                && hold.sessions.contains(&event.session_id)
+                            {
+                                hold.held.push(event.clone());
+                                return false;
+                            }
                             subscriptions.wants_timeline_session(&event.session_id)
                         })
                         .unwrap_or(false);
@@ -5714,23 +5969,71 @@ fn spawn_timeline_events(
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = send_json(
-                        &outbound,
-                        RemoteJsonMessageV2::Control(RemoteControlMessageV2::ResyncRequired(
-                            RemoteResyncRequired {
-                                domain: "agent_session".to_string(),
-                                generation,
-                                reason: "live event queue lagged".to_string(),
-                                authoritative_operation: "agent_session".to_string(),
-                            },
-                        )),
-                    )
-                    .await;
+                    // While a replay is read, the resync waits for it: it
+                    // must not reach the client ahead of `Subscribed`.
+                    let holding = subscriptions
+                        .lock()
+                        .ok()
+                        .and_then(|mut subscriptions| {
+                            subscriptions
+                                .replay_hold
+                                .as_mut()
+                                .map(|hold| hold.lagged = true)
+                        })
+                        .is_some();
+                    if !holding {
+                        let _ = send_json(&outbound, timeline_lag_resync(generation)).await;
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     })
+}
+
+fn timeline_lag_resync(generation: u64) -> RemoteJsonMessageV2 {
+    RemoteJsonMessageV2::Control(RemoteControlMessageV2::ResyncRequired(
+        RemoteResyncRequired {
+            domain: "agent_session".to_string(),
+            generation,
+            reason: "live event queue lagged".to_string(),
+            authoritative_operation: "agent_session".to_string(),
+        },
+    ))
+}
+
+/// The live events held during a replay that still need to go after it.
+///
+/// Only a session's newest row changes in place, so a held row below the
+/// newest replayed one is already in the batch. Of the rows left, only the
+/// last version of each is kept (it is the newest write), and a newest
+/// replayed row the client is about to receive unchanged is not sent twice.
+fn held_after_replay(
+    batch: &[TimelineLiveEvent],
+    held: Vec<TimelineLiveEvent>,
+) -> Vec<TimelineLiveEvent> {
+    let mut newest = HashMap::<&VibexSessionId, &TimelineLiveEvent>::new();
+    for event in batch {
+        let entry = newest.entry(&event.session_id).or_insert(event);
+        if event.sequence >= entry.sequence {
+            *entry = event;
+        }
+    }
+    let mut seen = HashSet::<(VibexSessionId, i64)>::new();
+    let mut kept = held
+        .into_iter()
+        .rev()
+        .filter(|event| seen.insert((event.session_id.clone(), event.sequence)))
+        .filter(|event| match newest.get(&event.session_id) {
+            None => true,
+            Some(replayed) => {
+                event.sequence > replayed.sequence
+                    || (event.sequence == replayed.sequence && event.item != replayed.item)
+            }
+        })
+        .collect::<Vec<_>>();
+    kept.reverse();
+    kept
 }
 
 fn timeline_domain_event(
@@ -7911,6 +8214,7 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
         REMOTE_CAPABILITY_CATALOG_DELTA_V1,
         REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
+        REMOTE_CAPABILITY_EVENT_REPLAY_V1,
     ]
     .into_iter()
     .map(str::to_string)
@@ -8327,6 +8631,7 @@ mod tests {
                 topics: topics.clone(),
                 session_ids: None,
                 cursors: Vec::new(),
+                replay: None,
             },
             RemoteDevicePermissionLevel::ReadOnly,
         );
@@ -8351,6 +8656,7 @@ mod tests {
                 topics,
                 session_ids: None,
                 cursors: Vec::new(),
+                replay: None,
             },
             RemoteDevicePermissionLevel::FullControl,
         );
@@ -8370,6 +8676,7 @@ mod tests {
                 topics: vec!["agent_session".to_string()],
                 session_ids: Some(vec![session.clone()]),
                 cursors: Vec::new(),
+                replay: None,
             },
             RemoteDevicePermissionLevel::FullControl,
         );
@@ -8387,6 +8694,7 @@ mod tests {
                 topics: vec!["agent_notification".to_string()],
                 session_ids: Some(Vec::new()),
                 cursors: Vec::new(),
+                replay: None,
             },
             RemoteDevicePermissionLevel::FullControl,
         );
@@ -9160,6 +9468,7 @@ mod tests {
                             .collect(),
                         session_ids: None,
                         cursors: Vec::new(),
+                        replay: None,
                     },
                 )),
                 &subs,
@@ -10223,6 +10532,7 @@ mod tests {
                     topics: vec!["sidebar".to_string()],
                     session_ids: Some(Vec::new()),
                     cursors: Vec::new(),
+                    replay: None,
                 }),
             )))
             .await
@@ -14181,7 +14491,9 @@ mod tests {
                     && row.device_id.as_ref() == Some(&auth.device_id)
             })
             .count();
-        assert!(failures >= 1);
+        // Read as soon as the close arrived: the failure is written before the
+        // socket is told to close, so it is already there.
+        assert!(failures >= 1, "the close overtook its auth-failure audit");
         gateway.stop().await.unwrap();
     }
 
@@ -14251,5 +14563,485 @@ mod tests {
         // Dropping the session writes its reads.
         drop(attachments);
         wait_for_device_reads(&database_path, 5).await;
+    }
+
+    /// A gateway over a real agent store, one Relay connection with live
+    /// pumps, and one root session holding `items` stored timeline rows.
+    struct ReplayFixture {
+        _directory: tempfile::TempDir,
+        gateway: RemoteGateway,
+        db_path: PathBuf,
+        ctx: RelayRemoteHandshakeContext,
+        client: RemoteAuthProof,
+        subs: Arc<Mutex<GatewaySubscriptions>>,
+        outbound: mpsc::Sender<RelayRemoteOutbound>,
+        frames: mpsc::Receiver<RelayRemoteOutbound>,
+        _tasks: Arc<GatewayEventTasks>,
+        session: VibexSessionId,
+    }
+
+    impl ReplayFixture {
+        async fn new(items: usize, bytes: usize) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let db_path = directory.path().join("gateway.db");
+            let mut connection = open_migrated_database(&db_path).unwrap();
+            apply_migrations(&mut connection).unwrap();
+            let root = directory.path().join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            let (project, workspace) = vibex_db::WorkspaceRepository::ensure(
+                &connection,
+                root.to_str().unwrap(),
+                vibex_core::WorkspaceMode::CurrentCheckout,
+            )
+            .unwrap();
+            let session = vibex_core::AgentSession {
+                id: VibexSessionId::new(),
+                title: "replay".to_string(),
+                project_id: project.id,
+                workspace_id: workspace.id,
+                workspace_root: workspace.root_path,
+                workspace_mode: workspace.mode,
+                agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+                state: vibex_core::AgentSessionState::Idle,
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                last_message_at_ms: 1,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            };
+            vibex_db::SessionRepository::insert(&connection, &session).unwrap();
+            for index in 0..items {
+                vibex_db::TimelineRepository::append(
+                    &mut connection,
+                    &session.id,
+                    vibex_core::TimelineSource::Agent,
+                    vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: format!("{index:04}{}", "x".repeat(bytes)),
+                        is_final: true,
+                    }),
+                    None,
+                    None,
+                    vibex_core::TimelineRedactionState::None,
+                )
+                .unwrap();
+            }
+            drop(connection);
+            let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+            let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+            config.service.enabled = true;
+            let dispatcher = RemoteDispatcher::with_agent_manager(config.service.clone(), manager);
+            let gateway = RemoteGateway::new(
+                config,
+                dispatcher,
+                &db_path,
+                directory.path().join("identity.json"),
+            );
+            let public = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(PublicKey::from(&StaticSecret::random_from_rng(OsRng)).as_bytes());
+            let client = pair_test_device(
+                &db_path,
+                RemoteDevicePermissionLevel::FullControl,
+                Some(public.clone()),
+            );
+            let ctx = gateway
+                .relay_handshake_context(&client.device_id, &public, "https://relay.example")
+                .unwrap();
+            let subs = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+            let (outbound, frames, tasks) = gateway.relay_outbound(&ctx, subs.clone()).unwrap();
+            Self {
+                _directory: directory,
+                gateway,
+                db_path,
+                ctx,
+                client,
+                subs,
+                outbound,
+                frames,
+                _tasks: tasks,
+                session: session.id,
+            }
+        }
+
+        async fn subscribe(
+            &mut self,
+            cursors: Vec<vibex_core::RemoteStreamCursor>,
+            replay: Option<vibex_core::RemoteReplayCursors>,
+        ) -> RemoteSubscriptionAcceptedV2 {
+            let answer = self
+                .gateway
+                .relay_process_json(
+                    &self.ctx,
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(
+                        RemoteSubscribeRequestV2 {
+                            subscription_id: "replay".to_string(),
+                            topics: vec!["agent_session".to_string(), "sidebar".to_string()],
+                            session_ids: None,
+                            cursors,
+                            replay,
+                        },
+                    )),
+                    &self.subs,
+                    Some(&self.client),
+                    Some(&self.outbound),
+                    &mut RelayAttachmentTasks::default(),
+                )
+                .await
+                .unwrap();
+            match answer.as_slice() {
+                [RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(accepted))] => {
+                    accepted.clone()
+                }
+                // A replaying answer is queued on the session's outbound
+                // queue, and nothing of the replay may come before it.
+                [] => loop {
+                    let frame = tokio::time::timeout(Duration::from_secs(5), self.frames.recv())
+                        .await
+                        .expect("the subscription answer is queued")
+                        .unwrap();
+                    match frame {
+                        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                            RemoteControlMessageV2::Subscribed(accepted),
+                        )) => break accepted,
+                        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) => {
+                            assert_ne!(event.channel, "agent_session", "replay before the answer");
+                        }
+                        _ => {}
+                    }
+                },
+                other => panic!("expected a subscription answer, got {other:?}"),
+            }
+        }
+
+        fn live_item(&self, sequence: i64, text: &str) -> vibex_core::TimelineItem {
+            let payload =
+                vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: text.to_string(),
+                    is_final: false,
+                });
+            vibex_core::TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: self.session.clone(),
+                sequence,
+                timestamp_ms: 1,
+                source: vibex_core::TimelineSource::Agent,
+                kind: payload.kind(),
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: Default::default(),
+                payload,
+            }
+        }
+
+        /// The timeline sequences this connection was sent, in order, until
+        /// the stream stays quiet.
+        async fn replayed(&mut self) -> Vec<i64> {
+            let mut sequences = Vec::new();
+            while let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(300), self.frames.recv()).await
+            {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = frame
+                    && event.channel == "agent_session"
+                {
+                    let live: TimelineLiveEvent =
+                        serde_json::from_value(event.payload.unwrap()).unwrap();
+                    assert_eq!(live.session_id, self.session);
+                    sequences.push(live.sequence);
+                }
+            }
+            sequences
+        }
+
+        fn timeline_replay(&self, after_sequence: i64) -> vibex_core::RemoteReplayCursors {
+            vibex_core::RemoteReplayCursors {
+                timelines: vec![vibex_core::RemoteAgentTimelineCursor {
+                    session_id: self.session.clone(),
+                    after_sequence,
+                }],
+                catalog: None,
+            }
+        }
+    }
+
+    fn handoff_cursors(generation: u64) -> Vec<vibex_core::RemoteStreamCursor> {
+        ["agent_session", "sidebar"]
+            .into_iter()
+            .map(|domain| vibex_core::RemoteStreamCursor {
+                domain: domain.to_string(),
+                generation,
+                cursor: 7,
+            })
+            .collect()
+    }
+
+    fn resync_reasons(accepted: &RemoteSubscriptionAcceptedV2) -> Vec<(String, String)> {
+        accepted
+            .resync_required
+            .iter()
+            .map(|resync| (resync.domain.clone(), resync.reason.clone()))
+            .collect()
+    }
+
+    /// A resubscription that says where it stopped gets the items it missed
+    /// as live events instead of a resync; one that does not (an older
+    /// client) is answered exactly as before.
+    #[tokio::test]
+    async fn a_resubscription_in_range_is_replayed_instead_of_resynced() {
+        let mut fixture = ReplayFixture::new(5, 64).await;
+        assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_EVENT_REPLAY_V1.to_string()));
+
+        // An older client: handoff cursors, no replay.
+        let old = fixture.subscribe(handoff_cursors(3), None).await;
+        let reasons = resync_reasons(&old);
+        assert!(reasons.iter().any(|(domain, _)| domain == "agent_session"));
+        assert!(reasons.iter().any(|(domain, _)| domain == "sidebar"));
+        assert!(fixture.replayed().await.is_empty());
+
+        // A replaying client in range: no timeline resync, the missed items
+        // arrive in order on the live stream.
+        let catalog = fixture.gateway.inner.catalog.clone();
+        let mut replay = fixture.timeline_replay(2);
+        replay.catalog = Some(vibex_core::RemoteCatalogCursor {
+            catalog_epoch: catalog.epoch(),
+            revision: catalog.revision(),
+        });
+        let accepted = fixture.subscribe(handoff_cursors(3), Some(replay)).await;
+        assert!(accepted.resync_required.is_empty(), "{:?}", accepted);
+        assert_eq!(fixture.replayed().await, vec![3, 4, 5]);
+
+        // Nothing missed: nothing sent, nothing resynced.
+        let accepted = fixture
+            .subscribe(Vec::new(), Some(fixture.timeline_replay(5)))
+            .await;
+        assert!(accepted.resync_required.is_empty());
+        assert!(fixture.replayed().await.is_empty());
+        let _ = &fixture.db_path;
+    }
+
+    /// A replay that names no timeline keeps the `agent_session` handoff
+    /// resync (nothing else would tell the client it missed something), and a
+    /// catalogue position behind the current revision keeps the `sidebar` one
+    /// (a client whose route changed under it reads the delta on that cue).
+    #[tokio::test]
+    async fn a_replay_that_names_nothing_keeps_the_handoff_resyncs() {
+        let mut fixture = ReplayFixture::new(2, 64).await;
+        let catalog = fixture.gateway.inner.catalog.clone();
+        let cursor = |revision| vibex_core::RemoteCatalogCursor {
+            catalog_epoch: catalog.epoch(),
+            revision,
+        };
+        let current = vibex_core::RemoteReplayCursors {
+            timelines: Vec::new(),
+            catalog: Some(cursor(catalog.revision())),
+        };
+        let accepted = fixture.subscribe(handoff_cursors(3), Some(current)).await;
+        assert_eq!(
+            resync_reasons(&accepted)
+                .into_iter()
+                .map(|(domain, _)| domain)
+                .collect::<Vec<_>>(),
+            vec!["agent_session".to_string()],
+            "the current catalogue needs no resync; the timeline does"
+        );
+
+        let held = catalog.revision();
+        fixture.gateway.publish_workspaces_changed().unwrap();
+        let behind = vibex_core::RemoteReplayCursors {
+            timelines: fixture.timeline_replay(2).timelines,
+            catalog: Some(cursor(held)),
+        };
+        let accepted = fixture.subscribe(handoff_cursors(3), Some(behind)).await;
+        let reasons = resync_reasons(&accepted);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(reasons[0].0, "sidebar");
+        assert_ne!(reasons[0].1, vibex_core::REMOTE_REPLAY_OUT_OF_RANGE);
+    }
+
+    /// Live events of a session being replayed wait for the replay: the
+    /// client sees the replayed rows, then the held ones newer than (or
+    /// replacing) the newest replayed row, never a jump ahead of them.
+    #[tokio::test]
+    async fn live_events_of_a_replayed_session_wait_for_the_replay() {
+        let mut fixture = ReplayFixture::new(5, 64).await;
+        let accepted = fixture.subscribe(Vec::new(), None).await;
+        assert!(accepted.resync_required.is_empty());
+        let manager = fixture
+            .gateway
+            .inner
+            .dispatcher
+            .state
+            .agent_manager
+            .clone()
+            .unwrap();
+        let pump = {
+            let mut subs = fixture.subs.lock().unwrap();
+            subs.replay_hold = Some(ReplayHold {
+                id: 7,
+                sessions: [fixture.session.clone()].into_iter().collect(),
+                held: Vec::new(),
+                lagged: false,
+            });
+            subs.timeline_replay.clone().unwrap()
+        };
+        // Arrive while the replay is read: an older row, the newest row
+        // changed in place, and a new row.
+        for (sequence, text) in [(3, "old"), (5, "tail, newer"), (6, "new")] {
+            manager
+                .publish_external_timeline_item(fixture.live_item(sequence, text))
+                .unwrap();
+        }
+        assert!(fixture.replayed().await.is_empty(), "held until released");
+        let replayed = (3..=5)
+            .map(|sequence| TimelineLiveEvent {
+                session_id: fixture.session.clone(),
+                sequence,
+                item: fixture.live_item(sequence, "replayed"),
+            })
+            .collect();
+        // An earlier replay this hold was joined to ends nothing.
+        PendingReplay {
+            pump: pump.clone(),
+            id: 6,
+            events: Vec::new(),
+        }
+        .release();
+        assert!(
+            fixture.replayed().await.is_empty(),
+            "held until its own batch"
+        );
+        assert!(fixture.subs.lock().unwrap().replay_hold.is_some());
+        PendingReplay {
+            pump,
+            id: 7,
+            events: replayed,
+        }
+        .release();
+        assert_eq!(fixture.replayed().await, vec![3, 4, 5, 5, 6]);
+        assert!(fixture.subs.lock().unwrap().replay_hold.is_none());
+    }
+
+    /// Of the held rows, only the last version of each goes after the replay,
+    /// and a newest replayed row that did not change is not sent again.
+    #[tokio::test]
+    async fn held_rows_after_a_replay_are_deduplicated() {
+        let fixture = ReplayFixture::new(0, 64).await;
+        let event = |item: vibex_core::TimelineItem| TimelineLiveEvent {
+            session_id: item.session_id.clone(),
+            sequence: item.sequence,
+            item,
+        };
+        let tail = fixture.live_item(5, "tail");
+        let mut tail_newer = tail.clone();
+        tail_newer.payload =
+            vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "tail, newer".to_string(),
+                is_final: false,
+            });
+        let batch = vec![event(fixture.live_item(4, "row")), event(tail.clone())];
+
+        // The tail changed after the read, then back: its last version is
+        // what the replay already carries.
+        let held = vec![
+            event(fixture.live_item(3, "old")),
+            event(tail_newer.clone()),
+            event(tail.clone()),
+            event(fixture.live_item(6, "new")),
+        ];
+        let kept = held_after_replay(&batch, held);
+        assert_eq!(
+            kept.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // The tail changed after the read: only its newest version follows.
+        let held = vec![event(tail.clone()), event(tail_newer.clone())];
+        let kept = held_after_replay(&batch, held);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].item, tail_newer);
+
+        // A session the replay did not carry keeps all of its rows.
+        assert_eq!(held_after_replay(&[], vec![event(tail.clone())]).len(), 1);
+    }
+
+    /// A position the server cannot answer whole is resynced, with the
+    /// out-of-range reason, in the subscription answer itself.
+    #[tokio::test]
+    async fn a_resubscription_out_of_range_is_resynced() {
+        let mut fixture = ReplayFixture::new(8, 40 * 1024).await;
+        let out_of_range = (
+            "agent_session".to_string(),
+            vibex_core::REMOTE_REPLAY_OUT_OF_RANGE.to_string(),
+        );
+
+        // Too large to replay whole: nothing is sent.
+        let accepted = fixture
+            .subscribe(Vec::new(), Some(fixture.timeline_replay(0)))
+            .await;
+        assert_eq!(resync_reasons(&accepted), vec![out_of_range.clone()]);
+        assert!(fixture.replayed().await.is_empty());
+
+        // Past the stored end (the history was rewritten).
+        let accepted = fixture
+            .subscribe(Vec::new(), Some(fixture.timeline_replay(40)))
+            .await;
+        assert_eq!(resync_reasons(&accepted), vec![out_of_range]);
+
+        // A catalogue position from another epoch is resynced too.
+        let replay = vibex_core::RemoteReplayCursors {
+            timelines: Vec::new(),
+            catalog: Some(vibex_core::RemoteCatalogCursor {
+                catalog_epoch: fixture.gateway.inner.catalog.epoch().wrapping_add(1),
+                revision: 0,
+            }),
+        };
+        let accepted = fixture.subscribe(Vec::new(), Some(replay)).await;
+        assert_eq!(
+            resync_reasons(&accepted),
+            vec![(
+                "sidebar".to_string(),
+                vibex_core::REMOTE_REPLAY_OUT_OF_RANGE.to_string()
+            )]
+        );
+
+        // A session outside the subscription's scope is not replayed.
+        let accepted = fixture
+            .gateway
+            .relay_process_json(
+                &fixture.ctx,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(
+                    RemoteSubscribeRequestV2 {
+                        subscription_id: "scoped".to_string(),
+                        topics: vec!["agent_session".to_string()],
+                        session_ids: Some(Vec::new()),
+                        cursors: Vec::new(),
+                        replay: Some(fixture.timeline_replay(6)),
+                    },
+                )),
+                &fixture.subs,
+                Some(&fixture.client),
+                Some(&fixture.outbound),
+                &mut RelayAttachmentTasks::default(),
+            )
+            .await
+            .unwrap();
+        // The answer went to the session's outbound queue, ahead of anything
+        // the (empty) replay could have sent.
+        assert!(accepted.is_empty());
+        let answer = tokio::time::timeout(Duration::from_secs(5), fixture.frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            answer,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Subscribed(accepted)
+            )) if accepted.resync_required.is_empty()
+        ));
+        assert!(fixture.replayed().await.is_empty());
     }
 }

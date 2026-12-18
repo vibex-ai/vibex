@@ -28,6 +28,7 @@ mod pairing;
 mod phone_control;
 mod platform;
 mod refresh_policy;
+mod remote_cache;
 mod runtime;
 mod runtime_prefs;
 mod session;

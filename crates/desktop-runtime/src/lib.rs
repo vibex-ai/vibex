@@ -22,8 +22,10 @@ mod first_start;
 mod fixture;
 mod forge;
 pub mod forge_ci;
+pub mod forge_policy_file;
 pub mod forge_review;
 mod forge_watcher;
+pub mod forge_webhook;
 pub mod forge_workflow;
 pub mod helper_ai;
 mod home_lock;
@@ -113,7 +115,13 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
-pub use forge_watcher::{RepoWatcherTickReport, poll_steward_repos_once};
+pub use forge_watcher::{
+    RepoWatcherTickReport, StewardIngestReport, ingest_steward_events, poll_steward_repos_once,
+};
+pub use forge_webhook::{
+    ForgeWebhookOutcome, ForgeWebhookProvider, ForgeWebhookRequest, ForgeWebhookSecrets,
+    ForgeWebhookStatus, handle_forge_webhook, hmac_sha256_hex,
+};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_limit_notices::AgentLimitNoticeTracker;
@@ -1179,7 +1187,11 @@ impl WorkspaceHandle {
 
     pub fn rename_project(&self, project_id: &ProjectId, name: &str) -> VibexResult<ProjectRecord> {
         let mut connection = open_database(&self.db_path)?;
-        WorkspaceRepository::rename_project(&mut connection, project_id, name)
+        let project = WorkspaceRepository::rename_project(&mut connection, project_id, name)?;
+        // A rename from this shell reaches paired clients the way a remote
+        // `RenameProject` does: as a workspace-list change in their catalogue.
+        let _ = self.remote_gateway.publish_workspaces_changed();
+        Ok(project)
     }
 
     pub fn delete_project(&self, project_id: &ProjectId) -> VibexResult<()> {
@@ -5813,6 +5825,23 @@ impl DesktopRuntime {
     /// idempotent write ledger, two-tier session links, and Bot handoff).
     pub fn forge(&self) -> ForgeHandle {
         self.forge.clone()
+    }
+
+    /// Verifies and ingests one real-time inbound Forge webhook (GitHub, GitLab,
+    /// or Forgejo/Gitea) directly into this runtime's Repo Steward pipeline.
+    pub async fn ingest_forge_webhook(
+        &self,
+        secrets: &ForgeWebhookSecrets,
+        req: ForgeWebhookRequest,
+    ) -> VibexResult<ForgeWebhookOutcome> {
+        forge_webhook::handle_forge_webhook(
+            &self.forge,
+            &self.bots,
+            secrets,
+            req,
+            unix_timestamp_ms(),
+        )
+        .await
     }
 
     /// Starts serving Vibex-use tool calls for one shell.

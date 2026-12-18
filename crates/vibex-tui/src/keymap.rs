@@ -495,6 +495,12 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
     ),
     binding(
         Scope::Global,
+        Chord::new(KeyCode::Char('n'), KeyModifiers::ALT),
+        Intent::OpenBotNeedsYou,
+        |strings| Intent::OpenBotNeedsYou.label(strings),
+    ),
+    binding(
+        Scope::Global,
         Chord::plain(KeyCode::Char('?')),
         Intent::ToggleHelp,
         |strings| strings.row_contextual_help(),

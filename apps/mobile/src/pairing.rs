@@ -1060,6 +1060,8 @@ impl PairingService {
 
     /// Removes a saved runtime; the page asks for confirmation first.
     fn remove_host(&self, host_id: &str) {
+        // What the phone kept of this runtime's sessions goes with it.
+        crate::remote_cache::RemoteCache::remove_host(host_id);
         let result = self.store.remove(host_id);
         if self
             .last_host_id()

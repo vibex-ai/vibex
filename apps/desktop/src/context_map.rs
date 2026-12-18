@@ -670,6 +670,7 @@ pub fn build_session_context_map(
                 if !notice.is_runtime_startup()
                     && !item.provider_correlation_id.as_deref().is_some_and(|id| {
                         id.starts_with(vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX)
+                            || id.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX)
                     }) =>
             {
                 let tokens = estimate_text_tokens(&notice.message);

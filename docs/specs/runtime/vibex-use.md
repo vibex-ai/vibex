@@ -21,8 +21,8 @@ fn response_delivered(&self, actor: &VibexUseActor, tool: VibexUseTool, response
     -> VibexResult<()>;
 ```
 
-`VibexUseTool::ALL` defines 45 tools (`crates/core/src/vibex_use.rs`). Keep schemas and service dispatch in sync; the
-live capability snapshot (and `is_bot_only()` for persistent Bot sessions) determines availability.
+`VibexUseTool::ALL` defines the shared MCP catalogue (`crates/core/src/vibex_use.rs`). Keep schemas and service dispatch in sync; the
+live capability snapshot (`is_bot_only()` for persistent Bot sessions and `is_bot_home_only()` for the Bot's pinned main session) determines availability.
 
 | Surface | Tools |
 | --- | --- |
@@ -33,7 +33,7 @@ live capability snapshot (and `is_bot_only()` for persistent Bot sessions) deter
 | Presentation & reactions (6) | `vibex_list_groups`, `vibex_create_group`, `vibex_update_group`, `vibex_present_group`, `vibex_dissolve_group`, `vibex_react` |
 | Session & intelligent UI (5) | `vibex_set_session_title`, `vibex_predict_input`, `vibex_render_ui`, `vibex_update_ui`, `vibex_render_html` |
 | Compute worker (3) | `vibex_remote_exec`, `vibex_remote_job`, `vibex_remote_job_cancel` — offered only while a human-enabled compute worker is connected (`remoteExecAvailable`), or the session already has jobs (`remoteJobsAvailable`, read/cancel only); see [workspace-snapshot-compute-port.md](./workspace-snapshot-compute-port.md) §B.9 |
-| Bot-only (`is_bot_only()`, 11) | `vibex_bot_memory_save`, `vibex_bot_memory_forget`, `vibex_bot_item_upsert`, `vibex_bot_check_back`, `vibex_bot_watch_pr`, `vibex_bot_noop`, `vibex_bot_offer`, `vibex_bot_create`, `vibex_bot_message_peer`, `vibex_bot_routine_create`, `vibex_bot_update_avatar` |
+| Bot-only (`is_bot_only()`, 15; `vibex_bot_topic_*` require `is_bot_home_only()`) | `vibex_bot_memory_save`, `vibex_bot_memory_forget`, `vibex_bot_item_upsert`, `vibex_bot_check_back`, `vibex_bot_watch_pr`, `vibex_bot_noop`, `vibex_bot_offer`, `vibex_bot_create`, `vibex_bot_message_peer`, `vibex_bot_routine_create`, `vibex_bot_update_avatar`, `vibex_bot_topic_list`, `vibex_bot_topic_create`, `vibex_bot_topic_rename`, `vibex_bot_topic_archive` |
 
 `vibex_react` is optional for the Agent: it accepts any short emoji and appends a hidden system notice whose provider
 correlation names the target user-message item. Shells draw the emoji on that bubble; a client that does not know the

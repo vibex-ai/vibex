@@ -5061,6 +5061,8 @@ mod tests {
                 gateway_model: Some("group/r1/deepseek-chat".to_string()),
                 provider_profile_id: Some("model_provider_1".to_string()),
                 provider_model: Some("deepseek-chat".to_string()),
+                agent_id: Some("claude".to_string()),
+                agent_model: Some("claude-sonnet-4-6".to_string()),
                 temperature_tenths: 7,
                 max_output_tokens: 2_048,
                 timeout_secs: 45,

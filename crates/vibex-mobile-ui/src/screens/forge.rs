@@ -186,6 +186,7 @@ pub struct ForgeCiRowView {
     pub status_label: String,
     pub tone: ForgeTone,
     pub is_failing: bool,
+    pub is_pending: bool,
 }
 
 /// One Release row in the L1 list.
@@ -465,6 +466,8 @@ pub struct ForgeHost {
     pub on_toggle_file_viewed: ToggleFileViewedCallback,
     pub on_load_failed_log: Rc<dyn Fn(u64)>,
     pub on_rerun_ci: Rc<dyn Fn(u64)>,
+    pub on_triage_ci: Rc<dyn Fn(u64)>,
+    pub on_cancel_ci: Rc<dyn Fn(u64)>,
     pub on_fix_ci: Rc<dyn Fn(u64)>,
     pub on_work_on_issue: Rc<dyn Fn(u64)>,
     pub on_handoff_issue_to_bot: Rc<dyn Fn(u64)>,
@@ -546,6 +549,8 @@ impl ForgeHost {
             on_toggle_file_viewed: Rc::new(|_, _, _| {}),
             on_load_failed_log: Rc::new(|_| {}),
             on_rerun_ci: Rc::new(|_| {}),
+            on_triage_ci: Rc::new(|_| {}),
+            on_cancel_ci: Rc::new(|_| {}),
             on_fix_ci: Rc::new(|_| {}),
             on_work_on_issue: Rc::new(|_| {}),
             on_handoff_issue_to_bot: Rc::new(|_| {}),
@@ -1149,6 +1154,8 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
     let on_open_issue = host.on_open_issue.clone();
     let on_load_failed_log = host.on_load_failed_log.clone();
     let on_rerun_ci = host.on_rerun_ci.clone();
+    let on_triage_ci = host.on_triage_ci.clone();
+    let on_cancel_ci = host.on_cancel_ci.clone();
     let on_load_more = host.on_load_more.clone();
     let on_bind_steward = host.on_bind_steward.clone();
     let on_create_and_bind_steward = host.on_create_and_bind_steward.clone();
@@ -1478,9 +1485,13 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                     .child(when(move || active_tab.get() == ForgeTabView::CiRuns, {
                         let on_load_failed_log = on_load_failed_log.clone();
                         let on_rerun_ci = on_rerun_ci.clone();
+                        let on_triage_ci = on_triage_ci.clone();
+                        let on_cancel_ci = on_cancel_ci.clone();
                         move || {
                             let on_load_failed_log = on_load_failed_log.clone();
                             let on_rerun_ci = on_rerun_ci.clone();
+                            let on_triage_ci = on_triage_ci.clone();
+                            let on_cancel_ci = on_cancel_ci.clone();
                             view()
                                 .flex_col()
                                 .gap(px(theme::SPACING_SM))
@@ -1503,12 +1514,16 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                                     move |run, _| {
                                         let on_load_failed_log = on_load_failed_log.clone();
                                         let on_rerun_ci = on_rerun_ci.clone();
+                                        let on_triage_ci = on_triage_ci.clone();
+                                        let on_cancel_ci = on_cancel_ci.clone();
                                         ci_row_card(
                                             run.get(),
                                             stale,
                                             busy,
                                             on_load_failed_log,
                                             on_rerun_ci,
+                                            on_triage_ci,
+                                            on_cancel_ci,
                                         )
                                     },
                                 ))
@@ -3841,10 +3856,13 @@ fn ci_row_card(
     busy: Signal<bool>,
     on_load_log: Rc<dyn Fn(u64)>,
     on_rerun_ci: Rc<dyn Fn(u64)>,
+    on_triage_ci: Rc<dyn Fn(u64)>,
+    on_cancel_ci: Rc<dyn Fn(u64)>,
 ) -> impl IntoElement {
     let tone = run.tone;
     let run_id = run.run_id;
     let failing = run.is_failing;
+    let pending = run.is_pending;
     surface::card()
         .p(px(theme::SPACING_MD))
         .flex_row()
@@ -3880,6 +3898,7 @@ fn ci_row_card(
             move || failing,
             move || {
                 let on_load_log = on_load_log.clone();
+                let on_triage_ci = on_triage_ci.clone();
                 let on_rerun_ci = on_rerun_ci.clone();
                 view()
                     .flex_row()
@@ -3892,11 +3911,27 @@ fn ci_row_card(
                         },
                     ))
                     .child(
+                        action::link(copy::text("Triage", "分诊", "分診"), move || {
+                            on_triage_ci(run_id);
+                        })
+                        .disabled(move || busy.get() || stale.get()),
+                    )
+                    .child(
                         action::link(copy::text("Rerun", "重跑", "重跑"), move || {
                             on_rerun_ci(run_id);
                         })
                         .disabled(move || busy.get() || stale.get()),
                     )
+            },
+        ))
+        .child(when(
+            move || pending,
+            move || {
+                let on_cancel_ci = on_cancel_ci.clone();
+                action::link(copy::text("Cancel", "取消", "取消"), move || {
+                    on_cancel_ci(run_id);
+                })
+                .disabled(move || busy.get() || stale.get())
             },
         ))
 }

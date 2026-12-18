@@ -464,6 +464,22 @@ fn pump_until(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestC
     panic!("the condition never held");
 }
 
+/// Whether the root page of the delegated tree is off the wire.
+///
+/// The fake counts a tree read when the authority is called, on Tokio, before
+/// its answer is back on the workbench; until then the page stays in flight and
+/// a pass started meanwhile skips it, waiting a whole interval for the next
+/// one. A test that advances the clock to wake the next pass must first see the
+/// previous one land, or that pass is skipped and no further tick comes.
+fn delegated_root_landed(cx: &mut VisualTestContext, workbench: &Entity<VibexWorkbench>) -> bool {
+    workbench.read_with(cx, |workbench, _| {
+        workbench
+            .delegated_pages
+            .get(&None)
+            .is_some_and(|page| !page.in_flight)
+    })
+}
+
 /// Lets anything a test does not expect have its chance to happen.
 fn settle(cx: &mut VisualTestContext) {
     for _ in 0..10 {
@@ -881,7 +897,9 @@ async fn the_remote_delegated_tree_is_not_polled_every_three_seconds(cx: &mut Te
     } = fixture(cx, Some(RemoteReadPacing::Direct));
     let trees = |agent: &PacedAgent| agent.counters.session_trees.load(Ordering::SeqCst);
     workbench.update(cx, |workbench, cx| workbench.refresh_delegated_sessions(cx));
-    pump_until(cx, |_| trees(&agent) == 1);
+    pump_until(cx, |cx| {
+        trees(&agent) == 1 && delegated_root_landed(cx, &workbench)
+    });
 
     for _ in 0..20 {
         cx.executor().advance_clock(DELEGATED_REFRESH_INTERVAL);
@@ -898,7 +916,9 @@ async fn the_remote_delegated_tree_is_not_polled_every_three_seconds(cx: &mut Te
     for _ in 0..5 {
         workbench.update(cx, |workbench, cx| workbench.request_delegated_refresh(cx));
     }
-    pump_until(cx, |_| trees(&agent) == 2);
+    pump_until(cx, |cx| {
+        trees(&agent) == 2 && delegated_root_landed(cx, &workbench)
+    });
     settle(cx);
     assert_eq!(trees(&agent), 2, "the burst walks once now");
     cx.executor()
@@ -925,7 +945,10 @@ async fn the_embedded_delegated_tree_keeps_its_cadence(cx: &mut TestAppContext) 
     } = fixture(cx, None);
     let trees = |agent: &PacedAgent| agent.counters.session_trees.load(Ordering::SeqCst);
     workbench.update(cx, |workbench, cx| workbench.refresh_delegated_sessions(cx));
-    pump_until(cx, |_| trees(&agent) == 1);
+    // The tick must find the first pass landed; see `delegated_root_landed`.
+    pump_until(cx, |cx| {
+        trees(&agent) == 1 && delegated_root_landed(cx, &workbench)
+    });
     cx.executor().advance_clock(DELEGATED_REFRESH_INTERVAL);
     pump_until(cx, |_| trees(&agent) == 2);
 }

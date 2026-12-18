@@ -794,7 +794,7 @@ and a driver task per job:
    and keeps the receipts.
 
 **Agent tools.** `vibex_remote_exec`, `vibex_remote_job` and
-`vibex_remote_job_cancel` are `VibexUseTool` variants (45 tools). `exec` is
+`vibex_remote_job_cancel` are `VibexUseTool` variants in the shared catalogue. `exec` is
 offered only when `remoteExecAvailable` (a human-enabled worker is connected
 and advertises jobs); `job`/`cancel` also while `remoteJobsAvailable` (the
 session has jobs), so an Agent can still read and cancel while its worker is

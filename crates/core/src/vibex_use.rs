@@ -873,6 +873,10 @@ pub struct VibexUseCapabilitySnapshot {
     /// `vibex_bot_*` memory, item, wait, noop, and offer tools.
     #[serde(default)]
     pub bot_tools_available: bool,
+    /// Whether this session is the pinned primary home session of an active
+    /// persistent Bot and may manage parallel direct topics (`vibex_bot_topic_*`).
+    #[serde(default)]
+    pub bot_home_tools_available: bool,
     /// Whether this session has authorized Forge/GitHub repository access and
     /// may invoke `vibex_forge_*` read/draft/write tools.
     #[serde(default)]
@@ -969,6 +973,10 @@ pub enum VibexUseTool {
     BotMessagePeer,
     BotRoutineCreate,
     BotUpdateAvatar,
+    BotTopicList,
+    BotTopicCreate,
+    BotTopicRename,
+    BotTopicArchive,
     ForgeGetStatus,
     ForgeListPrs,
     ForgeGetPr,
@@ -1002,7 +1010,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 76] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1045,6 +1053,10 @@ impl VibexUseTool {
         Self::BotMessagePeer,
         Self::BotRoutineCreate,
         Self::BotUpdateAvatar,
+        Self::BotTopicList,
+        Self::BotTopicCreate,
+        Self::BotTopicRename,
+        Self::BotTopicArchive,
         Self::ForgeGetStatus,
         Self::ForgeListPrs,
         Self::ForgeGetPr,
@@ -1121,6 +1133,10 @@ impl VibexUseTool {
             Self::BotMessagePeer => "vibex_bot_message_peer",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
             Self::BotUpdateAvatar => "vibex_bot_update_avatar",
+            Self::BotTopicList => "vibex_bot_topic_list",
+            Self::BotTopicCreate => "vibex_bot_topic_create",
+            Self::BotTopicRename => "vibex_bot_topic_rename",
+            Self::BotTopicArchive => "vibex_bot_topic_archive",
             Self::ForgeGetStatus => "vibex_forge_get_status",
             Self::ForgeListPrs => "vibex_forge_list_prs",
             Self::ForgeGetPr => "vibex_forge_get_pr",
@@ -1173,6 +1189,22 @@ impl VibexUseTool {
                 | Self::BotMessagePeer
                 | Self::BotRoutineCreate
                 | Self::BotUpdateAvatar
+                | Self::BotTopicList
+                | Self::BotTopicCreate
+                | Self::BotTopicRename
+                | Self::BotTopicArchive
+        )
+    }
+
+    /// Whether the tool is restricted to a persistent Bot's pinned primary home
+    /// session (`is_home = true` and `bot.home_session_id == actor.session_id`).
+    pub const fn is_bot_home_only(self) -> bool {
+        matches!(
+            self,
+            Self::BotTopicList
+                | Self::BotTopicCreate
+                | Self::BotTopicRename
+                | Self::BotTopicArchive
         )
     }
 
@@ -1227,6 +1259,7 @@ impl VibexUseTool {
                 | Self::ListGroups
                 | Self::ReadApprovals
                 | Self::BotNoop
+                | Self::BotTopicList
                 | Self::ForgeGetStatus
                 | Self::ForgeListPrs
                 | Self::ForgeGetPr
@@ -1322,6 +1355,9 @@ pub fn vibex_use_tool_definitions(
     VibexUseTool::ALL
         .into_iter()
         .filter(|tool| {
+            if tool.is_bot_home_only() {
+                return capability.bot_tools_available && capability.bot_home_tools_available;
+            }
             if tool.is_bot_only() {
                 return capability.bot_tools_available;
             }
@@ -1588,6 +1624,28 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              custom 2D monochrome SVG silhouette in a 0 0 100 100 viewBox with parametric eyes \
              (the renderer infers 3D volume, lighting, blinking, gaze, and live state motion \
              automatically), or changing its palette color."
+        }
+        VibexUseTool::BotTopicList => {
+            "List this Bot's parallel direct topics, including the pinned main topic and active \
+             side topics (pass includeArchived=true to include archived side topics). Main home \
+             session only."
+        }
+        VibexUseTool::BotTopicCreate => {
+            "Open a new parallel direct side topic for this Bot without changing its pinned main \
+             home session. Main home session only. Optionally pass seedContext to inject \
+             background context on the new topic's first turn and initialPrompt to start \
+             execution asynchronously."
+        }
+        VibexUseTool::BotTopicRename => {
+            "Rename one of this Bot's direct topics without changing its pinned main home \
+             session. Main home session only. Call vibex_bot_topic_list first to confirm the \
+             target sessionId."
+        }
+        VibexUseTool::BotTopicArchive => {
+            "Archive or restore one of this Bot's parallel direct side topics. Main home session \
+             only. Refuses to archive the pinned main topic (isHome=true), cross-Bot sessions, \
+             or non-direct threads. Call vibex_bot_topic_list first to confirm the target \
+             sessionId."
         }
         VibexUseTool::ForgeGetStatus => {
             "Inspect authorized Forge/GitHub repositories, effective access levels, steward \
@@ -2418,6 +2476,42 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "required": ["bodyPath", "eyes"]
                 }
             }
+        }),
+        VibexUseTool::BotTopicList => json!({
+            "type": "object",
+            "properties": {
+                "includeArchived": {
+                    "type": "boolean",
+                    "description": "Include archived parallel side topics in the response. Defaults to false."
+                }
+            }
+        }),
+        VibexUseTool::BotTopicCreate => json!({
+            "type": "object",
+            "properties": {
+                "title": string("Optional short title for the new parallel direct side topic. Defaults to '<Bot Name> Topic' when omitted or blank."),
+                "seedContext": string("Optional background context carried over from the main conversation and injected into the new topic's first turn without polluting the main timeline."),
+                "initialPrompt": string("Optional first task or instruction to dispatch asynchronously to the new topic immediately after creation.")
+            }
+        }),
+        VibexUseTool::BotTopicRename => json!({
+            "type": "object",
+            "properties": {
+                "sessionId": string("Target direct topic session ID or vibex://session/<id> reference."),
+                "title": string("New non-empty title for the direct topic.")
+            },
+            "required": ["sessionId", "title"]
+        }),
+        VibexUseTool::BotTopicArchive => json!({
+            "type": "object",
+            "properties": {
+                "sessionId": string("Target parallel side topic session ID or vibex://session/<id> reference."),
+                "archived": {
+                    "type": "boolean",
+                    "description": "True to archive the side topic (default), or false to restore a previously archived side topic."
+                }
+            },
+            "required": ["sessionId"]
         }),
         VibexUseTool::ForgeGetStatus => json!({
             "type": "object",
@@ -4326,6 +4420,7 @@ mod tests {
             intelligent_ui_available: true,
             intelligent_ui_html_available: true,
             bot_tools_available: false,
+            bot_home_tools_available: false,
             forge_tools_available: false,
             remote_exec_available: false,
             remote_jobs_available: false,
@@ -4344,6 +4439,10 @@ mod tests {
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
         assert!(!names.contains(&"vibex_bot_update_avatar"));
+        assert!(!names.contains(&"vibex_bot_topic_list"));
+        assert!(!names.contains(&"vibex_bot_topic_create"));
+        assert!(!names.contains(&"vibex_bot_topic_rename"));
+        assert!(!names.contains(&"vibex_bot_topic_archive"));
         assert!(!names.contains(&"vibex_forge_get_status"));
         assert!(!names.contains(&"vibex_forge_post_comment"));
         assert!(!names.contains(&"vibex_create_group"));
@@ -4389,6 +4488,9 @@ mod tests {
         assert!(!VibexUseTool::RemoteExec.is_read_only());
         assert!(!VibexUseTool::RemoteJobCancel.is_read_only());
 
+        // Side-topic or group Bot sessions have `bot_tools_available = true`
+        // but `bot_home_tools_available = false`: direct-topic management tools
+        // stay hidden from their catalogue.
         let mut bot_on = capability.clone();
         bot_on.bot_tools_available = true;
         bot_on.forge_tools_available = true;
@@ -4399,8 +4501,42 @@ mod tests {
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_update_avatar"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_list"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_create"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_rename"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_archive"));
         assert!(bot_names.iter().any(|n| n == "vibex_forge_get_status"));
         assert!(bot_names.iter().any(|n| n == "vibex_forge_submit_review"));
+
+        // Pinned Bot main home sessions receive direct-topic management tools.
+        let mut bot_home_on = bot_on.clone();
+        bot_home_on.bot_home_tools_available = true;
+        let bot_home_names: Vec<String> = vibex_use_tool_definitions(&bot_home_on)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(bot_home_names.iter().any(|n| n == "vibex_bot_topic_list"));
+        assert!(bot_home_names.iter().any(|n| n == "vibex_bot_topic_create"));
+        assert!(bot_home_names.iter().any(|n| n == "vibex_bot_topic_rename"));
+        assert!(
+            bot_home_names
+                .iter()
+                .any(|n| n == "vibex_bot_topic_archive")
+        );
+
+        // `bot_home_tools_available` alone without `bot_tools_available` never
+        // leaks Bot tools to non-Bot sessions.
+        let mut home_flag_only = capability.clone();
+        home_flag_only.bot_home_tools_available = true;
+        let home_flag_only_names: Vec<String> = vibex_use_tool_definitions(&home_flag_only)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(
+            !home_flag_only_names
+                .iter()
+                .any(|n| n == "vibex_bot_topic_list")
+        );
 
         let mut reactions_off = capability.clone();
         reactions_off.reactions_available = false;
@@ -4463,6 +4599,48 @@ mod tests {
         assert!(names.contains(&"vibex_send_message".to_string()));
         assert!(names.contains(&"vibex_archive_session".to_string()));
         assert!(names.contains(&"vibex_unarchive_session".to_string()));
+    }
+
+    #[test]
+    fn bot_direct_topic_tool_schemas_and_classifiers_match_contract() {
+        for tool in [
+            VibexUseTool::BotTopicList,
+            VibexUseTool::BotTopicCreate,
+            VibexUseTool::BotTopicRename,
+            VibexUseTool::BotTopicArchive,
+        ] {
+            assert!(tool.is_bot_only());
+            assert!(tool.is_bot_home_only());
+        }
+        assert!(VibexUseTool::BotTopicList.is_read_only());
+        assert!(!VibexUseTool::BotTopicCreate.is_read_only());
+        assert!(!VibexUseTool::BotTopicRename.is_read_only());
+        assert!(!VibexUseTool::BotTopicArchive.is_read_only());
+        assert!(!VibexUseTool::BotMemorySave.is_bot_home_only());
+
+        let list_schema = tool_input_schema(VibexUseTool::BotTopicList);
+        assert_eq!(
+            list_schema["properties"]["includeArchived"]["type"],
+            "boolean"
+        );
+
+        let create_schema = tool_input_schema(VibexUseTool::BotTopicCreate);
+        assert_eq!(create_schema["properties"]["title"]["type"], "string");
+        assert_eq!(create_schema["properties"]["seedContext"]["type"], "string");
+        assert_eq!(
+            create_schema["properties"]["initialPrompt"]["type"],
+            "string"
+        );
+
+        let rename_schema = tool_input_schema(VibexUseTool::BotTopicRename);
+        assert_eq!(rename_schema["properties"]["sessionId"]["type"], "string");
+        assert_eq!(rename_schema["properties"]["title"]["type"], "string");
+        assert_eq!(rename_schema["required"], json!(["sessionId", "title"]));
+
+        let archive_schema = tool_input_schema(VibexUseTool::BotTopicArchive);
+        assert_eq!(archive_schema["properties"]["sessionId"]["type"], "string");
+        assert_eq!(archive_schema["properties"]["archived"]["type"], "boolean");
+        assert_eq!(archive_schema["required"], json!(["sessionId"]));
     }
 
     #[test]

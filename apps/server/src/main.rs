@@ -25,6 +25,7 @@ use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
 mod im_cli;
 mod operator_cli;
+mod webhook;
 mod worker;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -388,7 +389,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 println!("warning=one-time code; it is not stored in plaintext");
             }
         }
-        Command::Serve { pairing } => run_async(serve(pairing))?,
+        Command::Serve {
+            pairing,
+            webhook_bind,
+        } => run_async(serve(pairing, webhook_bind))?,
         Command::Tui { local } => run_async(tui(local))?,
         Command::Status { json } => status(json)?,
         Command::Stop => stop()?,
@@ -420,6 +424,7 @@ enum Command {
     Version,
     Serve {
         pairing: bool,
+        webhook_bind: Option<SocketAddr>,
     },
     /// Run the character-grid client against this deployment.
     Tui {
@@ -450,7 +455,10 @@ enum Command {
 impl Command {
     fn parse(args: Vec<String>) -> Result<Self, VibexError> {
         if args.is_empty() {
-            return Ok(Self::Serve { pairing: true });
+            return Ok(Self::Serve {
+                pairing: true,
+                webhook_bind: None,
+            });
         }
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
             return Ok(Self::Help);
@@ -460,9 +468,22 @@ impl Command {
         }
         let command = args[0].as_str();
         match command {
-            "serve" => Ok(Self::Serve {
-                pairing: !args.iter().any(|arg| arg == "--no-pairing"),
-            }),
+            "serve" => {
+                let webhook_bind = option_value(&args, "--webhook-bind")
+                    .map(|value| {
+                        value.parse::<SocketAddr>().map_err(|_| {
+                            VibexError::validation(
+                                "server_webhook_bind_invalid",
+                                "--webhook-bind must be a valid socket address, e.g. 127.0.0.1:8788",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok(Self::Serve {
+                    pairing: !args.iter().any(|arg| arg == "--no-pairing"),
+                    webhook_bind,
+                })
+            }
             "status" => Ok(Self::Status {
                 json: args.iter().any(|arg| arg == "--json"),
             }),
@@ -639,9 +660,13 @@ fn supervisor_from_env() -> Option<HomeSupervisorInfo> {
     })
 }
 
-async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
+async fn serve(
+    print_pairing: bool,
+    webhook_bind: Option<SocketAddr>,
+) -> Result<(), Box<dyn Error>> {
     let config = headless_config()?;
     config_check(&config)?;
+    let webhook_config = webhook::WebhookServerConfig::from_env_and_args(webhook_bind)?;
     let runtime = DesktopRuntime::start(config.clone()).await?;
     runtime.start_headless_sidebar_organization_bridge();
     let status = runtime.remote().gateway().status();
@@ -653,6 +678,25 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let webhook_handle = if let Some(wh_cfg) = webhook_config {
+        let has_any_secret = wh_cfg.secrets.has_any_configured();
+        match webhook::spawn_webhook_server(wh_cfg, Arc::clone(&runtime)).await {
+            Ok(handle) => {
+                if !has_any_secret {
+                    eprintln!(
+                        "webhook_listener=fail_closed hint=set VIBEX_GITHUB_WEBHOOK_SECRET, VIBEX_GITLAB_WEBHOOK_TOKEN, or VIBEX_FORGEJO_WEBHOOK_SECRET"
+                    );
+                }
+                Some(handle)
+            }
+            Err(error) => {
+                let _ = runtime.shutdown().await;
+                return Err(error.into());
+            }
+        }
+    } else {
+        None
+    };
     let port = status
         .bound_addr
         .map(|address| address.port())
@@ -702,6 +746,9 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
     {
         println!("operator_endpoint={op_endpoint}");
     }
+    if let Some(ref handle) = webhook_handle {
+        println!("webhook_endpoint=http://{}", handle.bound_addr);
+    }
     if print_pairing {
         match create_pairing_code(&config, RemoteDevicePermissionLevel::FullControl, None) {
             Ok(response) => {
@@ -719,6 +766,9 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
         }
         _ = yield_notify.notified() => true,
     };
+    if let Some(handle) = webhook_handle {
+        handle.shutdown().await;
+    }
     runtime.set_home_owner_gateway_publisher(None);
     runtime.shutdown().await?;
     drop(state_guard);
@@ -1909,7 +1959,8 @@ fn print_help() {
     );
     println!("  --computer-mcp                        run the computer-use MCP stdio sidecar");
     println!("  computer <command>                    drive the desktop of a running runtime");
-    println!("  serve [--no-pairing]                 run the authoritative headless runtime");
+    println!("  serve [--no-pairing] [--webhook-bind ADDR]");
+    println!("                                       run the authoritative headless runtime");
     println!("  pairing-code [--permission full-control] [--ttl-ms N] [--json]");
     println!("                                       mint a one-time code plus its pairing link");
     println!("  pairing-code --compute-worker [--ttl-ms N] [--json]");
@@ -1935,9 +1986,11 @@ fn print_help() {
     );
     println!("Environment: VIBEX_HOME, VIBEX_DB_PATH, VIBEX_BIND_ADDR, VIBEX_DEPLOYMENT_MODE,");
     println!("  VIBEX_PUBLIC_HOST, VIBEX_ALLOWED_HOSTS, VIBEX_ALLOWED_ORIGINS, VIBEX_TLS_MODE,");
+    println!("  VIBEX_TLS_CERT_FILE, VIBEX_TLS_KEY_FILE, VIBEX_OPERATOR_*, VIBEX_WEBHOOK_BIND,");
     println!(
-        "  VIBEX_TLS_CERT_FILE, VIBEX_TLS_KEY_FILE, VIBEX_OPERATOR_*, and VIBEX_*_LIMIT settings."
+        "  VIBEX_GITHUB_WEBHOOK_SECRET, VIBEX_GITLAB_WEBHOOK_TOKEN, VIBEX_FORGEJO_WEBHOOK_SECRET,"
     );
+    println!("  and VIBEX_*_LIMIT settings.");
     println!("VIBEX_TLS_MODE=pinned_certificate serves a self-signed certificate derived from the");
     println!("  runtime identity, so no CA is needed on the client; VIBEX_PUBLIC_HOST should then");
     println!("  name the address clients reach, for example 192.168.1.10:8765.");

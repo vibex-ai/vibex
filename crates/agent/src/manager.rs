@@ -1446,6 +1446,22 @@ impl AgentManager {
         vibex_db::SessionRepository::set_tool_settings(&conn, session_id, &tools)
     }
 
+    pub(crate) fn session_desired_runtime_selection(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<SessionRuntimeSelection> {
+        if let Some(runtime_selection) = self.runtime_selection.get().and_then(Weak::upgrade)
+            && let Ok(state) = runtime_selection.get_selection_state(session_id)
+        {
+            return Some(state.desired);
+        }
+        let conn = self.open_migrated().ok()?;
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id).ok()??;
+        state
+            .desired_runtime_selection
+            .or(state.effective_runtime_selection)
+    }
+
     pub(crate) fn resolve_initial_runtime_selection(
         &self,
         requested_profile_id: Option<ProviderProfileId>,
@@ -5423,13 +5439,19 @@ impl AgentManager {
             // The title is the message the reader composed, pictures included:
             // a session whose first message is only a pasted screenshot has no
             // text to name it, and the label the client drew in the composer is
-            // what every other client can put back.
-            if let Ok(Some(updated)) = SessionRepository::seed_auto_title(
-                &conn,
-                &session.id,
-                &vibex_core::user_message_display_text(&request.text, &request.attachments),
-                &default_title,
-            ) {
+            // what every other client can put back. System continuations and
+            // scheduled/routine envelopes are never user-authored titles.
+            if !matches!(
+                request.provenance,
+                vibex_core::MessageProvenance::SystemContinuation { .. }
+            ) && !vibex_core::is_internal_provenance_envelope_text(&request.text)
+                && let Ok(Some(updated)) = SessionRepository::seed_auto_title(
+                    &conn,
+                    &session.id,
+                    &vibex_core::user_message_display_text(&request.text, &request.attachments),
+                    &default_title,
+                )
+            {
                 self.publish_root_session_update(&conn, updated);
             }
             Some(appended_user)
@@ -7031,6 +7053,17 @@ impl AgentManager {
         &self,
         request: SteerAgentMessageRequest,
     ) -> VibexResult<SteerAgentMessageResult> {
+        self.steer_message_with_provider_text(request, None).await
+    }
+
+    /// Variant of [`Self::steer_message`] that sends `provider_text` (when
+    /// provided) to the active provider runtime while keeping the visible
+    /// timeline `UserMessagePayload` equal to `request.text`.
+    pub async fn steer_message_with_provider_text(
+        &self,
+        request: SteerAgentMessageRequest,
+        provider_text: Option<String>,
+    ) -> VibexResult<SteerAgentMessageResult> {
         let conn = self.open_migrated()?;
         let session = SessionRepository::get(&conn, &request.session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
@@ -7056,6 +7089,7 @@ impl AgentManager {
         }
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
+        let provider_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
         let outcome = provider
             .steer_turn(
                 ProviderSessionHandle {
@@ -7064,7 +7098,7 @@ impl AgentManager {
                 },
                 ProviderSteerRequest {
                     session_id: session.id.clone(),
-                    text: request.text.clone(),
+                    text: provider_steer_text,
                     attachments: request.attachments.clone(),
                     binding,
                 },
