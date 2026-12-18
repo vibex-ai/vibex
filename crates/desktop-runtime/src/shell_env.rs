@@ -11,7 +11,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock};
@@ -82,11 +84,10 @@ impl HostShellEnvSnapshot {
         }
         #[cfg(windows)]
         {
-            return self
-                .vars
+            self.vars
                 .iter()
                 .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
-                .map(|(_, value)| value.as_str());
+                .map(|(_, value)| value.as_str())
         }
         #[cfg(not(windows))]
         {
