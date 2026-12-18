@@ -542,8 +542,92 @@ RelayClientStatus {
     instead of timing out.
 - The PC registration `Hello` advertises `sender_feedback_v1`. The Relay's
   refused-frame notice arrives as a peer `Error` from the device
-  (`queue_limit` / `bandwidth_limit`); the desktop logs it, keeps the
-  session, and sends nothing back.
+  (`queue_limit` / `bandwidth_limit` / `rate_limit`). The refused frame was
+  dropped, and the device opens encrypted frames strictly in counter order,
+  so that session can carry no further frame and will never acknowledge the
+  lost one. The desktop therefore ends every session it holds with that
+  peer and sends the device a plaintext peer `Error`
+  (`relay_frame_out_of_order`, retryable); the device ends its side on any
+  `Error` and reconnects with a fresh session, counter space and flow
+  window, and catches up. A `bandwidth_limit` notice also holds the shared
+  bucket (below) for its `retry_after_ms` (1 s when absent, clamped to
+  100 ms–60 s, the Relay's own cap), because the room and address budgets
+  it counts are shared by every peer.
+- **Relay writer pacing** (`crates/desktop-runtime/src/relay_pacer.rs`). The
+  Relay gives a sender no backpressure: a frame it cannot queue or afford is
+  dropped and charged to the desktop's address, and a dropped encrypted frame
+  also breaks the device's strict counter order. Every encrypted frame for a
+  Relay peer therefore waits unsealed in that peer's lanes and is sealed only
+  when three gates let it go, so frame counters always leave in order:
+  - *Token bucket* from `/api/info.limits` (read at each connect, with
+    `phoneLivePreview`): rate = 0.75 × min(`sustainedBytesPerSecPerRoom`,
+    `sustainedBytesPerSecPerIp`), burst = 0.5 × min(`burstBytesPerRoom`,
+    `burstBytesPerIp`, `maxQueueBytesPerConnection`). Official Relay:
+    384 KiB/s and 3 MiB. Not advertised (older or self-hosted Relay, or
+    `/api/info` unreachable): 256 KiB/s and 2 MiB (never deeper than half the
+    advertised queue). Zero means "not configured". One bucket is shared by
+    every Relay connection in the process that reaches the same Relay URL,
+    because the room and address limits count all of them. Heartbeats, pongs
+    and plaintext replies are charged to it but never wait, and neither do
+    lane-1 (control) frames. A frame larger than the bucket goes when the
+    bucket is full and leaves a debt.
+  - *Flow window* per peer that advertised `flow_ack_v1` in its Relay hello:
+    unacknowledged bytes ≤ 0.5 × `maxQueueBytesPerConnection` (3 MiB
+    official, 2 MiB when unknown) and unacknowledged frames ≤ 64 (half the
+    Relay's 128-frame queue). A frame larger than the window goes alone.
+    `RemoteControlMessageV2::FlowAck { receivedCounter }` releases every frame
+    up to that Relay frame counter; it is consumed by the writer and never
+    reaches the gateway. Lane-1 (control) frames count toward the window but
+    never wait for it, so a pong or `Close` always goes out. A window that
+    stays full for 60 s with nothing acknowledged (a frame lost without a
+    notice, as an older Relay drops silently) resets the peer's sessions the
+    same way a refusal notice does; the writer wakes at that deadline rather
+    than waiting without end. A peer that did not advertise `flow_ack_v1`
+    has no window and gets its own bucket at 0.5× the shared rate and depth.
+  - *Priority lanes* per peer: (1) control (pong, close, subscribe/attach
+    answers), (2) responses to requests whose `RemoteRpcRequestV2::is_priority`
+    was true (and the desktop's device RPC requests, and unrecorded
+    responses), (3) live events (`agent_session`, `runtime`,
+    `agent_notification`, other non-invalidation channels) and
+    `ResyncRequired`, (4) other RPC responses and binary streams, (5)
+    projection invalidations (`sidebar`, `file`, `git`, `provider`, `device`,
+    `scheduled`, `automation`). The most urgent lane goes first; peers on the
+    same lane take turns.
+  - Under pressure nothing is dropped without the device being told. Past
+    256 frames or 2 MiB (above `REMOTE_REPLAY_MAX_ITEMS`, 128, so a whole
+    event replay never trips it; a compile-time assertion next to
+    `LIVE_COLLAPSE_FRAMES` keeps it above), lane 3 collapses in one linear pass:
+    `agent_session` events into one marker event per session (channel
+    `agent_session`, the outer `sequence` of the last event it replaces,
+    payload `{"relayBehind": RemoteRelayBehindV1 { sessionId, afterSequence,
+    skippedEvents }}`); `ResyncRequired` to the latest per domain;
+    `agent_notification` to the newest 16; any other channel (`runtime`,
+    `terminal`, ...) to its latest event, without payload when it stands for
+    more than one (a payload-less live event reads as a lag on that domain,
+    which the device answers by refetching it). If the markers alone would
+    still be over half the threshold, they fold into one marker naming no
+    session (a full timeline refetch). The device's cursor sees each gap and
+    does what it does on any gap (`Lagged`, refetch); a marker's payload only
+    names the session and where to catch up from. Past 32 frames or
+    256 KiB, lane 5 collapses each run of events on one channel to its
+    latest, without payload when it stands for more than one; `sidebar`
+    keeps the latest catalogue revision with `overflow: true`; a `device`
+    rename (`RemoteRuntimeRenamed` / `RemoteDeviceRenamed`) is kept with its
+    payload and ends the run before it, so no gap lands on it (only if the
+    lane is still over half its threshold are renames folded too). Each lane
+    collapses next only once it is twice what its last collapse left (and
+    never below its threshold), so collapsing is amortised constant work per
+    event. Control and responses never collapse.
+  - Bulk traffic has its own channel: the gateway sends a Relay session's
+    background RPC responses (requests that are not `is_priority`) and
+    binary streams on the channel the desktop set with
+    `RelayAttachmentTasks::set_bulk_outbound`. The desktop's forwarder
+    always reads the session outbound (interactive responses, events,
+    keepalives, `Close`), and reads the bulk channel only while the peer's
+    queued bulk frames weigh under 4 MiB, counting each one before handing
+    it on. Past that, the bulk producers wait on their channel (a background
+    RPC keeps its pending slot meanwhile); nothing urgent ever waits behind
+    bulk traffic.
 - Client transports map the same refusals to `relay_network_blocked` /
   `relay_daily_allowance_exhausted`, and every other limit to "the Relay
   rejected the connection at one of its limits". The copy never says
@@ -623,6 +707,32 @@ RelayClientStatus {
   `relay_ban_body_hint_sets_the_wait`,
   `relay_ban_past_body_hint_falls_back_to_retry_after`, and
   `relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback`.
+- Pacer tests (`relay_pacer`): `pacing_comes_from_the_relay_limits_with_conservative_fallbacks`,
+  `bucket_holds_the_rate_and_lets_an_oversized_frame_go_alone`,
+  `window_blocks_at_its_byte_and_frame_limits_and_resumes_on_ack`,
+  `control_frames_never_wait_for_the_window_or_a_bucket`,
+  `a_window_full_with_nothing_acknowledged_stalls`,
+  `a_bandwidth_notice_holds_the_shared_bucket`,
+  `a_peer_without_acknowledgements_runs_at_half_rate`,
+  `lanes_release_control_then_interactive_then_live_then_background`,
+  `background_invalidations_collapse_to_one_per_channel`,
+  `background_collapse_keeps_device_rename_payloads`,
+  `live_events_collapse_into_per_session_behind_markers`,
+  `a_live_flood_on_any_channel_stays_bounded_and_collapses_in_linear_time`,
+  `live_events_for_too_many_sessions_fold_into_one_domain_marker`,
+  `intake_waits_while_bulk_frames_back_up`, and
+  `a_slow_device_never_overflows_the_relay_queue` (a minute of simulated
+  traffic at the official limits: no queue or bandwidth violation).
+- Writer tests (`relay`): `paced_writer_never_overflows_a_slow_devices_relay_queue`
+  (the real writer loop against a stand-in Relay enforcing a per-device queue
+  in front of a slow, acknowledging device: no refused frame, every frame in
+  order), `without_acknowledgements_a_slower_device_can_still_overflow`
+  (the same device without `flow_ack_v1`),
+  `sender_feedback_resets_only_the_refused_peers_session`, and
+  `bulk_backlog_never_holds_back_the_session_outbound`. Gateway:
+  `relay_rpc_executes_asynchronously_without_blocking_device_rpc_and_enforces_slots`
+  (with a bulk outbound set, background responses go there and interactive
+  ones stay on the session outbound).
 
 ### 7. Wrong vs Correct
 

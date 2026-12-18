@@ -40,6 +40,7 @@ mod operator;
 mod phone;
 mod rc_import;
 mod relay;
+mod relay_pacer;
 mod remote_connectivity;
 mod session_terminal;
 pub mod shell_env;
