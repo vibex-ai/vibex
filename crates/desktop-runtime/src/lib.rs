@@ -15,6 +15,7 @@ mod browser;
 mod catalog;
 pub mod composer;
 mod composer_drafts;
+mod compute;
 mod computer;
 mod events;
 mod first_start;
@@ -137,6 +138,9 @@ pub use composer::{
     COMPOSER_SESSION_REFERENCE_KEY, ComposerCommandSource, discover_composer_commands,
 };
 pub use composer_drafts::ComposerDraftsBridge;
+pub use compute::{
+    ComputeJobSummary, ComputeRuntime, ComputeWorkerSummary, job_states as compute_job_states,
+};
 pub use events::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventReceiver, DesktopEventReceiverClosed,
     DesktopEventStream, ProviderConfigChangePhase, ProviderConfigChangedEvent,
@@ -3257,6 +3261,8 @@ pub struct DesktopRuntime {
     browser: Arc<BrowserRuntime>,
     /// Android virtual-screen phone control runtime over `RemoteGateway`.
     phone: Arc<PhoneRuntime>,
+    /// Compute-worker jobs (`vibex_remote_exec`) over `RemoteGateway`.
+    compute: Arc<ComputeRuntime>,
     /// The local model gateway. It owns one loopback listener and the
     /// request-level routing state Agents never see; the durable Provider
     /// configuration stays in the Provider service.
@@ -3825,6 +3831,18 @@ impl DesktopRuntime {
             agent.clone(),
             remote.gateway.clone(),
         );
+        // Compute-worker jobs ride the same reverse device RPCs. Jobs a
+        // previous run left unfinished are settled as lost (the worker wipes
+        // them on its own); a ledger failure only disables the tools.
+        let compute = ComputeRuntime::new(
+            config.home_dir.clone(),
+            agent.manager(),
+            remote.gateway.clone(),
+        );
+        if let Err(error) = compute.start() {
+            tracing::warn!(target: "vibex_compute", code = %error.code, "compute job ledger recovery failed");
+        }
+        vibex_use.attach_compute(compute.clone());
         // The gateway reads the same Provider configuration the Config Center
         // writes, so it is assembled beside them. Its listener starts after the
         // runtime exists, and a bind failure degrades to direct Provider use
@@ -3919,6 +3937,7 @@ impl DesktopRuntime {
             browser: browser.clone(),
             computer: computer.clone(),
             phone: phone.clone(),
+            compute,
             model_gateway: model_gateway.clone(),
             model_catalog: Arc::clone(&model_catalog),
             im_channels: Arc::clone(&im_channels),
@@ -5919,6 +5938,10 @@ impl DesktopRuntime {
 
     pub fn phone(&self) -> Arc<PhoneRuntime> {
         Arc::clone(&self.phone)
+    }
+
+    pub fn compute(&self) -> Arc<ComputeRuntime> {
+        Arc::clone(&self.compute)
     }
 
     pub fn providers(&self) -> ProviderHandle {

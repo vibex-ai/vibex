@@ -99,6 +99,8 @@ mod forge;
 pub use forge::*;
 mod forge_steward;
 pub use forge_steward::*;
+mod compute_jobs;
+pub use compute_jobs::{ComputeJobLedgerRecord, ComputeJobRepository};
 
 pub type DbConnection = Connection;
 
@@ -113,7 +115,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 103;
+pub const CURRENT_SCHEMA_VERSION: i64 = 105;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13436,6 +13438,9 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_forge_repo_steward(conn, &mut applied)?;
     apply_zero_config_bootstrap_and_auth_metadata(conn, &mut applied)?;
     apply_forge_steward_workflows_and_review_cache(conn, &mut applied)?;
+    // Recorded last; it only creates the compute job ledger, which nothing
+    // earlier in this list reads.
+    compute_jobs::apply_compute_jobs(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -20906,6 +20911,11 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
+                "105:compute_jobs",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21090,6 +21100,11 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
+                "105:compute_jobs",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21259,6 +21274,11 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
+                "105:compute_jobs",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -21462,6 +21482,11 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
+                "105:compute_jobs",
             ]
         );
         assert_eq!(
@@ -22993,6 +23018,11 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
+                "105:compute_jobs",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

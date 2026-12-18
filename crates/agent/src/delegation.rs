@@ -198,6 +198,16 @@ pub(crate) fn broker_call_timeout_for_request(method: &str, params: &Value) -> D
                 None => BROKER_CALL_TIMEOUT,
             }
         }
+        // Compute jobs wait up to `waitMs` (at most 25 s) after resolving the
+        // worker, which itself may take a status round trip.
+        "vibex_remote_exec" | "vibex_remote_job" => {
+            let requested_ms = params
+                .get("waitMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(25_000);
+            Duration::from_millis(requested_ms.saturating_add(15_000)).max(BROKER_CALL_TIMEOUT)
+        }
         _ => BROKER_CALL_TIMEOUT,
     }
 }
@@ -693,6 +703,10 @@ fn broker_error_value(error: &VibexError) -> Value {
                     | "currentExecutionRef"
                     | "candidates"
                     | "members"
+                    | "jobRef"
+                    | "keys"
+                    | "key"
+                    | "limit"
             )
         })
         .take(16)

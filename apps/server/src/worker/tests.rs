@@ -144,10 +144,10 @@ async fn rpc_error_code(
     }
 }
 
-#[test]
-fn worker_answers_status_and_refuses_everything_else() {
+#[tokio::test]
+async fn a_worker_without_an_engine_answers_status_and_refuses_everything_else() {
     let request = RemoteDeviceRpcRequestV2::new(REMOTE_DEVICE_RPC_EXEC_STATUS, None, 5_000, None);
-    let response = handle_device_rpc(&FixedPlatform, &request);
+    let response = handle_device_rpc(&FixedPlatform, None, "runtime-a", &request).await;
     assert!(response.ok);
     assert_eq!(response.request_id, request.request_id);
     let status: ComputeExecStatusResponse =
@@ -158,22 +158,81 @@ fn worker_answers_status_and_refuses_everything_else() {
     assert_eq!(status.shells, vec!["sh", "bash"]);
     assert_eq!(status.capacity.cpus, Some(12));
     assert!(!status.capacity.accepting_jobs);
+    assert!(status.limits.is_none());
 
+    // Without an engine (a native Windows worker) every job method is refused
+    // with a clear reason, never half-run.
     let submit = RemoteDeviceRpcRequestV2::new("device.exec.submit", None, 5_000, None);
-    let refused = handle_device_rpc(&FixedPlatform, &submit);
+    let refused = handle_device_rpc(&FixedPlatform, None, "runtime-a", &submit).await;
     assert!(!refused.ok);
+    assert_eq!(refused.error.unwrap().code, "compute_platform_unsupported");
+    let future = RemoteDeviceRpcRequestV2::new("device.exec.lease_open", None, 5_000, None);
     assert_eq!(
-        refused.error.unwrap().code,
+        handle_device_rpc(&FixedPlatform, None, "runtime-a", &future)
+            .await
+            .error
+            .unwrap()
+            .code,
         "compute_exec_method_unsupported"
     );
     let phone = RemoteDeviceRpcRequestV2::new("device.phone.observe", None, 5_000, None);
     assert_eq!(
-        handle_device_rpc(&FixedPlatform, &phone)
+        handle_device_rpc(&FixedPlatform, None, "runtime-a", &phone)
+            .await
             .error
             .unwrap()
             .code,
         "remote_device_rpc_method_unsupported"
     );
+}
+
+/// `worker status` reports what `worker run` would: jobs accepted under the
+/// operator's limits on a host that runs them, refused with a reason on one
+/// that does not.
+#[test]
+fn standalone_status_reports_jobs_on_hosts_that_run_them() {
+    let config = WorkerConfig::defaults(Some(16));
+    let unix_like = standalone_worker_status(&JobsPlatform, &config);
+    assert!(unix_like.capacity.accepting_jobs);
+    assert_eq!(unix_like.jobs_unavailable_reason, None);
+    assert_eq!(unix_like.limits, Some(config.limits));
+    assert_eq!(unix_like.capacity.max_concurrent_jobs, 2);
+
+    struct WindowsLike;
+    impl WorkerPlatform for WindowsLike {
+        fn os(&self) -> String {
+            "windows".to_string()
+        }
+        fn arch(&self) -> String {
+            "x86_64".to_string()
+        }
+        fn shells(&self) -> Vec<String> {
+            vec!["cmd".to_string()]
+        }
+        fn cpus(&self) -> Option<u32> {
+            Some(8)
+        }
+        fn jobs_unsupported_reason(&self) -> Option<String> {
+            Some("compute_platform_unsupported".to_string())
+        }
+    }
+    let windows = standalone_worker_status(&WindowsLike, &config);
+    assert!(!windows.capacity.accepting_jobs);
+    assert_eq!(
+        windows.jobs_unavailable_reason.as_deref(),
+        Some("compute_platform_unsupported")
+    );
+}
+
+/// The real host platform refuses jobs on Windows and runs them elsewhere.
+#[test]
+fn only_unix_hosts_run_jobs() {
+    let reason = HostPlatform.jobs_unsupported_reason();
+    if cfg!(unix) {
+        assert_eq!(reason, None);
+    } else {
+        assert_eq!(reason.as_deref(), Some("compute_platform_unsupported"));
+    }
 }
 
 #[test]
@@ -406,7 +465,7 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
     store.upsert(record.clone()).unwrap();
     let record = store.load().unwrap().remove(0);
 
-    let worker = connect_worker(&record, Arc::new(FixedPlatform), true)
+    let worker = connect_worker(&record, Arc::new(FixedPlatform), None, true)
         .await
         .expect("worker connects as a compute worker");
     let server_info = worker.server_info().expect("handshake completed");
@@ -440,7 +499,10 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
     assert!(outcome.response.ok, "{:?}", outcome.response.error);
     let status: ComputeExecStatusResponse =
         serde_json::from_value(outcome.response.result.unwrap()).unwrap();
-    assert_eq!(status, worker_status(&FixedPlatform));
+    assert_eq!(
+        status,
+        worker_status(&FixedPlatform, None, &record.server_id)
+    );
 
     // Any business RPC from the worker is denied, whatever it asks for.
     let worker_auth = RemoteAuthProof {
@@ -492,7 +554,7 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
     let _ = worker.disconnect().await;
     // The refusal reaches the caller as a final error, not as a dropped
     // socket, so `worker run` stops instead of retrying it forever.
-    let mut impostor = worker_client_config(&record, true).unwrap();
+    let mut impostor = worker_client_config(&record, true, false).unwrap();
     impostor.client_type = RemoteClientType::Native;
     let refused = DirectWebSocketTransport::new(impostor)
         .unwrap()
@@ -511,7 +573,7 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
     assert_eq!(refused.code, "remote_handshake_refused");
     // The refusals above came from the client type alone: the same worker
     // credential still connects when it says what it is.
-    let worker = connect_worker(&record, Arc::new(FixedPlatform), true)
+    let worker = connect_worker(&record, Arc::new(FixedPlatform), None, true)
         .await
         .expect("the worker reconnects as a compute worker");
     let _ = worker.disconnect().await;
@@ -550,11 +612,11 @@ async fn re_pairing_a_worker_reuses_its_device_row() {
     drop(conn);
 
     // The superseded grant no longer connects; the new one does.
-    let stale = connect_worker(&first, Arc::new(FixedPlatform), true)
+    let stale = connect_worker(&first, Arc::new(FixedPlatform), None, true)
         .await
         .expect_err("the replaced grant must not connect");
     assert!(connect_error_is_final(&stale.code), "{}", stale.code);
-    let worker = connect_worker(&second, Arc::new(FixedPlatform), true)
+    let worker = connect_worker(&second, Arc::new(FixedPlatform), None, true)
         .await
         .expect("the new grant connects");
     let _ = worker.disconnect().await;
@@ -595,6 +657,7 @@ async fn worker_run_exits_once_every_runtime_refuses_it() {
         serve_until(
             vec![record],
             Arc::new(FixedPlatform),
+            None,
             true,
             std::future::pending(),
         ),
@@ -604,4 +667,250 @@ async fn worker_run_exits_once_every_runtime_refuses_it() {
     assert_eq!(outcome.unwrap_err().code, "worker_runtimes_stopped");
 
     runtime.stop().await;
+}
+
+/// A platform that runs jobs whatever the host is, so the job protocol is
+/// exercised end to end on every OS. On Windows the spawn itself still
+/// refuses (`compute_platform_unsupported`), after the snapshot has been
+/// shipped, verified, materialised and then wiped.
+struct JobsPlatform;
+
+impl WorkerPlatform for JobsPlatform {
+    fn os(&self) -> String {
+        std::env::consts::OS.to_string()
+    }
+
+    fn arch(&self) -> String {
+        std::env::consts::ARCH.to_string()
+    }
+
+    fn shells(&self) -> Vec<String> {
+        vec!["sh".to_string()]
+    }
+
+    fn cpus(&self) -> Option<u32> {
+        Some(8)
+    }
+
+    fn jobs_unsupported_reason(&self) -> Option<String> {
+        None
+    }
+}
+
+async fn device_call(
+    runtime: &LoopbackRuntime,
+    device_id: &DeviceId,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let outcome = runtime
+        .gateway
+        .call_device_rpc(
+            device_id,
+            RemoteDeviceRpcRequestV2::new(method, Some(params), 30_000, None),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{method}: {}", error.code));
+    assert!(
+        outcome.response.ok,
+        "{method}: {:?}",
+        outcome.response.error
+    );
+    outcome.response.result.unwrap()
+}
+
+/// The Phase 2 path over a real loopback gateway: a worker that runs no jobs
+/// is never routed a job method, while a worker with an engine receives a
+/// job, its shipped workspace, runs it (on Unix), wipes it, and reports the
+/// receipt to the runtime that owns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_runs_a_job_on_its_worker_over_the_gateway() {
+    use base64::Engine as _;
+    use vibex_core::workspace_snapshot::{SnapshotGitMode, SnapshotLimits, SnapshotSelection};
+    use vibex_core::{COMPUTE_JOB_CHUNK_BYTES, ComputeJobState, hex_sha256};
+
+    let runtime = LoopbackRuntime::start().await;
+    let record = pair_with_runtime(
+        WorkerPairTarget::Code {
+            runtime_url: runtime.base_url.clone(),
+            code: runtime.worker_code(),
+        },
+        "build-box",
+        true,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Without an engine the worker does not advertise jobs, and the gateway
+    // refuses to route a job method to it at all.
+    let status_only = connect_worker(&record, Arc::new(FixedPlatform), None, true)
+        .await
+        .unwrap();
+    let refused = runtime
+        .gateway
+        .call_device_rpc(
+            &record.device_id,
+            RemoteDeviceRpcRequestV2::new(
+                vibex_core::REMOTE_DEVICE_RPC_EXEC_SUBMIT,
+                Some(serde_json::json!({})),
+                5_000,
+                None,
+            ),
+        )
+        .await
+        .expect_err("a status-only worker is never sent a job");
+    assert_eq!(refused.code, "remote_device_capability_unavailable");
+    let _ = status_only.disconnect().await;
+
+    let home = scratch_dir("engine-home");
+    let platform: Arc<dyn WorkerPlatform> = Arc::new(JobsPlatform);
+    let engine =
+        JobEngine::start(&home, WorkerConfig::defaults(Some(8)), platform.clone()).unwrap();
+    let worker = connect_worker(&record, platform, Some(engine), true)
+        .await
+        .unwrap();
+    let advertised = runtime
+        .gateway
+        .connected_device_capabilities()
+        .into_iter()
+        .find(|device| device.device_id == record.device_id)
+        .unwrap()
+        .capabilities;
+    assert!(
+        advertised
+            .iter()
+            .any(|capability| capability == "compute_exec.jobs.v1")
+    );
+    let status: ComputeExecStatusResponse = serde_json::from_value(
+        device_call(
+            &runtime,
+            &record.device_id,
+            REMOTE_DEVICE_RPC_EXEC_STATUS,
+            serde_json::json!({}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(status.capacity.accepting_jobs);
+    assert!(status.limits.is_some());
+
+    // Ship a one-file workspace.
+    let source = scratch_dir("job-source");
+    let repo = source.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(repo.join("message.txt"), b"shipped-over-the-gateway").unwrap();
+    let out = source.join("snapshot");
+    let mut options = vibex_workspace_snapshot::PackOptions::new(source.join("staging"));
+    options.selection = SnapshotSelection {
+        git_mode: SnapshotGitMode::None,
+        ..SnapshotSelection::default()
+    };
+    options.limits = SnapshotLimits::worker();
+    options.single_root = true;
+    let packed = vibex_workspace_snapshot::pack_workspace_snapshot(&repo, &out, &options).unwrap();
+    let mut files = vec![("manifest".to_string(), out.join("manifest.json"))];
+    for part in &packed.manifest.parts {
+        files.push((part.part_id.clone(), out.join("parts").join(&part.part_id)));
+    }
+    let parts = files
+        .iter()
+        .map(|(part_id, path)| {
+            let bytes = std::fs::read(path).unwrap();
+            serde_json::json!({
+                "partId": part_id,
+                "size": bytes.len(),
+                "sha256": hex_sha256(&bytes),
+                "chunkCount": (bytes.len() as u64).div_ceil(COMPUTE_JOB_CHUNK_BYTES).max(1),
+            })
+        })
+        .collect::<Vec<_>>();
+    let submitted = device_call(
+        &runtime,
+        &record.device_id,
+        vibex_core::REMOTE_DEVICE_RPC_EXEC_SUBMIT,
+        serde_json::json!({
+            "idempotencyKey": "k1",
+            "job": {
+                "command": "cat message.txt",
+                "timeoutMs": 60000,
+                "maxOutputBytes": 4096,
+                "maxDiskBytes": 1048576
+            },
+            "parts": parts,
+        }),
+    )
+    .await;
+    let job_id = submitted["jobId"].as_str().unwrap().to_string();
+    assert_eq!(submitted["state"], "receiving");
+    for (part_id, path) in &files {
+        let bytes = std::fs::read(path).unwrap();
+        for (index, chunk) in bytes.chunks(COMPUTE_JOB_CHUNK_BYTES as usize).enumerate() {
+            device_call(
+                &runtime,
+                &record.device_id,
+                vibex_core::REMOTE_DEVICE_RPC_EXEC_UPLOAD_CHUNK,
+                serde_json::json!({
+                    "jobId": job_id,
+                    "partId": part_id,
+                    "chunkIndex": index,
+                    "sha256": hex_sha256(chunk),
+                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(chunk),
+                }),
+            )
+            .await;
+        }
+    }
+    let mut read = serde_json::Value::Null;
+    for _ in 0..400 {
+        read = device_call(
+            &runtime,
+            &record.device_id,
+            vibex_core::REMOTE_DEVICE_RPC_EXEC_READ,
+            serde_json::json!({ "jobId": job_id }),
+        )
+        .await;
+        let state: ComputeJobState = serde_json::from_value(read["job"]["state"].clone()).unwrap();
+        if state.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(read["job"]["receipt"]["verifiedAbsent"], true, "{read}");
+    assert_eq!(read["job"]["receipt"]["reason"], "completed", "{read}");
+    if cfg!(unix) {
+        assert_eq!(read["job"]["state"], "succeeded", "{read}");
+        assert_eq!(
+            read["output"][0]["text"], "shipped-over-the-gateway",
+            "{read}"
+        );
+    } else {
+        assert_eq!(read["job"]["state"], "failed", "{read}");
+        assert_eq!(
+            read["job"]["errorCode"], "compute_platform_unsupported",
+            "{read}"
+        );
+    }
+    let listed = device_call(
+        &runtime,
+        &record.device_id,
+        vibex_core::REMOTE_DEVICE_RPC_EXEC_LIST_JOBS,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
+    assert!(!home.join("jobs").join(&job_id).exists());
+
+    let _ = worker.disconnect().await;
+    runtime.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+    let _ = std::fs::remove_dir_all(source);
 }

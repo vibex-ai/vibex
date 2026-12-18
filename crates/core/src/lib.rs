@@ -171,7 +171,20 @@ pub use browser::{
 
 pub use canonical_json::canonical_json_vec;
 pub use compute_exec::{
-    ComputeExecStatusRequest, ComputeExecStatusResponse, ComputeWorkerCapacity, ComputeWorkerQueue,
+    COMPUTE_JOB_CHUNK_BYTES, COMPUTE_JOB_DEFAULT_DISK_BYTES, COMPUTE_JOB_DEFAULT_OUTPUT_BYTES,
+    COMPUTE_JOB_DEFAULT_TIMEOUT_MS, COMPUTE_JOB_MANIFEST_PART_ID, COMPUTE_JOB_MAX_ARGV,
+    COMPUTE_JOB_MAX_COMMAND_BYTES, COMPUTE_JOB_MAX_ENV, COMPUTE_JOB_MAX_ENV_VALUE_BYTES,
+    COMPUTE_JOB_MAX_IDEMPOTENCY_KEY_CHARS, COMPUTE_JOB_MAX_OUTPUT_BYTES, COMPUTE_JOB_MAX_PARTS,
+    COMPUTE_JOB_MAX_TIMEOUT_MS, COMPUTE_JOB_MIN_TIMEOUT_MS, COMPUTE_JOB_READ_MAX_BYTES,
+    ComputeExecJobRequest, ComputeExecListJobsResponse, ComputeExecMethod, ComputeExecReadResponse,
+    ComputeExecStatusRequest, ComputeExecStatusResponse, ComputeExecSubmitRequest,
+    ComputeExecUploadChunkRequest, ComputeJobSpec, ComputeJobState, ComputeJobView,
+    ComputeOutputChunk, ComputeOutputStream, ComputeSnapshotPart, ComputeWipeReason,
+    ComputeWipeReceipt, ComputeWorkerCapacity, ComputeWorkerLimits, ComputeWorkerQueue,
+    REMOTE_DEVICE_RPC_EXEC_CANCEL, REMOTE_DEVICE_RPC_EXEC_LIST_JOBS, REMOTE_DEVICE_RPC_EXEC_READ,
+    REMOTE_DEVICE_RPC_EXEC_RELEASE, REMOTE_DEVICE_RPC_EXEC_SUBMIT,
+    REMOTE_DEVICE_RPC_EXEC_UPLOAD_CHUNK, compute_codes, compute_env_name_is_reserved,
+    compute_env_name_is_valid, compute_relative_path_is_valid, hex_sha256,
 };
 pub use computer::{
     AGENTS_WITH_NATIVE_COMPUTER_USE, AGENTS_WITHOUT_MCP_DELIVERY, COMPUTER_APPROVAL_TTL_MS,

@@ -16,6 +16,8 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[path = "app_compute_workers.rs"]
+mod app_compute_workers;
 #[path = "bot_nsh_host.rs"]
 mod bot_nsh_host;
 #[path = "bot_wiring.rs"]
@@ -121784,6 +121786,7 @@ impl SettingsSectionScopeExt for SettingsSection {
             | Self::Browser
             | Self::Computer
             | Self::Phone
+            | Self::ComputeWorkers
             | Self::Data => ConfigScopeTier::InstanceScoped,
         }
     }
@@ -122604,6 +122607,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
         SettingsSection::Phone => locale::text("Phone control", "手机控制", "手機控制"),
+        SettingsSection::ComputeWorkers => locale::text("Compute workers", "计算节点", "運算節點"),
         SettingsSection::Shortcuts => locale::text("Shortcuts", "快捷键", "快速鍵"),
         SettingsSection::Data => locale::text("Data & Diagnostics", "数据与诊断", "資料與診斷"),
         SettingsSection::Developer => locale::text("Developer", "开发者", "開發者"),
@@ -123119,6 +123123,8 @@ struct FoundationSettings {
     local_clients_status: LocalClientsSettingsState,
     /// The read or the write of that listener in flight.
     local_clients_task: Option<Task<()>>,
+    /// The Compute workers page: workers, jobs, receipts, and its tasks.
+    compute_workers: app_compute_workers::ComputeWorkersHost,
     storage_cleanup_task: Option<Task<()>>,
     /// Where the host's browser profiles stand for the import dialog.
     browser_profile_sources: SettingsBrowserProfileSources,
@@ -123316,6 +123322,7 @@ impl FoundationSettings {
             storage_usage_task: None,
             local_clients_status: LocalClientsSettingsState::Unloaded,
             local_clients_task: None,
+            compute_workers: Default::default(),
             storage_cleanup_task: None,
             browser_profile_sources: SettingsBrowserProfileSources::Unloaded,
             browser_profile_scan_task: None,
@@ -123416,6 +123423,12 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
+        }
+        if section == SettingsSection::ComputeWorkers {
+            let settings = cx.entity();
+            cx.defer(move |cx| {
+                settings.update(cx, |settings, cx| settings.refresh_compute_workers(cx));
+            });
         }
         if section == SettingsSection::OperatorAccess {
             let settings = cx.entity();
@@ -127201,6 +127214,7 @@ impl FoundationSettings {
             theme_palette_cards: self.theme_palette_cards.clone(),
             proxy_testing: self.proxy_test_task.is_some(),
             local_clients,
+            compute_workers: Arc::new(self.compute_workers.snapshot()),
             connections,
             operator_access,
             im_channels,
@@ -127449,6 +127463,20 @@ impl FoundationSettings {
             }
             SettingsCommand::RefreshLocalClients => {
                 self.read_local_clients(cx);
+            }
+
+            // Compute workers
+            SettingsCommand::RefreshComputeWorkers => {
+                self.refresh_compute_workers(cx);
+            }
+            SettingsCommand::SetComputeWorkerEnabled { device_id, enabled } => {
+                self.set_compute_worker_enabled(device_id, enabled, cx);
+            }
+            SettingsCommand::CancelComputeJob { job_id } => {
+                self.cancel_compute_job(job_id, cx);
+            }
+            SettingsCommand::CreateComputeWorkerPairing => {
+                self.create_compute_worker_pairing(cx);
             }
 
             // Appearance
@@ -160319,6 +160347,7 @@ mod tests {
             "SettingsSection::Browser",
             "SettingsSection::Computer",
             "SettingsSection::Phone",
+            "SettingsSection::ComputeWorkers",
             "SettingsSection::Connections",
             "SettingsSection::OperatorAccess",
             "SettingsSection::Channels",
@@ -163662,6 +163691,10 @@ Intro paragraph.
             (SettingsSection::Browser, IconName::Globe.path()),
             (SettingsSection::Computer, "icons/vibex/monitor.svg".into()),
             (SettingsSection::Phone, "icons/vibex/smartphone.svg".into()),
+            (
+                SettingsSection::ComputeWorkers,
+                "icons/vibex/layers.svg".into(),
+            ),
             (SettingsSection::Connections, IconName::Network.path()),
             (
                 SettingsSection::OperatorAccess,
@@ -164004,7 +164037,7 @@ Intro paragraph.
 
     #[test]
     fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
-        // Exhaustive check of all 17 SettingsSection variants: 7 ClientLocal + 10 InstanceScoped.
+        // Exhaustive check of all 18 SettingsSection variants: 7 ClientLocal + 11 InstanceScoped.
         let client_local = [
             SettingsSection::General,
             SettingsSection::Appearance,
@@ -164024,6 +164057,7 @@ Intro paragraph.
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::ComputeWorkers,
             SettingsSection::Data,
         ];
         for section in client_local {
