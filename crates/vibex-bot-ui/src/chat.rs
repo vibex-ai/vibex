@@ -7897,7 +7897,9 @@ pub fn render_direct_chat_stage(
 fn same_room_sender(a: &BotRoomMessage, b: &BotRoomMessage) -> bool {
     match (a.sender_kind, b.sender_kind) {
         (BotRoomSenderKind::User, BotRoomSenderKind::User) => true,
-        (BotRoomSenderKind::Bot, BotRoomSenderKind::Bot) => a.sender_bot_id == b.sender_bot_id,
+        (BotRoomSenderKind::Bot, BotRoomSenderKind::Bot) => {
+            a.sender_bot_id == b.sender_bot_id && a.sender_instance_id == b.sender_instance_id
+        }
         _ => false,
     }
 }
@@ -8525,6 +8527,49 @@ pub fn render_room_chat_stage(
                         .gap(px(10.0))
                         .child(avatar_slot)
                         .child(col),
+                );
+            }
+
+            if let Some(unreachable) = snap.room_unreachable_members.get(&room.id)
+                && !unreachable.is_empty()
+            {
+                let labels: Vec<String> = unreachable
+                    .iter()
+                    .map(|member| {
+                        let name = member
+                            .cached_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| member.bot_id.as_str());
+                        match member.instance_id.as_deref() {
+                            Some(inst) => format!("{name} (@{inst})"),
+                            None => name.to_string(),
+                        }
+                    })
+                    .collect();
+                let notice = locale.tr_fmt(
+                    "Offline peer members skipped: {members}",
+                    "已跳过离线的远程成员：{members}",
+                    "已略過離線的遠端成員：{members}",
+                    &[("members", labels.join(", "))],
+                );
+                stream = stream.child(
+                    view()
+                        .w_full()
+                        .pt(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(with_alpha(theme.warning, 0.12))
+                                .border(px(1.0))
+                                .border_color(with_alpha(theme.warning, 0.25))
+                                .child(text(notice).text_size(px(11.0)).text_color(theme.warning)),
+                        ),
                 );
             }
 
@@ -9975,28 +10020,47 @@ fn render_room_message_row(
 
             let mut col = view().flex_1().min_w(px(0.0)).gap(px(3.0));
             if !same_as_prev {
-                col = col.child(
-                    view().flex_row().items_center().child(
-                        button()
-                            .on_press(move || {
-                                let mut cur = composer_text.get();
-                                if !cur.is_empty() && !cur.ends_with(' ') {
-                                    cur.push(' ');
-                                }
-                                cur.push_str(&mention_target);
-                                composer_text.set(cur);
-                            })
-                            .pl(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.8))
-                            .child(
-                                text(msg.sender_label.clone())
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(accent),
-                            ),
-                    ),
+                let mut header_row = view().flex_row().items_center().gap(px(6.0)).child(
+                    button()
+                        .on_press(move || {
+                            let mut cur = composer_text.get();
+                            if !cur.is_empty() && !cur.ends_with(' ') {
+                                cur.push(' ');
+                            }
+                            cur.push_str(&mention_target);
+                            composer_text.set(cur);
+                        })
+                        .pl(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.8))
+                        .child(
+                            text(msg.sender_label.clone())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent),
+                        ),
                 );
+                if let Some(inst) = msg
+                    .sender_instance_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    header_row = header_row.child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(theme.surface_subtle)
+                            .border(px(1.0))
+                            .border_color(theme.border_subtle)
+                            .child(
+                                text(format!("@{inst}"))
+                                    .text_size(px(10.0))
+                                    .text_color(theme.fg_muted),
+                            ),
+                    );
+                }
+                col = col.child(header_row);
             }
             col = col.child(
                 view()
@@ -10553,6 +10617,7 @@ pub fn render_new_group_composer(
             b_create.send(BotSpaceCommand::CreateRoom {
                 title: title_for_create.trim().to_string(),
                 member_bot_ids: selected_for_create.clone(),
+                member_refs: None,
                 lead_bot_id: lead,
                 reply_mode: Some(cur_reply_mode),
             });
@@ -13333,6 +13398,7 @@ mod tests {
                 group_id: None,
                 title: "Test Room".into(),
                 member_bot_ids: vec![bot_id.clone()],
+                member_refs: Vec::new(),
                 lead_bot_id: bot_id,
                 reply_mode: BotRoomReplyMode::default(),
                 last_addressed_bot_id: None,
@@ -14495,6 +14561,7 @@ mod tests {
             group_id: None,
             title: "Design Room".into(),
             member_bot_ids: vec![lead_bot.clone()],
+            member_refs: Vec::new(),
             lead_bot_id: lead_bot.clone(),
             reply_mode: BotRoomReplyMode::DefaultBot,
             last_addressed_bot_id: None,
@@ -16016,6 +16083,7 @@ mod tests {
             lead_bot_id: lead_bot.clone(),
             last_addressed_bot_id: None,
             member_bot_ids: vec![lead_bot],
+            member_refs: Vec::new(),
             reply_mode: BotRoomReplyMode::MentionsOnly,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,

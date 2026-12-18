@@ -2319,11 +2319,15 @@ fn project_rooms_for_bot(
     };
     rooms
         .iter()
-        .filter(|room| room.member_bot_ids.iter().any(|member| member == bot_id))
+        .filter(|room| {
+            room.effective_member_refs()
+                .iter()
+                .any(|member| member.is_local() && &member.bot_id == bot_id)
+        })
         .map(|room| BotRoomRowView {
             id: room.id.clone(),
             title: room.title.clone(),
-            member_count: room.member_bot_ids.len(),
+            member_count: room.effective_member_refs().len(),
             lead_name: name_for(&room.lead_bot_id),
             last_addressed_name: room.last_addressed_bot_id.as_ref().map(name_for),
         })

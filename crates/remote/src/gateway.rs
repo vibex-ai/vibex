@@ -33,14 +33,14 @@ use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
     REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_CATALOG_DELTA_V1,
-    REMOTE_CAPABILITY_EVENT_REPLAY_V1, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
-    REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
-    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
-    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
-    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
-    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
-    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
-    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_CAPABILITY_EVENT_REPLAY_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1,
+    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
+    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
+    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
+    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
+    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
+    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
+    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
@@ -8248,6 +8248,7 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
         REMOTE_CAPABILITY_EVENT_REPLAY_V1,
         REMOTE_CAPABILITY_BOT_EVENTS_V1,
+        REMOTE_CAPABILITY_PEER_FEDERATION_V1,
     ]
     .into_iter()
     .map(str::to_string)
@@ -15118,8 +15119,8 @@ mod tests {
         fixture.gateway.publish_bot_event(&sample_event).unwrap();
 
         // Without bot_events.v1 capability, no "bot" channel frame should arrive.
-        let unexpected = tokio::time::timeout(Duration::from_millis(120), fixture.frames.recv())
-            .await;
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(120), fixture.frames.recv()).await;
         assert!(
             unexpected.is_err(),
             "connection without bot_events.v1 must not receive bot events"

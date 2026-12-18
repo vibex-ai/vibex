@@ -116,8 +116,7 @@ impl HeadlessPeerEndpointConfig {
         config.expected_server_identity_public_key =
             self.expected_server_identity_public_key.clone();
         config.pinned_tls_certificate_der = self.pinned_tls_certificate_der.clone();
-        config.allow_insecure_local_dev =
-            self.allow_insecure_local_dev && cfg!(debug_assertions);
+        config.allow_insecure_local_dev = self.allow_insecure_local_dev && cfg!(debug_assertions);
         if let Some(private_key) = self
             .identity_private_key
             .as_deref()
@@ -263,10 +262,7 @@ impl PeerRuntimeClient for ServerPeerClient {
         })
     }
 
-    fn create_session(
-        &self,
-        request: CreateAgentSessionRequest,
-    ) -> PeerFuture<'_, AgentSession> {
+    fn create_session(&self, request: CreateAgentSessionRequest) -> PeerFuture<'_, AgentSession> {
         let backend = Arc::clone(&self.backend);
         Box::pin(async move {
             AgentBackend::create_session(backend.as_ref(), MutationRequest::new(request))
@@ -334,9 +330,22 @@ impl PeerRuntimeClient for ServerPeerClient {
     fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>> {
         let backend = Arc::clone(&self.backend);
         Box::pin(async move {
-            let inner = AgentBackend::subscribe(backend.as_ref())
-                .map_err(backend_error_to_vibex)?;
+            let inner =
+                AgentBackend::subscribe(backend.as_ref()).map_err(backend_error_to_vibex)?;
             Ok(Box::new(ServerPeerEventSubscription { inner }) as Box<dyn PeerEventSubscription>)
+        })
+    }
+
+    fn execute_bot_action(
+        &self,
+        action: vibex_core::RemoteBotAction,
+    ) -> PeerFuture<'_, serde_json::Value> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            backend
+                .execute_bot_action_raw(action)
+                .await
+                .map_err(backend_error_to_vibex)
         })
     }
 }

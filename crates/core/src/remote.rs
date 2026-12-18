@@ -455,6 +455,10 @@ pub enum RemoteActionClass {
     MutateProviderSettings,
     ReadDeviceManagement,
     MutateDeviceManagement,
+    /// Cross-instance Bot-to-Bot discovery, collaboration, and federated room turns.
+    PeerBotCollaborate,
+    /// Cross-instance worker delegation orchestration initiated by a paired PeerInstance.
+    PeerDelegation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

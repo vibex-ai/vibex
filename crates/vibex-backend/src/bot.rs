@@ -329,4 +329,9 @@ pub trait BotBackend: BackendBound {
         after_sequence: Option<i64>,
         limit: Option<u32>,
     ) -> BackendFuture<'_, vibex_core::TimelinePage>;
+
+    fn list_remote_discoverable_peer_bots(
+        &self,
+        instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>>;
 }

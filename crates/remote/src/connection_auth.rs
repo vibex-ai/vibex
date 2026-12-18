@@ -638,7 +638,9 @@ fn is_read_action(action: RemoteActionClass) -> bool {
         | RemoteActionClass::MutateGit
         | RemoteActionClass::MutateTerminal
         | RemoteActionClass::MutateProviderSettings
-        | RemoteActionClass::MutateDeviceManagement => false,
+        | RemoteActionClass::MutateDeviceManagement
+        | RemoteActionClass::PeerBotCollaborate
+        | RemoteActionClass::PeerDelegation => false,
     }
 }
 

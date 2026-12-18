@@ -355,7 +355,14 @@ impl BotRemoteGrantRepository {
         let id = if let Some(existing_id) = existing_id {
             conn.execute(
                 "UPDATE bot_remote_grants SET allow_code_mutation = ?1 WHERE id = ?2",
-                params![if request.allow_code_mutation { 1i64 } else { 0i64 }, existing_id],
+                params![
+                    if request.allow_code_mutation {
+                        1i64
+                    } else {
+                        0i64
+                    },
+                    existing_id
+                ],
             )
             .map_err(storage_err(
                 "bot_remote_grant_update_failed",
@@ -375,7 +382,11 @@ impl BotRemoteGrantRepository {
                     instance_id,
                     request.grant_kind.as_str(),
                     target_id.as_deref(),
-                    if request.allow_code_mutation { 1i64 } else { 0i64 },
+                    if request.allow_code_mutation {
+                        1i64
+                    } else {
+                        0i64
+                    },
                     now,
                 ],
             )
@@ -470,13 +481,37 @@ impl BotRemoteGrantRepository {
         {
             return Ok(Some(exact.clone()));
         }
-        Ok(grants
-            .into_iter()
-            .find(|grant| {
-                grant.grant_kind == BotRemoteGrantKind::WorkspaceProject
+        Ok(grants.into_iter().find(|grant| {
+            grant.grant_kind == BotRemoteGrantKind::WorkspaceProject
+                && grant.instance_id == instance_id
+                && grant.target_id.is_none()
+        }))
+    }
+
+    /// Returns the matching `PeerBot` grant (if any) authorizing `bot_id` to
+    /// collaborate with a remote Bot (`target_bot_id` or wildcard) on
+    /// `instance_id`.
+    pub fn matching_peer_bot_grant(
+        conn: &Connection,
+        bot_id: &BotId,
+        instance_id: &str,
+        target_bot_id: Option<&str>,
+    ) -> VibexResult<Option<BotRemoteGrant>> {
+        let grants = Self::list_for_bot(conn, bot_id)?;
+        if let Some(target_bot_id) = target_bot_id
+            && let Some(exact) = grants.iter().find(|grant| {
+                grant.grant_kind == BotRemoteGrantKind::PeerBot
                     && grant.instance_id == instance_id
-                    && grant.target_id.is_none()
-            }))
+                    && grant.target_id.as_deref() == Some(target_bot_id)
+            })
+        {
+            return Ok(Some(exact.clone()));
+        }
+        Ok(grants.into_iter().find(|grant| {
+            grant.grant_kind == BotRemoteGrantKind::PeerBot
+                && grant.instance_id == instance_id
+                && grant.target_id.is_none()
+        }))
     }
 }
 
@@ -1083,9 +1118,12 @@ mod tests {
 
     fn seed_bot_and_session(conn: &mut Connection) -> (BotRecord, VibexSessionId) {
         let now = unix_timestamp_ms();
-        let (project, workspace) =
-            WorkspaceRepository::ensure(conn, "~/tmp/bot-home-peer-test", WorkspaceMode::CurrentCheckout)
-                .expect("ensure workspace");
+        let (project, workspace) = WorkspaceRepository::ensure(
+            conn,
+            "~/tmp/bot-home-peer-test",
+            WorkspaceMode::CurrentCheckout,
+        )
+        .expect("ensure workspace");
         let session_id = VibexSessionId::new();
         let session = AgentSession {
             id: session_id.clone(),

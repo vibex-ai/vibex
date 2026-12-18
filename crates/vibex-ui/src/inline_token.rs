@@ -488,7 +488,7 @@ pub fn classify_vibex_uri(
     let parsed = VibexUseRef::parse(trimmed)?;
     let kind = match parsed.kind {
         VibexUseResourceKind::Session => InlineTokenKind::Session,
-        VibexUseResourceKind::RuntimeOption => InlineTokenKind::Agent,
+        VibexUseResourceKind::RuntimeOption | VibexUseResourceKind::Bot => InlineTokenKind::Agent,
         VibexUseResourceKind::UiSurface => InlineTokenKind::UiSurface,
         VibexUseResourceKind::Task
         | VibexUseResourceKind::Group

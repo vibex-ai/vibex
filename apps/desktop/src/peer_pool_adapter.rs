@@ -47,11 +47,7 @@ pub struct WebRemotePeerClient {
 }
 
 impl WebRemotePeerClient {
-    pub fn new(
-        instance_id: String,
-        display_name: String,
-        backend: Arc<WebRemoteBackend>,
-    ) -> Self {
+    pub fn new(instance_id: String, display_name: String, backend: Arc<WebRemoteBackend>) -> Self {
         Self {
             instance_id,
             display_name,
@@ -157,10 +153,7 @@ impl PeerRuntimeClient for WebRemotePeerClient {
         })
     }
 
-    fn create_session(
-        &self,
-        request: CreateAgentSessionRequest,
-    ) -> PeerFuture<'_, AgentSession> {
+    fn create_session(&self, request: CreateAgentSessionRequest) -> PeerFuture<'_, AgentSession> {
         let backend = Arc::clone(&self.backend);
         Box::pin(async move {
             AgentBackend::create_session(backend.as_ref(), MutationRequest::new(request))
@@ -228,10 +221,23 @@ impl PeerRuntimeClient for WebRemotePeerClient {
     fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>> {
         let backend = Arc::clone(&self.backend);
         Box::pin(async move {
-            let inner = AgentBackend::subscribe(backend.as_ref())
-                .map_err(backend_error_to_vibex)?;
+            let inner =
+                AgentBackend::subscribe(backend.as_ref()).map_err(backend_error_to_vibex)?;
             Ok(Box::new(WebRemotePeerEventSubscription { inner })
                 as Box<dyn PeerEventSubscription>)
+        })
+    }
+
+    fn execute_bot_action(
+        &self,
+        action: vibex_core::RemoteBotAction,
+    ) -> PeerFuture<'_, serde_json::Value> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            backend
+                .execute_bot_action_raw(action)
+                .await
+                .map_err(backend_error_to_vibex)
         })
     }
 }
@@ -275,7 +281,10 @@ impl DesktopPeerPool {
             .unwrap_or_else(|| runtime_id.trim().to_ascii_lowercase())
     }
 
-    fn transport_for(kind: RemoteRuntimeKind, route: Option<RuntimeRouteBadge>) -> PeerTransportKind {
+    fn transport_for(
+        kind: RemoteRuntimeKind,
+        route: Option<RuntimeRouteBadge>,
+    ) -> PeerTransportKind {
         match (kind, route) {
             (RemoteRuntimeKind::Ssh, _) | (_, Some(RuntimeRouteBadge::Ssh)) => {
                 PeerTransportKind::SshTunnel

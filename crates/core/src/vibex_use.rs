@@ -145,6 +145,7 @@ pub enum VibexUseResourceKind {
     Catalog,
     Resource,
     UiSurface,
+    Bot,
 }
 
 impl VibexUseResourceKind {
@@ -160,6 +161,7 @@ impl VibexUseResourceKind {
             Self::Catalog => "catalog",
             Self::Resource => "resource",
             Self::UiSurface => "ui",
+            Self::Bot => "bot",
         }
     }
 
@@ -175,6 +177,7 @@ impl VibexUseResourceKind {
             "catalog" => Self::Catalog,
             "resource" => Self::Resource,
             "ui" => Self::UiSurface,
+            "bot" => Self::Bot,
             _ => return None,
         })
     }

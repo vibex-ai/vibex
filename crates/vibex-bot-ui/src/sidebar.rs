@@ -1895,6 +1895,7 @@ fn render_room_row(
                                         lead_bot_id: None,
                                         sticky_bot_id: None,
                                         member_bot_ids: None,
+                                        member_refs: None,
                                         reply_mode: None,
                                     });
                                 }
@@ -1922,6 +1923,7 @@ fn render_room_row(
                             lead_bot_id: None,
                             sticky_bot_id: None,
                             member_bot_ids: None,
+                            member_refs: None,
                             reply_mode: None,
                         });
                     }
@@ -1955,7 +1957,7 @@ fn render_room_row(
                 "{count} bots in group",
                 "{count} 个 Bot 群聊",
                 "{count} 個 Bot 群聊",
-                &[("count", r.member_bot_ids.len().to_string())],
+                &[("count", r.effective_member_refs().len().to_string())],
             )
         });
     let unread = snap.room_unread_counts.get(&r.id).copied().unwrap_or(0);
@@ -2377,6 +2379,7 @@ fn create_room_command_for_selection(selected_ids: &[BotId]) -> Option<BotSpaceC
     Some(BotSpaceCommand::CreateRoom {
         title: String::new(),
         member_bot_ids,
+        member_refs: None,
         lead_bot_id: Some(lead_bot_id),
         reply_mode: None,
     })
@@ -4486,11 +4489,13 @@ mod tests {
             Some(BotSpaceCommand::CreateRoom {
                 title,
                 member_bot_ids,
+                member_refs,
                 lead_bot_id,
                 reply_mode,
             }) => {
                 assert!(title.is_empty());
                 assert_eq!(member_bot_ids, vec![bid("b2"), bid("b1")]);
+                assert!(member_refs.is_none());
                 assert_eq!(lead_bot_id, Some(bid("b2")));
                 assert_eq!(reply_mode, None);
             }

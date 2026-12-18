@@ -192,6 +192,56 @@ pub fn format_stalled_summary(reason: BotStallReason, detail: &str) -> String {
     }
 }
 
+/// Rejection returned by [`validate_peer_collaboration_envelope`] when a
+/// cross-instance collaboration envelope violates hop or cycle invariants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEnvelopeGuardError {
+    pub code: &'static str,
+    pub reason: String,
+}
+
+/// Validates an inbound cross-instance [`vibex_core::PeerCollaborationEnvelope`]
+/// against hop-count limits (default 3, hard cap 5) and `visited_nodes` cycle
+/// detection before waking the target Bot.
+pub fn validate_peer_collaboration_envelope(
+    envelope: &vibex_core::PeerCollaborationEnvelope,
+    local_instance_id: &str,
+    target_bot_id: &BotId,
+) -> Result<(), PeerEnvelopeGuardError> {
+    if envelope.trace_id.trim().is_empty() || envelope.idempotency_key.trim().is_empty() {
+        return Err(PeerEnvelopeGuardError {
+            code: "peer_collaboration_envelope_invalid",
+            reason: "Peer collaboration envelope requires non-empty trace_id and idempotency_key."
+                .to_string(),
+        });
+    }
+    let effective_max = envelope.effective_max_hops();
+    if envelope.hop_count >= effective_max {
+        return Err(PeerEnvelopeGuardError {
+            code: "peer_collaboration_hop_limit_exceeded",
+            reason: format!(
+                "Cross-instance collaboration hop limit exceeded (hop_count={}, max_hops={effective_max}).",
+                envelope.hop_count
+            ),
+        });
+    }
+    let target_node =
+        vibex_core::PeerCollaborationEnvelope::node_key(local_instance_id, target_bot_id);
+    if envelope
+        .visited_nodes
+        .iter()
+        .any(|node| node == &target_node)
+    {
+        return Err(PeerEnvelopeGuardError {
+            code: "peer_collaboration_cycle_detected",
+            reason: format!(
+                "Cross-instance collaboration cycle detected: target node '{target_node}' is already in visited_nodes."
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +369,44 @@ mod tests {
 
         tracker.record_success();
         assert_eq!(tracker.repeated_error_streak(), 0);
+    }
+
+    #[test]
+    fn peer_envelope_guard_enforces_hop_limit_hard_cap_and_cycle_detection() {
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let bot_c = BotId::new();
+        let root = vibex_core::PeerCollaborationEnvelope::new_root(
+            "trace-1".to_string(),
+            "idem-1".to_string(),
+            "inst-a".to_string(),
+            bot_a.clone(),
+            "BotA".to_string(),
+            vibex_core::BotInputAuthority::Owner,
+            None,
+        );
+
+        // First hop to inst-b/bot_b succeeds.
+        assert!(validate_peer_collaboration_envelope(&root, "inst-b", &bot_b).is_ok());
+
+        // Cycle back to inst-a/bot_a is rejected.
+        let hop1 = root.next_hop("inst-b", &bot_b);
+        let cycle_err = validate_peer_collaboration_envelope(&hop1, "inst-a", &bot_a).unwrap_err();
+        assert_eq!(cycle_err.code, "peer_collaboration_cycle_detected");
+
+        // Hop limit (default 3) rejects hop_count == 3.
+        let mut at_limit = root.clone();
+        at_limit.hop_count = 3;
+        let hop_err =
+            validate_peer_collaboration_envelope(&at_limit, "inst-c", &bot_c).unwrap_err();
+        assert_eq!(hop_err.code, "peer_collaboration_hop_limit_exceeded");
+
+        // Caller requesting max_hops=99 is clamped to hard cap 5.
+        let mut oversized = root;
+        oversized.max_hops = 99;
+        oversized.hop_count = 5;
+        let cap_err =
+            validate_peer_collaboration_envelope(&oversized, "inst-c", &bot_c).unwrap_err();
+        assert_eq!(cap_err.code, "peer_collaboration_hop_limit_exceeded");
     }
 }

@@ -21,10 +21,11 @@ use tokio::task::JoinHandle;
 use vibex_core::{
     AgentSession, AgentSessionState, BotEvent, BotRemoteApprovalKind, BotRemoteApprovalStatus,
     BotRemoteDelegationRecord, BotRemoteDelegationStatus, CreateAgentSessionRequest,
-    FetchTimelineRequest, PeerInstanceSummary, PeerWorkspaceSummary, PermissionRequest,
-    PermissionRequestStatus, RequestId, ResolvePermissionRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, TimelineItem, TimelinePayload, TimelinePage, VibexError,
-    VibexResult, VibexSessionId, normalize_peer_instance_id,
+    DiscoverablePeerBotSummary, FetchTimelineRequest, PeerInstanceSummary, PeerWorkspaceSummary,
+    PermissionRequest, PermissionRequestStatus, RemoteBotAction, RequestId,
+    ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog, TimelineItem,
+    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId,
+    normalize_peer_instance_id,
 };
 use vibex_db::{
     BotRemoteApprovalRepository, BotRemoteDelegationRepository, PeerInstanceRepository,
@@ -75,10 +76,7 @@ pub trait PeerRuntimeClient: Send + Sync {
     fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>>;
     fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog>;
     fn list_sessions(&self, include_archived: bool) -> PeerFuture<'_, Vec<AgentSession>>;
-    fn create_session(
-        &self,
-        request: CreateAgentSessionRequest,
-    ) -> PeerFuture<'_, AgentSession>;
+    fn create_session(&self, request: CreateAgentSessionRequest) -> PeerFuture<'_, AgentSession>;
     fn open_session(&self, session_id: VibexSessionId) -> PeerFuture<'_, AgentSession>;
     fn send_message(
         &self,
@@ -87,11 +85,10 @@ pub trait PeerRuntimeClient: Send + Sync {
     ) -> PeerFuture<'_, Vec<TimelineItem>>;
     fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage>;
     fn interrupt(&self, session_id: VibexSessionId) -> PeerFuture<'_, bool>;
-    fn resolve_permission(
-        &self,
-        request: ResolvePermissionRequest,
-    ) -> PeerFuture<'_, TimelineItem>;
+    fn resolve_permission(&self, request: ResolvePermissionRequest)
+    -> PeerFuture<'_, TimelineItem>;
     fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>>;
+    fn execute_bot_action(&self, action: RemoteBotAction) -> PeerFuture<'_, serde_json::Value>;
 }
 
 /// Pool of connected remote Vibex peer instances injected by the host process
@@ -249,7 +246,11 @@ impl PeerPoolHandle {
         list.sort_by(|a, b| {
             b.online
                 .cmp(&a.online)
-                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
                 .then_with(|| a.instance_id.cmp(&b.instance_id))
         });
         list
@@ -271,6 +272,54 @@ impl PeerPoolHandle {
             return record.display_name;
         }
         instance_id.to_string()
+    }
+
+    /// Invokes a peer federation [`RemoteBotAction`] on the specified remote
+    /// Vibex instance and deserializes its JSON response payload.
+    pub async fn execute_bot_action<T: serde::de::DeserializeOwned>(
+        &self,
+        instance_id: &str,
+        action: RemoteBotAction,
+    ) -> VibexResult<T> {
+        let Some(normalized) = normalize_peer_instance_id(instance_id)
+            .map_err(|msg| VibexError::validation("peer_instance_invalid", msg))?
+        else {
+            return Err(VibexError::validation(
+                "peer_instance_invalid",
+                "remote peer instance id must be non-empty",
+            ));
+        };
+        let Some(client) = self.get_peer(&normalized) else {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_instance_offline",
+                format!("remote peer instance '{normalized}' is not connected"),
+            ));
+        };
+        if !client.is_online() {
+            return Err(VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_instance_offline",
+                format!("remote peer instance '{normalized}' is currently offline"),
+            ));
+        }
+        let value = client.execute_bot_action(action).await?;
+        serde_json::from_value(value).map_err(|err| {
+            VibexError::new(
+                vibex_core::ErrorCategory::Remote,
+                "peer_bot_rpc_decode_failed",
+                format!("failed to decode peer bot RPC response from '{normalized}': {err}"),
+            )
+        })
+    }
+
+    /// Queries the discoverable Bot catalog on a connected remote peer instance.
+    pub async fn list_discoverable_peer_bots(
+        &self,
+        instance_id: &str,
+    ) -> VibexResult<Vec<DiscoverablePeerBotSummary>> {
+        self.execute_bot_action(instance_id, RemoteBotAction::ListDiscoverablePeerBots)
+            .await
     }
 
     /// Ensures a background [`PeerEventPump`] is running for `instance_id` if a
@@ -1076,9 +1125,7 @@ mod tests {
             let now = 1_700_000_000_000i64;
             let session = AgentSession {
                 id: session_id.clone(),
-                title: request
-                    .title
-                    .unwrap_or_else(|| "Remote Worker".to_string()),
+                title: request.title.unwrap_or_else(|| "Remote Worker".to_string()),
                 project_id: self.workspace.project_id.clone(),
                 workspace_id: self.workspace.workspace_id.clone(),
                 workspace_root: request.workspace_root,
@@ -1222,6 +1269,21 @@ mod tests {
                 }
             })
         }
+
+        fn execute_bot_action(&self, action: RemoteBotAction) -> PeerFuture<'_, serde_json::Value> {
+            Box::pin(async move {
+                match action {
+                    RemoteBotAction::ListDiscoverablePeerBots => {
+                        Ok(serde_json::json!(Vec::<DiscoverablePeerBotSummary>::new()))
+                    }
+                    _ => Err(VibexError::new(
+                        vibex_core::ErrorCategory::Remote,
+                        "mock_peer_bot_action_unsupported",
+                        "mock peer client does not handle this bot action",
+                    )),
+                }
+            })
+        }
     }
 
     struct MockPeerPool {
@@ -1281,10 +1343,7 @@ mod tests {
             })
             .await
             .expect("create bot");
-        let home_session_id = bot
-            .home_session_id
-            .clone()
-            .expect("bot has home session");
+        let home_session_id = bot.home_session_id.clone().expect("bot has home session");
 
         // 2. Register and attach mock peer `gpu-box`
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1529,7 +1588,10 @@ mod tests {
             let forwarded = mock_state.resolved_permissions.lock().unwrap();
             assert_eq!(forwarded.len(), 1);
             assert_eq!(forwarded[0].request_id, remote_perm_id);
-            assert_eq!(forwarded[0].resolution.response, PermissionResponseKind::Approve);
+            assert_eq!(
+                forwarded[0].resolution.response,
+                PermissionResponseKind::Approve
+            );
         }
         let resumed = bots
             .list_remote_delegations(Some(&bot.id), true)
@@ -1555,7 +1617,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(saw_disconnected, "disconnect should mark delegation Disconnected");
+        assert!(
+            saw_disconnected,
+            "disconnect should mark delegation Disconnected"
+        );
 
         // 9. Remote finishes while offline; on reconnect, reconcile catches up to Completed + summary.
         {
@@ -1592,5 +1657,665 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    struct LoopbackPeerClient {
+        instance_id: String,
+        display_name: String,
+        sender_label: String,
+        target_bots: crate::bot::BotHandle,
+        online: Arc<AtomicBool>,
+        room_turn_reply_override: Option<String>,
+    }
+
+    impl PeerRuntimeClient for LoopbackPeerClient {
+        fn instance_id(&self) -> &str {
+            &self.instance_id
+        }
+
+        fn display_name(&self) -> String {
+            self.display_name.clone()
+        }
+
+        fn is_online(&self) -> bool {
+            self.online.load(Ordering::Acquire)
+        }
+
+        fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog> {
+            Box::pin(async {
+                Ok(SessionRuntimeOptionCatalog {
+                    revision: 1,
+                    agents: Vec::new(),
+                    auth_sources: Vec::new(),
+                    options: Vec::new(),
+                })
+            })
+        }
+
+        fn list_sessions(&self, _include_archived: bool) -> PeerFuture<'_, Vec<AgentSession>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn create_session(
+            &self,
+            _request: CreateAgentSessionRequest,
+        ) -> PeerFuture<'_, AgentSession> {
+            Box::pin(async {
+                Err(VibexError::new(
+                    vibex_core::ErrorCategory::Remote,
+                    "loopback_unsupported",
+                    "not used in bot federation test",
+                ))
+            })
+        }
+
+        fn open_session(&self, _session_id: VibexSessionId) -> PeerFuture<'_, AgentSession> {
+            Box::pin(async {
+                Err(VibexError::new(
+                    vibex_core::ErrorCategory::Remote,
+                    "loopback_unsupported",
+                    "not used in bot federation test",
+                ))
+            })
+        }
+
+        fn send_message(
+            &self,
+            _request: SendAgentMessageRequest,
+            _idempotency_key: Option<String>,
+        ) -> PeerFuture<'_, Vec<TimelineItem>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage> {
+            Box::pin(async move {
+                Ok(TimelinePage {
+                    session_id: request.session_id,
+                    start_sequence: None,
+                    end_sequence: None,
+                    has_older: false,
+                    has_newer: false,
+                    starts_at_turn_start: false,
+                    leading_turn_start: None,
+                    omitted: None,
+                    items: Vec::new(),
+                })
+            })
+        }
+
+        fn interrupt(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn resolve_permission(
+            &self,
+            _request: ResolvePermissionRequest,
+        ) -> PeerFuture<'_, TimelineItem> {
+            Box::pin(async {
+                Err(VibexError::new(
+                    vibex_core::ErrorCategory::Remote,
+                    "loopback_unsupported",
+                    "not used in bot federation test",
+                ))
+            })
+        }
+
+        fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>> {
+            Box::pin(async {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                Ok(Box::new(MockEventSub { rx }) as Box<dyn PeerEventSubscription>)
+            })
+        }
+
+        fn execute_bot_action(&self, action: RemoteBotAction) -> PeerFuture<'_, serde_json::Value> {
+            let online = self.is_online();
+            let bots = self.target_bots.clone();
+            let sender_label = self.sender_label.clone();
+            let override_reply = self.room_turn_reply_override.clone();
+            Box::pin(async move {
+                if !online {
+                    return Err(VibexError::new(
+                        vibex_core::ErrorCategory::Remote,
+                        "peer_instance_offline",
+                        "loopback peer is offline",
+                    ));
+                }
+                if let (
+                    Some(reply_text),
+                    RemoteBotAction::ExecuteRemoteRoomTurn {
+                        target_bot_id,
+                        turn_id,
+                        ..
+                    },
+                ) = (override_reply, &action)
+                {
+                    let bot = bots.get_bot(target_bot_id)?;
+                    return serde_json::to_value(vibex_core::RemoteRoomTurnReply {
+                        turn_id: turn_id.clone(),
+                        bot_id: bot.id,
+                        sender_label: bot.name,
+                        text: reply_text,
+                        quiet: false,
+                    })
+                    .map_err(|err| {
+                        VibexError::new(
+                            vibex_core::ErrorCategory::Remote,
+                            "loopback_encode_failed",
+                            err.to_string(),
+                        )
+                    });
+                }
+                bots.execute_remote_action(action, sender_label).await
+            })
+        }
+    }
+
+    struct LoopbackPeerPool {
+        peers: Vec<Arc<LoopbackPeerClient>>,
+    }
+
+    impl PeerRuntimePool for LoopbackPeerPool {
+        fn list_peers(&self) -> Vec<PeerInstanceSummary> {
+            self.peers
+                .iter()
+                .map(|peer| PeerInstanceSummary {
+                    instance_id: peer.instance_id.clone(),
+                    server_id: format!("srv_{}", peer.instance_id),
+                    display_name: peer.display_name.clone(),
+                    transport_kind: PeerTransportKind::Direct,
+                    trust_tier: PeerTrustTier::SameOwner,
+                    online: peer.is_online(),
+                    capabilities: vec![
+                        vibex_core::REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+                    ],
+                    last_seen_at_ms: Some(1_700_000_000_000),
+                })
+                .collect()
+        }
+
+        fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
+            self.peers
+                .iter()
+                .find(|peer| peer.instance_id == instance_id)
+                .map(|peer| Arc::clone(peer) as Arc<dyn PeerRuntimeClient>)
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_cross_instance_bot_collaboration_grant_downgrade_dedup_and_loop_guard() {
+        let home_a = tempfile::tempdir().expect("tempdir A");
+        let home_b = tempfile::tempdir().expect("tempdir B");
+        let runtime_a = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home_a.path()))
+            .await
+            .expect("start runtime A");
+        let runtime_b = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home_b.path()))
+            .await
+            .expect("start runtime B");
+
+        let bots_a = runtime_a.bots();
+        let bots_b = runtime_b.bots();
+
+        let bot_a = bots_a
+            .create_bot(CreateBotRequest {
+                name: "Alpha".to_string(),
+                description: Some("Host Bot".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: Some("Alpha SOUL".to_string()),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot A");
+        let bot_b = bots_b
+            .create_bot(CreateBotRequest {
+                name: "Beta".to_string(),
+                description: Some("Peer Specialist".to_string()),
+                template_id: Some(BotTemplateId::PrReviewer),
+                avatar: None,
+                reply_style: None,
+                soul: Some("TOP_SECRET_SOUL_DO_NOT_LEAK".to_string()),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot B");
+
+        bots_a
+            .upsert_peer_instance(UpsertPeerInstanceRequest {
+                instance_id: "peer-b".to_string(),
+                server_id: "srv_peer-b".to_string(),
+                display_name: "Peer B".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::json!({ "url": "https://peer-b.local:7777" }),
+                credential_ref: "cred-b".to_string(),
+                trust_tier: PeerTrustTier::SameOwner,
+                enabled: true,
+            })
+            .expect("register peer-b on A");
+        bots_b
+            .upsert_peer_instance(UpsertPeerInstanceRequest {
+                instance_id: "peer-a".to_string(),
+                server_id: "srv_peer-a".to_string(),
+                display_name: "Peer A".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::json!({ "url": "https://peer-a.local:7777" }),
+                credential_ref: "cred-a".to_string(),
+                trust_tier: PeerTrustTier::SameOwner,
+                enabled: true,
+            })
+            .expect("register peer-a on B");
+
+        let peer_b_client = Arc::new(LoopbackPeerClient {
+            instance_id: "peer-b".to_string(),
+            display_name: "Peer B".to_string(),
+            sender_label: "peer-a".to_string(),
+            target_bots: bots_b.clone(),
+            online: Arc::new(AtomicBool::new(true)),
+            room_turn_reply_override: None,
+        });
+        let peer_a_client = Arc::new(LoopbackPeerClient {
+            instance_id: "peer-a".to_string(),
+            display_name: "Peer A".to_string(),
+            sender_label: "peer-b".to_string(),
+            target_bots: bots_a.clone(),
+            online: Arc::new(AtomicBool::new(true)),
+            room_turn_reply_override: None,
+        });
+        runtime_a.attach_peer_pool(Arc::new(LoopbackPeerPool {
+            peers: vec![peer_b_client],
+        }));
+        runtime_b.attach_peer_pool(Arc::new(LoopbackPeerPool {
+            peers: vec![peer_a_client],
+        }));
+
+        // 1. Discoverable peer Bots never leak SOUL content.
+        let discovered = bots_a
+            .list_remote_discoverable_peer_bots("peer-b")
+            .await
+            .expect("discover remote bots");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].bot_id, bot_b.id);
+        assert_eq!(discovered[0].name, "Beta");
+        let serialized = serde_json::to_string(&discovered).expect("serialize");
+        assert!(
+            !serialized.contains("TOP_SECRET_SOUL_DO_NOT_LEAK"),
+            "peer bot discovery must never leak SOUL"
+        );
+
+        // 2. Without PeerBot grant, send_peer_collaboration_to_remote is denied.
+        let denied = bots_a
+            .send_peer_collaboration_to_remote(
+                vibex_core::BotPeerCollaborationRequest {
+                    from_bot_id: bot_a.id.clone(),
+                    from_session_id: bot_a.home_session_id.clone(),
+                    to_bot_id: bot_b.id.clone(),
+                    kind: vibex_core::BotPeerMessageKind::Consult,
+                    title: "API Review".to_string(),
+                    message: "Please check this contract.".to_string(),
+                    item_id: None,
+                    prefer_steer: true,
+                    from_instance_id: None,
+                    to_instance_id: Some("peer-b".to_string()),
+                    envelope: None,
+                },
+                vibex_core::BotInputAuthority::Owner,
+                None,
+            )
+            .await;
+        assert_eq!(
+            denied.expect_err("must deny without PeerBot grant").code,
+            "bot_remote_grant_denied"
+        );
+
+        // 3. Grant PeerBot on A -> Consult succeeds and is downgraded to InfoOnly on B.
+        bots_a
+            .set_remote_grant(SetBotRemoteGrantRequest {
+                bot_id: bot_a.id.clone(),
+                instance_id: "peer-b".to_string(),
+                grant_kind: BotRemoteGrantKind::PeerBot,
+                target_id: None,
+                allow_code_mutation: false,
+            })
+            .expect("grant PeerBot");
+        let outcome = bots_a
+            .send_peer_collaboration_to_remote(
+                vibex_core::BotPeerCollaborationRequest {
+                    from_bot_id: bot_a.id.clone(),
+                    from_session_id: bot_a.home_session_id.clone(),
+                    to_bot_id: bot_b.id.clone(),
+                    kind: vibex_core::BotPeerMessageKind::Consult,
+                    title: "API Review".to_string(),
+                    message: "Please check this contract.".to_string(),
+                    item_id: None,
+                    prefer_steer: true,
+                    from_instance_id: None,
+                    to_instance_id: Some("peer-b".to_string()),
+                    envelope: None,
+                },
+                vibex_core::BotInputAuthority::Owner,
+                bot_a
+                    .home_session_id
+                    .as_ref()
+                    .map(|sid| vibex_core::VibexUseRef::session(sid).to_string()),
+            )
+            .await
+            .expect("consult should succeed after PeerBot grant");
+        assert!(outcome.woke_target);
+        assert!(
+            outcome.note.contains("InfoOnly"),
+            "Consult must be downgraded to InfoOnly, got: {}",
+            outcome.note
+        );
+
+        // 4. Deduplication on identical idempotency_key.
+        let dup_envelope = vibex_core::PeerCollaborationEnvelope::new_root(
+            "trace-dedup-1".to_string(),
+            "idemp-dedup-1".to_string(),
+            "peer-a".to_string(),
+            bot_a.id.clone(),
+            bot_a.name.clone(),
+            vibex_core::BotInputAuthority::Owner,
+            None,
+        );
+        let status_req = vibex_core::BotPeerCollaborationRequest {
+            from_bot_id: bot_a.id.clone(),
+            from_session_id: None,
+            to_bot_id: bot_b.id.clone(),
+            kind: vibex_core::BotPeerMessageKind::Status,
+            title: "Build Status".to_string(),
+            message: "All green".to_string(),
+            item_id: None,
+            prefer_steer: false,
+            from_instance_id: Some("peer-a".to_string()),
+            to_instance_id: Some("peer-b".to_string()),
+            envelope: None,
+        };
+        let first = bots_b
+            .receive_peer_collaboration(
+                status_req.clone(),
+                dup_envelope.clone(),
+                "peer-a".to_string(),
+            )
+            .await
+            .expect("first status");
+        assert!(first.item_id.is_some());
+        let second = bots_b
+            .receive_peer_collaboration(status_req.clone(), dup_envelope, "peer-a".to_string())
+            .await
+            .expect("second duplicate status");
+        assert!(
+            second.note.contains("Deduplicated"),
+            "duplicate idempotency_key should dedup, got: {}",
+            second.note
+        );
+
+        // 5. Hop limit and cycle guards reject runaway loops.
+        let mut hop_exhausted = vibex_core::PeerCollaborationEnvelope::new_root(
+            "trace-hop".to_string(),
+            "idemp-hop".to_string(),
+            "peer-a".to_string(),
+            bot_a.id.clone(),
+            bot_a.name.clone(),
+            vibex_core::BotInputAuthority::Owner,
+            None,
+        );
+        hop_exhausted.hop_count = hop_exhausted.max_hops;
+        let hop_err = bots_b
+            .receive_peer_collaboration(status_req.clone(), hop_exhausted, "peer-a".to_string())
+            .await
+            .expect_err("hop limit must reject");
+        assert_eq!(hop_err.code, "peer_collaboration_hop_limit_exceeded");
+
+        let mut cyclic = vibex_core::PeerCollaborationEnvelope::new_root(
+            "trace-cycle".to_string(),
+            "idemp-cycle".to_string(),
+            "peer-a".to_string(),
+            bot_a.id.clone(),
+            bot_a.name.clone(),
+            vibex_core::BotInputAuthority::Owner,
+            None,
+        );
+        let local_id_b = bots_b.local_instance_id();
+        cyclic
+            .visited_nodes
+            .push(vibex_core::PeerCollaborationEnvelope::node_key(
+                &local_id_b,
+                &bot_b.id,
+            ));
+        let cycle_err = bots_b
+            .receive_peer_collaboration(status_req, cyclic, "peer-a".to_string())
+            .await
+            .expect_err("cycle must reject");
+        assert_eq!(cycle_err.code, "peer_collaboration_cycle_detected");
+
+        // 6. Async callback delivers result back onto Alpha's callback session timeline.
+        let callback_ref = bot_a
+            .home_session_id
+            .as_ref()
+            .map(|sid| vibex_core::VibexUseRef::session(sid).to_string());
+        let delivered = bots_a
+            .receive_peer_collaboration_result(
+                "trace-cb-1".to_string(),
+                "idemp-cb-1".to_string(),
+                Some("peer-b".to_string()),
+                bot_b.id.clone(),
+                bot_a.id.clone(),
+                bot_b.home_session_id.clone(),
+                callback_ref.clone(),
+                "completed".to_string(),
+                "Reviewed contract: looks good.".to_string(),
+                "peer-b".to_string(),
+            )
+            .await
+            .expect("callback delivery");
+        assert!(
+            delivered,
+            "async remote collaboration callback should deliver"
+        );
+
+        let _ = runtime_a.shutdown().await;
+        let _ = runtime_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p2_federated_host_anchored_room_routes_remote_and_isolates_offline_peer() {
+        let home_a = tempfile::tempdir().expect("tempdir Host");
+        let home_b = tempfile::tempdir().expect("tempdir Peer");
+        let runtime_a = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home_a.path()))
+            .await
+            .expect("start Host runtime");
+        let runtime_b = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home_b.path()))
+            .await
+            .expect("start Peer runtime");
+
+        let bots_a = runtime_a.bots();
+        let bots_b = runtime_b.bots();
+
+        let bot_a = bots_a
+            .create_bot(CreateBotRequest {
+                name: "HostLead".to_string(),
+                description: Some("Host Room Lead".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create HostLead");
+        let bot_b = bots_b
+            .create_bot(CreateBotRequest {
+                name: "RemoteReviewer".to_string(),
+                description: Some("Remote Specialist".to_string()),
+                template_id: Some(BotTemplateId::PrReviewer),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create RemoteReviewer");
+
+        // Pause local bot_a so it doesn't attempt an unconfigured provider call during the test.
+        let _ = bots_a.pause_bot(&bot_a.id).await.expect("pause bot_a");
+
+        bots_a
+            .upsert_peer_instance(UpsertPeerInstanceRequest {
+                instance_id: "peer-b".to_string(),
+                server_id: "srv_peer-b".to_string(),
+                display_name: "Peer B".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::json!({ "url": "https://peer-b.local:7777" }),
+                credential_ref: "cred-b".to_string(),
+                trust_tier: PeerTrustTier::SameOwner,
+                enabled: true,
+            })
+            .expect("register peer-b");
+
+        let peer_online = Arc::new(AtomicBool::new(true));
+        let peer_b_client = Arc::new(LoopbackPeerClient {
+            instance_id: "peer-b".to_string(),
+            display_name: "Peer B".to_string(),
+            sender_label: "host-a".to_string(),
+            target_bots: bots_b.clone(),
+            online: Arc::clone(&peer_online),
+            room_turn_reply_override: Some("LGTM from Peer B!".to_string()),
+        });
+        runtime_a.attach_peer_pool(Arc::new(LoopbackPeerPool {
+            peers: vec![peer_b_client],
+        }));
+
+        // 1. Create Host-Anchored federated room on Runtime A with local Bot A + remote Bot B.
+        let room = bots_a
+            .create_bot_room(vibex_core::CreateBotRoomRequest {
+                title: "Cross-Instance Release Room".to_string(),
+                member_bot_ids: Vec::new(),
+                member_refs: Some(vec![
+                    vibex_core::QualifiedBotRef::local(bot_a.id.clone()),
+                    vibex_core::QualifiedBotRef::remote(
+                        "peer-b".to_string(),
+                        bot_b.id.clone(),
+                        Some("RemoteReviewer".to_string()),
+                    ),
+                ]),
+                lead_bot_id: Some(bot_a.id.clone()),
+                group_id: None,
+                reply_mode: Some(vibex_core::BotRoomReplyMode::All),
+            })
+            .expect("create federated room");
+        assert!(room.has_remote_members());
+        assert_eq!(room.effective_member_refs().len(), 2);
+
+        // Single Host authority invariant: Runtime B has ZERO bot_rooms rows.
+        assert!(
+            bots_b.list_bot_rooms().expect("list rooms on B").is_empty(),
+            "peer runtime must not duplicate host-anchored bot_rooms rows"
+        );
+
+        // 2. Online federated turn routes to RemoteReviewer and persists reply with sender_instance_id.
+        let online_outcome = bots_a
+            .route_bot_room_message(
+                &room.id,
+                "Owner",
+                "@RemoteReviewer please check release notes".to_string(),
+                Vec::new(),
+            )
+            .await
+            .expect("route online federated room message");
+        assert!(online_outcome.unreachable_members.is_empty());
+        let messages = bots_a
+            .list_bot_room_messages(&room.id, Some(20))
+            .expect("list room messages");
+        let remote_reply = messages
+            .iter()
+            .find(|m| m.sender_instance_id.as_deref() == Some("peer-b"))
+            .expect("remote reply must be persisted on Host with sender_instance_id");
+        assert_eq!(remote_reply.sender_bot_id.as_ref(), Some(&bot_b.id));
+        assert_eq!(remote_reply.text, "LGTM from Peer B!");
+
+        // 3. Real ExecuteRemoteRoomTurn on Runtime B respects paused state cleanly without creating a room.
+        let _ = bots_b.pause_bot(&bot_b.id).await.expect("pause bot_b");
+        let paused_reply = bots_b
+            .execute_remote_room_turn(
+                room.id.clone(),
+                "host-a".to_string(),
+                room.title.clone(),
+                bot_b.id.clone(),
+                "turn-paused-1".to_string(),
+                "Owner".to_string(),
+                "rmsg-1".to_string(),
+                "hello".to_string(),
+                Vec::new(),
+                true,
+                vibex_core::PeerCollaborationEnvelope::new_root(
+                    "trace-room-1".to_string(),
+                    "idemp-room-1".to_string(),
+                    "host-a".to_string(),
+                    bot_a.id.clone(),
+                    bot_a.name.clone(),
+                    vibex_core::BotInputAuthority::OwnerRoutine,
+                    None,
+                ),
+            )
+            .await
+            .expect("paused remote bot returns quiet reply");
+        assert!(paused_reply.quiet);
+        assert!(
+            bots_b
+                .list_bot_rooms()
+                .expect("still no rooms on B")
+                .is_empty()
+        );
+
+        // 4. Offline peer isolation: flipping peer-b offline does not fail room routing and records unreachable_members.
+        peer_online.store(false, Ordering::Release);
+        let offline_outcome = bots_a
+            .route_bot_room_message(
+                &room.id,
+                "Owner",
+                "@RemoteReviewer status check".to_string(),
+                Vec::new(),
+            )
+            .await
+            .expect("offline peer must not fail room routing");
+        assert_eq!(offline_outcome.unreachable_members.len(), 1);
+        assert_eq!(
+            offline_outcome.unreachable_members[0]
+                .instance_id
+                .as_deref(),
+            Some("peer-b")
+        );
+        assert_eq!(offline_outcome.unreachable_members[0].bot_id, bot_b.id);
+
+        let _ = runtime_a.shutdown().await;
+        let _ = runtime_b.shutdown().await;
     }
 }

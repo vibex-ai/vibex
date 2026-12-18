@@ -17,8 +17,8 @@ use vibex_core::{
     SendAgentMessageRequest, SessionRuntimeSelection, SessionToolSettings, TimelineItem,
     TimelinePayload, UserMessageDelivery, VIBEX_USE_APPROVAL_READ_CHARS,
     VIBEX_USE_DEFAULT_READ_ITEMS, VIBEX_USE_IDEMPOTENCY_KEY_CHARS, VIBEX_USE_MAX_READ_ITEMS,
-    VIBEX_USE_TITLE_CHARS, VibexError, VibexResult, VibexSessionId, VibexUseActor,
-    VibexUseRef, VibexUseRemoteInstanceSummary, VibexUseResourceKind, VibexUseRuntimeOption,
+    VIBEX_USE_TITLE_CHARS, VibexError, VibexResult, VibexSessionId, VibexUseActor, VibexUseRef,
+    VibexUseRemoteInstanceSummary, VibexUseResourceKind, VibexUseRuntimeOption,
     VibexUseWorkspaceOption, WorkspaceId, WorkspaceMode, bounded_chars, fence_untrusted_approval,
     normalize_peer_instance_id,
 };
@@ -68,9 +68,11 @@ pub(super) fn extract_remote_instance_for_create_session(
     {
         return Ok(Some(id));
     }
-    if let Some((instance_id, _)) =
-        extract_remote_instance_from_ref(arguments, "workspaceRef", VibexUseResourceKind::Workspace)?
-    {
+    if let Some((instance_id, _)) = extract_remote_instance_from_ref(
+        arguments,
+        "workspaceRef",
+        VibexUseResourceKind::Workspace,
+    )? {
         return Ok(Some(instance_id));
     }
     if let Some((instance_id, _)) = extract_remote_instance_from_ref(
@@ -139,11 +141,8 @@ pub(super) fn remote_delegation_to_task_view(
     pending_approval_id: Option<String>,
 ) -> DelegationTaskView {
     let phase = remote_delegation_phase(record.status);
-    let task_ref = VibexUseRef::new_remote(
-        &record.instance_id,
-        VibexUseResourceKind::Task,
-        &record.id,
-    );
+    let task_ref =
+        VibexUseRef::new_remote(&record.instance_id, VibexUseResourceKind::Task, &record.id);
     let session_ref = record
         .remote_session_id
         .as_ref()
@@ -292,9 +291,11 @@ impl VibexUseService {
         if require_mutation {
             self.enforce_bot_code_mutation_authority(conn, actor, action_label)?;
         }
-        if let Some(delegation) =
-            BotRemoteDelegationRepository::get_by_remote_session(conn, instance_id, remote_session_id)?
-            && delegation.bot_id == bot_id
+        if let Some(delegation) = BotRemoteDelegationRepository::get_by_remote_session(
+            conn,
+            instance_id,
+            remote_session_id,
+        )? && delegation.bot_id == bot_id
         {
             return Ok((bot_id, Some(delegation)));
         }
@@ -324,17 +325,16 @@ impl VibexUseService {
             .map(AgentId::parse)
             .transpose()?;
 
-        if let Ok(catalog) = tokio::time::timeout(
-            REMOTE_DISCOVER_PEER_TIMEOUT,
-            client.list_runtime_options(),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(VibexError::process(
-                "peer_runtime_catalog_timeout",
-                "timed out loading remote runtime options",
-            ))
-        }) {
+        if let Ok(catalog) =
+            tokio::time::timeout(REMOTE_DISCOVER_PEER_TIMEOUT, client.list_runtime_options())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(VibexError::process(
+                        "peer_runtime_catalog_timeout",
+                        "timed out loading remote runtime options",
+                    ))
+                })
+        {
             if let Some(sel_ref) = selection_ref.as_ref()
                 && let Some(opt) = catalog
                     .options
@@ -344,10 +344,9 @@ impl VibexUseService {
                 return Ok(opt.selection.clone());
             }
             if let Some(agent_id) = agent_override.as_ref()
-                && let Some(opt) = catalog
-                    .options
-                    .iter()
-                    .find(|o| &o.selection.agent_id == agent_id && runtime_option_unavailable(o).is_none())
+                && let Some(opt) = catalog.options.iter().find(|o| {
+                    &o.selection.agent_id == agent_id && runtime_option_unavailable(o).is_none()
+                })
             {
                 return Ok(opt.selection.clone());
             }
@@ -363,9 +362,8 @@ impl VibexUseService {
             }
         }
 
-        let fallback_agent = agent_override.unwrap_or_else(|| {
-            AgentId::parse("claude").expect("builtin claude agent id is valid")
-        });
+        let fallback_agent = agent_override
+            .unwrap_or_else(|| AgentId::parse("claude").expect("builtin claude agent id is valid"));
         Ok(SessionRuntimeSelection::agent_default(
             fallback_agent,
             AgentAuthContextId::new(),
@@ -487,6 +485,7 @@ impl VibexUseService {
                     online: false,
                     workspaces: Vec::new(),
                     runtime_options: Vec::new(),
+                    peer_bots: Vec::new(),
                 });
                 continue;
             };
@@ -497,6 +496,7 @@ impl VibexUseService {
                     online: false,
                     workspaces: Vec::new(),
                     runtime_options: Vec::new(),
+                    peer_bots: Vec::new(),
                 });
                 continue;
             }
@@ -513,6 +513,7 @@ impl VibexUseService {
             };
 
             let mut visible_workspaces = Vec::new();
+            let mut has_any_peer_bot_grant = false;
             if online && let Ok(conn) = self.open() {
                 for ws in raw_workspaces {
                     if BotRemoteGrantRepository::matching_workspace_project_grant(
@@ -537,12 +538,47 @@ impl VibexUseService {
                         });
                     }
                 }
+                if let Ok(grants) = BotRemoteGrantRepository::list_for_bot(&conn, &bot_id) {
+                    has_any_peer_bot_grant = grants.iter().any(|g| {
+                        g.instance_id == instance_id
+                            && g.grant_kind == vibex_core::BotRemoteGrantKind::PeerBot
+                    });
+                }
+            }
+
+            let mut visible_peer_bots = Vec::new();
+            if online && has_any_peer_bot_grant {
+                let bots_res = tokio::time::timeout(
+                    REMOTE_DISCOVER_PEER_TIMEOUT,
+                    client
+                        .execute_bot_action(vibex_core::RemoteBotAction::ListDiscoverablePeerBots),
+                )
+                .await;
+                if let Ok(Ok(raw_value)) = bots_res
+                    && let Ok(all_bots) = serde_json::from_value::<
+                        Vec<vibex_core::DiscoverablePeerBotSummary>,
+                    >(raw_value)
+                    && let Ok(conn) = self.open()
+                {
+                    for peer_bot in all_bots {
+                        if BotRemoteGrantRepository::matching_peer_bot_grant(
+                            &conn,
+                            &bot_id,
+                            &instance_id,
+                            Some(peer_bot.bot_id.as_str()),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        {
+                            visible_peer_bots.push(peer_bot);
+                        }
+                    }
+                }
             }
 
             let mut remote_options: Vec<VibexUseRuntimeOption> = Vec::new();
-            if online
-                && let Ok(Ok(catalog)) = catalog_res
-            {
+            if online && let Ok(Ok(catalog)) = catalog_res {
                 for opt in &catalog.options {
                     if agent_filter
                         .as_ref()
@@ -567,6 +603,7 @@ impl VibexUseService {
                 online,
                 workspaces: visible_workspaces,
                 runtime_options: remote_options,
+                peer_bots: visible_peer_bots,
             });
         }
         Ok(results)
@@ -678,9 +715,10 @@ impl VibexUseService {
         //    delegation under `caller_key`, return it without creating a duplicate.
         {
             let conn = self.open()?;
-            if let Some(existing) =
-                BotRemoteDelegationRepository::get_by_idempotency_key(&conn, &scoped_idempotency_key)?
-            {
+            if let Some(existing) = BotRemoteDelegationRepository::get_by_idempotency_key(
+                &conn,
+                &scoped_idempotency_key,
+            )? {
                 let task_view = remote_delegation_to_task_view(&existing, None);
                 return Ok(serde_json::json!({
                     "instanceId": existing.instance_id,
@@ -843,11 +881,8 @@ impl VibexUseService {
         }
         self.notify_progress();
 
-        let task_ref = VibexUseRef::new_remote(
-            &instance_id,
-            VibexUseResourceKind::Task,
-            &updated.id,
-        );
+        let task_ref =
+            VibexUseRef::new_remote(&instance_id, VibexUseResourceKind::Task, &updated.id);
         let session_ref = VibexUseRef::remote_session(&instance_id, &remote_session.id);
         Ok(serde_json::json!({
             "instanceId": instance_id,
@@ -1076,13 +1111,14 @@ impl VibexUseService {
         let delegation = {
             let conn = self.open()?;
             let bot_id = self.require_caller_bot(&conn, actor)?;
-            let row = BotRemoteDelegationRepository::get(&conn, &task_ref.id)?.ok_or_else(|| {
-                VibexError::new(
-                    ErrorCategory::Permission,
-                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
-                    "remote task not found",
-                )
-            })?;
+            let row =
+                BotRemoteDelegationRepository::get(&conn, &task_ref.id)?.ok_or_else(|| {
+                    VibexError::new(
+                        ErrorCategory::Permission,
+                        use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                        "remote task not found",
+                    )
+                })?;
             if row.bot_id != bot_id || row.instance_id != instance_id {
                 return Err(VibexError::new(
                     ErrorCategory::Permission,
@@ -1390,16 +1426,17 @@ fn project_remote_timeline_item(item: &TimelineItem) -> serde_json::Value {
         TimelinePayload::AgentMessage(msg) => ("assistant", msg.text.clone()),
         TimelinePayload::AgentMessageDelta(msg) => ("assistant_delta", msg.text_delta.clone()),
         TimelinePayload::Reasoning(r) => ("reasoning", r.text.clone()),
-        TimelinePayload::ToolCall(tc) => ("tool_call", format!("{} ({:?})", tc.tool_name, tc.status)),
+        TimelinePayload::ToolCall(tc) => {
+            ("tool_call", format!("{} ({:?})", tc.tool_name, tc.status))
+        }
         TimelinePayload::Command(cmd) => ("command", format!("{} ({:?})", cmd.command, cmd.status)),
         TimelinePayload::PermissionRequest(req) => (
             "permission_request",
             format!("{} ({:?})", req.title, req.status),
         ),
-        TimelinePayload::PermissionResolution(res) => (
-            "permission_resolution",
-            format!("{:?}", res.response),
-        ),
+        TimelinePayload::PermissionResolution(res) => {
+            ("permission_resolution", format!("{:?}", res.response))
+        }
         TimelinePayload::Error(err) => ("error", err.message.clone()),
         TimelinePayload::SystemNotice(notice) => ("system", notice.message.clone()),
         other => ("event", format!("{:?}", other.kind())),

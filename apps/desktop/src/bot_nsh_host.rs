@@ -1174,6 +1174,8 @@ impl VibexWorkbench {
             peer_instances: self.bot_shell.peer_instances.clone(),
             remote_grants: self.bot_shell.selected_remote_grants.clone(),
             remote_delegations: self.bot_shell.selected_remote_delegations.clone(),
+            remote_peer_bots: self.bot_shell.remote_peer_bots.clone(),
+            room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
         }
     }
 
@@ -1780,12 +1782,14 @@ impl VibexWorkbench {
             BotSpaceCommand::ToggleRemoteInstanceGrant {
                 bot_id,
                 instance_id,
+                grant_kind,
                 grant_id,
                 grant,
             } => {
                 self.toggle_bot_remote_instance_grant_from_nsh(
                     bot_id,
                     instance_id,
+                    grant_kind,
                     grant_id,
                     grant,
                     cx,
@@ -1818,10 +1822,18 @@ impl VibexWorkbench {
             BotSpaceCommand::CreateRoom {
                 title,
                 member_bot_ids,
+                member_refs,
                 lead_bot_id,
                 reply_mode,
             } => {
-                self.create_bot_room_from_nsh(title, member_bot_ids, lead_bot_id, reply_mode, cx);
+                self.create_bot_room_from_nsh(
+                    title,
+                    member_bot_ids,
+                    member_refs,
+                    lead_bot_id,
+                    reply_mode,
+                    cx,
+                );
             }
             BotSpaceCommand::UpdateRoom {
                 room_id,
@@ -1829,6 +1841,7 @@ impl VibexWorkbench {
                 lead_bot_id,
                 sticky_bot_id: _,
                 member_bot_ids,
+                member_refs,
                 reply_mode,
             } => {
                 self.update_bot_room_from_nsh(
@@ -1836,6 +1849,7 @@ impl VibexWorkbench {
                     title,
                     lead_bot_id,
                     member_bot_ids,
+                    member_refs,
                     reply_mode,
                     cx,
                 );
@@ -2197,7 +2211,14 @@ impl VibexWorkbench {
                 this.bot_shell.sending_room_ids.remove(&task_rid);
                 this.bot_shell.room_send_tasks.remove(&task_rid);
                 match result {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(outcome)) => {
+                        if outcome.unreachable_members.is_empty() {
+                            this.bot_shell.room_unreachable_members.remove(&rid);
+                        } else {
+                            this.bot_shell
+                                .room_unreachable_members
+                                .insert(rid.clone(), outcome.unreachable_members);
+                        }
                         this.refresh_bots_snapshot(cx);
                         this.refresh_bot_room_messages(rid, cx);
                     }
@@ -4316,6 +4337,7 @@ impl VibexWorkbench {
         &mut self,
         bot_id: BotId,
         instance_id: String,
+        grant_kind: vibex_core::BotRemoteGrantKind,
         grant_id: Option<String>,
         grant: bool,
         cx: &mut Context<Self>,
@@ -4331,9 +4353,10 @@ impl VibexWorkbench {
                     .set_remote_grant(vibex_core::SetBotRemoteGrantRequest {
                         bot_id,
                         instance_id,
-                        grant_kind: vibex_core::BotRemoteGrantKind::WorkspaceProject,
+                        grant_kind,
                         target_id: None,
-                        allow_code_mutation: true,
+                        allow_code_mutation: grant_kind
+                            == vibex_core::BotRemoteGrantKind::WorkspaceProject,
                     })
                     .await
                     .map(|_| ())
@@ -4435,11 +4458,13 @@ impl VibexWorkbench {
         &mut self,
         raw_title: String,
         member_bot_ids: Vec<BotId>,
+        member_refs: Option<Vec<vibex_core::QualifiedBotRef>>,
         lead_bot_id: Option<BotId>,
         reply_mode: Option<vibex_core::BotRoomReplyMode>,
         cx: &mut Context<Self>,
     ) {
-        if member_bot_ids.is_empty() {
+        let has_refs = member_refs.as_ref().is_some_and(|refs| !refs.is_empty());
+        if member_bot_ids.is_empty() && !has_refs {
             self.bot_shell.action_error = Some(
                 text(
                     "Select at least one Bot.",
@@ -4479,6 +4504,7 @@ impl VibexWorkbench {
         let request = CreateBotRoomRequest {
             title,
             member_bot_ids,
+            member_refs,
             lead_bot_id: lead,
             group_id: None,
             reply_mode,
@@ -4510,12 +4536,14 @@ impl VibexWorkbench {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_bot_room_from_nsh(
         &mut self,
         room_id: String,
         title: Option<String>,
         lead_bot_id: Option<BotId>,
         member_bot_ids: Option<Vec<BotId>>,
+        member_refs: Option<Vec<vibex_core::QualifiedBotRef>>,
         reply_mode: Option<vibex_core::BotRoomReplyMode>,
         cx: &mut Context<Self>,
     ) {
@@ -4530,6 +4558,7 @@ impl VibexWorkbench {
             room_id,
             title: cleaned_title,
             member_bot_ids,
+            member_refs,
             lead_bot_id,
             reply_mode,
         };

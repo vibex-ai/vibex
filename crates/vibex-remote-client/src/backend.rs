@@ -9681,25 +9681,34 @@ fn unavailable() -> DomainCapabilities {
 }
 
 impl WebRemoteBackend {
-    fn bot_rpc<T: DeserializeOwned + Send + 'static>(
+    pub fn execute_bot_action_raw(
         &self,
         action: vibex_core::RemoteBotAction,
-    ) -> BackendFuture<'_, T> {
+    ) -> BackendFuture<'_, serde_json::Value> {
         let this = self.clone();
         Box::pin(async move {
             let payload = RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
                 auth: this.auth(),
                 request: action,
             });
-            let value = this
-                .rpc(
-                    RemoteOperationKind::AgentSession,
-                    payload,
-                    None,
-                    None,
-                    vibex_core::RemoteTimeoutClass::LongRunning,
-                )
-                .await?;
+            this.rpc(
+                RemoteOperationKind::AgentSession,
+                payload,
+                None,
+                None,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn bot_rpc<T: DeserializeOwned + Send + 'static>(
+        &self,
+        action: vibex_core::RemoteBotAction,
+    ) -> BackendFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let value = this.execute_bot_action_raw(action).await?;
             decode::<T>(value)
         })
     }
@@ -10293,6 +10302,13 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             after_sequence,
             limit,
         })
+    }
+
+    fn list_remote_discoverable_peer_bots(
+        &self,
+        _instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListDiscoverablePeerBots)
     }
 }
 

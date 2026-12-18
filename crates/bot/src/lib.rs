@@ -44,8 +44,8 @@ pub use bundle::{
 };
 pub use collaboration::{
     BOT_STALL_MAX_IDENTICAL_ERRORS, BOT_STALL_MAX_ZERO_TOOL_CONTINUATIONS, BotPeerCallerRole,
-    BotPeerPolicyDecision, BotStallTracker, evaluate_peer_collaboration, format_stalled_summary,
-    normalize_error_signature,
+    BotPeerPolicyDecision, BotStallTracker, PeerEnvelopeGuardError, evaluate_peer_collaboration,
+    format_stalled_summary, normalize_error_signature, validate_peer_collaboration_envelope,
 };
 pub use dream::{
     DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DREAM_MIN_SESSIONS, DreamSessionSample,
@@ -69,7 +69,7 @@ pub use memory::{BotMemoryService, MemoryDelta, MemorySaveRequest, MemoryTurnBas
 pub use offers::{BotOfferSpec, is_offer_accepted, record_accepted_offer};
 pub use precheck::{BotPrecheckSpec, PrecheckDecision, evaluate_precheck};
 pub use prompt::{AssembledBotPrompt, BotPromptBuilder, BotPromptContext};
-pub use provenance::{ProvenanceEnvelope, ProvenancePolicy};
+pub use provenance::{ProvenanceEnvelope, ProvenancePolicy, resolve_peer_collaboration_authority};
 pub use read_only_guard::{ReadOnlyViolation, validate_read_only_command};
 pub use readd_guard::{
     READD_GUARD_SIMILARITY_THRESHOLD, READD_GUARD_USER_COVERAGE_THRESHOLD, READD_GUARD_WINDOW_MS,

@@ -1878,7 +1878,7 @@ pub enum BotPeerMessageKind {
     Status,
 }
 
-/// Request for structured Bot-to-Bot collaboration (`P3-T01`).
+/// Request for structured Bot-to-Bot collaboration (`P3-T01` + Phase 2 cross-instance).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotPeerCollaborationRequest {
@@ -1893,6 +1893,17 @@ pub struct BotPeerCollaborationRequest {
     pub item_id: Option<BotItemId>,
     #[serde(default = "default_true")]
     pub prefer_steer: bool,
+    /// Optional origin instance ID for cross-instance collaboration (overwritten
+    /// by the receiving gateway using authenticated peer identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_instance_id: Option<crate::PeerInstanceId>,
+    /// Optional destination instance ID when targeting a Bot on another Vibex
+    /// runtime (`vibex://@<instance_id>/bot/<bot_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_instance_id: Option<crate::PeerInstanceId>,
+    /// Trace, hop-limit, dedup, and authority envelope for cross-instance hops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<crate::PeerCollaborationEnvelope>,
 }
 
 /// Outcome of a structured Bot-to-Bot collaboration dispatch (`P3-T01`).
@@ -1946,6 +1957,10 @@ pub struct BotRoomRecord {
     pub group_id: Option<SessionGroupId>,
     pub title: String,
     pub member_bot_ids: Vec<BotId>,
+    /// Optional instance-qualified member list for Host-Anchored federated
+    /// rooms. When empty, falls back to local members in `member_bot_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_refs: Vec<crate::QualifiedBotRef>,
     pub lead_bot_id: BotId,
     #[serde(default)]
     pub reply_mode: BotRoomReplyMode,
@@ -1955,12 +1970,35 @@ pub struct BotRoomRecord {
     pub updated_at_ms: i64,
 }
 
+impl BotRoomRecord {
+    /// Returns the effective member references, falling back to local refs
+    /// synthesized from `member_bot_ids` for legacy single-instance rooms.
+    pub fn effective_member_refs(&self) -> Vec<crate::QualifiedBotRef> {
+        if !self.member_refs.is_empty() {
+            return self.member_refs.clone();
+        }
+        self.member_bot_ids
+            .iter()
+            .cloned()
+            .map(crate::QualifiedBotRef::local)
+            .collect()
+    }
+
+    /// Returns `true` when at least one member belongs to a remote peer instance.
+    pub fn has_remote_members(&self) -> bool {
+        self.member_refs.iter().any(|m| m.is_remote())
+    }
+}
+
 /// Request to create a multi-Bot collaboration room (`P3-T02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateBotRoomRequest {
     pub title: String,
     pub member_bot_ids: Vec<BotId>,
+    /// Optional instance-qualified members (local and/or remote peer Bots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_refs: Option<Vec<crate::QualifiedBotRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_bot_id: Option<BotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1977,6 +2015,12 @@ pub struct BotRoomRouteOutcome {
     pub target_bot_ids: Vec<BotId>,
     #[serde(default)]
     pub deduped_bot_ids: Vec<BotId>,
+    /// Instance-qualified targets dispatched for this room message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_member_refs: Vec<crate::QualifiedBotRef>,
+    /// Remote peer members that were offline or unreachable during routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_members: Vec<crate::QualifiedBotRef>,
     pub used_sticky_routing: bool,
     pub used_everyone_funnel: bool,
     pub reason: String,
@@ -1991,6 +2035,8 @@ pub struct UpdateBotRoomRequest {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_bot_ids: Option<Vec<BotId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_refs: Option<Vec<crate::QualifiedBotRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_bot_id: Option<BotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2015,6 +2061,9 @@ pub struct BotRoomMessage {
     pub sender_kind: BotRoomSenderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_bot_id: Option<BotId>,
+    /// Non-`None` when this reply was authored by a remote peer Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_instance_id: Option<crate::PeerInstanceId>,
     pub sender_label: String,
     pub text: String,
     #[serde(default)]
@@ -2386,6 +2435,47 @@ pub enum RemoteBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// Lists non-archived local Bots as safe public summaries for peer discovery.
+    ListDiscoverablePeerBots,
+    /// Receives a cross-instance Bot-to-Bot collaboration message (`Consult`,
+    /// `Handoff`, or `Status`) from a paired peer runtime.
+    ReceivePeerCollaboration {
+        request: Box<BotPeerCollaborationRequest>,
+        envelope: crate::PeerCollaborationEnvelope,
+    },
+    /// Receives an asynchronous completion callback for a previously dispatched
+    /// cross-instance Bot collaboration (`Handoff` / long `Consult`).
+    ReceivePeerCollaborationResult {
+        trace_id: String,
+        idempotency_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_instance_id: Option<crate::PeerInstanceId>,
+        from_bot_id: BotId,
+        to_bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session_id: Option<VibexSessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callback_session_ref: Option<String>,
+        status: String,
+        summary: String,
+    },
+    /// Executes one room turn for a local Bot participating in a Host-Anchored
+    /// federated room hosted on another Vibex instance.
+    ExecuteRemoteRoomTurn {
+        room_id: String,
+        host_instance_id: crate::PeerInstanceId,
+        room_title: String,
+        target_bot_id: BotId,
+        turn_id: String,
+        sender_label: String,
+        trigger_message_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent_messages: Vec<BotRoomMessage>,
+        #[serde(default)]
+        allow_quiet: bool,
+        envelope: crate::PeerCollaborationEnvelope,
+    },
 }
 
 impl RemoteBotAction {
@@ -2414,10 +2504,23 @@ impl RemoteBotAction {
                 | Self::ListRemoteGrants { .. }
                 | Self::ListRemoteDelegations { .. }
                 | Self::ReadRemoteDelegationTimeline { .. }
+                | Self::ListDiscoverablePeerBots
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..
                 }
+        )
+    }
+
+    /// Returns `true` for Phase 2 peer-federation RPC actions routed through
+    /// `RemoteActionClass::PeerBotCollaborate`.
+    pub const fn is_peer_federation_action(&self) -> bool {
+        matches!(
+            self,
+            Self::ListDiscoverablePeerBots
+                | Self::ReceivePeerCollaboration { .. }
+                | Self::ReceivePeerCollaborationResult { .. }
+                | Self::ExecuteRemoteRoomTurn { .. }
         )
     }
 }
@@ -2633,6 +2736,7 @@ mod tests {
             group_id: Some(SessionGroupId::new()),
             title: "Release Desk".to_string(),
             member_bot_ids: vec![b1.clone(), b2.clone()],
+            member_refs: Vec::new(),
             lead_bot_id: b1.clone(),
             reply_mode: BotRoomReplyMode::MentionsOnly,
             last_addressed_bot_id: Some(b2.clone()),

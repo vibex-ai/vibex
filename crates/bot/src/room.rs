@@ -422,9 +422,11 @@ fn extract_leading_bare_name_targets(text: &str, members: &[BotRoomMember]) -> V
 }
 
 fn collect_unique_room_members(room: &BotRoomRecord) -> (Vec<BotId>, bool) {
+    let effective = room.effective_member_refs();
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
-    for bot_id in &room.member_bot_ids {
+    for member_ref in &effective {
+        let bot_id = &member_ref.bot_id;
         if seen.insert(bot_id.clone()) {
             targets.push(bot_id.clone());
             if targets.len() >= MAX_ROOM_BROADCAST_TARGETS {
@@ -435,7 +437,7 @@ fn collect_unique_room_members(room: &BotRoomRecord) -> (Vec<BotId>, bool) {
     if targets.is_empty() {
         targets.push(room.lead_bot_id.clone());
     }
-    let truncated = room.member_bot_ids.len() > targets.len();
+    let truncated = effective.len() > targets.len();
     (targets, truncated)
 }
 
@@ -764,6 +766,43 @@ pub fn preview_room_draft_audience(
     }
 }
 
+fn resolve_target_member_refs(
+    room: &BotRoomRecord,
+    target_bot_ids: &[BotId],
+) -> Vec<vibex_core::QualifiedBotRef> {
+    let refs = room.effective_member_refs();
+    target_bot_ids
+        .iter()
+        .map(|bot_id| {
+            refs.iter()
+                .find(|member| &member.bot_id == bot_id)
+                .cloned()
+                .unwrap_or_else(|| vibex_core::QualifiedBotRef::local(bot_id.clone()))
+        })
+        .collect()
+}
+
+fn build_room_route_outcome(
+    room: &BotRoomRecord,
+    target_bot_ids: Vec<BotId>,
+    deduped_bot_ids: Vec<BotId>,
+    used_sticky_routing: bool,
+    used_everyone_funnel: bool,
+    reason: String,
+) -> BotRoomRouteOutcome {
+    let target_member_refs = resolve_target_member_refs(room, &target_bot_ids);
+    BotRoomRouteOutcome {
+        room_id: room.id.clone(),
+        target_bot_ids,
+        deduped_bot_ids,
+        target_member_refs,
+        unreachable_members: Vec::new(),
+        used_sticky_routing,
+        used_everyone_funnel,
+        reason,
+    }
+}
+
 /// Resolves which Bot(s) in a `BotRoom` should wake for a single incoming message.
 pub fn route_bot_room_message(
     room: &BotRoomRecord,
@@ -771,7 +810,8 @@ pub fn route_bot_room_message(
     text: &str,
     peer_requested_bot_ids: &[BotId],
 ) -> BotRoomRouteOutcome {
-    let member_set: HashSet<&BotId> = room.member_bot_ids.iter().collect();
+    let effective_refs = room.effective_member_refs();
+    let member_set: HashSet<&BotId> = effective_refs.iter().map(|r| &r.bot_id).collect();
     let (explicit_mentions, has_everyone_mention) = extract_room_mentions(text, members);
 
     // 1. Explicit `@everyone` / `@所有人` always broadcasts to all active members.
@@ -787,14 +827,14 @@ pub fn route_bot_room_message(
                 deduped.push(bot_id.clone());
             }
         }
-        return BotRoomRouteOutcome {
-            room_id: room.id.clone(),
-            target_bot_ids: targets,
-            deduped_bot_ids: deduped,
-            used_sticky_routing: false,
-            used_everyone_funnel: truncated,
-            reason: "Broadcast @everyone message to all active room members.".to_string(),
-        };
+        return build_room_route_outcome(
+            room,
+            targets,
+            deduped,
+            false,
+            truncated,
+            "Broadcast @everyone message to all active room members.".to_string(),
+        );
     }
 
     // 2. Explicit `@mention` + peer-requested routing with per-message dedup.
@@ -825,26 +865,19 @@ pub fn route_bot_room_message(
             "Routed to addressed Bot(s) and deduplicated overlapping @mention + peer request."
                 .to_string()
         };
-        return BotRoomRouteOutcome {
-            room_id: room.id.clone(),
-            target_bot_ids: targets,
-            deduped_bot_ids: deduped,
-            used_sticky_routing: false,
-            used_everyone_funnel: false,
-            reason,
-        };
+        return build_room_route_outcome(room, targets, deduped, false, false, reason);
     }
 
     // 3. Unaddressed message routing governed by `room.reply_mode`.
     match room.reply_mode {
-        BotRoomReplyMode::MentionsOnly => BotRoomRouteOutcome {
-            room_id: room.id.clone(),
-            target_bot_ids: Vec::new(),
-            deduped_bot_ids: Vec::new(),
-            used_sticky_routing: false,
-            used_everyone_funnel: false,
-            reason: "Mentions-only mode: no explicit @mention provided; staying quiet.".to_string(),
-        },
+        BotRoomReplyMode::MentionsOnly => build_room_route_outcome(
+            room,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            "Mentions-only mode: no explicit @mention provided; staying quiet.".to_string(),
+        ),
         BotRoomReplyMode::All => {
             if !is_natural_broadcast_message(text) {
                 let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(text, members)
@@ -852,39 +885,39 @@ pub fn route_bot_room_message(
                     .filter(|bot_id| member_set.contains(bot_id))
                     .collect();
                 if !bare_targets.is_empty() {
-                    return BotRoomRouteOutcome {
-                        room_id: room.id.clone(),
-                        target_bot_ids: bare_targets,
-                        deduped_bot_ids: Vec::new(),
-                        used_sticky_routing: false,
-                        used_everyone_funnel: false,
-                        reason: "Routed directly to room member(s) addressed by name.".to_string(),
-                    };
+                    return build_room_route_outcome(
+                        room,
+                        bare_targets,
+                        Vec::new(),
+                        false,
+                        false,
+                        "Routed directly to room member(s) addressed by name.".to_string(),
+                    );
                 }
             }
             let (targets, truncated) = collect_unique_room_members(room);
-            BotRoomRouteOutcome {
-                room_id: room.id.clone(),
-                target_bot_ids: targets,
-                deduped_bot_ids: Vec::new(),
-                used_sticky_routing: false,
-                used_everyone_funnel: truncated,
-                reason: "Room reply mode is all-members; routed to all active members.".to_string(),
-            }
+            build_room_route_outcome(
+                room,
+                targets,
+                Vec::new(),
+                false,
+                truncated,
+                "Room reply mode is all-members; routed to all active members.".to_string(),
+            )
         }
         BotRoomReplyMode::DefaultBot => {
             // 3a. Natural-language all-member prompt wakes all active room members.
             if is_natural_broadcast_message(text) {
                 let (targets, truncated) = collect_unique_room_members(room);
-                return BotRoomRouteOutcome {
-                    room_id: room.id.clone(),
-                    target_bot_ids: targets,
-                    deduped_bot_ids: Vec::new(),
-                    used_sticky_routing: false,
-                    used_everyone_funnel: truncated,
-                    reason: "Detected all-member group prompt; routed to all active room members."
+                return build_room_route_outcome(
+                    room,
+                    targets,
+                    Vec::new(),
+                    false,
+                    truncated,
+                    "Detected all-member group prompt; routed to all active room members."
                         .to_string(),
-                };
+                );
             }
 
             // 3b. Addressing "the others" wakes remaining member(s) besides `last_addressed_bot_id`.
@@ -893,7 +926,8 @@ pub fn route_bot_room_message(
             {
                 let mut others = Vec::new();
                 let mut seen_others = HashSet::new();
-                for bot_id in &room.member_bot_ids {
+                for bot_ref in &effective_refs {
+                    let bot_id = &bot_ref.bot_id;
                     if bot_id != last_bot_id && seen_others.insert(bot_id.clone()) {
                         others.push(bot_id.clone());
                         if others.len() >= MAX_ROOM_BROADCAST_TARGETS {
@@ -902,14 +936,14 @@ pub fn route_bot_room_message(
                     }
                 }
                 if !others.is_empty() {
-                    return BotRoomRouteOutcome {
-                        room_id: room.id.clone(),
-                        target_bot_ids: others,
-                        deduped_bot_ids: Vec::new(),
-                        used_sticky_routing: false,
-                        used_everyone_funnel: false,
-                        reason: "Routed follow-up to the other room member(s).".to_string(),
-                    };
+                    return build_room_route_outcome(
+                        room,
+                        others,
+                        Vec::new(),
+                        false,
+                        false,
+                        "Routed follow-up to the other room member(s).".to_string(),
+                    );
                 }
             }
 
@@ -919,14 +953,14 @@ pub fn route_bot_room_message(
                 .filter(|bot_id| member_set.contains(bot_id))
                 .collect();
             if !bare_targets.is_empty() {
-                return BotRoomRouteOutcome {
-                    room_id: room.id.clone(),
-                    target_bot_ids: bare_targets,
-                    deduped_bot_ids: Vec::new(),
-                    used_sticky_routing: false,
-                    used_everyone_funnel: false,
-                    reason: "Routed directly to room member(s) addressed by name.".to_string(),
-                };
+                return build_room_route_outcome(
+                    room,
+                    bare_targets,
+                    Vec::new(),
+                    false,
+                    false,
+                    "Routed directly to room member(s) addressed by name.".to_string(),
+                );
             }
 
             // 3d. Deterministic default route to `lead_bot_id` (falling back to first member)
@@ -934,19 +968,18 @@ pub fn route_bot_room_message(
             let default_bot = if member_set.contains(&room.lead_bot_id) {
                 Some(room.lead_bot_id.clone())
             } else {
-                room.member_bot_ids.first().cloned()
+                effective_refs.first().map(|r| r.bot_id.clone())
             };
 
             let target_bot_ids = default_bot.into_iter().collect();
-            BotRoomRouteOutcome {
-                room_id: room.id.clone(),
+            build_room_route_outcome(
+                room,
                 target_bot_ids,
-                deduped_bot_ids: Vec::new(),
-                used_sticky_routing: false,
-                used_everyone_funnel: false,
-                reason: "No @mention provided; routed to the room's default (Lead) Bot."
-                    .to_string(),
-            }
+                Vec::new(),
+                false,
+                false,
+                "No @mention provided; routed to the room's default (Lead) Bot.".to_string(),
+            )
         }
     }
 }
@@ -964,6 +997,7 @@ mod tests {
             group_id: None,
             title: "Release Desk".to_string(),
             member_bot_ids: vec![lead.clone(), review.clone(), release.clone()],
+            member_refs: Vec::new(),
             lead_bot_id: lead.clone(),
             reply_mode: BotRoomReplyMode::DefaultBot,
             last_addressed_bot_id: Some(review.clone()),
@@ -1173,6 +1207,7 @@ Topic: \u{201C}Midnight Lamp\u{201D} — over to @release-bot to cut the tag!";
             group_id: None,
             title: "AAAA".to_string(),
             member_bot_ids: vec![cat.clone(), big.clone()],
+            member_refs: Vec::new(),
             lead_bot_id: cat.clone(),
             reply_mode: BotRoomReplyMode::DefaultBot,
             last_addressed_bot_id: Some(big.clone()),

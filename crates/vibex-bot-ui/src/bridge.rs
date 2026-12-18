@@ -14,11 +14,12 @@ use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAutonomyPreset, BotAvatar,
     BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotHomeSessionSummary,
     BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot,
-    BotOfferCard, BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant, BotReplyStyle,
-    BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotSoulDriftResolution,
-    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
+    BotOfferCard, BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant,
+    BotRemoteGrantKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTodayDigest, BotUpNextSuggestion, BotWaitId, DiscoverablePeerBotSummary,
     DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PermissionResponseKind,
-    ProjectId, ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask,
+    ProjectId, QualifiedBotRef, ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask,
     ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
     ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
     SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
@@ -608,6 +609,11 @@ pub struct BotSpaceSnapshot {
     pub remote_grants: Vec<BotRemoteGrant>,
     /// Active cross-instance remote worker delegations for the active Bot.
     pub remote_delegations: Vec<BotRemoteDelegationRecord>,
+    /// Discoverable peer Bots keyed by remote `instance_id`.
+    pub remote_peer_bots: HashMap<String, Vec<DiscoverablePeerBotSummary>>,
+    /// Remote federated room members that were unreachable on the latest send,
+    /// keyed by `room_id`.
+    pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
 }
 
 impl BotSpaceSnapshot {
@@ -1138,6 +1144,7 @@ pub enum BotSpaceCommand {
     ToggleRemoteInstanceGrant {
         bot_id: BotId,
         instance_id: String,
+        grant_kind: BotRemoteGrantKind,
         grant_id: Option<String>,
         grant: bool,
     },
@@ -1164,6 +1171,7 @@ pub enum BotSpaceCommand {
     CreateRoom {
         title: String,
         member_bot_ids: Vec<BotId>,
+        member_refs: Option<Vec<QualifiedBotRef>>,
         lead_bot_id: Option<BotId>,
         reply_mode: Option<BotRoomReplyMode>,
     },
@@ -1173,6 +1181,7 @@ pub enum BotSpaceCommand {
         lead_bot_id: Option<BotId>,
         sticky_bot_id: Option<Option<BotId>>,
         member_bot_ids: Option<Vec<BotId>>,
+        member_refs: Option<Vec<QualifiedBotRef>>,
         reply_mode: Option<BotRoomReplyMode>,
     },
     DeleteRoom(String),

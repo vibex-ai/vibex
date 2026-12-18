@@ -858,7 +858,9 @@ impl VibexUseService {
     ) -> VibexResult<serde_json::Value> {
         let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
         if let Some(instance_id) = session_ref.instance_id.clone() {
-            return self.remote_get_session(actor, session_ref, instance_id).await;
+            return self
+                .remote_get_session(actor, session_ref, instance_id)
+                .await;
         }
         let conn = self.open()?;
         let session_id = session_reference(&session_ref)?;
@@ -6816,6 +6818,9 @@ impl VibexUseService {
                     message: msg.clone(),
                     item_id: None,
                     prefer_steer: true,
+                    from_instance_id: None,
+                    to_instance_id: None,
+                    envelope: None,
                 })
                 .await;
             if outcome.is_ok() {
@@ -6865,7 +6870,7 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let (bots, caller_bot) = self.require_bot_context(actor)?;
-        let target_ref = required_string(arguments, "targetBot", 128)?;
+        let target_ref = required_string(arguments, "targetBot", 256)?;
         let message = required_string(arguments, "message", 8192)?;
         let title = optional_string(arguments, "title", 200)
             .unwrap_or_else(|| format!("Message from {}", caller_bot.name));
@@ -6874,6 +6879,72 @@ impl VibexUseService {
             Some("status") => vibex_core::BotPeerMessageKind::Status,
             _ => vibex_core::BotPeerMessageKind::Handoff,
         };
+
+        let remote_target = if let Some(parsed) = vibex_core::VibexUseRef::parse(&target_ref)
+            && parsed.kind == vibex_core::VibexUseResourceKind::Bot
+            && let Some(instance_id) = parsed.instance_id
+        {
+            Some((instance_id, parsed.id))
+        } else if let Some(raw_inst) = optional_string(arguments, "instanceId", 128)
+            && let Some(instance_id) = vibex_core::normalize_peer_instance_id(&raw_inst)
+                .map_err(|msg| VibexError::validation(use_codes::REQUEST_INVALID, msg))?
+        {
+            Some((instance_id, target_ref.clone()))
+        } else {
+            None
+        };
+
+        if let Some((target_instance_id, target_bot_str)) = remote_target {
+            let target_bot_id = match vibex_core::BotId::parse(&target_bot_str) {
+                Ok(id) => id,
+                Err(_) => {
+                    let catalog = bots
+                        .list_remote_discoverable_peer_bots(&target_instance_id)
+                        .await?;
+                    let needle = target_bot_str.trim().to_ascii_lowercase();
+                    catalog
+                        .into_iter()
+                        .find(|entry| {
+                            entry.bot_id.as_str().eq_ignore_ascii_case(&needle)
+                                || entry.slug.eq_ignore_ascii_case(&needle)
+                                || entry.name.trim().to_ascii_lowercase() == needle
+                        })
+                        .map(|entry| entry.bot_id)
+                        .ok_or_else(|| {
+                            VibexError::validation(
+                                "remote_bot_not_found",
+                                format!(
+                                    "remote Bot '{target_bot_str}' not found on peer instance '{target_instance_id}'"
+                                ),
+                            )
+                        })?
+                }
+            };
+            let (requested_authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+            let callback_session_ref =
+                Some(vibex_core::VibexUseRef::session(&actor.session_id).to_string());
+            let outcome = bots
+                .send_peer_collaboration_to_remote(
+                    vibex_core::BotPeerCollaborationRequest {
+                        from_bot_id: caller_bot.id.clone(),
+                        from_session_id: Some(actor.session_id.clone()),
+                        to_bot_id: target_bot_id,
+                        kind,
+                        title,
+                        message,
+                        item_id: None,
+                        prefer_steer: true,
+                        from_instance_id: None,
+                        to_instance_id: Some(target_instance_id),
+                        envelope: None,
+                    },
+                    requested_authority,
+                    callback_session_ref,
+                )
+                .await?;
+            return serde_json::to_value(&outcome).map_err(internal_encode_error);
+        }
+
         let target_bot = Self::resolve_bot_by_ref(bots, &target_ref)?;
         let outcome = bots
             .collaborate_between_bots(vibex_core::BotPeerCollaborationRequest {
@@ -6885,6 +6956,9 @@ impl VibexUseService {
                 message: message.clone(),
                 item_id: None,
                 prefer_steer: true,
+                from_instance_id: None,
+                to_instance_id: None,
+                envelope: None,
             })
             .await?;
 

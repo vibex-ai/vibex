@@ -159,6 +159,10 @@ pub enum RemoteClientType {
     /// recognised by its hello but never trusted for it: the role that grants
     /// it anything is the one stored with its device row.
     ComputeWorker,
+    /// Another Vibex runtime (`apps/desktop` or `apps/server`) connecting as a
+    /// federated peer instance for cross-instance Bot collaboration and worker
+    /// orchestration.
+    PeerRuntime,
     Unknown,
 }
 
@@ -169,6 +173,7 @@ impl_unknown_safe_enum!(
     "browser" => RemoteClientType::Browser,
     "native" => RemoteClientType::Native,
     "compute_worker" => RemoteClientType::ComputeWorker,
+    "peer_runtime" => RemoteClientType::PeerRuntime,
     "unknown" => RemoteClientType::Unknown,
 );
 
@@ -191,6 +196,10 @@ pub enum RemoteDeviceRole {
     /// permission level and is the only role whose `compute_exec.*`
     /// capabilities are honoured.
     ComputeWorker,
+    /// Another Vibex runtime participating in peer-to-peer Bot federation and
+    /// cross-instance worker orchestration. Holds scoped peer actions only and
+    /// never receives device-management or provider-settings admin powers.
+    PeerInstance,
     Unknown,
 }
 
@@ -198,6 +207,7 @@ impl_unknown_safe_enum!(
     RemoteDeviceRole,
     "client" => RemoteDeviceRole::Client,
     "compute_worker" => RemoteDeviceRole::ComputeWorker,
+    "peer_instance" => RemoteDeviceRole::PeerInstance,
     "unknown" => RemoteDeviceRole::Unknown,
 );
 
@@ -206,6 +216,7 @@ impl RemoteDeviceRole {
         match self {
             Self::Client => "client",
             Self::ComputeWorker => "compute_worker",
+            Self::PeerInstance => "peer_instance",
             Self::Unknown => "unknown",
         }
     }
@@ -214,19 +225,29 @@ impl RemoteDeviceRole {
         matches!(self, Self::Client)
     }
 
-    /// Whether this role may hold any `RemoteActionClass`. Only clients do; a
-    /// compute worker and a role this build does not know get nothing.
+    pub const fn is_peer_instance(&self) -> bool {
+        matches!(self, Self::PeerInstance)
+    }
+
+    /// Whether this role may hold general `RemoteActionClass` permissions.
+    /// `Client` holds full level-based actions; `PeerInstance` holds a scoped
+    /// peer subset enforced by [`remote_device_action_allowed`]; `ComputeWorker`
+    /// and `Unknown` hold none.
     pub const fn grants_business_actions(self) -> bool {
-        self.is_client()
+        matches!(self, Self::Client | Self::PeerInstance)
     }
 
     /// Whether a connection announcing `client_type` may speak for a device
-    /// with this role. A compute worker must say it is one, and nothing else
-    /// may claim to be one.
+    /// with this role. A compute worker must say it is one, a peer runtime must
+    /// say it is `PeerRuntime`, and nothing else may impersonate either.
     pub fn accepts_client_type(self, client_type: RemoteClientType) -> bool {
         match self {
-            Self::Client => client_type != RemoteClientType::ComputeWorker,
+            Self::Client => !matches!(
+                client_type,
+                RemoteClientType::ComputeWorker | RemoteClientType::PeerRuntime
+            ),
             Self::ComputeWorker => client_type == RemoteClientType::ComputeWorker,
+            Self::PeerInstance => client_type == RemoteClientType::PeerRuntime,
             Self::Unknown => false,
         }
     }
@@ -878,6 +899,14 @@ pub const REMOTE_CAPABILITY_COMPUTE_EXEC_V1: &str = "compute_exec.v1";
 /// gateway check.
 pub const REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX: &str = "compute_exec.";
 
+/// Cross-instance Bot-to-Bot collaboration and federated room capability.
+/// Advertised by gateways supporting Phase 2 peer federation and honoured for
+/// `PeerInstance` and `Client` connections (never `ComputeWorker`).
+pub const REMOTE_CAPABILITY_PEER_FEDERATION_V1: &str = "peer_federation.v1";
+
+/// Prefix shared by peer federation capabilities.
+pub const REMOTE_CAPABILITY_PEER_FEDERATION_PREFIX: &str = "peer_federation.";
+
 /// Where a compute worker claims the pairing code a runtime minted for it.
 /// Phones, desktops and terminals claim at `/api/v2/pairing/code/claim`; the
 /// entry point, not the claim body, says which kind of device is claiming.
@@ -938,15 +967,19 @@ pub fn remote_device_rpc_target_role(method: &str) -> RemoteDeviceRole {
 
 /// Whether a device with `role` may advertise `capability`.
 ///
-/// The two roles hold disjoint capability sets: compute capabilities belong to
-/// compute workers only, and a compute worker holds nothing else, so it cannot
-/// present itself as a phone (`android_vscreen.*`, `phone_frame_ack.v1`) or
-/// any other kind of client. A role this build does not know holds nothing.
+/// - `Client` holds all non-compute capabilities.
+/// - `ComputeWorker` holds `compute_exec.*` capabilities only.
+/// - `PeerInstance` holds transport, bot-event, and `peer_federation.*`
+///   capabilities, never `compute_exec.*` or phone virtual-screen capabilities.
+/// - `Unknown` holds nothing.
 pub fn remote_capability_allowed_for_role(role: RemoteDeviceRole, capability: &str) -> bool {
     let compute = capability.starts_with(REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX);
+    let phone_vscreen = capability.starts_with("android_vscreen.")
+        || capability == REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1;
     match role {
         RemoteDeviceRole::Client => !compute,
         RemoteDeviceRole::ComputeWorker => compute,
+        RemoteDeviceRole::PeerInstance => !compute && !phone_vscreen,
         RemoteDeviceRole::Unknown => false,
     }
 }
@@ -2519,22 +2552,105 @@ pub fn remote_permissions_for_level(
             RemoteActionClass::MutateProviderSettings,
             RemoteActionClass::ReadDeviceManagement,
             RemoteActionClass::MutateDeviceManagement,
+            RemoteActionClass::PeerBotCollaborate,
+            RemoteActionClass::PeerDelegation,
         ]);
     }
     permissions
 }
 
+/// Returns whether a device with `(role, permission_level)` is permitted to
+/// invoke `action`.
+///
+/// - `Client`: follows `permission_level` (`FullControl` grants all actions).
+/// - `PeerInstance`: strictly scoped to workspace/session read, approval
+///   resolution (when `ApproveOnly`+), session mutation / worker delegation
+///   (when `FullControl`), and `PeerBotCollaborate`. Never grants provider
+///   settings, device management, agent auth, or direct file/git/terminal
+///   mutations.
+/// - `ComputeWorker` and `Unknown`: hold no business actions at any level.
+pub fn remote_device_action_allowed(
+    role: RemoteDeviceRole,
+    permission_level: RemoteDevicePermissionLevel,
+    action: RemoteActionClass,
+) -> bool {
+    match role {
+        RemoteDeviceRole::Client => match permission_level {
+            RemoteDevicePermissionLevel::ReadOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ReadProviderSettings
+            ),
+            RemoteDevicePermissionLevel::ApproveOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ResolvePermission
+                    | RemoteActionClass::ResolveElicitation
+                    | RemoteActionClass::ReadProviderSettings
+            ),
+            RemoteDevicePermissionLevel::FullControl => true,
+        },
+        RemoteDeviceRole::PeerInstance => match permission_level {
+            RemoteDevicePermissionLevel::ReadOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::PeerBotCollaborate
+            ),
+            RemoteDevicePermissionLevel::ApproveOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ResolvePermission
+                    | RemoteActionClass::ResolveElicitation
+                    | RemoteActionClass::PeerBotCollaborate
+            ),
+            RemoteDevicePermissionLevel::FullControl => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ResolvePermission
+                    | RemoteActionClass::ResolveElicitation
+                    | RemoteActionClass::MutateAgentSession
+                    | RemoteActionClass::PeerBotCollaborate
+                    | RemoteActionClass::PeerDelegation
+            ),
+        },
+        RemoteDeviceRole::ComputeWorker | RemoteDeviceRole::Unknown => false,
+    }
+}
+
 /// The action classes a device holds, given both its permission level and its
-/// role. A compute worker holds none at any level: even `read_only` grants
-/// project and session reads, which an exec-only device must never have.
+/// role. A compute worker holds none at any level, and a `PeerInstance` holds
+/// only its scoped peer-federation subset (never admin or provider mutations).
 pub fn remote_permissions_for_device(
     permission_level: RemoteDevicePermissionLevel,
     role: RemoteDeviceRole,
 ) -> Vec<RemoteActionClass> {
-    if role.grants_business_actions() {
-        remote_permissions_for_level(permission_level)
-    } else {
-        Vec::new()
+    match role {
+        RemoteDeviceRole::Client => remote_permissions_for_level(permission_level),
+        RemoteDeviceRole::PeerInstance => {
+            let mut permissions = vec![
+                RemoteActionClass::ReadProject,
+                RemoteActionClass::ReadAgentSession,
+                RemoteActionClass::PeerBotCollaborate,
+            ];
+            if matches!(
+                permission_level,
+                RemoteDevicePermissionLevel::ApproveOnly | RemoteDevicePermissionLevel::FullControl
+            ) {
+                permissions.push(RemoteActionClass::ResolvePermission);
+                permissions.push(RemoteActionClass::ResolveElicitation);
+            }
+            if permission_level == RemoteDevicePermissionLevel::FullControl {
+                permissions.push(RemoteActionClass::MutateAgentSession);
+                permissions.push(RemoteActionClass::PeerDelegation);
+            }
+            permissions
+        }
+        RemoteDeviceRole::ComputeWorker | RemoteDeviceRole::Unknown => Vec::new(),
     }
 }
 
@@ -3594,6 +3710,61 @@ mod tests {
         assert_eq!(
             remote_device_rpc_capability_requirement("device.execute"),
             None
+        );
+    }
+
+    #[test]
+    fn peer_instance_role_scopes_permissions_capabilities_and_client_type() {
+        assert!(RemoteDeviceRole::PeerInstance.accepts_client_type(RemoteClientType::PeerRuntime));
+        assert!(!RemoteDeviceRole::PeerInstance.accepts_client_type(RemoteClientType::Native));
+        assert!(!RemoteDeviceRole::Client.accepts_client_type(RemoteClientType::PeerRuntime));
+        assert!(
+            !RemoteDeviceRole::ComputeWorker.accepts_client_type(RemoteClientType::PeerRuntime)
+        );
+
+        let full_peer_perms = remote_permissions_for_device(
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteDeviceRole::PeerInstance,
+        );
+        assert!(full_peer_perms.contains(&RemoteActionClass::PeerBotCollaborate));
+        assert!(full_peer_perms.contains(&RemoteActionClass::PeerDelegation));
+        assert!(full_peer_perms.contains(&RemoteActionClass::MutateAgentSession));
+        assert!(!full_peer_perms.contains(&RemoteActionClass::MutateDeviceManagement));
+        assert!(!full_peer_perms.contains(&RemoteActionClass::MutateProviderSettings));
+        assert!(!full_peer_perms.contains(&RemoteActionClass::MutateAgentAuthentication));
+
+        assert!(remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteActionClass::PeerBotCollaborate
+        ));
+        assert!(!remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteActionClass::PeerDelegation
+        ));
+        assert!(!remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteActionClass::MutateDeviceManagement
+        ));
+
+        let peer_caps = remote_device_capabilities_for_role(
+            RemoteDeviceRole::PeerInstance,
+            vec![
+                REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+                REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
+                REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string(),
+                REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string(),
+                REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1.to_string(),
+            ],
+        );
+        assert_eq!(
+            peer_caps,
+            vec![
+                REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+                REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
+            ]
         );
     }
 }

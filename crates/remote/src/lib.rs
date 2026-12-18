@@ -1596,6 +1596,24 @@ impl RemoteTrustService {
         )
     }
 
+    /// Mints a pairing code scoped to `RemoteDeviceRole::PeerInstance` so
+    /// another Vibex runtime can pair for cross-instance Bot collaboration and
+    /// worker orchestration without gaining device/provider admin powers.
+    pub fn create_peer_instance_pairing_code(
+        conn: &DbConnection,
+        permission_level: RemoteDevicePermissionLevel,
+        ttl_ms: Option<u32>,
+    ) -> VibexResult<RemoteCreatePairingCodeResponse> {
+        Self::create_pairing_code_with_role(
+            conn,
+            RemoteCreatePairingCodeRequest {
+                permission_level,
+                ttl_ms,
+            },
+            RemoteDeviceRole::PeerInstance,
+        )
+    }
+
     fn create_pairing_code_with_role(
         conn: &DbConnection,
         request: RemoteCreatePairingCodeRequest,
@@ -1731,6 +1749,14 @@ impl RemoteTrustService {
         request: RemoteClaimPairingCodeRequest,
     ) -> VibexResult<RemoteClaimPairingCodeResponse> {
         Self::claim_pairing_code_as(conn, request, RemoteDeviceRole::ComputeWorker)
+    }
+
+    /// Claims a pairing code minted for a federated peer Vibex runtime.
+    pub fn claim_peer_instance_pairing_code(
+        conn: &DbConnection,
+        request: RemoteClaimPairingCodeRequest,
+    ) -> VibexResult<RemoteClaimPairingCodeResponse> {
+        Self::claim_pairing_code_as(conn, request, RemoteDeviceRole::PeerInstance)
     }
 
     fn claim_pairing_code_as(
@@ -2282,11 +2308,11 @@ impl RemoteTrustService {
         }
     }
 
-    /// Whether `auth` may perform `action`. A compute worker holds no action
-    /// class at any permission level.
+    /// Whether `auth` may perform `action`. `Client` follows its permission
+    /// level, `PeerInstance` holds only its scoped peer-federation subset, and
+    /// `ComputeWorker`/`Unknown` hold none.
     fn action_allowed(auth: &RemoteAuthContext, action: RemoteActionClass) -> bool {
-        auth.device_role.grants_business_actions()
-            && permission_allows(auth.permission_level, action)
+        vibex_core::remote_device_action_allowed(auth.device_role, auth.permission_level, action)
     }
 
     fn permission_denied() -> VibexError {
@@ -2433,32 +2459,18 @@ fn hash_secret(secret: &str) -> String {
     format!("sha256:{encoded}")
 }
 
+#[cfg(test)]
 fn permission_allows(permission: RemoteDevicePermissionLevel, action: RemoteActionClass) -> bool {
-    match permission {
-        RemoteDevicePermissionLevel::ReadOnly => matches!(
-            action,
-            RemoteActionClass::ReadProject
-                | RemoteActionClass::ReadAgentSession
-                | RemoteActionClass::ReadProviderSettings
-        ),
-        RemoteDevicePermissionLevel::ApproveOnly => matches!(
-            action,
-            RemoteActionClass::ReadProject
-                | RemoteActionClass::ReadAgentSession
-                | RemoteActionClass::ResolvePermission
-                | RemoteActionClass::ResolveElicitation
-                | RemoteActionClass::ReadProviderSettings
-        ),
-        RemoteDevicePermissionLevel::FullControl => true,
-    }
+    vibex_core::remote_device_action_allowed(RemoteDeviceRole::Client, permission, action)
 }
 
 fn audit_target_for_action(action: RemoteActionClass) -> RemoteAuditTargetKind {
     match action {
         RemoteActionClass::ReadProject => RemoteAuditTargetKind::System,
-        RemoteActionClass::ReadAgentSession | RemoteActionClass::MutateAgentSession => {
-            RemoteAuditTargetKind::AgentSession
-        }
+        RemoteActionClass::ReadAgentSession
+        | RemoteActionClass::MutateAgentSession
+        | RemoteActionClass::PeerBotCollaborate
+        | RemoteActionClass::PeerDelegation => RemoteAuditTargetKind::AgentSession,
         RemoteActionClass::MutateAgentAuthentication => RemoteAuditTargetKind::AgentAuthentication,
         RemoteActionClass::ResolvePermission => RemoteAuditTargetKind::Permission,
         RemoteActionClass::ResolveElicitation => RemoteAuditTargetKind::Elicitation,
@@ -5957,9 +5969,12 @@ async fn dispatch_agent_request(
             )?;
             serde_json::to_value(result?).map_err(remote_payload_encode_error)
         }
-        RemoteAgentRequest::BotRpc(request) => {
+        RemoteAgentRequest::BotRpc(mut request) => {
             let is_mutation = request.request.is_mutation();
-            let action_class = if is_mutation {
+            let is_peer_action = request.request.is_peer_federation_action();
+            let action_class = if is_peer_action {
+                RemoteActionClass::PeerBotCollaborate
+            } else if is_mutation {
                 RemoteActionClass::MutateAgentSession
             } else {
                 RemoteActionClass::ReadAgentSession
@@ -5971,14 +5986,30 @@ async fn dispatch_agent_request(
                 Some(request_id.clone()),
                 correlation_id.clone(),
             )?;
+            if auth.device_role == RemoteDeviceRole::PeerInstance && !is_peer_action {
+                return Err(VibexError::new(
+                    ErrorCategory::Permission,
+                    "remote_permission_denied",
+                    "peer instances may only invoke federated Bot actions via BotRpc",
+                ));
+            }
+            if is_peer_action {
+                let verified_origin = resolve_verified_peer_origin(&manager, &auth);
+                stamp_verified_peer_origin(&mut request.request, &verified_origin);
+            }
             let service = state.bot_service.as_ref().ok_or_else(|| {
                 VibexError::capability(
                     "bot_service_unavailable",
                     "Bot capabilities are unavailable on this runtime",
                 )
             })?;
+            let actor_label = if auth.device_role == RemoteDeviceRole::PeerInstance {
+                format!("peer:device:{}", auth.device_id)
+            } else {
+                format!("human:device:{}", auth.device_id)
+            };
             let result = service
-                .execute_bot_action(request.request, format!("human:device:{}", auth.device_id))
+                .execute_bot_action(request.request, actor_label)
                 .await;
             if is_mutation {
                 audit_agent_mutation(
@@ -5986,7 +6017,11 @@ async fn dispatch_agent_request(
                     Some(auth.device_id),
                     RemoteAuditTargetKind::AgentSession,
                     "bot",
-                    "Bot request from a paired device",
+                    if auth.device_role == RemoteDeviceRole::PeerInstance {
+                        "Federated Bot request from a paired peer instance"
+                    } else {
+                        "Bot request from a paired device"
+                    },
                     result.is_ok(),
                     Some(request_id),
                     correlation_id,
@@ -9439,6 +9474,50 @@ fn authorize_agent_action(
     RemoteTrustService::authorize_request(&conn, proof, action, request_id, correlation_id)
 }
 
+/// Resolves the authoritative origin instance ID for an authenticated remote
+/// peer device so inbound federation envelopes can never spoof another peer.
+fn resolve_verified_peer_origin(manager: &AgentManager, auth: &RemoteAuthContext) -> String {
+    let device_id_str = auth.device_id.as_str();
+    if let Ok(conn) = open_migrated_database(manager.database_path())
+        && let Ok(peers) = vibex_db::PeerInstanceRepository::list(&conn, false)
+        && let Some(peer) = peers.into_iter().find(|peer| {
+            peer.enabled
+                && (peer.credential_ref == device_id_str || peer.server_id == device_id_str)
+        })
+    {
+        return peer.instance_id;
+    }
+    format!("peer:device:{device_id_str}")
+}
+
+/// Overwrites caller-supplied origin fields on inbound peer federation actions
+/// using the gateway's verified authenticated peer origin.
+fn stamp_verified_peer_origin(action: &mut vibex_core::RemoteBotAction, verified_origin: &str) {
+    match action {
+        vibex_core::RemoteBotAction::ReceivePeerCollaboration { request, envelope } => {
+            envelope.origin_instance_id = verified_origin.to_string();
+            request.from_instance_id = Some(verified_origin.to_string());
+            if let Some(inner) = request.envelope.as_mut() {
+                inner.origin_instance_id = verified_origin.to_string();
+            }
+        }
+        vibex_core::RemoteBotAction::ReceivePeerCollaborationResult {
+            origin_instance_id, ..
+        } => {
+            *origin_instance_id = Some(verified_origin.to_string());
+        }
+        vibex_core::RemoteBotAction::ExecuteRemoteRoomTurn {
+            host_instance_id,
+            envelope,
+            ..
+        } => {
+            *host_instance_id = verified_origin.to_string();
+            envelope.origin_instance_id = verified_origin.to_string();
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_agent_mutation(
     manager: &AgentManager,
@@ -11367,6 +11446,102 @@ mod tests {
             let denied =
                 RemoteTrustService::authorize_action(&conn, &auth, action, None, None).unwrap_err();
             assert_eq!(denied.code, "remote_permission_denied", "{action:?}");
+        }
+    }
+
+    #[test]
+    fn peer_instance_device_is_scoped_and_origin_is_stamped_by_gateway() {
+        let mut conn = vibex_db::DbConnection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let code = RemoteTrustService::create_peer_instance_pairing_code(
+            &conn,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(60_000),
+        )
+        .unwrap();
+        let peer = RemoteTrustService::claim_peer_instance_pairing_code(
+            &conn,
+            RemoteClaimPairingCodeRequest {
+                pairing_code: code.pairing_code,
+                display_name: "gpu-box-01".to_string(),
+                public_key: Some("peer-key-01".to_string()),
+            },
+        )
+        .unwrap();
+        let auth = RemoteTrustService::authenticate(
+            &conn,
+            RemoteAuthProof {
+                device_id: peer.device.device_id.clone(),
+                auth_token: peer.auth_token.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(auth.device_role, RemoteDeviceRole::PeerInstance);
+
+        for allowed in [
+            RemoteActionClass::ReadProject,
+            RemoteActionClass::ReadAgentSession,
+            RemoteActionClass::ResolvePermission,
+            RemoteActionClass::ResolveElicitation,
+            RemoteActionClass::MutateAgentSession,
+            RemoteActionClass::PeerBotCollaborate,
+            RemoteActionClass::PeerDelegation,
+        ] {
+            RemoteTrustService::authorize_action(&conn, &auth, allowed, None, None)
+                .unwrap_or_else(|err| panic!("expected {allowed:?} allowed: {err}"));
+        }
+
+        for denied in [
+            RemoteActionClass::MutateAgentAuthentication,
+            RemoteActionClass::MutateFile,
+            RemoteActionClass::MutateGit,
+            RemoteActionClass::MutateTerminal,
+            RemoteActionClass::ReadProviderSettings,
+            RemoteActionClass::MutateProviderSettings,
+            RemoteActionClass::ReadDeviceManagement,
+            RemoteActionClass::MutateDeviceManagement,
+        ] {
+            let err =
+                RemoteTrustService::authorize_action(&conn, &auth, denied, None, None).unwrap_err();
+            assert_eq!(err.code, "remote_permission_denied", "{denied:?}");
+        }
+
+        let from_bot = vibex_core::BotId::new();
+        let to_bot = vibex_core::BotId::new();
+        let mut action = vibex_core::RemoteBotAction::ReceivePeerCollaboration {
+            request: Box::new(vibex_core::BotPeerCollaborationRequest {
+                from_bot_id: from_bot.clone(),
+                from_session_id: None,
+                to_bot_id: to_bot.clone(),
+                kind: vibex_core::BotPeerMessageKind::Consult,
+                title: "Check".to_string(),
+                message: "Ping".to_string(),
+                item_id: None,
+                prefer_steer: true,
+                from_instance_id: Some("spoofed-instance".to_string()),
+                to_instance_id: None,
+                envelope: None,
+            }),
+            envelope: vibex_core::PeerCollaborationEnvelope::new_root(
+                "trace-1".to_string(),
+                "idem-1".to_string(),
+                "spoofed-instance".to_string(),
+                from_bot,
+                "OriginBot".to_string(),
+                vibex_core::BotInputAuthority::Owner,
+                None,
+            ),
+        };
+        stamp_verified_peer_origin(&mut action, "verified-peer-01");
+        if let vibex_core::RemoteBotAction::ReceivePeerCollaboration { request, envelope } = action
+        {
+            assert_eq!(envelope.origin_instance_id, "verified-peer-01");
+            assert_eq!(
+                request.from_instance_id.as_deref(),
+                Some("verified-peer-01")
+            );
+        } else {
+            panic!("unexpected action variant");
         }
     }
 

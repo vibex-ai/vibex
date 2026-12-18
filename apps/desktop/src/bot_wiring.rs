@@ -324,6 +324,8 @@ pub(super) struct BotShellState {
     pub peer_instances: Vec<vibex_core::PeerInstanceSummary>,
     pub selected_remote_grants: Vec<vibex_core::BotRemoteGrant>,
     pub selected_remote_delegations: Vec<vibex_core::BotRemoteDelegationRecord>,
+    pub remote_peer_bots: HashMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
+    pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
     /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
     /// the direct topic's `VibexSessionId`.
     pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,
@@ -2098,6 +2100,17 @@ impl VibexWorkbench {
                 bot_api.list_remote_grants(bot_id.clone()),
                 bot_api.list_remote_delegations(Some(bot_id), false),
             );
+            let peer_instances = peer_instances.unwrap_or_default();
+            let mut remote_peer_bots = HashMap::new();
+            for peer in &peer_instances {
+                if peer.online
+                    && let Ok(bots) = bot_api
+                        .list_remote_discoverable_peer_bots(peer.instance_id.clone())
+                        .await
+                {
+                    remote_peer_bots.insert(peer.instance_id.clone(), bots);
+                }
+            }
             (
                 memory.ok(),
                 sessions.unwrap_or_default(),
@@ -2105,9 +2118,10 @@ impl VibexWorkbench {
                 routines.unwrap_or_default(),
                 suggestions.unwrap_or_default(),
                 today_digest.ok(),
-                peer_instances.unwrap_or_default(),
+                peer_instances,
                 remote_grants.unwrap_or_default(),
                 remote_delegations.unwrap_or_default(),
+                remote_peer_bots,
             )
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
@@ -2121,6 +2135,7 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants,
                 remote_delegations,
+                remote_peer_bots,
             )) = runner.await
             else {
                 return;
@@ -2141,6 +2156,7 @@ impl VibexWorkbench {
                     .insert(requested_id.clone(), home_sessions.clone());
                 this.bot_shell.recompute_unread_bot_count(&requested_id);
                 this.bot_shell.peer_instances = peer_instances;
+                this.bot_shell.remote_peer_bots = remote_peer_bots;
                 if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
                     this.bot_shell.selected_memory = memory;
                     this.bot_shell.linked_sessions = sessions;
@@ -3171,8 +3187,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let suppression_key =
-            BotCardSuppressionKey::PermissionRequest(local_approval_id.clone());
+        let suppression_key = BotCardSuppressionKey::PermissionRequest(local_approval_id.clone());
         if self.bot_shell.is_card_action_in_flight(&suppression_key) {
             return;
         }
@@ -4765,6 +4780,9 @@ impl VibexWorkbench {
             message: trimmed,
             item_id: None,
             prefer_steer: true,
+            from_instance_id: None,
+            to_instance_id: None,
+            envelope: None,
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().collaborate_between_bots(request).await

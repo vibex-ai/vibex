@@ -399,6 +399,183 @@ pub struct VibexUseRemoteInstanceSummary {
     pub workspaces: Vec<VibexUseWorkspaceOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_options: Vec<VibexUseRuntimeOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_bots: Vec<DiscoverablePeerBotSummary>,
+}
+
+/// Default hop limit for cross-instance Bot-to-Bot collaboration chains.
+pub const PEER_COLLABORATION_DEFAULT_MAX_HOPS: u8 = 3;
+
+/// Hard upper bound on hop limits for cross-instance Bot-to-Bot collaboration.
+pub const PEER_COLLABORATION_HARD_MAX_HOPS: u8 = 5;
+
+fn default_peer_max_hops() -> u8 {
+    PEER_COLLABORATION_DEFAULT_MAX_HOPS
+}
+
+fn default_peer_requested_authority() -> crate::BotInputAuthority {
+    crate::BotInputAuthority::InfoOnly
+}
+
+/// Trace, deduplication, hop-limit, and loop-detection envelope attached to
+/// cross-instance Bot-to-Bot collaboration and federated room turns.
+///
+/// The receiving gateway MUST overwrite `origin_instance_id` using its
+/// authenticated peer identity rather than trusting caller-supplied JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerCollaborationEnvelope {
+    pub trace_id: String,
+    pub idempotency_key: String,
+    pub origin_instance_id: PeerInstanceId,
+    pub origin_bot_id: BotId,
+    pub origin_bot_name: String,
+    #[serde(default)]
+    pub hop_count: u8,
+    #[serde(default = "default_peer_max_hops")]
+    pub max_hops: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visited_nodes: Vec<String>,
+    #[serde(default = "default_peer_requested_authority")]
+    pub requested_authority: crate::BotInputAuthority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_session_ref: Option<String>,
+}
+
+impl PeerCollaborationEnvelope {
+    /// Canonical visited-node identifier `<instance_id>/<bot_id>`.
+    pub fn node_key(instance_id: &str, bot_id: &BotId) -> String {
+        format!("{}/{}", instance_id.trim(), bot_id.as_str())
+    }
+
+    /// Clamps `max_hops` to `[1, PEER_COLLABORATION_HARD_MAX_HOPS]`.
+    pub fn effective_max_hops(&self) -> u8 {
+        self.max_hops.clamp(1, PEER_COLLABORATION_HARD_MAX_HOPS)
+    }
+
+    /// Creates a new root envelope for an outbound cross-instance Bot request.
+    pub fn new_root(
+        trace_id: String,
+        idempotency_key: String,
+        origin_instance_id: String,
+        origin_bot_id: BotId,
+        origin_bot_name: String,
+        requested_authority: crate::BotInputAuthority,
+        callback_session_ref: Option<String>,
+    ) -> Self {
+        let root_node = Self::node_key(&origin_instance_id, &origin_bot_id);
+        Self {
+            trace_id,
+            idempotency_key,
+            origin_instance_id,
+            origin_bot_id,
+            origin_bot_name,
+            hop_count: 0,
+            max_hops: PEER_COLLABORATION_DEFAULT_MAX_HOPS,
+            visited_nodes: vec![root_node],
+            requested_authority,
+            callback_session_ref,
+        }
+    }
+
+    /// Advances the envelope for a downstream hop, incrementing `hop_count` and
+    /// recording the intermediate node in `visited_nodes`.
+    pub fn next_hop(&self, current_instance_id: &str, current_bot_id: &BotId) -> Self {
+        let mut next = self.clone();
+        next.hop_count = next.hop_count.saturating_add(1);
+        let node = Self::node_key(current_instance_id, current_bot_id);
+        if !next.visited_nodes.iter().any(|existing| existing == &node) {
+            next.visited_nodes.push(node);
+        }
+        next
+    }
+}
+
+/// Safe public summary of a remote peer Bot returned by
+/// `RemoteBotAction::ListDiscoverablePeerBots`.
+///
+/// Intentionally excludes full SOUL content, private memory, and local grant
+/// tables so peer discovery never leaks sensitive Bot internals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverablePeerBotSummary {
+    pub bot_id: BotId,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_color: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub autonomy_preset: crate::BotAutonomyPreset,
+    #[serde(default)]
+    pub execution_policy: crate::BotExecutionPolicy,
+}
+
+/// Instance-qualified reference to a Bot participating in a federated `BotRoom`.
+///
+/// `instance_id == None` denotes a local Bot owned by the room's host runtime;
+/// `instance_id == Some(peer_id)` denotes a remote Bot reachable through the
+/// host's `PeerPoolHandle`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualifiedBotRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<PeerInstanceId>,
+    pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_name: Option<String>,
+}
+
+impl QualifiedBotRef {
+    pub fn local(bot_id: BotId) -> Self {
+        Self {
+            instance_id: None,
+            bot_id,
+            cached_name: None,
+        }
+    }
+
+    pub fn remote(instance_id: PeerInstanceId, bot_id: BotId, cached_name: Option<String>) -> Self {
+        Self {
+            instance_id: Some(instance_id),
+            bot_id,
+            cached_name,
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.instance_id.is_none()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.instance_id.is_some()
+    }
+
+    /// Stable deduplication key combining instance scope and Bot ID.
+    pub fn key(&self) -> String {
+        match self.instance_id.as_deref() {
+            Some(instance_id) => format!("{instance_id}/{}", self.bot_id.as_str()),
+            None => format!("local/{}", self.bot_id.as_str()),
+        }
+    }
+}
+
+/// Reply returned by a remote peer instance for one federated room turn
+/// (`RemoteBotAction::ExecuteRemoteRoomTurn`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRoomTurnReply {
+    pub turn_id: String,
+    pub bot_id: BotId,
+    pub sender_label: String,
+    pub text: String,
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 fn default_true() -> bool {

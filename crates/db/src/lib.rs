@@ -18605,6 +18605,7 @@ pub(crate) fn device_role_from_db(value: Option<String>) -> RemoteDeviceRole {
     match value.as_deref() {
         Some("client") => RemoteDeviceRole::Client,
         Some("compute_worker") => RemoteDeviceRole::ComputeWorker,
+        Some("peer_instance") => RemoteDeviceRole::PeerInstance,
         _ => RemoteDeviceRole::Unknown,
     }
 }

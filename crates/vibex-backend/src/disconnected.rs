@@ -2394,6 +2394,13 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, vibex_core::TimelinePage> {
         disconnected_future!()
     }
+
+    fn list_remote_discoverable_peer_bots(
+        &self,
+        _instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
+        disconnected_future!()
+    }
 }
 
 impl crate::ForgeBackend for DisconnectedBackend {
