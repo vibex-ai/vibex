@@ -580,6 +580,14 @@ impl ProviderConfigService {
         &self,
         request: AgentUpdateConfigRequest,
     ) -> VibexResult<AgentSnapshotEntry> {
+        self.update_agent_config_inner(request, true)
+    }
+
+    fn update_agent_config_inner(
+        &self,
+        request: AgentUpdateConfigRequest,
+        reconcile_profiles: bool,
+    ) -> VibexResult<AgentSnapshotEntry> {
         if let Some(label) = request.label_override.as_deref() {
             validate_agent_label(label)?;
         }
@@ -690,7 +698,8 @@ impl ProviderConfigService {
             self.ensure_default_acp_profile_for_agent(&conn, &definition, &config)?;
         }
         let mut reconciled_profiles = Vec::new();
-        if added
+        if reconcile_profiles
+            && added
             && definition.runtime_kind == AgentRuntimeKind::Acp
             && (request.program_preference.is_some() || program_preference != previous_preference)
         {
@@ -787,18 +796,21 @@ impl ProviderConfigService {
         drop(conn);
 
         if should_persist_command {
-            self.update_agent_config(AgentUpdateConfigRequest {
-                agent_id: agent_id.clone(),
-                added: None,
-                enabled: None,
-                label_override: None,
-                description_override: None,
-                order_index: None,
-                command: Some(effective_command.clone()),
-                env: None,
-                params: None,
-                program_preference: Some(preference),
-            })?;
+            self.update_agent_config_inner(
+                AgentUpdateConfigRequest {
+                    agent_id: agent_id.clone(),
+                    added: None,
+                    enabled: None,
+                    label_override: None,
+                    description_override: None,
+                    order_index: None,
+                    command: Some(effective_command.clone()),
+                    env: None,
+                    params: None,
+                    program_preference: Some(preference),
+                },
+                false,
+            )?;
         }
 
         let conn = self.open_connection()?;

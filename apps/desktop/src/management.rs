@@ -50697,12 +50697,25 @@ fn save(cx: &mut Context<Self>) {
         assert!(authentication.contains("agent-auth-browser-handoff-submit-callback"));
         {
             let (name, body, minimum_actions) = ("installation", install, 4);
+            assert_eq!(
+                body.matches(".label(").count(),
+                2,
+                "only the runtime preference toggle buttons in {name} may use text labels"
+            );
+            assert!(body.contains("management-agent-pref-user-"));
+            assert!(body.contains("management-agent-pref-managed-"));
+            let (_, install_actions) = body
+                .split_once("let mut actions = h_flex().w_full().justify_end().gap_2();")
+                .expect("installation action bar should remain inspectable");
             assert!(
-                !body.contains(".label("),
+                !install_actions.contains(".label("),
                 "{name} actions must remain icon-only"
             );
             assert!(
-                body.matches("management_detail_icon_action(").count() >= minimum_actions,
+                install_actions
+                    .matches("management_detail_icon_action(")
+                    .count()
+                    >= minimum_actions,
                 "{name} actions must use the accessible icon helper"
             );
         }

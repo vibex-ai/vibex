@@ -9893,7 +9893,17 @@ mod tests {
         assert!(app.runtime_picker_pending);
         assert!(matches!(
             requested.effects.as_slice(),
-            [Effect::ListRuntimeOptions]
+            [
+                Effect::ListRuntimeOptions,
+                Effect::ListAgents,
+                Effect::ListAgentAuth {
+                    agent_id: None,
+                    open: false,
+                },
+                Effect::ListAgentQuotas {
+                    force_refresh: false,
+                },
+            ]
         ));
 
         // When it lands, the picker opens on the session's own entry.
@@ -10072,8 +10082,11 @@ mod tests {
 
         let outcome = app.perform(Intent::SwitchAgentRuntime);
         assert!(
-            outcome.effects.is_empty(),
-            "the catalogue was already loaded"
+            !outcome
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListRuntimeOptions)),
+            "the catalogue was already loaded: {outcome:?}"
         );
         assert_eq!(
             app.overlay,
@@ -10940,7 +10953,10 @@ mod tests {
 
         let outcome = app.open_runtime_picker();
         assert!(
-            outcome.effects.is_empty(),
+            !outcome
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListRuntimeOptions)),
             "the picker asked for a second catalogue: {outcome:?}"
         );
         assert!(app.runtime_picker_pending);

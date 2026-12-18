@@ -113,7 +113,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 103;
+pub const CURRENT_SCHEMA_VERSION: i64 = 104;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -20761,14 +20761,23 @@ mod tests {
             terminal: None,
         };
         SessionRepository::insert(&conn, &session).unwrap();
-        let auth_context = AgentAuthContextRepository::ensure_default(&conn, &agent_id).unwrap();
+        let auth_context_id = vibex_core::AgentAuthContextId::new();
+        conn.execute(
+            "INSERT INTO agent_auth_contexts (
+                auth_context_id, agent_id, status, account_hint_redacted,
+                authenticated_via_method, revision, last_verified_at_ms,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, 'unverified', NULL, NULL, 1, NULL, ?3, ?3)",
+            params![auth_context_id.as_str(), agent_id.as_str(), now],
+        )
+        .unwrap();
 
         for (stream_id, binding_id, source_kind, source_id, profile_id, model_id) in [
             (
                 "stream_v47_agent",
                 "binding_v47_agent",
                 "agent_account",
-                auth_context.id.as_str(),
+                auth_context_id.as_str(),
                 None,
                 "agent_default",
             ),
@@ -20808,7 +20817,7 @@ mod tests {
                 "execution_v47_agent",
                 "binding_v47_agent",
                 "agent_account",
-                auth_context.id.as_str(),
+                auth_context_id.as_str(),
                 None,
                 "agent_default",
             ),
@@ -20906,6 +20915,10 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21090,6 +21103,10 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21259,6 +21276,10 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -21462,6 +21483,10 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
             ]
         );
         assert_eq!(
@@ -22993,6 +23018,10 @@ mod tests {
                 "98:forge_foundation",
                 "99:remote_device_roles",
                 "100:remote_audit_event_count",
+                "101:agent_program_preference",
+                "102:forge_repo_steward",
+                "103:zero_config_bootstrap_and_auth_metadata",
+                "104:forge_steward_workflows_and_review_cache",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
