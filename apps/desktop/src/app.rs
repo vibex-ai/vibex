@@ -16,6 +16,8 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[path = "app_compute_workers.rs"]
+mod app_compute_workers;
 #[path = "bot_nsh_host.rs"]
 mod bot_nsh_host;
 #[path = "bot_wiring.rs"]
@@ -193,7 +195,8 @@ use vibex_core::{
     VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, VibexUseMention,
     VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceMode, WorkspaceRecord,
     agent_session_turn_requires_continuation, latest_timeline_turn_ended_normally,
-    managed_worktree_name_slug, normalize_agent_session_title, unix_timestamp_ms,
+    latest_timeline_turn_was_explicitly_cancelled, managed_worktree_name_slug,
+    normalize_agent_session_title, unix_timestamp_ms,
 };
 use vibex_desktop_model::HelperAiSource;
 use vibex_desktop_model::HelperAiUiState;
@@ -2091,6 +2094,7 @@ fn pending_agent_turn_settled_by_snapshot(
 struct AutoContinueTurnStatus {
     session_updated_at_ms: i64,
     ended_normally: Option<bool>,
+    explicitly_cancelled: bool,
 }
 
 struct AutoContinueProbeTask {
@@ -10427,6 +10431,7 @@ struct OptimisticUserMessage {
     text: String,
     attachments: Vec<MessageAttachment>,
     mentions: Vec<VibexUseMention>,
+    provenance: vibex_core::MessageProvenance,
 }
 
 impl OptimisticUserMessage {
@@ -10444,6 +10449,7 @@ impl OptimisticUserMessage {
             text: self.text.clone(),
             attachments: self.attachments.clone(),
             mentions: self.mentions.clone(),
+            provenance: self.provenance.clone(),
             ..Default::default()
         });
         TimelineItem {
@@ -36059,14 +36065,16 @@ impl VibexWorkbench {
                                 .iter()
                                 .chain(this.delegated_sessions.values())
                                 .filter(|session| {
+                                    let delegated =
+                                        this.is_delegated_child_session(session.id.as_str());
+                                    let project_default =
+                                        this.project_auto_continue_enabled(&session.project_id);
                                     this.ui_state
                                         .session
                                         .auto_continue_session_overrides
                                         .get(session.id.as_str())
                                         .copied()
-                                        .unwrap_or_else(|| {
-                                            this.project_auto_continue_enabled(&session.project_id)
-                                        })
+                                        .unwrap_or(!delegated && project_default)
                                 })
                                 .map(|session| session.id.as_str().to_string())
                                 .chain(unresolved_auto_continue)
@@ -37233,13 +37241,14 @@ impl VibexWorkbench {
         let sidebar_changed = session_snapshot_sidebar_changed(previous_session, &session);
         let previous_revision =
             previous_session.map(|existing| (existing.state, existing.updated_at_ms));
+        let project_default = self.project_auto_continue_enabled(&session.project_id);
         let auto_continue_enabled = self
             .ui_state
             .session
             .auto_continue_session_overrides
             .get(session.id.as_str())
             .copied()
-            .unwrap_or_else(|| self.project_auto_continue_enabled(&session.project_id));
+            .unwrap_or(!delegated && project_default);
         if let Some((existing_state, existing_updated_at_ms)) = previous_revision
             && (existing_state != session.state || existing_updated_at_ms != session.updated_at_ms)
         {
@@ -37546,13 +37555,14 @@ impl VibexWorkbench {
         else {
             return;
         };
+        let delegated = self.is_delegated_child_session(session_id.as_str());
         let enabled = self
             .ui_state
             .session
             .auto_continue_session_overrides
             .get(session_id.as_str())
             .copied()
-            .unwrap_or_else(|| self.project_auto_continue_enabled(&project_id));
+            .unwrap_or_else(|| !delegated && self.project_auto_continue_enabled(&project_id));
         self.apply_auto_continue_enabled(session_id, enabled, cx);
     }
 
@@ -37605,6 +37615,47 @@ impl VibexWorkbench {
         self.auto_continue_session_ids.contains(session_id)
     }
 
+    fn is_delegated_child_session(&self, session_id: &str) -> bool {
+        (self.delegated_sessions.contains_key(session_id)
+            && !self
+                .sessions
+                .iter()
+                .any(|root| root.id.as_str() == session_id))
+            || self
+                .delegated_tree
+                .get(session_id)
+                .is_some_and(|node| node.parent_session_ref.is_some())
+    }
+
+    /// Delegated child sessions in the ownership tree are coordinated by their
+    /// parent session rather than local project/global auto-continue defaults.
+    /// A cancelling or cancelled delegated task never auto-continues, and other
+    /// delegated children stay opted out unless the user explicitly enabled a
+    /// per-session override.
+    fn auto_continue_blocked_by_delegation(&self, session_id: &VibexSessionId) -> bool {
+        let key = session_id.as_str();
+        let Some(node) = self.delegated_tree.get(key) else {
+            return false;
+        };
+        if node.parent_session_ref.is_none() {
+            return false;
+        }
+        if matches!(
+            node.task_phase,
+            Some(
+                vibex_core::DelegationTaskPhase::Cancelling
+                    | vibex_core::DelegationTaskPhase::Cancelled
+            )
+        ) {
+            return true;
+        }
+        self.ui_state
+            .session
+            .auto_continue_session_overrides
+            .get(key)
+            != Some(&true)
+    }
+
     fn auto_continue_remaining_seconds(&self, session_id: &VibexSessionId) -> Option<u8> {
         self.auto_continue_countdowns
             .get(session_id.as_str())
@@ -37633,6 +37684,23 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         session_updated_at_ms: i64,
         ended_normally: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cache_auto_continue_turn_status_with_cancellation(
+            session_id,
+            session_updated_at_ms,
+            ended_normally,
+            false,
+            cx,
+        )
+    }
+
+    fn cache_auto_continue_turn_status_with_cancellation(
+        &mut self,
+        session_id: &VibexSessionId,
+        session_updated_at_ms: i64,
+        ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.registered_session(session_id.as_str()) else {
@@ -37675,11 +37743,13 @@ impl VibexWorkbench {
                     AutoContinueTurnStatus {
                         session_updated_at_ms,
                         ended_normally,
+                        explicitly_cancelled,
                     },
                 )
                 .is_none_or(|previous| {
                     previous.session_updated_at_ms != session_updated_at_ms
                         || previous.ended_normally != ended_normally
+                        || previous.explicitly_cancelled != explicitly_cancelled
                 })
         };
         if judged_revision
@@ -37875,10 +37945,11 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let ended_normally = match outcome {
-                            Ok(Ok(page)) if page.session_id == probe_session_id => {
-                                Some(latest_timeline_turn_ended_normally(&page.items))
-                            }
+                        let (ended_normally, explicitly_cancelled) = match outcome {
+                            Ok(Ok(page)) if page.session_id == probe_session_id => (
+                                latest_timeline_turn_ended_normally(&page.items),
+                                latest_timeline_turn_was_explicitly_cancelled(&page.items),
+                            ),
                             _ => this
                                 .timeline
                                 .session_id
@@ -37886,13 +37957,21 @@ impl VibexWorkbench {
                                 .filter(|timeline_session_id| {
                                     *timeline_session_id == &probe_session_id
                                 })
-                                .map(|_| latest_timeline_turn_ended_normally(&this.timeline.items)),
-                        }
-                        .flatten();
-                        let changed = this.cache_auto_continue_turn_status(
+                                .map(|_| {
+                                    (
+                                        latest_timeline_turn_ended_normally(&this.timeline.items),
+                                        latest_timeline_turn_was_explicitly_cancelled(
+                                            &this.timeline.items,
+                                        ),
+                                    )
+                                })
+                                .unwrap_or((None, false)),
+                        };
+                        let changed = this.cache_auto_continue_turn_status_with_cancellation(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
+                            explicitly_cancelled,
                             cx,
                         );
                         this.schedule_composer_queue_flush(cx);
@@ -37980,6 +38059,7 @@ impl VibexWorkbench {
     /// revision rather than being probed for a revision that no longer exists.
     fn auto_continue_probe_retry_allowed(&self, session_id: &VibexSessionId) -> bool {
         self.auto_continue_enabled(session_id)
+            && !self.auto_continue_blocked_by_delegation(session_id)
             && self
                 .registered_session(session_id.as_str())
                 .is_some_and(|session| {
@@ -38126,7 +38206,10 @@ impl VibexWorkbench {
         let steering_dispatch_pending = self
             .composer_queue_steering_dispatches
             .contains_key(session_id.as_str());
+        let blocked_by_delegation = self.auto_continue_blocked_by_delegation(session_id);
+        let explicitly_cancelled = cached_status.is_some_and(|status| status.explicitly_cancelled);
         if self.auto_continue_enabled(session_id)
+            && !blocked_by_delegation
             && matches!(
                 session_state,
                 AgentSessionState::Idle | AgentSessionState::Error
@@ -38150,6 +38233,8 @@ impl VibexWorkbench {
             self.auto_continue_handled_turns.remove(session_id.as_str());
         }
         let should_start = !steering_dispatch_pending
+            && !blocked_by_delegation
+            && !explicitly_cancelled
             && auto_continue_should_start(
                 self.auto_continue_enabled(session_id),
                 session_state,
@@ -38378,20 +38463,23 @@ impl VibexWorkbench {
         let countdown_is_current = current_session.is_some_and(|session| {
             let cached_status =
                 self.cached_auto_continue_turn_status(session_id, session.updated_at_ms);
-            auto_continue_should_start(
-                self.auto_continue_enabled(session_id),
-                session.state,
-                cached_status.and_then(|status| status.ended_normally),
-                self.session_turn_pending(session_id),
-                self.auto_continue_paused_turn_session_ids
-                    .contains(session_id.as_str()),
-                self.auto_continue_handled_turns
-                    .get(session_id.as_str())
-                    .copied(),
-                session.updated_at_ms,
-                self.auto_continue_paused_session_ids
-                    .contains(session_id.as_str()),
-            ) && cached_status.is_some()
+            !self.auto_continue_blocked_by_delegation(session_id)
+                && !cached_status.is_some_and(|status| status.explicitly_cancelled)
+                && auto_continue_should_start(
+                    self.auto_continue_enabled(session_id),
+                    session.state,
+                    cached_status.and_then(|status| status.ended_normally),
+                    self.session_turn_pending(session_id),
+                    self.auto_continue_paused_turn_session_ids
+                        .contains(session_id.as_str()),
+                    self.auto_continue_handled_turns
+                        .get(session_id.as_str())
+                        .copied(),
+                    session.updated_at_ms,
+                    self.auto_continue_paused_session_ids
+                        .contains(session_id.as_str()),
+                )
+                && cached_status.is_some()
                 && session.updated_at_ms == countdown.session_updated_at_ms
         });
         if !countdown_is_current {
@@ -46392,24 +46480,20 @@ impl VibexWorkbench {
             })
     }
 
-    fn optimistic_user_message_attachments_for_row(
-        &self,
-        row: &TimelineRow,
-    ) -> Option<Vec<MessageAttachment>> {
+    fn optimistic_user_message_for_row(&self, row: &TimelineRow) -> Option<&OptimisticUserMessage> {
         let session_id = self
-            .timeline
+            .active_timeline()
             .session_id
             .as_ref()
+            .or(self.child_agent_render_session.as_ref())
             .or(self.view_session_id.as_ref())
             .or(self.selected_session_id.as_ref())?;
         let rows = self.optimistic_user_messages.get(session_id.as_str())?;
-        rows.iter()
-            .find(|message| {
-                row.item_ids
-                    .iter()
-                    .any(|item_id| item_id == message.item_id.as_str())
-            })
-            .map(|message| message.attachments.clone())
+        rows.iter().find(|message| {
+            row.item_ids
+                .iter()
+                .any(|item_id| item_id == message.item_id.as_str())
+        })
     }
 
     /// Every unsent row the borrowed view still projects, oldest first.
@@ -46446,7 +46530,10 @@ impl VibexWorkbench {
     /// title, and running posture as a locally initiated new session.
     ///
     /// Submissions this workbench already installed locally are skipped so
-    /// local failed-send retry/recovery state remains untouched.
+    /// local failed-send retry/recovery state remains untouched. Queued
+    /// follow-up turns arriving while an earlier turn is still executing or
+    /// pending on the same session are also skipped until they become the
+    /// active head turn.
     fn apply_remote_pending_message_submission(
         &mut self,
         pending: vibex_core::PendingMessageSubmission,
@@ -46461,6 +46548,17 @@ impl VibexWorkbench {
             return false;
         }
         let session_id = pending.session_id.clone();
+        if self
+            .registered_session(session_id.as_str())
+            .is_some_and(|session| session.state == AgentSessionState::Running)
+            || self.session_turn_pending(&session_id)
+            || self
+                .remote_pending_submission_keys
+                .values()
+                .any(|existing_session_id| existing_session_id == &session_id)
+        {
+            return false;
+        }
         let session_key = session_id.as_str().to_string();
         let key = pending.message_idempotency_key.clone();
         let candidate = OptimisticUserMessage {
@@ -46472,6 +46570,7 @@ impl VibexWorkbench {
             text: pending.text,
             attachments: pending.attachments,
             mentions: pending.mentions,
+            provenance: pending.provenance,
         };
         if self.session_view_has_paginated_past(&session_id, pending.after_sequence)
             || self
@@ -53636,6 +53735,7 @@ impl VibexWorkbench {
             submitted_at_ms: unix_timestamp_ms(),
             text: text.clone(),
             attachments: attachments.clone(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
         let turn_generation = self.begin_session_turn_generation(&session_id);
@@ -54023,6 +54123,7 @@ impl VibexWorkbench {
             submitted_at_ms: unix_timestamp_ms(),
             text: text.clone(),
             attachments: attachments.clone(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
         let turn_generation = self.begin_session_turn_generation(&session_id);
@@ -59758,6 +59859,7 @@ impl VibexWorkbench {
             submitted_at_ms: unix_timestamp_ms(),
             text: message.text.clone(),
             attachments: message.attachments.clone(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         });
         let is_selected = self.selected_session_id.as_ref() == Some(&session_id);
         let took_action_lock = is_selected && !self.agent_action_pending;
@@ -62544,6 +62646,7 @@ impl VibexWorkbench {
                     submitted_at_ms: optimistic_submitted_at_ms,
                     text: text.clone(),
                     attachments: attachments.clone(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 });
         self.new_session_workspace.begin_submission();
         self.new_session_error = None;
@@ -71046,140 +71149,482 @@ impl VibexWorkbench {
         }
     }
 
-    fn render_new_session_readiness_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_new_session_readiness_indicator(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent_id = self.new_session_agent_id.as_ref()?;
         let agent = self.agent_snapshot(agent_id)?;
         let auth_context = self.agent_auth_contexts.get(agent_id.as_str());
         let quota = self.agent_subscription_quotas.get(agent_id.as_str());
         let summary = vibex_ui::project_agent_readiness_summary(&agent, auth_context, quota);
-        let locale = locale::current_locale().shared();
-        let origin_label = summary.origin_badge.label(locale);
-        let remaining_label = summary.remaining_label(locale);
-        let reset_hint = summary.reset_hint(unix_timestamp_ms(), locale);
-        let tone_color = match summary.quota_tone {
-            vibex_ui::AgentQuotaTone::Healthy => cx.theme().success,
-            vibex_ui::AgentQuotaTone::Warning => cx.theme().warning,
-            vibex_ui::AgentQuotaTone::Critical => cx.theme().danger,
-            vibex_ui::AgentQuotaTone::Unknown => cx.theme().muted_foreground,
-        };
-        let remaining_text_color = match summary.quota_tone {
-            vibex_ui::AgentQuotaTone::Warning => cx.theme().warning,
-            vibex_ui::AgentQuotaTone::Critical => cx.theme().danger,
-            vibex_ui::AgentQuotaTone::Healthy | vibex_ui::AgentQuotaTone::Unknown => {
-                cx.theme().muted_foreground
-            }
-        };
-        let sign_in_agent_id = agent_id.clone();
+        let resolved_locale = locale::current_locale();
+        let locale = resolved_locale.shared();
+        let click_agent_id = agent_id.clone();
 
-        Some(
-            h_flex()
-                .id("new-session-readiness-strip")
-                .w_full()
-                .min_w_0()
-                .px_3()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_xs()
+        let (trigger_button, aria_label) = if summary.needs_sign_in {
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .outline()
+                .h(px(28.0))
+                .px_2()
                 .child(
                     h_flex()
-                        .min_w_0()
-                        .flex_1()
                         .items_center()
                         .gap_1p5()
-                        .flex_wrap()
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().warning))
                         .child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(cx.theme().secondary.opacity(0.75))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(origin_label),
-                        )
-                        .when_some(summary.plan_capsule.clone(), |this, plan| {
-                            this.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.72))
-                                    .text_color(cx.theme().foreground)
-                                    .font_medium()
-                                    .child(plan),
-                            )
-                        })
-                        .when_some(summary.account_label.clone(), |this, account| {
-                            this.child(
-                                div()
-                                    .min_w_0()
-                                    .max_w(px(220.0))
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(account),
-                            )
-                        }),
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().warning)
+                                .child(locale.text("Sign in", "去登录", "前往登入")),
+                        ),
                 )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Sign in to Agent account",
+                    "登录 Agent 账号",
+                    "登入 Agent 帳號",
+                ),
+            )
+        } else if let Some(remaining) = summary.tightest_remaining_percent {
+            let pct = remaining.round().clamp(0.0, 100.0) as u8;
+            let (ring_color, text_color, emphasized) = match summary.quota_tone {
+                vibex_ui::AgentQuotaTone::Critical => (cx.theme().danger, cx.theme().danger, true),
+                vibex_ui::AgentQuotaTone::Warning => (cx.theme().warning, cx.theme().warning, true),
+                vibex_ui::AgentQuotaTone::Healthy | vibex_ui::AgentQuotaTone::Unknown => (
+                    cx.theme().muted_foreground,
+                    cx.theme().muted_foreground,
+                    false,
+                ),
+            };
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .ghost()
+                .h(px(28.0))
+                .px_2()
                 .child(
                     h_flex()
-                        .flex_none()
                         .items_center()
+                        .gap_1p5()
+                        .child(
+                            ProgressCircle::new("new-session-readiness-ring")
+                                .size(px(COMPOSER_FOOTER_RING_SIZE / PROGRESS_CIRCLE_DRAWN_SCALE))
+                                .value(remaining.clamp(0.0, 100.0) as f32)
+                                .color(ring_color),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .when(emphasized, |this| this.font_medium())
+                                .text_color(text_color)
+                                .child(format!("{pct}%")),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Agent account and quota details",
+                    "查看 Agent 账号与额度详情",
+                    "檢視 Agent 帳號與額度詳情",
+                ),
+            )
+        } else {
+            let dot_color = if summary.is_ready {
+                cx.theme().success.opacity(0.75)
+            } else {
+                cx.theme().muted_foreground.opacity(0.6)
+            };
+            let quiet_label = summary
+                .plan_capsule
+                .clone()
+                .unwrap_or_else(|| summary.origin_badge.label(locale).to_string());
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .ghost()
+                .h(px(28.0))
+                .px_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .max_w(px(110.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(quiet_label),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Agent account and runtime details",
+                    "查看 Agent 账号与来源详情",
+                    "檢視 Agent 帳號與來源詳情",
+                ),
+            )
+        };
+
+        let trigger = button_with_aria_label(trigger_button, aria_label);
+        let app_weak = cx.entity().downgrade();
+        let app_weak_open = app_weak.clone();
+        let open_agent_id = agent_id.as_str().to_string();
+        let hover_agent_id = agent_id.clone();
+
+        Some(
+            HoverCard::new("new-session-readiness-hover-card")
+                .anchor(Anchor::BottomRight)
+                .open_delay(Duration::from_millis(160))
+                .close_delay(Duration::from_millis(260))
+                .p_0()
+                .trigger(trigger)
+                .on_open_change(move |open, _, cx| {
+                    if *open {
+                        let aid = open_agent_id.clone();
+                        let _ = app_weak_open.update(cx, |this, cx| {
+                            this.request_agent_subscription_quota(&aid, false, cx);
+                        });
+                    }
+                })
+                .content(move |_, _, cx| {
+                    let hover_entity = cx.entity().downgrade();
+                    let snapshot = app_weak.upgrade().and_then(|app| {
+                        let state = app.read(cx);
+                        let agent = state.agent_snapshot(&hover_agent_id)?;
+                        let auth_context = state
+                            .agent_auth_contexts
+                            .get(hover_agent_id.as_str())
+                            .cloned();
+                        let quota = state
+                            .agent_subscription_quotas
+                            .get(hover_agent_id.as_str())
+                            .cloned();
+                        let quota_loading =
+                            state.agent_quota_loading.contains(hover_agent_id.as_str());
+                        Some((agent, auth_context, quota, quota_loading))
+                    });
+
+                    let Some((agent, auth_context, quota, quota_loading)) = snapshot else {
+                        return div().into_any_element();
+                    };
+
+                    let resolved_locale = locale::current_locale();
+                    let locale = resolved_locale.shared();
+                    let summary = vibex_ui::project_agent_readiness_summary(
+                        &agent,
+                        auth_context.as_ref(),
+                        quota.as_ref(),
+                    );
+                    let origin_label = summary.origin_badge.label(locale);
+                    let remaining_label = summary.remaining_label(locale);
+                    let reset_hint = summary.reset_hint(unix_timestamp_ms(), locale);
+                    let has_detailed_windows =
+                        quota.as_ref().is_some_and(|q| !q.windows.is_empty());
+
+                    let refresh_app = app_weak.clone();
+                    let refresh_hover = hover_entity.clone();
+                    let refresh_agent_raw = hover_agent_id.as_str().to_string();
+
+                    let manage_app = app_weak.clone();
+                    let manage_agent_id = hover_agent_id.clone();
+
+                    let theme = cx.theme();
+                    let bar_color = match summary.quota_tone {
+                        vibex_ui::AgentQuotaTone::Healthy => theme.success,
+                        vibex_ui::AgentQuotaTone::Warning => theme.warning,
+                        vibex_ui::AgentQuotaTone::Critical => theme.danger,
+                        vibex_ui::AgentQuotaTone::Unknown => theme.muted_foreground,
+                    };
+
+                    let header = h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
                         .gap_2()
-                        .when(summary.needs_sign_in, |this| {
-                            this.child(div().text_color(cx.theme().warning).child(locale.text(
-                                "Sign in required",
-                                "需要登录",
-                                "需要登入",
-                            )))
-                            .child(
-                                Button::new("new-session-readiness-sign-in")
-                                    .xsmall()
-                                    .outline()
-                                    .label(locale.text("Sign in", "去登录", "前往登入"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_agent_auth_management(
-                                            sign_in_agent_id.clone(),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(!summary.needs_sign_in, |this| {
-                            this.when_some(summary.tightest_remaining_percent, |this, remaining| {
-                                let fill_width =
-                                    px((48.0 * (remaining / 100.0).clamp(0.0, 1.0)) as f32);
-                                this.child(
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_semibold()
+                                .text_size(px(12.5))
+                                .child(agent.label.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .child(
                                     div()
-                                        .w(px(48.0))
-                                        .h(px(4.0))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.secondary.opacity(0.75))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(origin_label),
+                                )
+                                .child(
+                                    Button::new("new-session-readiness-refresh")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(crate::theme::refresh_icon())
+                                        .disabled(quota_loading)
+                                        .tooltip(locale.text(
+                                            "Refresh account quota",
+                                            "刷新订阅额度",
+                                            "重新整理訂閱額度",
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            let aid = refresh_agent_raw.clone();
+                                            let _ = refresh_app.update(cx, |this, cx| {
+                                                this.request_agent_subscription_quota(
+                                                    &aid, true, cx,
+                                                );
+                                            });
+                                            let _ = refresh_hover.update(cx, |_, cx| cx.notify());
+                                        }),
+                                ),
+                        );
+
+                    let identity =
+                        if summary.plan_capsule.is_some() || summary.account_label.is_some() {
+                            Some(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(11.5))
+                                    .when_some(summary.plan_capsule.clone(), |this, plan| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .font_medium()
+                                                .text_color(theme.popover_foreground)
+                                                .child(plan),
+                                        )
+                                    })
+                                    .when(
+                                        summary.plan_capsule.is_some()
+                                            && summary.account_label.is_some(),
+                                        |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(theme.muted_foreground.opacity(0.6))
+                                                    .child("·"),
+                                            )
+                                        },
+                                    )
+                                    .when_some(summary.account_label.clone(), |this, account| {
+                                        this.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(theme.muted_foreground)
+                                                .child(account),
+                                        )
+                                    }),
+                            )
+                        } else {
+                            None
+                        };
+
+                    let body = if summary.needs_sign_in {
+                        Some(
+                            div()
+                                .w_full()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(theme.warning.opacity(0.10))
+                                .border_1()
+                                .border_color(theme.warning.opacity(0.28))
+                                .text_size(px(11.5))
+                                .text_color(theme.warning)
+                                .child(locale.text(
+                                    "Sign in to this Agent before starting a session.",
+                                    "当前未检测到有效登录态，请先完成账号认证。",
+                                    "目前未偵測到有效登入狀態，請先完成帳號認證。",
+                                ))
+                                .into_any_element(),
+                        )
+                    } else if let Some(quota_data) =
+                        quota.as_ref().filter(|q| !q.windows.is_empty())
+                    {
+                        let mut box_col = v_flex()
+                            .w_full()
+                            .gap_2()
+                            .p_2p5()
+                            .rounded(px(8.0))
+                            .bg(theme.muted.opacity(0.28))
+                            .border_1()
+                            .border_color(theme.border.opacity(0.55));
+                        for window in &quota_data.windows {
+                            box_col =
+                                box_col.child(crate::usage_hover::render_compact_quota_bar_row(
+                                    window,
+                                    resolved_locale,
+                                    cx,
+                                ));
+                        }
+                        Some(box_col.into_any_element())
+                    } else if let Some(remaining) = summary.tightest_remaining_percent {
+                        let fill_ratio = (remaining / 100.0).clamp(0.0, 1.0) as f32;
+                        Some(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(theme.muted.opacity(0.28))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .text_size(px(11.5))
+                                        .child(div().text_color(theme.muted_foreground).child(
+                                            locale.text(
+                                                "Remaining quota",
+                                                "当前周期余量",
+                                                "目前週期餘量",
+                                            ),
+                                        ))
+                                        .when_some(remaining_label.clone(), |this, label| {
+                                            this.child(
+                                                div()
+                                                    .font_semibold()
+                                                    .text_color(bar_color)
+                                                    .child(label),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.0))
                                         .rounded_full()
+                                        .bg(theme.border.opacity(0.5))
                                         .overflow_hidden()
-                                        .bg(cx.theme().muted)
                                         .child(
                                             div()
                                                 .h_full()
-                                                .w(fill_width)
+                                                .w(relative(fill_ratio))
                                                 .rounded_full()
-                                                .bg(tone_color),
+                                                .bg(bar_color),
                                         ),
                                 )
-                                .when_some(remaining_label.clone(), |this, label| {
-                                    this.child(div().text_color(remaining_text_color).child(label))
-                                })
-                                .when_some(
-                                    reset_hint.clone(),
-                                    |this, hint| {
-                                        this.child(
-                                            div()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(hint),
-                                        )
-                                    },
+                                .into_any_element(),
+                        )
+                    } else if quota_loading {
+                        Some(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child(locale.text(
+                                    "Checking account quota",
+                                    "正在读取账户额度",
+                                    "正在讀取帳戶額度",
+                                ))
+                                .into_any_element(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let footer_note = if summary.needs_sign_in {
+                        locale
+                            .text("Authentication required", "需要认证", "需要認證")
+                            .to_string()
+                    } else if !has_detailed_windows && let Some(hint) = reset_hint {
+                        hint
+                    } else if summary.is_ready {
+                        locale
+                            .text("Ready to start", "已就绪", "已就緒")
+                            .to_string()
+                    } else {
+                        origin_label.to_string()
+                    };
+
+                    let manage_button = {
+                        let base = Button::new("new-session-readiness-manage").xsmall();
+                        let styled = if summary.needs_sign_in {
+                            base.outline()
+                                .label(locale.text("Sign in", "去登录", "前往登入"))
+                        } else {
+                            base.ghost().compact().label(locale.text(
+                                "Account & runtime",
+                                "账号与来源",
+                                "帳號與來源",
+                            ))
+                        };
+                        styled.on_click(move |_, _, cx| {
+                            let agent_id = manage_agent_id.clone();
+                            let _ = manage_app.update(cx, |this, cx| {
+                                this.open_agent_auth_management(agent_id, cx);
+                            });
+                        })
+                    };
+
+                    v_flex()
+                        .id("new-session-readiness-hover-surface")
+                        .w(px(300.0))
+                        .max_w(px(320.0))
+                        .gap_2p5()
+                        .p_3()
+                        .text_xs()
+                        .text_color(theme.popover_foreground)
+                        .child(header)
+                        .when_some(identity, |this, row| this.child(row))
+                        .when_some(body, |this, section| this.child(section))
+                        .when_some(summary.upgrade_command.clone(), |this, cmd| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(cmd),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border.opacity(0.45))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(footer_note),
                                 )
-                            })
-                        }),
-                )
+                                .child(manage_button),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element(),
         )
     }
@@ -89807,12 +90252,6 @@ impl VibexWorkbench {
                                         this.child(agent_sort_control)
                                     }),
                             )
-                            .when_some(
-                                has_agent_choices
-                                    .then(|| self.render_new_session_readiness_strip(cx))
-                                    .flatten(),
-                                |this, strip| this.child(strip),
-                            )
                             .when(!has_agent_choices, |this| {
                                 this.child(self.render_zero_agent_onboarding(
                                     strings.new_session_no_agents,
@@ -90245,6 +90684,15 @@ impl VibexWorkbench {
                                                                         )),
                                                                 )
                                                             },
+                                                        )
+                                                        .when_some(
+                                                            delegation_subject
+                                                                .is_none()
+                                                                .then(|| {
+                                                                    self.render_new_session_readiness_indicator(cx)
+                                                                })
+                                                                .flatten(),
+                                                            |row, indicator| row.child(indicator),
                                                         )
                                                         .child(runtime_controls_cascade),
                                                 )
@@ -93669,7 +94117,8 @@ impl VibexWorkbench {
         );
         attachments
             .into_iter()
-            .filter_map(|inline_attachment| {
+            .enumerate()
+            .filter_map(|(index, inline_attachment)| {
                 let range = inline_attachment.range_in(&text)?;
                 let row = composer_buffer_row_for_offset(&text, range.start);
                 if !visible_rows
@@ -93718,7 +94167,9 @@ impl VibexWorkbench {
 
                 Some(
                     h_flex()
-                        .id(format!("inline-composer-attachment-{attachment_id}"))
+                        .id(format!(
+                            "inline-composer-attachment-{index}-{attachment_id}"
+                        ))
                         .absolute()
                         .left(bounds.origin.x - px(1.0))
                         .top(bounds.origin.y)
@@ -100201,19 +100652,30 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_user_message_row(
-        &mut self,
+    fn resolve_user_message_row_metadata(
+        &self,
         row: &TimelineRow,
-        turn_id: Option<&str>,
-        turn: UserMessageTurnState,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.rendering_child_agent_timeline() {
-            return self.render_child_agent_user_message_row(row, cx);
-        }
-        self.sync_timeline_item_index();
-        let (attachments, delivery, mentions, provenance) = {
+    ) -> (
+        Vec<MessageAttachment>,
+        UserMessageDelivery,
+        Vec<VibexUseMention>,
+        Option<vibex_core::MessageProvenance>,
+    ) {
+        let (attachments, delivery, mentions, provenance) = if self.rendering_child_agent_timeline()
+        {
+            self.timeline_row_latest_item(row)
+                .and_then(|item| match &item.payload {
+                    vibex_core::TimelinePayload::UserMessage(message) => Some((
+                        message.attachments.clone(),
+                        message.delivery,
+                        message.mentions.clone(),
+                        Some(message.provenance.clone()),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            self.sync_timeline_item_index();
             let timeline_item_index = self.timeline_item_index.borrow();
             row.item_ids
                 .iter()
@@ -100230,12 +100692,39 @@ impl VibexWorkbench {
                 })
                 .unwrap_or_default()
         };
+        let optimistic = self.optimistic_user_message_for_row(row);
         let attachments = if attachments.is_empty() {
-            self.optimistic_user_message_attachments_for_row(row)
+            optimistic
+                .map(|message| message.attachments.clone())
                 .unwrap_or(attachments)
         } else {
             attachments
         };
+        let mentions = if mentions.is_empty() {
+            optimistic
+                .map(|message| message.mentions.clone())
+                .unwrap_or(mentions)
+        } else {
+            mentions
+        };
+        let provenance =
+            provenance.or_else(|| optimistic.map(|message| message.provenance.clone()));
+        (attachments, delivery, mentions, provenance)
+    }
+
+    fn render_user_message_row(
+        &mut self,
+        row: &TimelineRow,
+        turn_id: Option<&str>,
+        turn: UserMessageTurnState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.rendering_child_agent_timeline() {
+            return self.render_child_agent_user_message_row(row, cx);
+        }
+        let (attachments, delivery, mentions, provenance) =
+            self.resolve_user_message_row_metadata(row);
         let copy_item =
             user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
         let edit_attachments = attachments.clone();
@@ -100324,16 +100813,13 @@ impl VibexWorkbench {
             timestamp,
         };
         let user_bubble: AnyElement = if !editing
-            && let Some(vibex_core::MessageProvenance::DelegatedInput {
-                actor_bot_id: Some(actor_bot_id),
-                actor_bot_name,
-                ..
-            }) = provenance.as_ref()
+            && let Some((actor_bot_id, actor_bot_name)) =
+                bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
         {
             self.render_bot_delegated_user_message(
                 &row.id,
                 actor_bot_id,
-                actor_bot_name.as_deref(),
+                actor_bot_name,
                 inline_content,
                 edge_reactions,
                 cx,
@@ -100460,15 +100946,7 @@ impl VibexWorkbench {
         row: &TimelineRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (attachments, mentions) = self
-            .timeline_row_latest_item(row)
-            .and_then(|item| match &item.payload {
-                vibex_core::TimelinePayload::UserMessage(message) => {
-                    Some((message.attachments.clone(), message.mentions.clone()))
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
+        let (attachments, _, mentions, provenance) = self.resolve_user_message_row_metadata(row);
         let copy_item =
             user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
         let timestamp = self.timeline_row_timestamp(row);
@@ -100509,6 +100987,27 @@ impl VibexWorkbench {
             mentions,
             timestamp,
         };
+        let user_bubble: AnyElement = if let Some((actor_bot_id, actor_bot_name)) =
+            bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
+        {
+            self.render_bot_delegated_user_message(
+                &row.id,
+                actor_bot_id,
+                actor_bot_name,
+                inline_content,
+                None,
+                cx,
+            )
+        } else {
+            render_user_message_bubble(
+                inline_content,
+                None,
+                cx.theme().muted,
+                cx.theme().foreground,
+                false,
+            )
+            .into_any_element()
+        };
         let forge_chips = self.render_user_message_forge_chips(&row.id, &row.body, cx);
         let content = v_flex()
             .id(row.id.clone())
@@ -100517,13 +101016,7 @@ impl VibexWorkbench {
             .items_end()
             .gap_1()
             .when_some(attachment_strip, |this, strip| this.child(strip))
-            .child(render_user_message_bubble(
-                inline_content,
-                None,
-                cx.theme().muted,
-                cx.theme().foreground,
-                false,
-            ))
+            .child(user_bubble)
             .when_some(forge_chips, |this, chips| this.child(chips));
         div()
             .flex()
@@ -104398,42 +104891,45 @@ impl VibexWorkbench {
             .items_center()
             .justify_end()
             .gap_2()
-            .children(options.into_iter().map(|(option_id, label, response)| {
-                let resolve_id = request_id.clone();
-                let resolve_session_id = resolve_session_id.clone();
-                let keycap = match response {
-                    PermissionResponseKind::Approve => Some("Y"),
-                    PermissionResponseKind::Deny => Some("N"),
-                    PermissionResponseKind::AlwaysAllowForSession => None,
-                };
-                let display_label = match keycap {
-                    Some(key) => format!("{label} [{key}]"),
-                    None => label.clone(),
-                };
-                let button = Button::new(format!("permission-response:{request_id}:{label}"))
-                    .small()
-                    .label(display_label)
-                    .disabled(self.agent_action_pending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(session_id) = resolve_session_id.clone() else {
-                            return;
-                        };
-                        this.resolve_permission(
-                            session_id,
-                            resolve_id.clone(),
-                            response,
-                            option_id.clone(),
-                            cx,
-                        )
-                    }));
-                match response {
-                    PermissionResponseKind::Approve => button.primary().icon(IconName::Check),
-                    PermissionResponseKind::Deny => button.danger().icon(IconName::Close),
-                    PermissionResponseKind::AlwaysAllowForSession => button
-                        .with_variant(gpui_component::button::ButtonVariant::Secondary)
-                        .icon(IconName::Check),
-                }
-            }))
+            .children(options.into_iter().enumerate().map(
+                |(index, (option_id, label, response))| {
+                    let resolve_id = request_id.clone();
+                    let resolve_session_id = resolve_session_id.clone();
+                    let keycap = match response {
+                        PermissionResponseKind::Approve => Some("Y"),
+                        PermissionResponseKind::Deny => Some("N"),
+                        PermissionResponseKind::AlwaysAllowForSession => None,
+                    };
+                    let display_label = match keycap {
+                        Some(key) => format!("{label} [{key}]"),
+                        None => label.clone(),
+                    };
+                    let button =
+                        Button::new(format!("permission-response:{request_id}:{index}:{label}"))
+                            .small()
+                            .label(display_label)
+                            .disabled(self.agent_action_pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(session_id) = resolve_session_id.clone() else {
+                                    return;
+                                };
+                                this.resolve_permission(
+                                    session_id,
+                                    resolve_id.clone(),
+                                    response,
+                                    option_id.clone(),
+                                    cx,
+                                )
+                            }));
+                    match response {
+                        PermissionResponseKind::Approve => button.primary().icon(IconName::Check),
+                        PermissionResponseKind::Deny => button.danger().icon(IconName::Close),
+                        PermissionResponseKind::AlwaysAllowForSession => button
+                            .with_variant(gpui_component::button::ButtonVariant::Secondary)
+                            .icon(IconName::Check),
+                    }
+                },
+            ))
             .into_any_element()
     }
 
@@ -109378,6 +109874,23 @@ impl VibexWorkbench {
         }
     }
 
+    fn floating_sidebar_presentation(
+        &self,
+        visibility: WorkbenchVisibility,
+    ) -> Option<SidebarFloatingPresentation> {
+        let inline_visible = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
+        let drawer_visible = !visibility.sidebar_docked && self.sidebar_overlay_open;
+        let hover_preview_visible =
+            self.sidebar_hover_preview_open && !inline_visible && !drawer_visible;
+        if drawer_visible {
+            Some(SidebarFloatingPresentation::Drawer)
+        } else if hover_preview_visible {
+            Some(SidebarFloatingPresentation::HoverPreview)
+        } else {
+            None
+        }
+    }
+
     fn render_inline_sidebar(
         &mut self,
         visibility: WorkbenchVisibility,
@@ -109387,8 +109900,15 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let animate =
-            !self.ui_state.appearance.reduced_motion && self.sidebar_resize_drag.is_none();
+        // `SidebarView` (and in Bot mode, its embedded NSH `AppView` surface)
+        // is a single-instance cached view whose accessibility node IDs are
+        // bound to that view/surface. If the floating sidebar takes over while
+        // the inline slot is closing, snap the inline slot closed immediately
+        // so both hosts never mount the same view in one frame.
+        let floating_active = self.floating_sidebar_presentation(visibility).is_some();
+        let animate = !self.ui_state.appearance.reduced_motion
+            && self.sidebar_resize_drag.is_none()
+            && (visible || !floating_active);
         let animation_state =
             window.use_keyed_state("agent-inline-sidebar-animation", cx, |_, _| {
                 SidebarAnimationState::new(sidebar_width, 0.0, visible)
@@ -109421,7 +109941,7 @@ impl VibexWorkbench {
             .detach();
         }
         let animation_state = *animation_state.read(cx);
-        let panel = if animation_state.render_child {
+        let panel = if animation_state.render_child && !floating_active {
             let mut panel = div()
                 .relative()
                 .flex()
@@ -109494,18 +110014,13 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let inline_visible = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
-        let drawer_visible = !visibility.sidebar_docked && self.sidebar_overlay_open;
-        let hover_preview_visible =
-            self.sidebar_hover_preview_open && !inline_visible && !drawer_visible;
         let width = sidebar_floating_width(visibility.layout.viewport_width);
-        let presentation = if drawer_visible {
-            Some(SidebarFloatingPresentation::Drawer)
-        } else if hover_preview_visible {
-            Some(SidebarFloatingPresentation::HoverPreview)
-        } else {
-            None
-        };
-        let animate = !self.ui_state.appearance.reduced_motion;
+        let presentation = self.floating_sidebar_presentation(visibility);
+        // Mirror inline single-host exclusivity: when the docked sidebar opens,
+        // snap the floating slot closed immediately instead of double-mounting
+        // `SidebarView` during a floating exit animation.
+        let animate =
+            !self.ui_state.appearance.reduced_motion && (presentation.is_some() || !inline_visible);
         let animation_state =
             window.use_keyed_state("agent-floating-sidebar-animation", cx, |_, _| {
                 SidebarFloatingAnimationState::new(width, presentation)
@@ -109537,7 +110052,7 @@ impl VibexWorkbench {
             .detach();
         }
         let animation_state = *animation_state.read(cx);
-        if !animation_state.animation.render_child {
+        if !animation_state.animation.render_child || inline_visible {
             return None;
         }
 
@@ -110224,12 +110739,14 @@ impl VibexWorkbench {
     /// seam drags, viewport resizes — apply directly instead of tweening, while
     /// `sweep` marks the one that is: the full screen hand-off, where the panel
     /// keeps its slot and travels between its docked and its full width.
+    #[allow(clippy::too_many_arguments)]
     fn update_docked_panel_animation(
         &mut self,
         scope: &'static str,
         open: bool,
         width: f32,
         sweep: bool,
+        snap_close: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SidebarAnimationState {
@@ -110239,7 +110756,9 @@ impl VibexWorkbench {
             |_, _| SidebarAnimationState::new(width, 0.0, open),
         );
         let toggling = animation_state.read(cx).render_child != open;
-        let animate = !self.ui_state.appearance.reduced_motion && (toggling || sweep);
+        let animate = !self.ui_state.appearance.reduced_motion
+            && (toggling || sweep)
+            && (open || !snap_close);
         let hide_request = if animation_state
             .read(cx)
             .needs_update(width, 0.0, open, animate)
@@ -110660,6 +111179,7 @@ impl VibexWorkbench {
             preview_width
         };
         let preview_sweep = std::mem::take(&mut self.preview_fullscreen_sweep);
+        let preview_hosted_elsewhere = placement.overlay || (preview_fullscreen && !preview_docked);
         // Full screen never re-hosts the panel: the docked slot widens over the
         // column while the panel's right edge stays where it is, so the seam
         // travels right-to-left on the way out and left-to-right on the way back.
@@ -110668,6 +111188,7 @@ impl VibexWorkbench {
             preview_docked,
             preview_dock_width,
             preview_sweep,
+            preview_hosted_elsewhere,
             window,
             cx,
         );
@@ -110853,15 +111374,22 @@ impl VibexWorkbench {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
             // full screen editor itself.
-            Self::inset_right_panel_frame(
-                self.code_workbench
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-                RIGHT_PANEL_ACTIVITY_BAR_GAP,
-                false,
-                cx,
-            )
-            .into_any_element()
+            div()
+                .id("preview-fullscreen-column")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(Self::inset_right_panel_frame(
+                    self.code_workbench
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                    RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                    false,
+                    cx,
+                ))
+                .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
             swept_page = Some(self.render_column_page(cx));
             empty_center_content()
@@ -110896,48 +111424,49 @@ impl VibexWorkbench {
                         .child(center_content),
                 ),
         );
-        let preview_panel = preview_animation.render_child.then(|| {
-            let resize_handle = self.render_right_panel_resize_handle(
-                RightPanelKind::Preview,
-                visibility,
-                preview_width,
-                cx,
-            );
-            // When the right rail is docked beside the editor, its own left
-            // inset provides the 8px gap between the two cards.
-            let right_gap = if right_rail_docked {
-                0.0
-            } else {
-                RIGHT_PANEL_ACTIVITY_BAR_GAP
-            };
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .h_full()
-                // The chrome floats above the panel; its inset card and resize
-                // gutter start below the bar.
-                .pt(px(TITLE_BAR_HEIGHT))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(Self::inset_right_panel_frame(
-                            self.code_workbench
-                                .clone()
-                                .cached(StyleRefinement::default().size_full()),
-                            right_gap,
-                            false,
-                            cx,
-                        ))
-                        .child(resize_handle),
-                )
-                .into_any_element()
-        });
+        let preview_panel =
+            (preview_animation.render_child && !preview_hosted_elsewhere).then(|| {
+                let resize_handle = self.render_right_panel_resize_handle(
+                    RightPanelKind::Preview,
+                    visibility,
+                    preview_width,
+                    cx,
+                );
+                // When the right rail is docked beside the editor, its own left
+                // inset provides the 8px gap between the two cards.
+                let right_gap = if right_rail_docked {
+                    0.0
+                } else {
+                    RIGHT_PANEL_ACTIVITY_BAR_GAP
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    // The chrome floats above the panel; its inset card and resize
+                    // gutter start below the bar.
+                    .pt(px(TITLE_BAR_HEIGHT))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(Self::inset_right_panel_frame(
+                                self.code_workbench
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                                right_gap,
+                                false,
+                                cx,
+                            ))
+                            .child(resize_handle),
+                    )
+                    .into_any_element()
+            });
         shell = shell.child(if page_in_panel_slot {
             Self::render_fullscreen_side_panel(
                 "preview",
@@ -110948,48 +111477,54 @@ impl VibexWorkbench {
         } else {
             Self::render_docked_side_panel("preview", preview_animation, preview_panel)
         });
+        let floating_right_rail_open = agent_open
+            && !new_session_open
+            && !visibility.right_rail_docked
+            && self.right_rail_panel_open();
         let right_rail_animation = self.update_docked_panel_animation(
             "right-rail",
             right_rail_docked,
             right_rail_content_width,
             false,
+            floating_right_rail_open,
             window,
             cx,
         );
-        let right_rail_panel = right_rail_animation.render_child.then(|| {
-            let resize_handle = self.render_right_panel_resize_handle(
-                RightPanelKind::RightRail,
-                visibility,
-                right_rail_width,
-                cx,
-            );
-            let panel = self.render_right_rail_panel(cx);
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .h_full()
-                // The rail starts below the floating chrome: its inset card and
-                // resize gutter sit under the bar rather than behind it.
-                .pt(px(TITLE_BAR_HEIGHT))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(Self::inset_right_panel_frame(
-                            panel,
-                            RIGHT_PANEL_ACTIVITY_BAR_GAP,
-                            false,
-                            cx,
-                        ))
-                        .child(resize_handle),
-                )
-                .into_any_element()
-        });
+        let right_rail_panel = (right_rail_animation.render_child && !floating_right_rail_open)
+            .then(|| {
+                let resize_handle = self.render_right_panel_resize_handle(
+                    RightPanelKind::RightRail,
+                    visibility,
+                    right_rail_width,
+                    cx,
+                );
+                let panel = self.render_right_rail_panel(cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    // The rail starts below the floating chrome: its inset card and
+                    // resize gutter sit under the bar rather than behind it.
+                    .pt(px(TITLE_BAR_HEIGHT))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(Self::inset_right_panel_frame(
+                                panel,
+                                RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                                false,
+                                cx,
+                            ))
+                            .child(resize_handle),
+                    )
+                    .into_any_element()
+            });
         shell = shell.child(Self::render_docked_side_panel(
             "right-rail",
             right_rail_animation,
@@ -110998,11 +111533,7 @@ impl VibexWorkbench {
         if agent_open && !new_session_open {
             shell = shell.child(self.render_right_rail_activity_bar(cx));
         }
-        let floating_right_rail = (agent_open
-            && !new_session_open
-            && !visibility.right_rail_docked
-            && self.right_rail_panel_open())
-        .then(|| {
+        let floating_right_rail = floating_right_rail_open.then(|| {
             let resize_handle = self.render_right_panel_resize_handle(
                 RightPanelKind::RightRail,
                 visibility,
@@ -111011,6 +111542,7 @@ impl VibexWorkbench {
             );
             let panel = self.render_right_rail_panel(cx);
             div()
+                .id("floating-right-rail")
                 .absolute()
                 // Overlay panels start below the floating chrome too.
                 .top(px(TITLE_BAR_HEIGHT))
@@ -111032,6 +111564,7 @@ impl VibexWorkbench {
             .when(placement.overlay, |this| {
                 this.child(
                     div()
+                        .id("preview-overlay-panel")
                         .absolute()
                         .top(px(TITLE_BAR_HEIGHT))
                         .bottom_0()
@@ -121298,6 +121831,7 @@ impl SettingsSectionScopeExt for SettingsSection {
             | Self::Browser
             | Self::Computer
             | Self::Phone
+            | Self::ComputeWorkers
             | Self::Data => ConfigScopeTier::InstanceScoped,
         }
     }
@@ -122118,6 +122652,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
         SettingsSection::Phone => locale::text("Phone control", "手机控制", "手機控制"),
+        SettingsSection::ComputeWorkers => locale::text("Compute workers", "计算节点", "運算節點"),
         SettingsSection::Shortcuts => locale::text("Shortcuts", "快捷键", "快速鍵"),
         SettingsSection::Data => locale::text("Data & Diagnostics", "数据与诊断", "資料與診斷"),
         SettingsSection::Developer => locale::text("Developer", "开发者", "開發者"),
@@ -122633,6 +123168,8 @@ struct FoundationSettings {
     local_clients_status: LocalClientsSettingsState,
     /// The read or the write of that listener in flight.
     local_clients_task: Option<Task<()>>,
+    /// The Compute workers page: workers, jobs, receipts, and its tasks.
+    compute_workers: app_compute_workers::ComputeWorkersHost,
     storage_cleanup_task: Option<Task<()>>,
     /// Where the host's browser profiles stand for the import dialog.
     browser_profile_sources: SettingsBrowserProfileSources,
@@ -122830,6 +123367,7 @@ impl FoundationSettings {
             storage_usage_task: None,
             local_clients_status: LocalClientsSettingsState::Unloaded,
             local_clients_task: None,
+            compute_workers: Default::default(),
             storage_cleanup_task: None,
             browser_profile_sources: SettingsBrowserProfileSources::Unloaded,
             browser_profile_scan_task: None,
@@ -122930,6 +123468,12 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
+        }
+        if section == SettingsSection::ComputeWorkers {
+            let settings = cx.entity();
+            cx.defer(move |cx| {
+                settings.update(cx, |settings, cx| settings.refresh_compute_workers(cx));
+            });
         }
         if section == SettingsSection::OperatorAccess {
             let settings = cx.entity();
@@ -126715,6 +127259,7 @@ impl FoundationSettings {
             theme_palette_cards: self.theme_palette_cards.clone(),
             proxy_testing: self.proxy_test_task.is_some(),
             local_clients,
+            compute_workers: Arc::new(self.compute_workers.snapshot()),
             connections,
             operator_access,
             im_channels,
@@ -126963,6 +127508,20 @@ impl FoundationSettings {
             }
             SettingsCommand::RefreshLocalClients => {
                 self.read_local_clients(cx);
+            }
+
+            // Compute workers
+            SettingsCommand::RefreshComputeWorkers => {
+                self.refresh_compute_workers(cx);
+            }
+            SettingsCommand::SetComputeWorkerEnabled { device_id, enabled } => {
+                self.set_compute_worker_enabled(device_id, enabled, cx);
+            }
+            SettingsCommand::CancelComputeJob { job_id } => {
+                self.cancel_compute_job(job_id, cx);
+            }
+            SettingsCommand::CreateComputeWorkerPairing => {
+                self.create_compute_worker_pairing(cx);
             }
 
             // Appearance
@@ -159833,6 +160392,7 @@ mod tests {
             "SettingsSection::Browser",
             "SettingsSection::Computer",
             "SettingsSection::Phone",
+            "SettingsSection::ComputeWorkers",
             "SettingsSection::Connections",
             "SettingsSection::OperatorAccess",
             "SettingsSection::Channels",
@@ -162611,6 +163171,7 @@ Intro paragraph.
             submitted_at_ms: 20,
             text: "  first prompt  ".into(),
             attachments: vec![attachment.clone()],
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
         let timeline = TimelineModel::default();
         let projected = optimistic.projected_items(&timeline).unwrap();
@@ -162680,6 +163241,7 @@ Intro paragraph.
                 submitted_at_ms,
                 text: "hi".into(),
                 attachments: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             }],
         )]);
         // The borrowed view has no authoritative timeline yet: this is the
@@ -162731,6 +163293,7 @@ Intro paragraph.
             submitted_at_ms,
             text: text.to_string(),
             attachments: Vec::new(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
         let mut messages = BTreeMap::<String, Vec<OptimisticUserMessage>>::new();
         let install = |messages: &mut BTreeMap<String, Vec<OptimisticUserMessage>>,
@@ -163173,6 +163736,10 @@ Intro paragraph.
             (SettingsSection::Browser, IconName::Globe.path()),
             (SettingsSection::Computer, "icons/vibex/monitor.svg".into()),
             (SettingsSection::Phone, "icons/vibex/smartphone.svg".into()),
+            (
+                SettingsSection::ComputeWorkers,
+                "icons/vibex/layers.svg".into(),
+            ),
             (SettingsSection::Connections, IconName::Network.path()),
             (
                 SettingsSection::OperatorAccess,
@@ -163515,7 +164082,7 @@ Intro paragraph.
 
     #[test]
     fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
-        // Exhaustive check of all 17 SettingsSection variants: 7 ClientLocal + 10 InstanceScoped.
+        // Exhaustive check of all 18 SettingsSection variants: 7 ClientLocal + 11 InstanceScoped.
         let client_local = [
             SettingsSection::General,
             SettingsSection::Appearance,
@@ -163535,6 +164102,7 @@ Intro paragraph.
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::ComputeWorkers,
             SettingsSection::Data,
         ];
         for section in client_local {
@@ -173499,6 +174067,7 @@ mod route_picker_tests {
             submitted_at_ms: 100,
             text: "请帮我看下这个问题".into(),
             attachments: vec![local_attachment.clone()],
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
 
         // Live event carries the `data:image/...` URI produced by
@@ -173639,6 +174208,7 @@ mod route_picker_tests {
                 submitted_at_ms: 500,
                 text: "看下这张图".into(),
                 attachments: vec![local_img.clone()],
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             assert_eq!(
                 this.optimistic_user_messages
@@ -173691,6 +174261,7 @@ mod route_picker_tests {
                     text: "看下这张图".into(),
                     attachments: vec![remote_data_img.clone()],
                     mentions: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 },
             );
             assert!(
@@ -173958,6 +174529,7 @@ mod route_picker_tests {
                 text: "刚刚发送的乐观消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             this.set_session_turn_pending(&session_id, true);
             this.pending_new_session_titles
@@ -174104,6 +174676,7 @@ mod route_picker_tests {
                 text: "后台完成的乐观消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             this.set_session_turn_pending(&session_id, true);
             this.reset_authority_state(cx);
@@ -174209,6 +174782,7 @@ mod route_picker_tests {
                 text: "切走再切回不能消失".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             this.rebuild_timeline_sizes();
             let generation_before_switch = this.session_generation;
@@ -174389,6 +174963,7 @@ mod route_picker_tests {
                 text: "移动端发送的队列消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             // Also keep an unsettled (e.g. refused) optimistic row to verify it is not dropped.
             let unsettled_item_id = TimelineItemId::new();
@@ -174401,6 +174976,7 @@ mod route_picker_tests {
                 text: "发送失败保留的消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
 
             // Completed settlement marks the local optimistic row settled without flickering it
@@ -174473,6 +175049,7 @@ mod route_picker_tests {
                     text: "早已被分页越过的远端待发送消息".into(),
                     attachments: Vec::new(),
                     mentions: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 }
             ));
 
@@ -174490,6 +175067,7 @@ mod route_picker_tests {
                 text: "刚发出去的消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
 
             let stale_updates = this.begin_timeline_load();

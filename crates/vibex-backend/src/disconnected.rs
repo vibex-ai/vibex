@@ -2006,6 +2006,22 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn request_direct_context_reset(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        disconnected_future!()
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        disconnected_future!()
+    }
+
     fn list_home_sessions(
         &self,
         _bot_id: vibex_core::BotId,
@@ -2119,6 +2135,14 @@ impl crate::BotBackend for DisconnectedBackend {
         _bot_id: vibex_core::BotId,
         _offer_key: String,
         _grant_project_id: Option<ProjectId>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn dismiss_offer(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _offer_key: String,
     ) -> BackendFuture<'_, vibex_core::BotRecord> {
         disconnected_future!()
     }

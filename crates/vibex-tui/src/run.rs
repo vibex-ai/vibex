@@ -2396,20 +2396,35 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             session_id,
             updated_at_ms,
             ended_normally,
+            explicitly_cancelled,
         } => {
             // The runtime could not answer; when the session is the one on
             // screen, this client's own copy of the timeline can. That is the
             // same fallback the Desktop makes when its probe fails.
-            let ended_normally = ended_normally.or_else(|| {
-                let timeline = &app.agent.state.timeline;
-                (timeline.session_id.as_ref() == Some(&session_id))
-                    .then(|| vibex_core::latest_timeline_turn_ended_normally(&timeline.items))
-                    .flatten()
-            });
+            let (ended_normally, explicitly_cancelled) = match ended_normally {
+                Some(ended) => (Some(ended), explicitly_cancelled),
+                None => {
+                    let timeline = &app.agent.state.timeline;
+                    if timeline.session_id.as_ref() == Some(&session_id) {
+                        (
+                            vibex_core::latest_timeline_turn_ended_normally(&timeline.items),
+                            vibex_core::latest_timeline_turn_was_explicitly_cancelled(
+                                &timeline.items,
+                            ),
+                        )
+                    } else {
+                        (None, explicitly_cancelled)
+                    }
+                }
+            };
             // An answer for a revision the session has left is dropped by the
             // state machine; nothing here has to judge it.
-            app.auto_continue
-                .note_status(&session_id, updated_at_ms, ended_normally);
+            app.auto_continue.note_status_with_cancellation(
+                &session_id,
+                updated_at_ms,
+                ended_normally,
+                explicitly_cancelled,
+            );
             let effects = app.sync_auto_continue();
             for effect in effects {
                 worker.dispatch(effect);

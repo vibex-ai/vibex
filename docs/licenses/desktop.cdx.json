@@ -49746,6 +49746,7 @@
         "cargo:vibex-remote@0.1.17:b2402acf3d0333d8",
         "cargo:vibex-terminal-ui@0.1.17:81e25774d4aead5f",
         "cargo:vibex-terminal@0.1.17:73363de7836b4dd0",
+        "cargo:vibex-workspace-snapshot@0.1.17:eabb7a4afba03402",
         "cargo:webpki-root-certs@1.0.8:c19b7c6f923b580a",
         "cargo:zip@9.1.3:c19b7c6f923b580a"
       ]

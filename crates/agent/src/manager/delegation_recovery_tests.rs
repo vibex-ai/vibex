@@ -1267,3 +1267,255 @@ async fn a_parent_agent_answers_its_childs_card_and_the_record_names_it() {
         other => panic!("expected the parent to be named, got {other:?}"),
     }
 }
+
+/// Active child progress slides the delegation inactivity deadline forward so a
+/// long-running worker is not falsely cancelled at the 60-minute wall-clock mark,
+/// whereas a genuinely inactive task past its deadline still cancels cleanly.
+#[tokio::test]
+async fn active_long_running_delegation_survives_past_initial_deadline_on_activity() {
+    let provider = Arc::new(PreparationBlockedProvider::default());
+    provider.block_next.store(true, Ordering::SeqCst);
+    let fixture = DelegationFixture::with_provider(provider.clone()).await;
+    let manager = fixture.harness.manager();
+
+    let created = manager
+        .create_task_delegation(fixture.request("long-running-active"))
+        .await
+        .unwrap();
+    provider.prepared.notified().await;
+
+    let now = unix_timestamp_ms();
+    let original_wall_clock_deadline = now + 5_000;
+    {
+        let conn = manager.open_migrated().unwrap();
+        conn.execute(
+            "UPDATE vibex_use_task_limits SET deadline_at_ms = ?2 WHERE task_id = ?1",
+            rusqlite::params![created.delegation.id.as_str(), original_wall_clock_deadline],
+        )
+        .unwrap();
+
+        // Live provider event on the child session represents ongoing work.
+        let mut conn = manager.open_migrated().unwrap();
+        manager
+            .append_provider_event(
+                &mut conn,
+                &created.child_session_id,
+                ProviderEvent {
+                    source: TimelineSource::Agent,
+                    payload: TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                        tool_call_id: "tool_progress_1".into(),
+                        tool_name: "cargo_test".into(),
+                        status: vibex_core::ToolCallStatus::Progress,
+                        summary: "Running targeted suite".into(),
+                        input_summary: None,
+                        output_summary: None,
+                        raw_extension: None,
+                    }),
+                    provider_correlation_id: Some("tool_progress_1".into()),
+                    session_title: None,
+                    redaction_state: TimelineRedactionState::None,
+                },
+                0,
+                None,
+            )
+            .unwrap();
+    }
+
+    let renewed_deadline = vibex_db::VibexUseBudgetRepository::task_deadline(
+        &manager.open_migrated().unwrap(),
+        &created.delegation.id,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        renewed_deadline > original_wall_clock_deadline + 60_000,
+        "live child activity must slide the inactivity deadline well past the original wall-clock limit"
+    );
+
+    // Enforcing deadlines past the original 60m creation wall-clock mark must
+    // NOT cancel the actively progressing task.
+    let cancelled_count = manager
+        .enforce_delegation_deadlines(original_wall_clock_deadline + 10_000)
+        .await
+        .unwrap();
+    assert_eq!(cancelled_count, 0);
+    let active = manager
+        .get_agent_delegation(&fixture.parent.id, &created.delegation.id)
+        .unwrap();
+    assert_eq!(active.phase(), DelegationTaskPhase::Active);
+    assert!(active.cancellation_requested_at_ms.is_none());
+
+    // Release the provider turn and confirm the delegation finishes normally.
+    provider.release.notify_one();
+    let finished = fixture.wait_for_task(&created.delegation.id).await;
+    assert_eq!(finished.phase(), DelegationTaskPhase::AwaitingReview);
+
+    // Contrast: a genuinely inactive task past its deadline still cancels cleanly.
+    let stale_now = renewed_deadline + 60_000;
+    let expired_count = manager
+        .enforce_delegation_deadlines(stale_now)
+        .await
+        .unwrap();
+    assert!(expired_count >= 1);
+    let cancelled = manager
+        .get_agent_delegation(&fixture.parent.id, &created.delegation.id)
+        .unwrap();
+    assert_eq!(cancelled.phase(), DelegationTaskPhase::Cancelled);
+}
+
+/// If a task enters `Cancelling` while an execution is still open, and the
+/// underlying durable `MessageSubmission` reaches a terminal state (e.g. the
+/// child Agent finishes and goes idle after an interrupt did not stop it or an
+/// observer detached), both cancellation settlement and startup reconciliation
+/// settle the execution and transition the task to `Cancelled` instead of
+/// leaving it wedged in `Cancelling` forever.
+#[tokio::test]
+async fn cancelling_task_reconciles_to_cancelled_when_execution_submission_finishes() {
+    let fixture = DelegationFixture::new().await;
+    let manager = fixture.harness.manager();
+
+    // Helper: create a wedged state where a task is `Cancelling`, its captured
+    // `DelegationExecution` is still `Running`, and the underlying durable
+    // `MessageSubmission` already finished (`Completed`).
+    let seed_wedged_cancelling = |key: &str| {
+        let mut conn = manager.open_migrated().unwrap();
+        let child = AgentSession {
+            id: VibexSessionId::new(),
+            title: format!("Wedged child {key}"),
+            ..fixture.parent.clone()
+        };
+        SessionRepository::insert(&conn, &child).unwrap();
+        let mut task = AgentDelegation::single_turn_legacy(
+            fixture.parent.id.clone(),
+            key,
+            "Long worker",
+            "Complete work",
+            Some(child.agent_id.clone()),
+            AgentDelegationStatus::Running,
+            unix_timestamp_ms(),
+        );
+        task.child_session_id = Some(child.id.clone());
+        task.root_session_id = Some(fixture.parent.id.clone());
+        let task = match AgentDelegationRepository::reserve_or_get(&mut conn, &task, 16).unwrap() {
+            AgentDelegationReservation::Claimed(task)
+            | AgentDelegationReservation::Existing(task) => task,
+        };
+        vibex_db::SessionOwnershipRepository::upsert(&conn, &child.id, &fixture.parent.id, Some(&task.id))
+            .unwrap();
+        let op_id = VibexOperationId::new();
+        let now = unix_timestamp_ms();
+        let op = VibexUseOperation {
+            operation_ref: VibexUseRef::operation(&op_id),
+            id: op_id,
+            authority: manager.vibex_use_authority(),
+            actor_key: fixture.parent.id.to_string(),
+            tool: "vibex_delegate".into(),
+            caller_key: format!("op-{key}"),
+            payload_fingerprint: format!("fp-{key}"),
+            state: VibexUseOperationState::Succeeded,
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            resources: Vec::new(),
+            checkpoint: Default::default(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        VibexUseOperationRepository::reserve(&conn, &op, &op.caller_key).unwrap();
+        let request = SendAgentMessageRequest {
+            session_id: child.id.clone(),
+            message_idempotency_key: format!("msg-{key}"),
+            desired_runtime: fixture.selection.clone(),
+            text: "Finish the task".into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reasoning_effort: None,
+            correlation_id: None,
+            delivery: UserMessageDelivery::Prompt,
+            prompt_context: None,
+            provenance: MessageProvenance::DelegatedInput {
+                actor_session_ref: VibexUseRef::session(&fixture.parent.id),
+                task_ref: Some(VibexUseRef::task(&task.id)),
+                operation_ref: op.operation_ref,
+                actor_bot_id: None,
+                actor_bot_name: None,
+            },
+        };
+        let submission =
+            MessageSubmissionRepository::enqueue(&mut conn, MessageSubmissionId::new(), &request)
+                .unwrap();
+        MessageSubmissionRepository::advance_status(
+            &conn,
+            &submission.submission_id,
+            vibex_core::MessageSubmissionStatus::AwaitingRuntime,
+            vibex_core::MessageSubmissionStatus::ReadyToDispatch,
+        )
+        .unwrap();
+        MessageSubmissionRepository::mark_about_to_prompt(&conn, &submission.submission_id)
+            .unwrap();
+        let execution =
+            VibexUseExecutionRepository::get_by_submission(&conn, &submission.submission_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(execution.outcome, ExecutionOutcome::Running);
+
+        // Request cancellation while the execution is still running (captures it).
+        vibex_db::request_delegation_tree_cancellation(&mut conn, &task.id, true).unwrap();
+        assert_eq!(
+            AgentDelegationRepository::get(&conn, &task.id)
+                .unwrap()
+                .unwrap()
+                .phase(),
+            DelegationTaskPhase::Cancelling
+        );
+
+        // Underlying child finishes cleanly and goes Idle, marking its durable
+        // MessageSubmission Completed while the execution row stayed Running.
+        for (from, to) in [
+            (
+                vibex_core::MessageSubmissionStatus::AboutToPrompt,
+                vibex_core::MessageSubmissionStatus::Dispatched,
+            ),
+            (
+                vibex_core::MessageSubmissionStatus::Dispatched,
+                vibex_core::MessageSubmissionStatus::Completed,
+            ),
+        ] {
+            MessageSubmissionRepository::advance_status(&conn, &submission.submission_id, from, to)
+                .unwrap();
+        }
+        (task.id, execution.id)
+    };
+
+    // Path A: live cancellation / maintenance retry reconciles and closes the task.
+    let (live_task_id, live_execution_id) = seed_wedged_cancelling("wedged-live");
+    let settled_live = manager
+        .cancel_agent_delegation(CancelAgentDelegationRequest {
+            parent_session_id: fixture.parent.id.clone(),
+            delegation_id: live_task_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settled_live.phase(), DelegationTaskPhase::Cancelled);
+    let live_exec =
+        VibexUseExecutionRepository::get(&manager.open_migrated().unwrap(), &live_execution_id)
+            .unwrap()
+            .unwrap();
+    assert!(live_exec.is_settled());
+    assert_eq!(live_exec.outcome, ExecutionOutcome::Cancelled);
+
+    // Path B: startup reconciliation heals any wedged Cancelling task on restart.
+    let (restart_task_id, restart_execution_id) = seed_wedged_cancelling("wedged-restart");
+    let reopened = Arc::new(AgentManager::new(&fixture.db_path).unwrap());
+    reopened.reconcile_agent_delegations().unwrap();
+    let settled_restart = reopened
+        .get_agent_delegation(&fixture.parent.id, &restart_task_id)
+        .unwrap();
+    assert_eq!(settled_restart.phase(), DelegationTaskPhase::Cancelled);
+    let restart_exec =
+        VibexUseExecutionRepository::get(&reopened.open_migrated().unwrap(), &restart_execution_id)
+            .unwrap()
+            .unwrap();
+    assert!(restart_exec.is_settled());
+    assert_eq!(restart_exec.outcome, ExecutionOutcome::Cancelled);
+}

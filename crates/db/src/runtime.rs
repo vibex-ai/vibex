@@ -3985,7 +3985,51 @@ impl MessageSubmissionRepository {
         submission_id: MessageSubmissionId,
         request: &SendAgentMessageRequest,
     ) -> VibexResult<MessageSubmissionRecord> {
-        Self::enqueue_inner(conn, submission_id, request, None)
+        Self::enqueue_inner(
+            conn,
+            submission_id,
+            request,
+            RuntimeSwitchPolicy::Automatic,
+            None,
+        )
+    }
+
+    /// Persists the request payload and durable submission with an explicit
+    /// runtime switch policy (for example `ForceFreshSession` on a Bot direct
+    /// chat context reset).
+    pub fn enqueue_with_policy(
+        conn: &mut Connection,
+        submission_id: MessageSubmissionId,
+        request: &SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+    ) -> VibexResult<MessageSubmissionRecord> {
+        Self::enqueue_inner(conn, submission_id, request, required_runtime_policy, None)
+    }
+
+    /// Returns `true` when the session currently has any non-terminal durable
+    /// message submission (awaiting runtime, queued, or actively dispatching).
+    pub fn has_non_terminal_for_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_message_submissions
+                 WHERE session_id = ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
+                params![
+                    session_id.as_str(),
+                    enum_to_db(&MessageSubmissionStatus::Completed)?,
+                    enum_to_db(&MessageSubmissionStatus::Failed)?,
+                    enum_to_db(&MessageSubmissionStatus::Cancelled)?,
+                    enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "message_submission_pending_check_failed",
+                "failed to check non-terminal message submissions for session",
+            ))?;
+        Ok(count > 0)
     }
 
     /// Trusted human submission boundary. Ordinary enqueue never reads
@@ -3996,13 +4040,20 @@ impl MessageSubmissionRepository {
         request: &SendAgentMessageRequest,
         granted_by: &str,
     ) -> VibexResult<MessageSubmissionRecord> {
-        Self::enqueue_inner(conn, submission_id, request, Some(granted_by))
+        Self::enqueue_inner(
+            conn,
+            submission_id,
+            request,
+            RuntimeSwitchPolicy::Automatic,
+            Some(granted_by),
+        )
     }
 
     fn enqueue_inner(
         conn: &mut Connection,
         submission_id: MessageSubmissionId,
         request: &SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
         granted_by: Option<&str>,
     ) -> VibexResult<MessageSubmissionRecord> {
         Self::validate_idempotency_key(&request.message_idempotency_key)?;
@@ -4012,12 +4063,8 @@ impl MessageSubmissionRepository {
                 "message_submission_transaction_failed",
                 "failed to start message submission transaction",
             ))?;
-        let record = Self::enqueue_conn(
-            &tx,
-            submission_id.clone(),
-            request,
-            RuntimeSwitchPolicy::Automatic,
-        )?;
+        let record =
+            Self::enqueue_conn(&tx, submission_id.clone(), request, required_runtime_policy)?;
         // The original payload comparison occurs inside enqueue_conn. A retry
         // must return that record without restoring a grant the human revoked.
         if record.submission_id == submission_id

@@ -3081,6 +3081,9 @@ impl RelayE2eeTransport {
             "remote_binary".to_string(),
             RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1.to_string(),
             RELAY_CAPABILITY_WS_PING_V1.to_string(),
+            // This device acknowledges what it reads, so the desktop may
+            // window its sends instead of pacing them at half rate.
+            vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string(),
         ];
         hello.crypto_suite = Some(RELAY_CRYPTO_SUITE_V2.to_string());
         hello.remote_device_id = Some(identity.device_id().clone());
@@ -3253,6 +3256,7 @@ impl RelayE2eeTransport {
             local_peer_id: session_peer_id.clone(),
             remote_peer_id: self.config.pc_peer_id.clone(),
             session: session.clone(),
+            flow: RelayFlowAck::new(self.inner.writer.clone(), session.clone()),
         };
         let client_ephemeral = ephemeral_secret()?;
         let client_ephemeral_public =
@@ -3342,7 +3346,11 @@ impl RelayE2eeTransport {
         {
             sync.reset_for_session_epoch();
         }
+        let flow = relay_reader.flow.clone();
         install_socket(&self.inner, writer, relay_reader).await;
+        // After the writer is installed, so the first acknowledgement has a
+        // socket to go out on.
+        flow.enable(&server_info.capabilities);
         if let Ok(mut stored) = self.inner.server_info.lock() {
             *stored = Some(server_info.clone());
         }
@@ -4735,6 +4743,199 @@ struct RelayReader<R> {
     local_peer_id: RelayPeerId,
     remote_peer_id: RelayPeerId,
     session: Shared<AsyncMutex<RelaySession>>,
+    flow: Shared<RelayFlowAck>,
+}
+
+impl<R> Drop for RelayReader<R> {
+    fn drop(&mut self) {
+        self.flow.close();
+    }
+}
+
+/// Milliseconds on a clock that never goes backwards, for the
+/// acknowledgement timer: a deadline measured on the wall clock would hold
+/// acknowledgements (and the desktop's flow window with them) for as long as
+/// a backwards step (NTP, a laptop waking) lasted.
+#[cfg(not(target_family = "wasm"))]
+fn monotonic_ms() -> i64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    i64::try_from(origin.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+/// `Instant` is unavailable on wasm: the wall clock's forward steps are
+/// accumulated and its backward steps ignored, which keeps the clock from
+/// ever going back (a forward jump only acknowledges early).
+#[cfg(target_family = "wasm")]
+fn monotonic_ms() -> i64 {
+    static CLOCK: Mutex<(i64, i64)> = Mutex::new((0, 0));
+    let wall = unix_timestamp_ms();
+    let Ok(mut clock) = CLOCK.lock() else {
+        return wall;
+    };
+    let (last_wall, elapsed) = &mut *clock;
+    if *last_wall != 0 && wall > *last_wall {
+        *elapsed = elapsed.saturating_add(wall - *last_wall);
+    }
+    *last_wall = wall;
+    *elapsed
+}
+
+/// The receiver side of `flow_ack_v1` on one Relay session.
+///
+/// Every frame opened on the session is counted from the first one, but
+/// acknowledgements go out only once the desktop's `ServerInfo` advertised
+/// `flow_ack_v1`: an older desktop rejects the control frame, and a rejected
+/// frame ends the session. The first acknowledgement then covers the
+/// handshake too. An acknowledgement is sealed and sent on the writer only
+/// while that writer still belongs to this session; a reconnect starts a new
+/// counter space and a new tracker.
+struct RelayFlowAck {
+    state: Mutex<RelayFlowAckState>,
+    writer: Shared<AsyncMutex<Option<TransportSocketWriter>>>,
+    session: Shared<AsyncMutex<RelaySession>>,
+}
+
+#[derive(Default)]
+struct RelayFlowAckState {
+    tracker: vibex_core::RemoteFlowAckTracker,
+    enabled: bool,
+    closed: bool,
+    timer_armed: bool,
+}
+
+impl RelayFlowAck {
+    fn new(
+        writer: Shared<AsyncMutex<Option<TransportSocketWriter>>>,
+        session: Shared<AsyncMutex<RelaySession>>,
+    ) -> Shared<Self> {
+        Shared::new(Self {
+            state: Mutex::new(RelayFlowAckState::default()),
+            writer,
+            session,
+        })
+    }
+
+    /// Turns acknowledgements on when the desktop advertised `flow_ack_v1`.
+    fn enable(self: &Shared<Self>, server_capabilities: &[String]) {
+        let supported = server_capabilities
+            .iter()
+            .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1);
+        if !supported {
+            return;
+        }
+        let (ack, arm) = match self.state.lock() {
+            Ok(mut state) => {
+                state.enabled = true;
+                // The handshake's frames may already be owed one.
+                let ack = state.tracker.due(monotonic_ms());
+                let arm = state.tracker.deadline_ms().is_some()
+                    && !std::mem::replace(&mut state.timer_armed, true);
+                (ack, arm)
+            }
+            Err(_) => return,
+        };
+        if let Some(ack) = ack {
+            self.spawn_send(ack);
+        }
+        if arm {
+            self.spawn_timer();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+    }
+
+    /// Records one opened frame and sends whatever acknowledgement is due.
+    fn on_frame(self: &Shared<Self>, counter: u64, bytes: usize) {
+        let now_ms = monotonic_ms();
+        let (ack, arm) = match self.state.lock() {
+            Ok(mut state) => {
+                state
+                    .tracker
+                    .observe(counter, u64::try_from(bytes).unwrap_or(u64::MAX), now_ms);
+                if !state.enabled {
+                    // Held until the desktop says it understands them.
+                    return;
+                }
+                let ack = state.tracker.due(now_ms);
+                let arm = ack.is_none() && !std::mem::replace(&mut state.timer_armed, true);
+                (ack, arm)
+            }
+            Err(_) => return,
+        };
+        if let Some(ack) = ack {
+            self.spawn_send(ack);
+        }
+        if arm {
+            self.spawn_timer();
+        }
+    }
+
+    /// Sends the time-based acknowledgement for frames that arrived too
+    /// slowly to cross a threshold, so a sender waiting on its window is
+    /// never left holding the last few frames.
+    fn spawn_timer(self: &Shared<Self>) {
+        let flow = self.clone();
+        spawn_background(async move {
+            loop {
+                let wait_ms = {
+                    let Ok(mut state) = flow.state.lock() else {
+                        return;
+                    };
+                    let deadline = state.tracker.deadline_ms();
+                    let Some(deadline) = deadline.filter(|_| !state.closed) else {
+                        state.timer_armed = false;
+                        return;
+                    };
+                    deadline.saturating_sub(monotonic_ms())
+                };
+                if wait_ms > 0 {
+                    sleep_for(Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))).await;
+                    continue;
+                }
+                let ack = flow
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut state| state.tracker.due(monotonic_ms()));
+                if let Some(ack) = ack {
+                    flow.send(ack).await;
+                }
+            }
+        });
+    }
+
+    fn spawn_send(self: &Shared<Self>, ack: vibex_core::RemoteFlowAckV1) {
+        let flow = self.clone();
+        spawn_background(async move { flow.send(ack).await });
+    }
+
+    async fn send(&self, ack: vibex_core::RemoteFlowAckV1) {
+        if self.state.lock().map(|state| state.closed).unwrap_or(true) {
+            return;
+        }
+        let mut writer = self.writer.lock().await;
+        let Some(writer) = writer.as_mut() else {
+            return;
+        };
+        let same_session = match &*writer {
+            TransportSocketWriter::Relay { session, .. } => Shared::ptr_eq(session, &self.session),
+            TransportSocketWriter::Direct(_) => false,
+        };
+        if !same_session {
+            return;
+        }
+        // A failed send surfaces on the reader as a closed socket.
+        let _ = send_transport_json(
+            writer,
+            &RemoteJsonMessageV2::Control(RemoteControlMessageV2::FlowAck(ack)),
+        )
+        .await;
+    }
 }
 
 impl<R> WireReader for RelayReader<R>
@@ -4780,6 +4981,7 @@ where
                                     .await
                                     .open_json(&frame)
                                     .map_err(BackendError::from)?;
+                                self.flow.on_frame(frame.counter, text.len());
                                 if let Some(bytes) =
                                     decode_relay_binary(&plaintext.business_payload_json)?
                                 {

@@ -1152,7 +1152,10 @@ impl BackendEventSubscription for RemoteEventSubscription {
                             if let Some(projection) = projection_for_domain(&domain) {
                                 return Ok(Some(BackendEvent::ProjectionInvalidated(projection)));
                             }
-                            return Ok(Some(lagged_for_domain(&domain, 0, true)));
+                            return Ok(Some(name_relay_behind_session(
+                                lagged_for_domain(&domain, 0, true),
+                                &event.event,
+                            )));
                         }
                     },
                     Some(RemoteTransportEvent::Control(
@@ -1184,7 +1187,46 @@ impl BackendEventSubscription for RemoteEventSubscription {
     }
 }
 
+/// Names the session a Relay `relayBehind` marker stands for, so the refetch
+/// that answers the lag can start with that session's timeline. Any other
+/// event leaves the lag as it was.
+fn name_relay_behind_session(
+    lagged: BackendEvent,
+    event: &vibex_core::RemoteEventV2,
+) -> BackendEvent {
+    let BackendEvent::Lagged {
+        stream,
+        skipped,
+        mut refetch,
+        observed_live,
+    } = lagged
+    else {
+        return lagged;
+    };
+    if event.channel == "agent_session"
+        && let Some(behind) = vibex_core::RemoteRelayBehindV1::from_payload(event.payload.as_ref())
+    {
+        refetch.session_id = behind.session_id;
+        return BackendEvent::Lagged {
+            stream,
+            skipped: skipped.max(behind.skipped_events),
+            refetch,
+            observed_live,
+        };
+    }
+    BackendEvent::Lagged {
+        stream,
+        skipped,
+        refetch,
+        observed_live,
+    }
+}
+
 fn map_remote_event(event: RemoteInboundEvent) -> BackendEvent {
+    if vibex_core::RemoteRelayBehindV1::from_payload(event.event.payload.as_ref()).is_some() {
+        let lagged = lagged_for_domain(&event.event.channel, 0, true);
+        return name_relay_behind_session(lagged, &event.event);
+    }
     let channel = event.event.channel.as_str();
     if let Some(payload) = event.event.payload {
         if channel == "agent_session"
@@ -9936,6 +9978,22 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         })
     }
 
+    fn request_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RequestDirectContextReset { bot_id, session_id })
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelDirectContextReset { bot_id, session_id })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -10064,6 +10122,14 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             offer_key,
             grant_project_id,
         })
+    }
+
+    fn dismiss_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DismissOffer { bot_id, offer_key })
     }
 
     fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
@@ -11192,6 +11258,61 @@ mod tests {
         });
 
         assert_eq!(mapped, BackendEvent::Notification(notification));
+    }
+
+    /// The desktop's Relay writer collapses a backlog of live timeline events
+    /// into one marker per session. Whether the marker lands contiguously or
+    /// after the gap it left, it is a timeline lag that names its session.
+    #[test]
+    fn relay_behind_marker_is_a_timeline_lag_naming_its_session() {
+        let session_id = vibex_core::VibexSessionId::new();
+        let marker = RemoteEventV2 {
+            event_id: EventId::new(),
+            channel: "agent_session".to_string(),
+            generation: 1,
+            sequence: 9,
+            correlation_id: None,
+            payload: Some(
+                vibex_core::RemoteRelayBehindV1 {
+                    session_id: Some(session_id.clone()),
+                    after_sequence: Some(41),
+                    skipped_events: 5,
+                }
+                .to_payload(),
+            ),
+            emitted_at_ms: unix_timestamp_ms(),
+        };
+        let expected = BackendEvent::Lagged {
+            stream: BackendEventStream::Timeline,
+            skipped: 5,
+            refetch: BackendRefetch {
+                session_id: Some(session_id),
+                timeline: true,
+                runtime: false,
+                runtime_selection: false,
+                projection: None,
+            },
+            observed_live: true,
+        };
+        let applied = map_remote_event(RemoteInboundEvent {
+            event: marker.clone(),
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(applied, expected);
+        let after_gap =
+            name_relay_behind_session(lagged_for_domain("agent_session", 0, true), &marker);
+        assert_eq!(after_gap, expected);
+        // An ordinary gap names nothing.
+        let ordinary = RemoteEventV2 {
+            payload: None,
+            ..marker
+        };
+        let BackendEvent::Lagged { refetch, .. } =
+            name_relay_behind_session(lagged_for_domain("agent_session", 0, true), &ordinary)
+        else {
+            panic!("a gap is a lag");
+        };
+        assert_eq!(refetch.session_id, None);
     }
 
     #[test]

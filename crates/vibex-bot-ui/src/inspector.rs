@@ -246,7 +246,6 @@ pub fn render_bot_inspector(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
-    inspector_open: Signal<bool>,
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
     let current_tag = snap
@@ -376,10 +375,10 @@ pub fn render_bot_inspector(
             view()
                 .absolute()
                 .top(px(10.0))
-                .right(px(10.0))
+                .right(px(38.0))
+                .z_index(10)
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
                 .child(icon_btn(
                     icons::star(is_pinned),
                     26.0,
@@ -392,15 +391,6 @@ pub fn render_bot_inspector(
                     theme.surface_hover,
                     None,
                     move || b_pin.send(BotSpaceCommand::TogglePin(pin_key.clone())),
-                ))
-                .child(icon_btn(
-                    icons::x_mark(),
-                    26.0,
-                    13.5,
-                    theme.fg_muted,
-                    theme.surface_hover,
-                    None,
-                    move || inspector_open.set(false),
                 )),
         )
         .child(
@@ -3646,7 +3636,6 @@ pub fn render_room_inspector(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
-    inspector_open: Signal<bool>,
 ) -> impl IntoElement + use<> {
     sig.sync_for_room(room);
 
@@ -3681,10 +3670,10 @@ pub fn render_room_inspector(
             view()
                 .absolute()
                 .top(px(10.0))
-                .right(px(10.0))
+                .right(px(38.0))
+                .z_index(10)
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
                 .child(icon_btn(
                     icons::star(is_pinned),
                     26.0,
@@ -3697,15 +3686,6 @@ pub fn render_room_inspector(
                     theme.surface_hover,
                     None,
                     move || b_pin.send(BotSpaceCommand::TogglePin(pin_key.clone())),
-                ))
-                .child(icon_btn(
-                    icons::x_mark(),
-                    26.0,
-                    13.5,
-                    theme.fg_muted,
-                    theme.surface_hover,
-                    None,
-                    move || inspector_open.set(false),
                 )),
         )
         .child(bot_group_avatar(

@@ -13,15 +13,15 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
 use vibex_core::{
-    AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
-    BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
-    BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
-    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, PlanStepPayload,
-    PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
-    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
-    VibexSessionId, is_bot_quiet_reply, is_hidden_system_user_message,
-    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
-    unix_timestamp_ms,
+    AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotId,
+    BotInboxMarkState, BotManagedSessionState, BotOfferCard, BotRoomMessage, BotRoomReplyMode,
+    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
+    BotTimelineEventPayload, BotWorkerSummary, CommandStatus, ElicitationResolution,
+    FileOperationKind, PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus,
+    TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -1066,11 +1066,12 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                 }
             }
             TimelinePayload::SystemNotice(notice) => {
-                if BotTimelineEventPayload::try_parse_from_notice(
-                    item.correlation_id.as_ref().map(|c| c.as_str()),
-                    &notice.message,
-                )
-                .is_none()
+                let correlation = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .or_else(|| item.correlation_id.as_ref().map(|c| c.as_str()));
+                if BotTimelineEventPayload::try_parse_from_notice(correlation, &notice.message)
+                    .is_none()
                 {
                     continue;
                 }
@@ -2097,6 +2098,49 @@ fn render_bot_tool_activity_bar(
     wrapper.child(pill).into_element()
 }
 
+fn latest_direct_user_message_ts_ms(timeline: &[TimelineItem]) -> i64 {
+    timeline
+        .iter()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::UserMessage(_) => Some(item.timestamp_ms),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn visible_direct_inline_offers(
+    offers: &[BotOfferCard],
+    active_session_id: Option<&VibexSessionId>,
+    latest_user_ts_ms: i64,
+    last_user_send_ms: i64,
+) -> Vec<BotOfferCard> {
+    offers
+        .iter()
+        .filter(|offer| {
+            if offer.accepted || offer.dismissed || offer.kind == "authorize_project" {
+                return false;
+            }
+            if let (Some(offer_sid), Some(active_sid)) =
+                (offer.session_id.as_ref(), active_session_id)
+                && offer_sid != active_sid
+            {
+                return false;
+            }
+            // Hide stale offers once the user has sent a newer message in this conversation
+            // so old cards never remain permanently glued to the chat tail.
+            if offer.created_at_ms > 0 && latest_user_ts_ms > offer.created_at_ms {
+                return false;
+            }
+            if last_user_send_ms > 0 && offer.created_at_ms <= last_user_send_ms {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 /// Collects the latest emoji reaction attached to each user message item ID
 /// from hidden `SystemNotice` timeline entries tagged with
 /// [`VIBEX_USE_REACTION_CORRELATION_PREFIX`]. When the Bot updates its reaction
@@ -2206,7 +2250,14 @@ struct AutoScrollState {
     pinned_to_bottom: bool,
     initialized: bool,
     pending_send_scroll: bool,
+    pending_send_animated: bool,
     programmatic_target_y: Option<f32>,
+    /// Tracks the lowest `overflow` observed while `offset_y > overflow`.
+    /// `nsh-core` defers clamping `offset_y` downward to the next animation frame
+    /// whenever content shrinks or the viewport grows; remembering that floor lets
+    /// us distinguish a delayed platform clamp (even after a transient shrink-then-
+    /// regrow race during streaming) from a genuine user upward scroll.
+    pending_clamp_floor_y: Option<f32>,
     last_offset_y: f32,
     last_viewport_h: f32,
     last_content_h: f32,
@@ -2218,7 +2269,9 @@ impl AutoScrollState {
             pinned_to_bottom: true,
             initialized: false,
             pending_send_scroll: false,
+            pending_send_animated: false,
             programmatic_target_y: None,
+            pending_clamp_floor_y: None,
             last_offset_y: 0.0,
             last_viewport_h: 0.0,
             last_content_h: 0.0,
@@ -2228,14 +2281,25 @@ impl AutoScrollState {
     fn request_scroll_to_end(&mut self) {
         self.pinned_to_bottom = true;
         self.pending_send_scroll = true;
+        self.pending_send_animated = true;
+        self.pending_clamp_floor_y = None;
     }
 
-    fn take_pending_send_scroll(&mut self) -> bool {
+    fn request_scroll_to_end_immediate(&mut self) {
+        self.pinned_to_bottom = true;
+        self.pending_send_scroll = true;
+        self.pending_send_animated = false;
+        self.pending_clamp_floor_y = None;
+    }
+
+    fn take_pending_send_scroll(&mut self) -> Option<bool> {
         if self.pending_send_scroll {
             self.pending_send_scroll = false;
-            true
+            let animated = self.pending_send_animated;
+            self.pending_send_animated = false;
+            Some(animated)
         } else {
-            false
+            None
         }
     }
 
@@ -2257,8 +2321,10 @@ impl AutoScrollState {
             self.last_offset_y = offset_y;
             self.last_viewport_h = viewport_h;
             self.last_content_h = content_h;
-            let animated = self.pending_send_scroll;
+            let animated = self.pending_send_scroll && self.pending_send_animated && !near_bottom;
             self.pending_send_scroll = false;
+            self.pending_send_animated = false;
+            self.pending_clamp_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
                 return AutoScrollAction::ScrollToEnd { animated };
@@ -2267,29 +2333,65 @@ impl AutoScrollState {
             return AutoScrollAction::None;
         }
 
+        let prev_offset_y = self.last_offset_y;
+        let prev_overflow = (self.last_content_h - self.last_viewport_h).max(0.0);
         let content_changed = (content_h - self.last_content_h).abs() > 0.5;
         let viewport_changed = (viewport_h - self.last_viewport_h).abs() > 0.5;
-        let scrolled_up = offset_y < self.last_offset_y - USER_SCROLL_UP_EPSILON_PX;
+        let scrolled_up = offset_y < prev_offset_y - USER_SCROLL_UP_EPSILON_PX;
         self.last_offset_y = offset_y;
         self.last_viewport_h = viewport_h;
         self.last_content_h = content_h;
 
+        if offset_y > overflow + 0.5 {
+            let floor = self
+                .pending_clamp_floor_y
+                .map_or(overflow, |prev| prev.min(overflow));
+            self.pending_clamp_floor_y = Some(floor);
+        } else if offset_y > prev_offset_y + 0.5 {
+            self.pending_clamp_floor_y = None;
+        }
+
         if self.pending_send_scroll {
             self.pending_send_scroll = false;
+            let want_animated = self.pending_send_animated;
+            self.pending_send_animated = false;
             self.pinned_to_bottom = true;
+            self.pending_clamp_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
-                return AutoScrollAction::ScrollToEnd { animated: true };
+                return AutoScrollAction::ScrollToEnd {
+                    animated: want_animated && !near_bottom,
+                };
             }
             self.programmatic_target_y = None;
             return AutoScrollAction::None;
         }
 
-        // Upward movement that leaves the bottom zone is always user intent
-        // (ignoring downward clamping when content shrinks while already at bottom).
-        if scrolled_up && !(content_changed && near_bottom) {
-            self.pinned_to_bottom = false;
-            self.programmatic_target_y = None;
+        // Upward movement is user intent UNLESS it matches a same-frame or
+        // next-frame deferred platform clamp triggered when content shrinks
+        // (e.g. typing indicator replaced by first streaming chunk, markdown
+        // reflow) or the viewport grows (e.g. composer dock collapses).
+        if scrolled_up {
+            let is_platform_clamp = (prev_offset_y > overflow + 0.5 && offset_y >= overflow - 2.0)
+                || self
+                    .pending_clamp_floor_y
+                    .is_some_and(|floor| offset_y >= floor - 2.0)
+                || ((content_changed || viewport_changed)
+                    && overflow < prev_overflow - 0.5
+                    && near_bottom);
+            if !is_platform_clamp {
+                self.pinned_to_bottom = false;
+                self.programmatic_target_y = None;
+                self.pending_clamp_floor_y = None;
+                return AutoScrollAction::None;
+            }
+            if offset_y <= overflow + 0.5 {
+                self.pending_clamp_floor_y = None;
+            }
+            if self.pinned_to_bottom && overflow > 1.0 && (overflow - offset_y) > 1.0 {
+                self.programmatic_target_y = Some(overflow);
+                return AutoScrollAction::ScrollToEnd { animated: false };
+            }
             return AutoScrollAction::None;
         }
 
@@ -2331,6 +2433,11 @@ impl ChatAutoScroll {
         self.state.borrow_mut().request_scroll_to_end();
         self.send_rev.update(|rev| *rev = rev.wrapping_add(1));
     }
+
+    fn scroll_to_end_immediate(&self) {
+        self.state.borrow_mut().request_scroll_to_end_immediate();
+        self.send_rev.update(|rev| *rev = rev.wrapping_add(1));
+    }
 }
 
 fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
@@ -2362,8 +2469,10 @@ fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
         }
         let st = fallback_state.clone();
         set_timeout(Duration::from_millis(16), move || {
-            if send_rev.get_untracked() == rev && st.borrow_mut().take_pending_send_scroll() {
-                scroll_ref.scroll_to_end(true);
+            if send_rev.get_untracked() == rev
+                && let Some(animated) = st.borrow_mut().take_pending_send_scroll()
+            {
+                scroll_ref.scroll_to_end(animated);
             }
         });
     });
@@ -2979,6 +3088,15 @@ fn room_composer_queue_tray_memo(
     })
 }
 
+#[derive(Clone, PartialEq)]
+struct DirectOffersMemo {
+    bot_id: BotId,
+    tile_color: BotAvatarColor,
+    offers: Vec<BotOfferCard>,
+    content_max_w: Length,
+    theme: SpaceTheme,
+}
+
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
 /// container and composer `input()` that stay mounted across snapshot updates.
 #[allow(clippy::too_many_arguments)]
@@ -3014,6 +3132,7 @@ pub fn render_direct_chat_stage(
     let elicitation_errors = signal(HashMap::<String, String>::new());
     let ui_surface_forms = signal(HashMap::<String, UiSurfaceFormState>::new());
     let tool_drawer_open = signal(false);
+    let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
     let dismissed_plan_key = signal(Option::<String>::None);
     let expanded_approval_tech = signal(HashSet::<String>::new());
@@ -3053,8 +3172,9 @@ pub fn render_direct_chat_stage(
                 history_menu_open.set(false);
                 quick_menu_open.set(false);
                 runtime_menu_open.set(false);
+                last_user_send_ms.set(0);
                 renaming_topic.set(false);
-                auto_scroll.scroll_to_end_on_send();
+                auto_scroll.scroll_to_end_immediate();
             }
         });
     }
@@ -3160,6 +3280,34 @@ pub fn render_direct_chat_stage(
                         title: None,
                     });
                 }
+                BotSlashCommandKind::Reset => {
+                    composer_text.set(String::new());
+                    let (active_session_id, is_busy, locale) = snapshot.with_untracked(|snap| {
+                        let sid = snap.active_session_id_for(&bot_id);
+                        let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                        let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+                        let has_blocking_input =
+                            has_direct_blocking_input(&snap.direct_timeline, status, sid.as_ref());
+                        let busy = status.is_some_and(|st| {
+                            snap.is_direct_session_busy_for_reset(&bot_id, sid.as_ref(), st)
+                        }) || has_streaming
+                            || has_blocking_input
+                            || pending_outgoing.with_untracked(|p| p.awaiting_reply);
+                        (sid, busy, snap.locale)
+                    });
+                    if is_busy {
+                        let message = direct_reset_busy_error_message(locale).to_string();
+                        pending_outgoing.update(|state| {
+                            state.baseline_error = Some(message.clone());
+                        });
+                        bridge.send(BotSpaceCommand::ShowActionError { message });
+                    } else if let Some(session_id) = active_session_id {
+                        bridge.send(BotSpaceCommand::RequestDirectContextReset {
+                            bot_id: bot_id.clone(),
+                            session_id,
+                        });
+                    }
+                }
                 BotSlashCommandKind::Soul => {
                     composer_text.set(String::new());
                     bridge.send(BotSpaceCommand::OpenSoulDoc(bot_id.clone()));
@@ -3214,6 +3362,12 @@ pub fn render_direct_chat_stage(
                 return;
             }
             if attachments.is_empty() {
+                if trimmed.eq_ignore_ascii_case("/reset") {
+                    if !active_topic_archived {
+                        exec_slash(BotSlashCommandKind::Reset);
+                    }
+                    return;
+                }
                 match trimmed {
                     "/new" => {
                         exec_slash(BotSlashCommandKind::NewChat);
@@ -3294,6 +3448,11 @@ pub fn render_direct_chat_stage(
             }
 
             if !full_text.trim().is_empty() && !is_btw {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(1);
+                last_user_send_ms.set(now_ms);
                 pending_outgoing.update(|state| {
                     state.record_send(
                         full_text.clone(),
@@ -3444,10 +3603,14 @@ pub fn render_direct_chat_stage(
                 );
                 let show_typing =
                     (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
+                let has_pending_context_reset = snap
+                    .pending_context_reset_at_ms_for(&bot_id, active_session_id.as_ref())
+                    .is_some();
                 visible_entries.is_empty()
                     && effective_pending.optimistic_messages.is_empty()
                     && status.needs_you.is_empty()
                     && !show_typing
+                    && !has_pending_context_reset
             })
         })
     };
@@ -4566,10 +4729,33 @@ pub fn render_direct_chat_stage(
             let show_typing_early = (is_working || effective_pending.awaiting_reply)
                 && !has_active_streaming
                 && !has_blocking_form;
+            let pending_reset_at_ms =
+                snap.pending_context_reset_at_ms_for(&bot.id, active_session_id.as_ref());
+            let already_rendered_reset_divider = pending_reset_at_ms.is_some_and(|pending_ms| {
+                snap.direct_timeline.iter().any(|item| {
+                    let correlation = item
+                        .provider_correlation_id
+                        .as_deref()
+                        .or_else(|| item.correlation_id.as_ref().map(|c| c.as_str()));
+                    item.timestamp_ms >= pending_ms
+                        && matches!(
+                            &item.payload,
+                            TimelinePayload::SystemNotice(notice)
+                                if BotTimelineEventPayload::try_parse_from_notice(
+                                    correlation,
+                                    &notice.message,
+                                )
+                                .is_some_and(|ev| ev.kind == BotTimelineEventKind::ContextReset)
+                        )
+                })
+            });
+            let show_pending_reset_divider =
+                pending_reset_at_ms.is_some() && !already_rendered_reset_divider;
             let is_initial_empty = visible_entries.is_empty()
                 && effective_pending.optimistic_messages.is_empty()
                 && status.needs_you.is_empty()
-                && !show_typing_early;
+                && !show_typing_early
+                && !show_pending_reset_divider;
 
             let mut stream = view()
                 .w_full()
@@ -4653,6 +4839,7 @@ pub fn render_direct_chat_stage(
                                         bot_max_w,
                                         bridge.clone(),
                                         ui_surface_forms,
+                                        reply_quote,
                                     )),
                             );
                         }
@@ -5127,8 +5314,12 @@ pub fn render_direct_chat_stage(
                                 );
                             }
                             TimelinePayload::SystemNotice(notice) => {
+                                let correlation = item
+                                    .provider_correlation_id
+                                    .as_deref()
+                                    .or_else(|| item.correlation_id.as_ref().map(|c| c.as_str()));
                                 if let Some(event) = BotTimelineEventPayload::try_parse_from_notice(
-                                    item.correlation_id.as_ref().map(|c| c.as_str()),
+                                    correlation,
                                     &notice.message,
                                 ) {
                                     if event.kind == BotTimelineEventKind::UpdatedAvatar {
@@ -5145,6 +5336,10 @@ pub fn render_direct_chat_stage(
                                                 inspector_tab,
                                                 avatar_clock,
                                             ),
+                                        ));
+                                    } else if event.kind == BotTimelineEventKind::ContextReset {
+                                        stream = stream.child(render_context_reset_divider(
+                                            false, None, locale, theme,
                                         ));
                                     } else {
                                         stream = stream.child(view().w_full().pt(px(8.0)).child(
@@ -5231,8 +5426,30 @@ pub fn render_direct_chat_stage(
             // Optimistic outgoing user messages rendered immediately on Send until
             // the runtime persists and echoes them into `direct_timeline`.
             let optimistic_len = effective_pending.optimistic_messages.len();
-            let last_persisted_is_user =
-                visible_entries.last().map(DirectRenderEntry::kind) == Some(DirectEntryKind::User);
+            if show_pending_reset_divider {
+                let can_undo = optimistic_len == 0
+                    && !is_working
+                    && !effective_pending.awaiting_reply
+                    && active_session_id.is_some();
+                let on_undo = if can_undo {
+                    active_session_id.clone().map(|sid| {
+                        let b_undo = bridge.clone();
+                        let bid_undo = bot.id.clone();
+                        Rc::new(move || {
+                            b_undo.send(BotSpaceCommand::CancelDirectContextReset {
+                                bot_id: bid_undo.clone(),
+                                session_id: sid.clone(),
+                            });
+                        }) as Rc<dyn Fn()>
+                    })
+                } else {
+                    None
+                };
+                stream = stream.child(render_context_reset_divider(true, on_undo, locale, theme));
+            }
+            let last_persisted_is_user = !show_pending_reset_divider
+                && visible_entries.last().map(DirectRenderEntry::kind)
+                    == Some(DirectEntryKind::User);
             for (opt_idx, opt_text) in effective_pending.optimistic_messages.iter().enumerate() {
                 let same_as_prev = if opt_idx == 0 {
                     last_persisted_is_user
@@ -5584,76 +5801,8 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            // Inline Offer cards (project authorization prompts are deliberately omitted)
-            for offer in snap
-                .direct_offers
-                .iter()
-                .filter(|o| !o.accepted && o.kind != "authorize_project")
-            {
-                let offer_id = offer.offer_id.clone();
-                let grant_project_id = offer
-                    .payload
-                    .get("projectId")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| ProjectId::parse(s).ok());
-                let b_accept = bridge.clone();
-                let bid = bot.id.clone();
-
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(12.0))
-                        .flex_row()
-                        .justify_start()
-                        .child(
-                            view()
-                                .flex_shrink(1.0)
-                                .w_full()
-                                .min_w(px(0.0))
-                                .max_w(px(540.0))
-                                .p(px(14.0))
-                                .rounded(px(16.0))
-                                .bg(theme.surface_card)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .gap(px(3.0))
-                                        .child(
-                                            text(offer.title.clone())
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.fg),
-                                        )
-                                        .child(
-                                            text(offer.description.clone())
-                                                .text_size(px(12.0))
-                                                .text_color(theme.fg_muted),
-                                        ),
-                                )
-                                .child(gradient_button(
-                                    offer.action_label.clone(),
-                                    None,
-                                    pal.grad_from,
-                                    pal.grad_to,
-                                    pal.bubble_fg,
-                                    false,
-                                    move || {
-                                        b_accept.send(BotSpaceCommand::AcceptOffer {
-                                            bot_id: bid.clone(),
-                                            offer_id: offer_id.clone(),
-                                            grant_project_id: grant_project_id.clone(),
-                                        })
-                                    },
-                                )),
-                        ),
-                );
-            }
+            // Inline Offer cards are rendered outside `stream_view` in `direct_offers_view`
+            // (backed by a streaming-isolated memo) so accept/dismiss clicks never drop mid-stream.
 
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = snap.direct_btw.as_ref().filter(|b| b.bot_id == bot.id) {
@@ -5881,6 +6030,7 @@ pub fn render_direct_chat_stage(
                 && optimistic_len == 0
                 && status.needs_you.is_empty()
                 && !show_typing
+                && !show_pending_reset_divider
             {
                 let starters = [
                     (
@@ -6022,6 +6172,153 @@ pub fn render_direct_chat_stage(
             }
 
             stream.into_element()
+        })
+    };
+
+    // 2b. Streaming-isolated inline offer cards mounted directly below `stream_view`
+    //     inside the scroll container. Keyed on a memo that omits streaming text deltas
+    //     so accept & close/dismiss buttons never unmount between MouseDown and MouseUp.
+    let direct_offers_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let sent_ms = last_user_send_ms.get();
+            snapshot.with(|snap| {
+                let status = snap.statuses.iter().find(|s| s.bot.id == bot_id)?;
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let latest_user_ts_ms = latest_direct_user_message_ts_ms(&snap.direct_timeline);
+                let offers = visible_direct_inline_offers(
+                    &snap.direct_offers,
+                    active_session_id.as_ref(),
+                    latest_user_ts_ms,
+                    sent_ms,
+                );
+                Some(DirectOffersMemo {
+                    bot_id: status.bot.id.clone(),
+                    tile_color: status.bot.avatar.tile_color,
+                    offers,
+                    content_max_w: content_max_w_length(&snap.appearance),
+                    theme,
+                })
+            })
+        })
+    };
+
+    let direct_offers_view = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(memo) = direct_offers_memo.get() else {
+                return view().into_element();
+            };
+            if memo.offers.is_empty() {
+                return view().into_element();
+            }
+            let theme = memo.theme;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(memo.content_max_w)
+                .px(px(24.0))
+                .pb(px(18.0))
+                .gap(px(10.0));
+
+            for offer in memo.offers {
+                let offer_id = offer.offer_id.clone();
+                let offer_id_dismiss = offer.offer_id.clone();
+                let grant_project_id = offer
+                    .payload
+                    .get("projectId")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| ProjectId::parse(s).ok());
+                let b_accept = bridge.clone();
+                let b_dismiss = bridge.clone();
+                let bid_accept = memo.bot_id.clone();
+                let bid_dismiss = memo.bot_id.clone();
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .justify_start()
+                        .child(
+                            view()
+                                .flex_shrink(1.0)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_w(px(560.0))
+                                .p(px(14.0))
+                                .rounded(px(16.0))
+                                .bg(theme.surface_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .flex_row()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(4.0))
+                                        .child(
+                                            text(offer.title)
+                                                .min_w(px(0.0))
+                                                .whitespace_normal()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg),
+                                        )
+                                        .child(
+                                            text(offer.description)
+                                                .min_w(px(0.0))
+                                                .whitespace_normal()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.fg_muted),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .child(gradient_button(
+                                            offer.action_label,
+                                            None,
+                                            pal.grad_from,
+                                            pal.grad_to,
+                                            pal.bubble_fg,
+                                            false,
+                                            move || {
+                                                b_accept.send(BotSpaceCommand::AcceptOffer {
+                                                    bot_id: bid_accept.clone(),
+                                                    offer_id: offer_id.clone(),
+                                                    grant_project_id: grant_project_id.clone(),
+                                                })
+                                            },
+                                        ))
+                                        .child(icon_btn(
+                                            icons::x_mark(),
+                                            26.0,
+                                            12.0,
+                                            theme.fg_muted,
+                                            theme.surface_hover,
+                                            None,
+                                            move || {
+                                                b_dismiss.send(BotSpaceCommand::DismissOffer {
+                                                    bot_id: bid_dismiss.clone(),
+                                                    offer_id: offer_id_dismiss.clone(),
+                                                })
+                                            },
+                                        )),
+                                ),
+                        ),
+                );
+            }
+
+            col.into_element()
         })
     };
 
@@ -6285,7 +6582,8 @@ pub fn render_direct_chat_stage(
                         .iter()
                         .find(|s| s.bot.id == bot_id)
                         .is_some_and(|s| s.bot.paused);
-                    !filter_slash_commands(true, paused, generating, query, snap.locale).is_empty()
+                    let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
+                    !filter_slash_commands(true, paused, slash_busy, query, snap.locale).is_empty()
                 }
             });
             has_items.then_some(mode)
@@ -6406,8 +6704,9 @@ pub fn render_direct_chat_stage(
                             .iter()
                             .find(|s| s.bot.id == bot_id)
                             .is_some_and(|s| s.bot.paused);
+                        let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
                         let list =
-                            filter_slash_commands(true, paused, generating, &query, snap.locale);
+                            filter_slash_commands(true, paused, slash_busy, &query, snap.locale);
                         list.get(idx)
                             .or_else(|| list.first())
                             .map(|i| i.kind.clone())
@@ -7328,10 +7627,12 @@ pub fn render_direct_chat_stage(
                                             .iter()
                                             .find(|s| s.bot.id == bid_up)
                                             .is_some_and(|s| s.bot.paused);
+                                        let slash_busy =
+                                            is_direct_slash_busy(snap, &bid_up, generating);
                                         filter_slash_commands(
                                             true,
                                             paused,
-                                            generating,
+                                            slash_busy,
                                             query,
                                             snap.locale,
                                         )
@@ -7371,10 +7672,12 @@ pub fn render_direct_chat_stage(
                                             .iter()
                                             .find(|s| s.bot.id == bid_dn)
                                             .is_some_and(|s| s.bot.paused);
+                                        let slash_busy =
+                                            is_direct_slash_busy(snap, &bid_dn, generating);
                                         filter_slash_commands(
                                             true,
                                             paused,
-                                            generating,
+                                            slash_busy,
                                             query,
                                             snap.locale,
                                         )
@@ -7692,8 +7995,9 @@ pub fn render_direct_chat_stage(
                             }
                             ComposerPopoverMode::Slash { query } => {
                                 let generating = is_generating_memo.get();
+                                let slash_busy = is_direct_slash_busy(&snap, &bot.id, generating);
                                 let items = filter_slash_commands(
-                                    true, bot.paused, generating, &query, locale,
+                                    true, bot.paused, slash_busy, &query, locale,
                                 );
                                 if !items.is_empty() {
                                     let clamped = sel_idx.min(items.len().saturating_sub(1));
@@ -7744,7 +8048,8 @@ pub fn render_direct_chat_stage(
                         .w_full()
                         .min_w(px(0.0))
                         .items_center()
-                        .child(stream_view),
+                        .child(stream_view)
+                        .child(direct_offers_view),
                 ),
         )
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
@@ -7887,6 +8192,18 @@ pub fn render_room_chat_stage(
                 popover_dismissed_text.set(None);
                 popover_selected_idx.set(0);
                 stop_fn();
+                return;
+            }
+            if attachments.is_empty() && trimmed.eq_ignore_ascii_case("/reset") {
+                let locale = snapshot.with_untracked(|snap| snap.locale);
+                let message = room_reset_unsupported_error_message(locale).to_string();
+                composer_text.set(String::new());
+                popover_dismissed_text.set(None);
+                popover_selected_idx.set(0);
+                pending_outgoing.update(|state| {
+                    state.baseline_error = Some(message.clone());
+                });
+                bridge.send(BotSpaceCommand::ShowActionError { message });
                 return;
             }
             let full_text = if trimmed.is_empty() {
@@ -10626,6 +10943,13 @@ fn render_inline_bot_event_pill(
             ),
             true,
         ),
+        BotTimelineEventKind::ContextReset => (
+            icons::refresh_cw(),
+            locale
+                .tr("Context reset", "上下文已重置", "上下文已重設")
+                .to_string(),
+            false,
+        ),
     };
 
     let target_bot_id = event.bot_id.clone();
@@ -10691,6 +11015,187 @@ fn render_inline_bot_event_pill(
                         .text_color(theme.fg_muted),
                 ),
         )
+}
+
+fn direct_reset_busy_error_message(locale: BotSpaceLocale) -> &'static str {
+    locale.tr(
+        "Please use /stop to stop the current reply before resetting context.",
+        "请先使用 /stop 停止当前回复后再重置上下文。",
+        "請先使用 /stop 停止目前回覆後再重設上下文。",
+    )
+}
+
+fn room_reset_unsupported_error_message(locale: BotSpaceLocale) -> &'static str {
+    locale.tr(
+        "/reset is only available in direct Bot chats.",
+        "/reset 仅支持在 Bot 直聊中使用。",
+        "/reset 僅支援在 Bot 直聊中使用。",
+    )
+}
+
+fn has_direct_blocking_input(
+    timeline: &[TimelineItem],
+    status: Option<&BotStatusSnapshot>,
+    active_session_id: Option<&VibexSessionId>,
+) -> bool {
+    let elicitation_resolutions: HashMap<&str, &ElicitationResolution> = timeline
+        .iter()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::ElicitationResolution(res) => Some((res.request_id.as_str(), res)),
+            _ => None,
+        })
+        .collect();
+    let has_pending_elicitation = timeline.iter().any(|item| {
+        matches!(
+            &item.payload,
+            TimelinePayload::ElicitationRequest(req)
+                if req.status == vibex_core::ElicitationRequestStatus::Pending
+                    && !elicitation_resolutions.contains_key(req.id.as_str())
+        )
+    });
+    if has_pending_elicitation {
+        return true;
+    }
+    let resolved_ui_surfaces = resolve_session_ui_surfaces(timeline);
+    if resolved_ui_surfaces
+        .values()
+        .any(|surface| surface.is_blocking() && !surface.is_settled())
+    {
+        return true;
+    }
+    status.is_some_and(|st| {
+        st.needs_you.iter().any(|entry| {
+            entry.approval_request_id.is_some()
+                && active_session_id.is_none_or(|sid| &entry.session_id == sid)
+        })
+    })
+}
+
+fn is_direct_slash_busy(snap: &BotSpaceSnapshot, bot_id: &BotId, base_generating: bool) -> bool {
+    if base_generating {
+        return true;
+    }
+    let active_sid = snap.active_session_id_for(bot_id);
+    let status = snap.statuses.iter().find(|s| &s.bot.id == bot_id);
+    status.is_some_and(|st| snap.is_direct_session_busy_for_reset(bot_id, active_sid.as_ref(), st))
+        || has_direct_blocking_input(&snap.direct_timeline, status, active_sid.as_ref())
+}
+
+/// Renders a hairline context-reset boundary divider inside the direct chat
+/// stream. When `is_pending` is `true`, displays the pending lazy-reset message
+/// alongside a lightweight Undo action while `on_undo` is `Some` (or without
+/// Undo while the first post-reset send is optimistically in flight); when
+/// `false`, renders the static historical milestone without Undo.
+fn render_context_reset_divider(
+    is_pending: bool,
+    on_undo: Option<Rc<dyn Fn()>>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    let label = if is_pending {
+        locale.tr(
+            "Context will reset on next message",
+            "上下文将在下条消息重置",
+            "上下文將於下則訊息重設",
+        )
+    } else {
+        locale.tr("Context reset", "上下文已重置", "上下文已重設")
+    };
+    let line_color = if is_pending {
+        theme.border
+    } else {
+        theme.border_subtle
+    };
+    let label_color = if is_pending {
+        theme.fg_secondary
+    } else {
+        theme.fg_muted
+    };
+
+    let mut center = view()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(3.5))
+        .rounded_full()
+        .bg(if is_pending {
+            theme.surface_subtle
+        } else {
+            with_alpha(theme.surface_subtle, 0.0)
+        })
+        .border_1()
+        .border_color(if is_pending {
+            theme.border_subtle
+        } else {
+            with_alpha(theme.border_subtle, 0.0)
+        })
+        .child(
+            svg(icons::refresh_cw())
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(label_color),
+        )
+        .child(
+            text(label)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(11.0))
+                .font_weight(if is_pending {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(label_color),
+        );
+
+    if let Some(undo_cb) = on_undo {
+        center = center.child(
+            button()
+                .on_press(move || undo_cb())
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(3.5))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .active(|s| s.scale(0.97))
+                .child(
+                    svg(icons::undo_ccw())
+                        .size(px(10.5))
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    text(locale.tr("Undo", "撤销", "撤銷"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                ),
+        );
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .py(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(view().flex_1().h(px(1.0)).bg(line_color))
+        .child(center)
+        .child(view().flex_1().h(px(1.0)).bg(line_color))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13231,6 +13736,9 @@ mod tests {
                 action_label: "Authorize project".into(),
                 payload: serde_json::Value::Null,
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             });
             for idx in 0..8 {
                 snap.direct_timeline.push(make_item(
@@ -14542,6 +15050,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -14556,6 +15065,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
             ];
             let mut snap = BotSpaceSnapshot {
@@ -14886,5 +15396,1288 @@ mod tests {
         assert!(tree.has_text("Topics"));
         assert!(!history_open_flag.load(Ordering::SeqCst));
         assert!(!tree.has_text("Release checklist"));
+    }
+
+    #[test]
+    fn direct_chat_context_reset_slash_pending_undo_static_divider_and_busy_guard() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, AgentSessionState, BOT_TIMELINE_EVENT_CORRELATION_PREFIX,
+            BotAutonomyPreset, BotAvatar, BotExecutionPolicy, BotExpressionState,
+            BotHomeSessionSummary, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
+            SessionToolSettings, SystemNoticePayload, TimelineItem, TimelineItemId,
+            TimelinePayload, UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_reset_ui").unwrap();
+        let main_sid = VibexSessionId::parse("session_reset_main").unwrap();
+
+        #[derive(Clone, Copy)]
+        enum StageAction {
+            ComposerSlash,
+            PendingReset,
+            SendFailed,
+            CommittedReset,
+            Running,
+            NeedsInput,
+        }
+
+        thread_local! {
+            static BRIDGE_HOLDER: RefCell<Option<Arc<BotSpaceBridge>>> = const { RefCell::new(None) };
+            static BOT_ID_HOLDER: RefCell<Option<BotId>> = const { RefCell::new(None) };
+            static MAIN_SID_HOLDER: RefCell<Option<VibexSessionId>> = const { RefCell::new(None) };
+            static ACTION_HOLDER: RefCell<Option<StageAction>> = const { RefCell::new(None) };
+        }
+
+        let bot = BotRecord {
+            id: bot_id.clone(),
+            slug: "nova".into(),
+            name: "Nova".into(),
+            description: String::new(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(main_sid.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        let topic = BotHomeSessionSummary {
+            bot_id: bot_id.clone(),
+            session_id: main_sid.clone(),
+            is_home: true,
+            title: "Main".into(),
+            message_count: 1,
+            preview: Some("Hello".into()),
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            archived_at_ms: None,
+            pending_context_reset_at_ms: None,
+        };
+        let mut initial_snap = BotSpaceSnapshot {
+            left_sidebar_visible: true,
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            direct_home_sessions: vec![topic.clone()],
+            ..Default::default()
+        };
+        initial_snap.bot_topics.insert(bot_id.clone(), vec![topic]);
+        initial_snap
+            .selected_session_by_bot
+            .insert(bot_id.clone(), main_sid.clone());
+        initial_snap.statuses.push(BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        initial_snap.direct_timeline.push(make_item(
+            1,
+            1_000,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Hello before reset".into(),
+                ..Default::default()
+            }),
+        ));
+
+        let (bridge, mut rx) = BotSpaceBridge::new(initial_snap);
+        BRIDGE_HOLDER.with(|c| *c.borrow_mut() = Some(bridge.clone()));
+        BOT_ID_HOLDER.with(|c| *c.borrow_mut() = Some(bot_id.clone()));
+        MAIN_SID_HOLDER.with(|c| *c.borrow_mut() = Some(main_sid.clone()));
+
+        #[component]
+        fn ResetTestStage() -> impl IntoElement {
+            let bridge = BRIDGE_HOLDER.with(|c| c.borrow().clone().unwrap());
+            let bot_id = BOT_ID_HOLDER.with(|c| c.borrow().clone().unwrap());
+            let main_sid = MAIN_SID_HOLDER.with(|c| c.borrow().clone().unwrap());
+            let snapshot = signal(bridge.latest_snapshot());
+            let composer_text = signal(String::new());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+
+            let bid_act = bot_id.clone();
+            let sid_act = main_sid.clone();
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            let Some(act) = ACTION_HOLDER.with(|c| c.borrow_mut().take()) else {
+                                return;
+                            };
+                            match act {
+                                StageAction::ComposerSlash => {
+                                    composer_text.set("/res".to_string());
+                                }
+                                StageAction::PendingReset => {
+                                    snapshot.update(|s| {
+                                        for t in s.direct_home_sessions.iter_mut() {
+                                            t.pending_context_reset_at_ms = Some(5_000);
+                                        }
+                                        if let Some(list) = s.bot_topics.get_mut(&bid_act) {
+                                            for t in list.iter_mut() {
+                                                t.pending_context_reset_at_ms = Some(5_000);
+                                            }
+                                        }
+                                    });
+                                }
+                                StageAction::SendFailed => {
+                                    snapshot.update(|s| {
+                                        s.action_error =
+                                            Some("Simulated pre-dispatch failure".into());
+                                    });
+                                }
+                                StageAction::CommittedReset => {
+                                    snapshot.update(|s| {
+                                        s.action_error = None;
+                                        for t in s.direct_home_sessions.iter_mut() {
+                                            t.pending_context_reset_at_ms = None;
+                                        }
+                                        if let Some(list) = s.bot_topics.get_mut(&bid_act) {
+                                            for t in list.iter_mut() {
+                                                t.pending_context_reset_at_ms = None;
+                                            }
+                                        }
+                                        let payload = BotTimelineEventPayload {
+                                            kind: BotTimelineEventKind::ContextReset,
+                                            bot_id: Some(bid_act.clone()),
+                                            bot_name: Some("Nova".into()),
+                                            task_id: None,
+                                            title: None,
+                                            detail: None,
+                                            avatar: None,
+                                        };
+                                        s.direct_timeline.push(TimelineItem {
+                                            id: TimelineItemId::new(),
+                                            session_id: sid_act.clone(),
+                                            sequence: 2,
+                                            timestamp_ms: 6_000,
+                                            source: vibex_core::TimelineSource::System,
+                                            kind: vibex_core::TimelineItemKind::SystemNotice,
+                                            correlation_id: None,
+                                            provider_correlation_id: Some(format!(
+                                                "{BOT_TIMELINE_EVENT_CORRELATION_PREFIX}context_reset:1"
+                                            )),
+                                            redaction_state:
+                                                vibex_core::TimelineRedactionState::None,
+                                            execution_attribution: None,
+                                            payload_depth:
+                                                vibex_core::TimelinePayloadDepth::Detail,
+                                            payload: TimelinePayload::SystemNotice(
+                                                SystemNoticePayload {
+                                                    level: vibex_core::SystemNoticeLevel::Info,
+                                                    message: serde_json::to_string(&payload)
+                                                        .expect("encode payload"),
+                                                },
+                                            ),
+                                        });
+                                    });
+                                }
+                                StageAction::Running => {
+                                    snapshot.update(|s| {
+                                        s.direct_session_running = Some(true);
+                                        for t in s.direct_home_sessions.iter_mut() {
+                                            t.state = AgentSessionState::Running;
+                                        }
+                                        if let Some(list) = s.bot_topics.get_mut(&bid_act) {
+                                            for t in list.iter_mut() {
+                                                t.state = AgentSessionState::Running;
+                                            }
+                                        }
+                                    });
+                                    composer_text.set("/".to_string());
+                                }
+                                StageAction::NeedsInput => {
+                                    snapshot.update(|s| {
+                                        s.direct_session_running = Some(false);
+                                        for t in s.direct_home_sessions.iter_mut() {
+                                            t.state = AgentSessionState::NeedsInput;
+                                        }
+                                        if let Some(list) = s.bot_topics.get_mut(&bid_act) {
+                                            for t in list.iter_mut() {
+                                                t.state = AgentSessionState::NeedsInput;
+                                            }
+                                        }
+                                    });
+                                    composer_text.set("/".to_string());
+                                }
+                            }
+                        })
+                        .child(text("__apply_action__")),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[derive(Default)]
+        struct SimpleTree {
+            root: Option<NodeId>,
+            parents: HashMap<NodeId, NodeId>,
+            texts: HashMap<NodeId, String>,
+            pressable: HashSet<NodeId>,
+            input_id: Option<NodeId>,
+        }
+
+        impl SimpleTree {
+            fn apply(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..8 {
+                    let Some(batch) = core.commit() else {
+                        break;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Insert { parent, child, .. } => {
+                                if self.root.is_none() && !self.parents.contains_key(&parent) {
+                                    self.root = Some(parent);
+                                }
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
+                            MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.texts.remove(&id);
+                                self.pressable.remove(&id);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            MountItem::Create {
+                                id,
+                                kind: nsh_core::ViewKind::Input,
+                                ..
+                            } => {
+                                self.input_id = Some(id);
+                            }
+                            MountItem::Events { id, events } => {
+                                if events.contains(EventKind::Press) {
+                                    self.pressable.insert(id);
+                                } else {
+                                    self.pressable.remove(&id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn is_mounted(&self, id: NodeId) -> bool {
+                let Some(root) = self.root else {
+                    return false;
+                };
+                let mut cur = id;
+                for _ in 0..128 {
+                    if cur == root {
+                        return true;
+                    }
+                    let Some(&p) = self.parents.get(&cur) else {
+                        return false;
+                    };
+                    cur = p;
+                }
+                false
+            }
+
+            fn has_text(&self, needle: &str) -> bool {
+                self.texts
+                    .iter()
+                    .any(|(&id, txt)| self.is_mounted(id) && txt == needle)
+            }
+
+            fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let (&text_id, _) = self
+                    .texts
+                    .iter()
+                    .find(|&(&id, txt)| self.is_mounted(id) && txt == needle)?;
+                let mut cur = text_id;
+                for _ in 0..32 {
+                    if self.pressable.contains(&cur) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<ResetTestStage>(|| ());
+        core.mount_root(&root);
+        let mut tree = SimpleTree::default();
+        tree.apply(&mut core);
+
+        let action_btn = tree
+            .pressable_ancestor_of_text("__apply_action__")
+            .expect("action button mounted");
+        let input_id = tree.input_id.expect("composer input mounted");
+
+        // 1. Typing "/res" while idle opens slash popover containing "/reset" and clicking it
+        //    emits RequestDirectContextReset.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::ComposerSlash));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("/reset"));
+        assert!(tree.has_text("Reset context"));
+        let reset_row = tree
+            .pressable_ancestor_of_text("/reset")
+            .expect("/reset popover row should be pressable");
+        core.component_event(reset_row, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        let mut saw_request = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::RequestDirectContextReset {
+                bot_id: cmd_bid,
+                session_id: cmd_sid,
+            } = cmd
+            {
+                assert_eq!(cmd_bid, bot_id);
+                assert_eq!(cmd_sid, main_sid);
+                saw_request = true;
+            }
+        }
+        assert!(
+            saw_request,
+            "clicking /reset in slash popover must emit RequestDirectContextReset"
+        );
+
+        // 2. Pending reset renders pending divider with Undo button; clicking Undo emits
+        //    CancelDirectContextReset.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::PendingReset));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("Context will reset on next message"));
+        let undo_btn = tree
+            .pressable_ancestor_of_text("Undo")
+            .expect("pending reset divider must show Undo button");
+        core.component_event(undo_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        let mut saw_cancel = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::CancelDirectContextReset {
+                bot_id: cmd_bid,
+                session_id: cmd_sid,
+            } = cmd
+            {
+                assert_eq!(cmd_bid, bot_id);
+                assert_eq!(cmd_sid, main_sid);
+                saw_cancel = true;
+            }
+        }
+        assert!(
+            saw_cancel,
+            "clicking Undo on pending divider must emit CancelDirectContextReset"
+        );
+
+        // 2b. While the first post-reset message is optimistically in flight (can_undo == false
+        //     -> on_undo == None), the pending divider must keep the pending label instead of
+        //     flipping prematurely to "Context reset", and must hide Undo.
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "First message after reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        core.component_event(
+            input_id,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "First message after reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        let mut saw_optimistic_send = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::SendDirectMessage { text, .. } = cmd
+                && text == "First message after reset"
+            {
+                saw_optimistic_send = true;
+            }
+        }
+        assert!(
+            saw_optimistic_send,
+            "submitting first post-reset message must emit SendDirectMessage"
+        );
+        assert!(
+            tree.has_text("Context will reset on next message"),
+            "pending divider must keep pending copy while optimistic send is in flight"
+        );
+        assert!(
+            !tree.has_text("Context reset"),
+            "pending divider must not flip to static 'Context reset' before dispatch commits"
+        );
+        assert!(
+            !tree.has_text("Undo"),
+            "Undo button must be hidden while optimistic send is in flight"
+        );
+
+        // 2c. If pre-dispatch fails, optimistic state clears while pending reset remains intact,
+        //     keeping the same pending copy and restoring Undo without flashing.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::SendFailed));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("Context will reset on next message"));
+        assert!(!tree.has_text("Context reset"));
+        assert!(
+            tree.pressable_ancestor_of_text("Undo").is_some(),
+            "Undo button must reappear after pre-dispatch failure clears optimistic send"
+        );
+
+        // 3. Committed static ContextReset divider renders without Undo button.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::CommittedReset));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("Context reset"));
+        assert!(
+            !tree.has_text("Undo"),
+            "static committed ContextReset divider must not show Undo button"
+        );
+
+        // 4. While Running: slash menu hides /reset and direct typed /reset emits ShowActionError
+        //    telling the user to run /stop first.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::Running));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(
+            !tree.has_text("/reset"),
+            "slash menu must hide /reset while generating"
+        );
+        assert!(tree.has_text("/stop"));
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "/reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        core.component_event(
+            input_id,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "/reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        let mut saw_stop_hint = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                BotSpaceCommand::ShowActionError { message } => {
+                    assert!(
+                        message.contains("/stop"),
+                        "busy reset error must mention /stop, got: {message}"
+                    );
+                    saw_stop_hint = true;
+                }
+                BotSpaceCommand::RequestDirectContextReset { .. }
+                | BotSpaceCommand::EnqueueComposerMessage { .. }
+                | BotSpaceCommand::SendDirectMessage { .. } => {
+                    panic!("typing /reset while running must not reset or send/enqueue");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_stop_hint,
+            "typing /reset while running must show /stop hint"
+        );
+
+        // 5. While NeedsInput: slash menu hides /reset and typed /reset also shows /stop hint.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::NeedsInput));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(
+            !tree.has_text("/reset"),
+            "slash menu must hide /reset during NeedsInput"
+        );
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "/reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        core.component_event(
+            input_id,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "/reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        let mut saw_needs_input_hint = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::ShowActionError { message } = cmd {
+                assert!(message.contains("/stop"));
+                saw_needs_input_hint = true;
+            }
+        }
+        assert!(
+            saw_needs_input_hint,
+            "typing /reset during NeedsInput must show /stop hint"
+        );
+    }
+
+    #[test]
+    fn render_context_reset_divider_pending_without_undo_keeps_pending_label() {
+        use std::{collections::HashMap, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+
+        use crate::{
+            bridge::{BotSpaceLocale, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(20.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn PendingDividerWithoutUndo() -> impl IntoElement {
+            let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+            super::render_context_reset_divider(true, None, BotSpaceLocale::En, theme)
+        }
+
+        #[component]
+        fn CommittedDividerWithoutUndo() -> impl IntoElement {
+            let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+            super::render_context_reset_divider(false, None, BotSpaceLocale::En, theme)
+        }
+
+        let collect_texts = |root: Root| -> Vec<String> {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(640.0),
+                    height: Points(120.0),
+                },
+            );
+            core.mount_root(&root);
+            let mut texts: HashMap<NodeId, String> = HashMap::new();
+            for _ in 0..4 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Delete { id } => {
+                            texts.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            texts.into_values().collect()
+        };
+
+        let pending_texts = collect_texts(Root::new::<PendingDividerWithoutUndo>(|| ()));
+        assert!(
+            pending_texts
+                .iter()
+                .any(|t| t == "Context will reset on next message"),
+            "is_pending = true with on_undo = None must keep the pending copy, got: {pending_texts:?}"
+        );
+        assert!(
+            !pending_texts.iter().any(|t| t == "Context reset"),
+            "is_pending = true with on_undo = None must not render static 'Context reset', got: {pending_texts:?}"
+        );
+        assert!(
+            !pending_texts.iter().any(|t| t == "Undo"),
+            "on_undo = None must not render the Undo button, got: {pending_texts:?}"
+        );
+
+        let committed_texts = collect_texts(Root::new::<CommittedDividerWithoutUndo>(|| ()));
+        assert!(
+            committed_texts.iter().any(|t| t == "Context reset"),
+            "is_pending = false with on_undo = None must render static 'Context reset', got: {committed_texts:?}"
+        );
+        assert!(
+            !committed_texts
+                .iter()
+                .any(|t| t == "Context will reset on next message"),
+            "is_pending = false must not render pending copy, got: {committed_texts:?}"
+        );
+        assert!(
+            !committed_texts.iter().any(|t| t == "Undo"),
+            "committed divider must not render Undo button, got: {committed_texts:?}"
+        );
+    }
+
+    #[test]
+    fn room_chat_hides_and_rejects_reset_slash_command() {
+        use std::{cell::RefCell, collections::HashMap, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{BotId, BotRoomRecord, BotRoomReplyMode};
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let room_id = "room_reset_test".to_string();
+        let lead_bot = BotId::parse("bot_room_lead").unwrap();
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Room(room_id.clone()),
+            ..Default::default()
+        };
+        snap.rooms.push(BotRoomRecord {
+            id: room_id.clone(),
+            group_id: None,
+            title: "Design Review".into(),
+            lead_bot_id: lead_bot.clone(),
+            last_addressed_bot_id: None,
+            member_bot_ids: vec![lead_bot],
+            reply_mode: BotRoomReplyMode::MentionsOnly,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap);
+        thread_local! {
+            static ROOM_BRIDGE: RefCell<Option<Arc<BotSpaceBridge>>> = const { RefCell::new(None) };
+        }
+        ROOM_BRIDGE.with(|c| *c.borrow_mut() = Some(bridge));
+
+        #[component]
+        fn RoomResetTestStage() -> impl IntoElement {
+            let bridge = ROOM_BRIDGE.with(|c| c.borrow().clone().unwrap());
+            let snapshot = signal(bridge.latest_snapshot());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_room_chat_stage(
+                "room_reset_test".to_string(),
+                snapshot,
+                theme_memo,
+                bridge,
+                signal("/res".to_string()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<RoomResetTestStage>(|| ());
+        core.mount_root(&root);
+        let mut input_id: Option<NodeId> = None;
+        let mut texts = HashMap::<NodeId, String>::new();
+        for _ in 0..8 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Create {
+                        id,
+                        kind: nsh_core::ViewKind::Input,
+                        ..
+                    } => input_id = Some(id),
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !texts
+                .values()
+                .any(|t| t == "/reset" || t == "Reset context"),
+            "group room slash popover must never show /reset"
+        );
+
+        let id = input_id.expect("room composer input mounted");
+        core.component_event(
+            id,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "/reset".to_string(),
+                count: 1,
+            },
+        );
+        let mut saw_error = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                BotSpaceCommand::ShowActionError { message } => {
+                    assert!(message.contains("/reset"));
+                    saw_error = true;
+                }
+                BotSpaceCommand::SendRoomMessage { .. }
+                | BotSpaceCommand::EnqueueComposerMessage { .. } => {
+                    panic!("typing /reset in a group room must not send or enqueue a room message");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_error,
+            "typing /reset in a group room must emit ShowActionError"
+        );
+    }
+
+    #[test]
+    fn visible_direct_inline_offers_filters_dismissed_other_topic_and_superseded_offers() {
+        use super::visible_direct_inline_offers;
+        use vibex_core::BotOfferCard;
+
+        let topic_a = VibexSessionId::new();
+        let topic_b = VibexSessionId::new();
+        let make_offer =
+            |id: &str, kind: &str, accepted: bool, dismissed: bool, ts: i64, sid| BotOfferCard {
+                offer_id: id.to_string(),
+                kind: kind.to_string(),
+                title: format!("Offer {id}"),
+                description: "desc".to_string(),
+                action_label: "Run".to_string(),
+                payload: serde_json::json!({}),
+                accepted,
+                dismissed,
+                created_at_ms: ts,
+                session_id: sid,
+            };
+
+        let offers = vec![
+            make_offer(
+                "fresh",
+                "forge_default_branch_ci_fix",
+                false,
+                false,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "dismissed",
+                "forge_default_branch_ci_fix",
+                false,
+                true,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "accepted",
+                "forge_default_branch_ci_fix",
+                true,
+                false,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "auth",
+                "authorize_project",
+                false,
+                false,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "other_topic",
+                "forge_default_branch_ci_fix",
+                false,
+                false,
+                2_000,
+                Some(topic_b),
+            ),
+            make_offer(
+                "older_than_user_msg",
+                "forge_default_branch_ci_fix",
+                false,
+                false,
+                1_000,
+                Some(topic_a.clone()),
+            ),
+        ];
+
+        // Latest persisted user message is at 1500ms -> only `fresh` (2000ms) remains visible.
+        let visible = visible_direct_inline_offers(&offers, Some(&topic_a), 1_500, 0);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].offer_id, "fresh");
+
+        // After the user sends a new message at 2500ms, `fresh` is also retired from the chat tail.
+        let after_send = visible_direct_inline_offers(&offers, Some(&topic_a), 1_500, 2_500);
+        assert!(after_send.is_empty());
+    }
+
+    #[test]
+    fn autoscroll_stays_pinned_through_deferred_shrink_clamp_and_regrow_race() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        let mut st = AutoScrollState::new();
+        // Initial layout: viewport=500, content=1000 (overflow=500), currently at bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(500.0, 500.0, 1000.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 1. Next-frame deferred clamp after content shrinks (e.g. typing indicator removed
+        //    or phase reset): Frame N reports content=920 (overflow=420) while offset is still 500.
+        assert_eq!(
+            st.on_geometry_or_scroll(500.0, 500.0, 920.0),
+            AutoScrollAction::None
+        );
+        //    Frame N+1: nsh-core clamps offset downward to 420 with unchanged geometry.
+        assert_eq!(
+            st.on_geometry_or_scroll(420.0, 500.0, 920.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "deferred platform clamp on content shrink must NOT unpin"
+        );
+
+        // 2. Shrink-then-regrow race during active streaming:
+        //    Frame A: content dips to 860 (overflow=360) while offset is 420 -> clamp floor=360.
+        assert_eq!(
+            st.on_geometry_or_scroll(420.0, 500.0, 860.0),
+            AutoScrollAction::None
+        );
+        //    Frame B: next streaming token arrives before clamp fires, regrowing content to 1080 (overflow=580).
+        assert_eq!(
+            st.on_geometry_or_scroll(420.0, 500.0, 1080.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        //    Frame C: delayed clamp from Frame A lands at 360 -> must stay pinned AND immediately recover!
+        assert_eq!(
+            st.on_geometry_or_scroll(360.0, 500.0, 1080.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "delayed clamp after shrink-then-regrow race must recover back to bottom"
+        );
+
+        // Scroll settles at bottom 580.
+        assert_eq!(
+            st.on_geometry_or_scroll(580.0, 500.0, 1080.0),
+            AutoScrollAction::None
+        );
+
+        // 3. Next-frame deferred clamp after viewport grows (e.g. composer dock shrinks).
+        assert_eq!(
+            st.on_geometry_or_scroll(580.0, 540.0, 1080.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(540.0, 540.0, 1080.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "deferred platform clamp on viewport growth must NOT unpin"
+        );
+
+        // 4. Genuine user upward scroll afterward MUST still unpin immediately.
+        assert_eq!(
+            st.on_geometry_or_scroll(400.0, 540.0, 1080.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            !st.pinned_to_bottom,
+            "genuine user upward scroll must immediately unpin"
+        );
+    }
+
+    #[test]
+    fn direct_offer_card_dismiss_button_works_mid_stream_and_retires_after_send() {
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePhase, AgentSessionSafety, BotAutonomyPreset,
+            BotAvatar, BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig,
+            BotMemoryConfig, BotOfferCard, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, TimelineItemId, WorkspaceId,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::new();
+        let home_sid = VibexSessionId::new();
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "steward".into(),
+                name: "Steward".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(home_sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Working,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        let offer_id = "forge_default_branch_ci_fix:org/repo:run:101".to_string();
+        snap.direct_offers.push(BotOfferCard {
+            offer_id: offer_id.clone(),
+            kind: "forge_default_branch_ci_fix".into(),
+            title: "Investigate default-branch CI failure".into(),
+            description: "Run #101 failed on main".into(),
+            action_label: "Investigate & Open Fix PR".into(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 2_000,
+            session_id: Some(home_sid.clone()),
+        });
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        let pending_snap: Arc<std::sync::Mutex<Option<BotSpaceSnapshot>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        type OfferStageSetup = (
+            BotId,
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+            Arc<std::sync::Mutex<Option<BotSpaceSnapshot>>>,
+        );
+        thread_local! {
+            static OFFER_STAGE_SETUP: RefCell<Option<OfferStageSetup>> = const { RefCell::new(None) };
+        }
+        OFFER_STAGE_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), snap.clone(), bridge, pending_snap.clone()));
+        });
+
+        #[component]
+        fn OfferStageHarness() -> impl IntoElement {
+            let (bot_id, initial_snap, bridge, pending_snap) = OFFER_STAGE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("offer stage setup populated");
+            let snapshot = signal(initial_snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .on_press(move || {
+                    if let Some(next) = pending_snap.lock().unwrap().take() {
+                        snapshot.set(next);
+                    }
+                })
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    signal(None),
+                    quick_menu_open,
+                    runtime_menu_open,
+                    signal(false),
+                    signal(false),
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            FixedWidthTextEngine,
+            Size {
+                width: Points(720.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<OfferStageHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut mounted_views: Vec<NodeId> = Vec::new();
+        for _ in 0..4 {
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    } = item
+                    {
+                        mounted_views.push(id);
+                    }
+                }
+            }
+        }
+        let trigger_id = mounted_views[0];
+
+        // Push a streaming delta while the offer card is visible — the offer card's
+        // close button must remain mounted (not torn down) and still emit DismissOffer!
+        let mut streaming_snap = snap;
+        streaming_snap.revision = 5;
+        streaming_snap.direct_timeline.push(TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: home_sid.clone(),
+            sequence: 1,
+            timestamp_ms: 2_100,
+            source: TimelineSource::Agent,
+            kind: TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Summary,
+            payload: TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "Working on something else...".into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        });
+        *pending_snap.lock().unwrap() = Some(streaming_snap);
+        core.component_event(trigger_id, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let mut dismissed_cmd = None;
+        for id in mounted_views.into_iter().skip(1) {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            while let Ok(cmd) = rx.try_recv() {
+                if let BotSpaceCommand::DismissOffer {
+                    bot_id: cmd_bot,
+                    offer_id: cmd_offer,
+                } = cmd
+                {
+                    dismissed_cmd = Some((cmd_bot, cmd_offer));
+                }
+            }
+            if dismissed_cmd.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            dismissed_cmd,
+            Some((bot_id, offer_id)),
+            "clicking the offer card close button mid-stream must emit BotSpaceCommand::DismissOffer"
+        );
     }
 }

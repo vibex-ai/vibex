@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
     kind TEXT NOT NULL,
     external_ref TEXT,
     is_home INTEGER NOT NULL DEFAULT 0,
+    pending_context_reset_at_ms INTEGER,
+    context_reset_sequence INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY (bot_id, session_id)
 );
@@ -289,6 +291,9 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
     let has_im_target_bot = table_has_column(conn, "im_bindings", "target_bot_id")?;
     let has_sched_target = table_has_column(conn, "scheduled_tasks", "target_json")?;
     let has_room_reply_mode = table_has_column(conn, "bot_rooms", "reply_mode")?;
+    let has_session_pending_reset =
+        table_has_column(conn, "bot_sessions", "pending_context_reset_at_ms")?;
+    let has_session_reset_seq = table_has_column(conn, "bot_sessions", "context_reset_sequence")?;
 
     if migration_applied(conn, VERSION)?
         && bot_tables_present(conn)?
@@ -297,6 +302,8 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
         && has_im_target_bot
         && has_sched_target
         && has_room_reply_mode
+        && has_session_pending_reset
+        && has_session_reset_seq
     {
         return Ok(());
     }
@@ -367,6 +374,32 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
         .map_err(storage_err(
             "migration_apply_failed",
             "failed to add bot_rooms.reply_mode column",
+        ))?;
+    }
+    if !has_session_pending_reset
+        && table_exists(&tx, "bot_sessions")?
+        && !table_has_column(&tx, "bot_sessions", "pending_context_reset_at_ms")?
+    {
+        tx.execute(
+            "ALTER TABLE bot_sessions ADD COLUMN pending_context_reset_at_ms INTEGER",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add bot_sessions.pending_context_reset_at_ms column",
+        ))?;
+    }
+    if !has_session_reset_seq
+        && table_exists(&tx, "bot_sessions")?
+        && !table_has_column(&tx, "bot_sessions", "context_reset_sequence")?
+    {
+        tx.execute(
+            "ALTER TABLE bot_sessions ADD COLUMN context_reset_sequence INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add bot_sessions.context_reset_sequence column",
         ))?;
     }
 
@@ -987,6 +1020,7 @@ impl BotSessionRepository {
                         bs.bot_id,
                         bs.session_id,
                         bs.is_home,
+                        bs.pending_context_reset_at_ms,
                         bs.created_at_ms,
                         s.title,
                         s.state,
@@ -1042,6 +1076,7 @@ impl BotSessionRepository {
                     hl.bot_id,
                     hl.session_id,
                     hl.is_home,
+                    hl.pending_context_reset_at_ms,
                     hl.created_at_ms,
                     hl.title,
                     hl.state,
@@ -1066,6 +1101,8 @@ impl BotSessionRepository {
                 let bot_id = parse_id_sql(row.get("bot_id")?, BotId::parse)?;
                 let session_id = parse_id_sql(row.get("session_id")?, VibexSessionId::parse)?;
                 let is_home = row.get::<_, i64>("is_home")? != 0;
+                let pending_context_reset_at_ms: Option<i64> =
+                    row.get("pending_context_reset_at_ms")?;
                 let created_at_ms: i64 = row.get("created_at_ms")?;
                 let title: String = row.get("title")?;
                 let state: AgentSessionState = enum_from_db_sql(row.get::<_, String>("state")?)?;
@@ -1092,6 +1129,7 @@ impl BotSessionRepository {
                     created_at_ms,
                     updated_at_ms,
                     archived_at_ms,
+                    pending_context_reset_at_ms,
                 })
             })
             .map_err(storage_err(
@@ -1114,6 +1152,115 @@ impl BotSessionRepository {
                 .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
         });
         Ok(out)
+    }
+
+    /// Reads `(pending_context_reset_at_ms, context_reset_sequence)` for a Bot
+    /// session link. Returns `Ok(None)` for non-Bot sessions.
+    pub fn get_context_reset_state(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<(Option<i64>, i64)>> {
+        conn.query_row(
+            "SELECT pending_context_reset_at_ms, context_reset_sequence
+             FROM bot_sessions
+             WHERE session_id = ?1",
+            params![session_id.as_str()],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_session_context_reset_lookup_failed",
+            "failed to read bot session context reset state",
+        ))
+    }
+
+    /// Idempotently marks a Bot direct (`home`) session as pending context reset.
+    ///
+    /// Preserves the original `pending_context_reset_at_ms` timestamp if already
+    /// marked, returning the persisted timestamp (or `Ok(None)` if no matching
+    /// direct session row exists).
+    pub fn set_pending_context_reset(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        now_ms: i64,
+    ) -> VibexResult<Option<i64>> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_sessions
+                 SET pending_context_reset_at_ms = COALESCE(pending_context_reset_at_ms, ?3)
+                 WHERE bot_id = ?1 AND session_id = ?2 AND kind = 'home'",
+                params![bot_id.as_str(), session_id.as_str(), now_ms],
+            )
+            .map_err(storage_err(
+                "bot_session_set_pending_reset_failed",
+                "failed to persist pending context reset marker",
+            ))?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT pending_context_reset_at_ms
+             FROM bot_sessions
+             WHERE bot_id = ?1 AND session_id = ?2 AND kind = 'home'",
+            params![bot_id.as_str(), session_id.as_str()],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_session_context_reset_lookup_failed",
+            "failed to reload pending context reset marker",
+        ))
+        .map(Option::flatten)
+    }
+
+    /// Clears a pending context reset marker before the next message is sent
+    /// (Undo). Returns `true` when a pending marker was cleared.
+    pub fn clear_pending_context_reset(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_sessions
+                 SET pending_context_reset_at_ms = NULL
+                 WHERE bot_id = ?1
+                   AND session_id = ?2
+                   AND kind = 'home'
+                   AND pending_context_reset_at_ms IS NOT NULL",
+                params![bot_id.as_str(), session_id.as_str()],
+            )
+            .map_err(storage_err(
+                "bot_session_clear_pending_reset_failed",
+                "failed to clear pending context reset marker",
+            ))?;
+        Ok(updated > 0)
+    }
+
+    /// Consumes a pending context reset when the next turn is admitted, clearing
+    /// `pending_context_reset_at_ms` and advancing `context_reset_sequence` so
+    /// subsequent context bridges never replay pre-reset conversation history.
+    pub fn consume_pending_context_reset(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        reset_sequence: i64,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_sessions
+                 SET pending_context_reset_at_ms = NULL,
+                     context_reset_sequence = MAX(context_reset_sequence, ?2)
+                 WHERE session_id = ?1
+                   AND kind = 'home'
+                   AND pending_context_reset_at_ms IS NOT NULL",
+                params![session_id.as_str(), reset_sequence.max(0)],
+            )
+            .map_err(storage_err(
+                "bot_session_consume_pending_reset_failed",
+                "failed to consume pending context reset marker",
+            ))?;
+        Ok(updated > 0)
     }
 
     pub fn find_im_thread(
@@ -3353,6 +3500,199 @@ mod tests {
             BotSessionRepository::switch_home_session(&mut conn, &bot_a.id, &old_home.id)
                 .unwrap_err();
         assert_eq!(archived_err.code, "bot_archived");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_context_reset_persists_across_reopen_and_enforces_idempotency_and_floor() {
+        use crate::{SessionRepository, WorkspaceRepository};
+        use vibex_core::{
+            AgentId, AgentSession, AgentSessionSafety, AgentSessionState, ProjectId,
+            SessionToolSettings, SessionTransport, WorkspaceMode, WorkspaceRecord,
+        };
+
+        let now = unix_timestamp_ms();
+        let root = std::env::temp_dir().join(format!(
+            "vibex-db-bot-context-reset-test-{}",
+            VibexSessionId::new().as_str()
+        ));
+        let home_dir = root.join("bot-home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let db_path = root.join("vibex.db");
+
+        let open_db = || {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            crate::apply_migrations(&mut conn).unwrap();
+            conn
+        };
+
+        let make_session =
+            |project_id: &ProjectId, ws: &WorkspaceRecord, title: &str| AgentSession {
+                id: VibexSessionId::new(),
+                project_id: project_id.clone(),
+                workspace_id: ws.id.clone(),
+                workspace_root: ws.root_path.clone(),
+                workspace_mode: ws.mode,
+                agent_id: AgentId::parse("claude").unwrap(),
+                title: title.to_string(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                transport: SessionTransport::Acp,
+                terminal: None,
+            };
+
+        let mut bot = sample_bot("reset-bot");
+        let (home_session, side_topic, room_thread);
+
+        {
+            let conn = open_db();
+            let (project, ws) =
+                WorkspaceRepository::ensure(&conn, &home_dir, WorkspaceMode::CurrentCheckout)
+                    .unwrap();
+            home_session = make_session(&project.id, &ws, "Main Home");
+            side_topic = make_session(&project.id, &ws, "Side Topic");
+            room_thread = make_session(&project.id, &ws, "Group Room");
+            bot.home_workspace_id = ws.id.clone();
+            bot.home_session_id = Some(home_session.id.clone());
+            BotRepository::insert(&conn, &bot).unwrap();
+            for s in [&home_session, &side_topic, &room_thread] {
+                SessionRepository::insert(&conn, s).unwrap();
+            }
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: home_session.id.clone(),
+                    kind: BotSessionKind::Home,
+                    external_ref: None,
+                    is_home: true,
+                    created_at_ms: now,
+                },
+            )
+            .unwrap();
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: side_topic.id.clone(),
+                    kind: BotSessionKind::Home,
+                    external_ref: None,
+                    is_home: false,
+                    created_at_ms: now,
+                },
+            )
+            .unwrap();
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: room_thread.id.clone(),
+                    kind: BotSessionKind::Thread,
+                    external_ref: Some("bot_room:room-1".to_string()),
+                    is_home: false,
+                    created_at_ms: now,
+                },
+            )
+            .unwrap();
+
+            // Mark main home and side topic pending; idempotent repeat preserves original timestamp.
+            let first = BotSessionRepository::set_pending_context_reset(
+                &conn,
+                &bot.id,
+                &home_session.id,
+                10_000,
+            )
+            .unwrap();
+            assert_eq!(first, Some(10_000));
+            let repeat = BotSessionRepository::set_pending_context_reset(
+                &conn,
+                &bot.id,
+                &home_session.id,
+                20_000,
+            )
+            .unwrap();
+            assert_eq!(repeat, Some(10_000));
+
+            let side_ts = BotSessionRepository::set_pending_context_reset(
+                &conn,
+                &bot.id,
+                &side_topic.id,
+                15_000,
+            )
+            .unwrap();
+            assert_eq!(side_ts, Some(15_000));
+
+            // Group room Thread session is not eligible for direct context reset.
+            let room_ts = BotSessionRepository::set_pending_context_reset(
+                &conn,
+                &bot.id,
+                &room_thread.id,
+                16_000,
+            )
+            .unwrap();
+            assert_eq!(room_ts, None);
+        }
+
+        // Reopen DB to verify persistence across restarts.
+        {
+            let conn = open_db();
+            assert_eq!(
+                BotSessionRepository::get_context_reset_state(&conn, &home_session.id).unwrap(),
+                Some((Some(10_000), 0))
+            );
+            assert_eq!(
+                BotSessionRepository::get_context_reset_state(&conn, &side_topic.id).unwrap(),
+                Some((Some(15_000), 0))
+            );
+            let summaries =
+                BotSessionRepository::list_home_session_summaries(&conn, &bot.id).unwrap();
+            let home_summary = summaries
+                .iter()
+                .find(|s| s.session_id == home_session.id)
+                .unwrap();
+            assert_eq!(home_summary.pending_context_reset_at_ms, Some(10_000));
+            let side_summary = summaries
+                .iter()
+                .find(|s| s.session_id == side_topic.id)
+                .unwrap();
+            assert_eq!(side_summary.pending_context_reset_at_ms, Some(15_000));
+
+            // Undo side topic clears marker once; second undo returns false.
+            assert!(
+                BotSessionRepository::clear_pending_context_reset(&conn, &bot.id, &side_topic.id)
+                    .unwrap()
+            );
+            assert!(
+                !BotSessionRepository::clear_pending_context_reset(&conn, &bot.id, &side_topic.id)
+                    .unwrap()
+            );
+            assert_eq!(
+                BotSessionRepository::get_context_reset_state(&conn, &side_topic.id).unwrap(),
+                Some((None, 0))
+            );
+
+            // Consume main home reset advances floor sequence monotonically and clears pending flag.
+            assert!(
+                BotSessionRepository::consume_pending_context_reset(&conn, &home_session.id, 12)
+                    .unwrap()
+            );
+            assert!(
+                !BotSessionRepository::consume_pending_context_reset(&conn, &home_session.id, 15)
+                    .unwrap()
+            );
+            assert_eq!(
+                BotSessionRepository::get_context_reset_state(&conn, &home_session.id).unwrap(),
+                Some((None, 12))
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

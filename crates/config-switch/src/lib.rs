@@ -91,9 +91,10 @@ pub mod program_resolution;
 mod provider_projection;
 pub use model_gateway::*;
 pub use program_resolution::{
-    ResolvedAgentProgram, classify_cli_install_method, host_shell_search_paths,
-    is_macos_gui_app_binary, resolve_agent_program, resolve_codex_native_binary,
-    resolve_user_native_cli_path, set_host_shell_search_paths,
+    ResolvedAgentProgram, classify_cli_install_method, host_shell_env_var, host_shell_env_vars,
+    host_shell_search_paths, is_macos_gui_app_binary, resolve_agent_program,
+    resolve_codex_native_binary, resolve_user_native_cli_path, set_host_shell_env_vars,
+    set_host_shell_search_paths,
 };
 pub use provider_projection::*;
 pub mod secrets;
@@ -5183,10 +5184,13 @@ fn apply_bridge_env_to_acp_config(
 ) {
     // Clear managed bridge override keys before re-applying so switching away
     // from `UserCliWithManagedAdapter` (for example to `PreferManaged`) drops
-    // stale `CLAUDE_CODE_EXECUTABLE` bindings cleanly.
-    config
-        .env
-        .retain(|reference| reference.key.trim() != "CLAUDE_CODE_EXECUTABLE");
+    // stale `CLAUDE_CODE_EXECUTABLE` and `CODEX_PATH` bindings cleanly.
+    config.env.retain(|reference| {
+        !matches!(
+            reference.key.trim(),
+            "CLAUDE_CODE_EXECUTABLE" | "CODEX_PATH"
+        )
+    });
     for (key, value) in extra_env {
         config
             .env

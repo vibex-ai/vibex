@@ -41,6 +41,7 @@ impl AgentManager {
         if let Some(child) = fenced.child_session_id.clone() {
             sessions.entry(child).or_default();
         }
+        let mut interrupted_any = false;
         for (session, ids) in sessions {
             let coordinator = self.message_submission_coordinator();
             let _dispatch_guard = match coordinator {
@@ -78,18 +79,24 @@ impl AgentManager {
                 let mut conn = self.open_migrated()?;
                 self.cancel_pending_user_input_requests(&mut conn, &session, "task_cancelled")?
             };
-            if let Some(execution) = admitted
-                && let Err(error) = self
+            if let Some(execution) = admitted {
+                match self
                     .interrupt_captured_execution(&session, &execution)
                     .await
-            {
-                transition_delegation(
-                    &self.open_migrated()?,
-                    &fenced.id,
-                    DelegationTaskPhase::Cancelling,
-                    Some("Waiting for the execution to stop"),
-                    Some(&error.code),
-                )?;
+                {
+                    Ok(()) => {
+                        interrupted_any = true;
+                    }
+                    Err(error) => {
+                        transition_delegation(
+                            &self.open_migrated()?,
+                            &fenced.id,
+                            DelegationTaskPhase::Cancelling,
+                            Some("Waiting for the execution to stop"),
+                            Some(&error.code),
+                        )?;
+                    }
+                }
             }
             // Answer the native callback the cleared card was raised from, so
             // the provider stops waiting on a decision that can no longer
@@ -104,6 +111,43 @@ impl AgentManager {
             if let Some(settled) = self.client_session_snapshot(&conn, &session)? {
                 self.publish_root_session_update(&conn, settled);
             }
+        }
+        // Synchronously reconcile any captured execution whose durable
+        // `MessageSubmission` has already reached a terminal state (e.g.
+        // queued submissions fenced to `cancelled` or a turn that already
+        // finished unwinding), instead of leaving the task wedged in
+        // `cancelling` waiting on a detached observer.
+        let reconcile_once = || -> VibexResult<bool> {
+            let executions = VibexUseCancellationRepository::executions_for_task(
+                &self.open_migrated()?,
+                &fenced.id,
+            )?;
+            let mut has_unsettled = false;
+            for execution in executions {
+                if !execution.is_settled() {
+                    let settled_now =
+                        self.reconcile_terminal_submission_execution(&execution.id)?;
+                    if !settled_now {
+                        has_unsettled = true;
+                    }
+                }
+            }
+            Ok(has_unsettled)
+        };
+        if reconcile_once()? && interrupted_any {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while tokio::time::Instant::now() < deadline {
+                let notified = self.execution_progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !reconcile_once()? {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let _ =
+                    tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+            }
+            let _ = reconcile_once()?;
         }
         // The provider's interrupt acknowledgement is not prompt completion.
         // Only settled, unambiguous execution facts may close the cancellation.
@@ -167,6 +211,8 @@ impl AgentManager {
                 binding,
                 capabilities,
             })
-            .await
+            .await?;
+        let _ = self.session_interrupts.send(session_id.clone());
+        Ok(())
     }
 }

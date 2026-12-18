@@ -13,9 +13,14 @@ use vibex_core::{
 use vibex_db::AgentManagedInstallationRecord;
 
 static HOST_SHELL_SEARCH_PATHS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+static HOST_SHELL_ENV_VARS: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
 
 fn host_shell_paths_lock() -> &'static RwLock<Vec<PathBuf>> {
     HOST_SHELL_SEARCH_PATHS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn host_shell_env_vars_lock() -> &'static RwLock<BTreeMap<String, String>> {
+    HOST_SHELL_ENV_VARS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
 /// Registers additional executable search directories captured from the user's
@@ -33,6 +38,42 @@ pub fn host_shell_search_paths() -> Vec<PathBuf> {
         .read()
         .map(|guard| guard.clone())
         .unwrap_or_default()
+}
+
+/// Registers sanitized environment variables captured from the user's login
+/// shell so GUI-launched Agent subprocesses inherit native CLI settings such as
+/// `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, gateway base URLs, and proxy settings.
+pub fn set_host_shell_env_vars(vars: BTreeMap<String, String>) {
+    if let Ok(mut guard) = host_shell_env_vars_lock().write() {
+        *guard = vars;
+    }
+}
+
+/// Returns the currently registered login-shell environment variables.
+pub fn host_shell_env_vars() -> BTreeMap<String, String> {
+    host_shell_env_vars_lock()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+/// Looks up one variable from the registered login-shell environment.
+pub fn host_shell_env_var(key: &str) -> Option<String> {
+    let guard = host_shell_env_vars_lock().read().ok()?;
+    if let Some(value) = guard.get(key) {
+        return Some(value.clone());
+    }
+    #[cfg(windows)]
+    {
+        guard
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.clone())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Effective program selection produced by arbitrating `AgentProgramPreference`
@@ -707,9 +748,10 @@ where
                 resolve_user_native_cli_with_resolver(&definition.id, managed_root, resolve_bin);
             let user_adapter = resolve_user_acp_command(definition, managed_root, resolve_bin);
             let is_claude = definition.id.as_str() == "claude";
+            let is_codex = definition.id.as_str() == "codex";
 
             if let Some((cli_path, cli_install_method)) = user_cli {
-                let effective_cli_path = if definition.id.as_str() == "codex" {
+                let effective_cli_path = if is_codex {
                     resolve_codex_native_binary(Path::new(&cli_path))
                         .map(|path| path.to_string_lossy().to_string())
                         .unwrap_or(cli_path)
@@ -724,6 +766,8 @@ where
                             "CLAUDE_CODE_EXECUTABLE".to_string(),
                             effective_cli_path.clone(),
                         );
+                    } else if is_codex {
+                        extra_env.insert("CODEX_PATH".to_string(), effective_cli_path.clone());
                     }
                     let adapter_path = managed_cmd.command.clone();
                     return ResolvedAgentProgram {
@@ -747,6 +791,8 @@ where
                             "CLAUDE_CODE_EXECUTABLE".to_string(),
                             effective_cli_path.clone(),
                         );
+                    } else if is_codex {
+                        extra_env.insert("CODEX_PATH".to_string(), effective_cli_path.clone());
                     }
                     let binary_path = adapter_cmd.command.clone();
                     return ResolvedAgentProgram {
@@ -986,6 +1032,38 @@ mod tests {
                     "/home/user/.vibex/agents/claude/0.26.1/node_modules/.bin/claude-agent-acp"
                         .to_string(),
                 adapter_version: Some("0.26.1".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn class_b_codex_bridges_user_cli_via_codex_path() {
+        let codex = def("codex");
+        let managed = managed_record(
+            "codex",
+            "/home/user/.vibex/agents/codex/2.16.0/node_modules/.bin/codex-acp",
+            &[],
+            "2.16.0",
+            "/home/user/.vibex/agents/codex/2.16.0",
+        );
+
+        let bridged = resolve_agent_program_with_resolver(&codex, None, Some(&managed), |bin| {
+            (bin == "codex").then(|| "/usr/local/bin/codex".to_string())
+        });
+        assert_eq!(bridged.command, managed.command);
+        assert_eq!(
+            bridged.extra_env.get("CODEX_PATH").map(String::as_str),
+            Some("/usr/local/bin/codex")
+        );
+        assert_eq!(
+            bridged.origin,
+            ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                cli_path: "/usr/local/bin/codex".to_string(),
+                cli_version: None,
+                cli_install_method: CliInstallMethod::SystemPath,
+                adapter_path: "/home/user/.vibex/agents/codex/2.16.0/node_modules/.bin/codex-acp"
+                    .to_string(),
+                adapter_version: Some("2.16.0".to_string()),
             }
         );
     }

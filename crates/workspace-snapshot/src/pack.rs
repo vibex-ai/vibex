@@ -67,6 +67,11 @@ pub struct PackOptions {
     /// Runtime temp directory holding `vibex-snapshot-<id>.git` staging repos.
     pub staging_root: PathBuf,
     pub secret_scan: bool,
+    /// Pack only the worktree that contains `workspace_root`, as the
+    /// snapshot's primary root, and no other worktree of the repository. A
+    /// compute job ships exactly the session's checkout; requires
+    /// `gitMode: none`, since a lone worktree's history cannot be rebuilt.
+    pub single_root: bool,
 }
 
 impl PackOptions {
@@ -82,6 +87,7 @@ impl PackOptions {
             prerequisites: Vec::new(),
             staging_root: staging_root.into(),
             secret_scan: true,
+            single_root: false,
         }
     }
 }
@@ -356,9 +362,33 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
         });
     }
     let include = &options.selection.include_roots;
+    if options.single_root && options.selection.git_mode != SnapshotGitMode::None {
+        return Err(VibexError::validation(
+            "snapshot_selection_invalid",
+            "a single-root snapshot carries no git history",
+        ));
+    }
     let mut roots = Vec::new();
     for (index, worktree) in worktrees.into_iter().enumerate() {
         let dir = PathBuf::from(native_path_string(&worktree.path));
+        if options.single_root {
+            if !same_path(&dir, toplevel) {
+                continue;
+            }
+            roots.push(RootInfo {
+                root: SnapshotRoot {
+                    root_id: PRIMARY_ROOT_ID.to_string(),
+                    kind: SnapshotRootKind::Primary,
+                    path: dir.to_string_lossy().into_owned(),
+                    branch: None,
+                    head: None,
+                    managed_worktree_name: None,
+                },
+                dir,
+                locked: worktree.locked,
+            });
+            break;
+        }
         let root_id = if index == 0 {
             PRIMARY_ROOT_ID.to_string()
         } else {

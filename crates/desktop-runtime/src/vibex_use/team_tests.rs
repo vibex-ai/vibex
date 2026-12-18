@@ -1879,3 +1879,357 @@ async fn project_session_cannot_mention_or_gain_scope_over_bot_session() {
     assert!(!scope.can_read_content());
     assert_eq!(scope, VibexUseScope::ReadOnly);
 }
+
+#[tokio::test]
+async fn vibex_interrupt_falls_back_to_active_session_turn_without_execution_record() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vibex_agent::{
+        AgentProvider, ProviderCreateRequest, ProviderEvent, ProviderSessionHandle,
+        ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
+    };
+    use vibex_core::{
+        AcpAdapterId, AgentRuntimeRouteKey, BindingState, ContinueAgentTurnRequest,
+        NativeStateHomeId, ProviderBinding, ProviderCapabilities, ProviderKind, ProviderProfileId,
+        RuntimeBinding, RuntimeBindingId, SessionRuntimeConfigState, SessionRuntimeSelection,
+        TimelinePayload, TimelineRedactionState, TimelineSource, TransportKind, UserMessagePayload,
+    };
+    use vibex_db::{
+        AgentSessionRuntimeRepository, ProviderProfileRepository, SessionRepository,
+        TimelineRepository, open_database,
+    };
+
+    struct BlockingContinueProvider {
+        identity: ProviderTurnExecutionIdentity,
+        turn_started: Arc<tokio::sync::Notify>,
+        interrupted: Arc<tokio::sync::Notify>,
+        interrupt_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for BlockingContinueProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Acp
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            let mut capabilities =
+                ProviderCapabilities::conservative(ProviderKind::Acp, "vibex-interrupt-fallback");
+            capabilities.interrupt = true;
+            capabilities
+        }
+
+        async fn create_session(
+            &self,
+            _request: ProviderCreateRequest,
+        ) -> VibexResult<ProviderSessionHandle> {
+            unreachable!("binding is pre-seeded in test")
+        }
+
+        async fn resume_session(
+            &self,
+            binding: ProviderBinding,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding,
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn prepare_turn_execution(
+            &self,
+            _handle: &ProviderSessionHandle,
+            _request: &ProviderTurnRequest,
+        ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+            Ok(Some(self.identity.clone()))
+        }
+
+        async fn send_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            _request: ProviderTurnRequest,
+        ) -> VibexResult<ProviderTurnResult> {
+            self.turn_started.notify_one();
+            self.interrupted.notified().await;
+            Ok(ProviderTurnResult {
+                stop_reason: Some("cancelled".to_string()),
+                events: vec![ProviderEvent::provider(TimelinePayload::SystemNotice(
+                    vibex_core::SystemNoticePayload {
+                        level: vibex_core::SystemNoticeLevel::Info,
+                        message: "ACP turn stopped: cancelled".to_string(),
+                    },
+                ))],
+                binding_update: None,
+                completed: false,
+            })
+        }
+
+        async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+            self.interrupt_calls.fetch_add(1, Ordering::SeqCst);
+            self.interrupted.notify_waiters();
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("interrupt-fallback.db");
+    let mut manager = AgentManager::new(&db_path).unwrap();
+    let agent_id = AgentId::parse("interrupt-fallback-agent").unwrap();
+    let adapter_id = AcpAdapterId::parse("interrupt-fallback-acp").unwrap();
+    let provider_profile_id =
+        ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string()).unwrap();
+
+    let (parent, child, outsider, binding_id) = {
+        let mut conn = open_database(&db_path).unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, directory.path(), WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let make_session = |title: &str| {
+            let now = unix_timestamp_ms();
+            let session = AgentSession {
+                id: VibexSessionId::new(),
+                title: title.to_string(),
+                project_id: project.id.clone(),
+                workspace_id: workspace.id.clone(),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: agent_id.clone(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            };
+            SessionRepository::insert(&conn, &session).unwrap();
+            session
+        };
+        let parent = make_session("Parent");
+        let child = make_session("Child");
+        let outsider = make_session("Outsider");
+        SessionOwnershipRepository::upsert(&conn, &child.id, &parent.id, None).unwrap();
+
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id,
+            "interrupt-fallback-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: child.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "interrupt-fallback-acp@1".to_string(),
+            native_session_id: Some("native-interrupt-fallback".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "interrupt-fallback-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        TimelineRepository::append(
+            &mut conn,
+            &child.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "prior incomplete turn".to_string(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        (parent, child, outsider, binding.binding_id)
+    };
+
+    let turn_started = Arc::new(tokio::sync::Notify::new());
+    let interrupted = Arc::new(tokio::sync::Notify::new());
+    let interrupt_calls = Arc::new(AtomicUsize::new(0));
+    manager
+        .register_runtime(
+            AgentRuntimeRouteKey {
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                adapter_id,
+            },
+            Arc::new(BlockingContinueProvider {
+                identity: ProviderTurnExecutionIdentity {
+                    binding_id,
+                    activation_generation: 0,
+                    model_id: Some("interrupt-fallback-model".to_string()),
+                },
+                turn_started: turn_started.clone(),
+                interrupted: interrupted.clone(),
+                interrupt_calls: interrupt_calls.clone(),
+            }),
+        )
+        .unwrap();
+    let manager = Arc::new(manager);
+    let catalog = Arc::new(RuntimeOptionCatalogService::new(
+        manager.clone(),
+        ProviderConfigService::new(&db_path),
+    ));
+    let service = VibexUseService::new(
+        &db_path,
+        "team-test",
+        manager.clone(),
+        catalog,
+        SessionGroupPresentationBridge::new(),
+        SidebarOrganizationBridge::new(),
+        1,
+    );
+
+    let mut session_interrupts = manager.subscribe_session_interrupts();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        manager.continue_turn_until_dispatched(ContinueAgentTurnRequest {
+            session_id: child.id.clone(),
+            correlation_id: None,
+        }),
+    )
+    .await
+    .expect("continue_turn should start")
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), turn_started.notified())
+        .await
+        .expect("continue_turn provider call should be active");
+    assert!(manager.session_turn_in_flight(&child.id));
+    assert!(
+        vibex_db::VibexUseInterruptRepository::current_execution(
+            &service.open().unwrap(),
+            &child.id,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // 1. Unauthorized caller is still rejected before touching the active turn.
+    let outsider_actor = VibexUseActor::new("team-test", outsider.id.clone(), 1);
+    let unauth_err = service
+        .interrupt(
+            &outsider_actor,
+            &serde_json::json!({
+                "sessionRef": VibexUseRef::session(&child.id).as_uri(),
+                "idempotencyKey": "outsider-interrupt",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unauth_err.code, use_codes::NOT_FOUND_OR_NOT_AUTHORIZED);
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Explicit expectedExecutionRef mismatch still fails with CONTROLLER_CHANGED.
+    let parent_actor = VibexUseActor::new("team-test", parent.id.clone(), 1);
+    let expected_err = service
+        .interrupt(
+            &parent_actor,
+            &serde_json::json!({
+                "sessionRef": VibexUseRef::session(&child.id).as_uri(),
+                "expectedExecutionRef": VibexUseRef::execution(&VibexExecutionId::new()).as_uri(),
+                "idempotencyKey": "mismatched-expected-execution",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(expected_err.code, use_codes::CONTROLLER_CHANGED);
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Authorized interrupt without an execution record falls back to stopping
+    //    the active session turn and broadcasts a session interrupt.
+    let fallback_request = serde_json::json!({
+        "sessionRef": VibexUseRef::session(&child.id).as_uri(),
+        "idempotencyKey": "interrupt-active-continue-turn",
+    });
+    let accepted = service
+        .interrupt(&parent_actor, &fallback_request)
+        .await
+        .unwrap();
+    assert_eq!(accepted["status"], "accepted");
+    assert!(accepted["executionRef"].is_null());
+    assert_eq!(
+        accepted["message"],
+        "interrupt requested for the active session turn"
+    );
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+
+    let interrupted_session_id =
+        tokio::time::timeout(std::time::Duration::from_secs(2), session_interrupts.recv())
+            .await
+            .expect("session interrupt broadcast should fire")
+            .unwrap();
+    assert_eq!(interrupted_session_id, child.id);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let state = SessionRepository::get(&service.open().unwrap(), &child.id)
+            .unwrap()
+            .unwrap()
+            .state;
+        if state == AgentSessionState::Idle && !manager.session_turn_in_flight(&child.id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "interrupted continue_turn should settle back to Idle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // 4. Idempotent replay succeeds without re-invoking provider.interrupt.
+    let replayed = service
+        .interrupt(&parent_actor, &fallback_request)
+        .await
+        .unwrap();
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+
+    // 5. Once Idle with no active execution or turn, a fresh interrupt remains a noop.
+    let idle_noop = service
+        .interrupt(
+            &parent_actor,
+            &serde_json::json!({
+                "sessionRef": VibexUseRef::session(&child.id).as_uri(),
+                "idempotencyKey": "interrupt-after-idle",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idle_noop["status"], "accepted");
+    assert!(idle_noop["executionRef"].is_null());
+    assert_eq!(
+        idle_noop["message"],
+        "there is no active execution to interrupt"
+    );
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+}

@@ -839,8 +839,14 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         };
         let baseline = ((pill_height - font_size) * 0.5) + font_size * 0.80;
 
-        let start = node.source_range().map(|range| range.start).unwrap_or(0);
-        let id = SharedString::from(format!("inline-token:{start}:{}:{label}", kind.as_str()));
+        let range_key = match node.source_range() {
+            Some(range) => format!("{}-{}", range.start, range.end),
+            None => format!("node-{:x}", std::ptr::from_ref(node) as usize),
+        };
+        let id = SharedString::from(format!(
+            "inline-token:{range_key}:{}:{label}",
+            kind.as_str()
+        ));
         let tooltip_label = inline_token_tooltip(kind, &label, self.locale);
         let aria_label = tooltip_label.clone();
         let hover_bg = color.opacity(0.13);

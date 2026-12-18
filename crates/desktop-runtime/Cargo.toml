@@ -61,11 +61,13 @@ vibex-relay = { path = "../relay" }
 vibex-remote = { path = "../remote" }
 vibex-terminal = { path = "../terminal" }
 vibex-terminal-ui = { path = "../vibex-terminal-ui" }
+vibex-workspace-snapshot = { path = "../workspace-snapshot" }
 webpki-root-certs.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+vibex-remote-client = { path = "../vibex-remote-client" }
 
 [[bin]]
 name = "vibex-home-lock-probe"

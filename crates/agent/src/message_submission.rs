@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -7,18 +7,18 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 use tokio::time::sleep;
 use vibex_core::{
-    AgentSessionRuntimeSelectionState, GetMessageSubmissionRequest, MessageSubmissionId,
-    MessageSubmissionLiveEvent, MessageSubmissionState, MessageSubmissionStatus,
-    PendingMessageSubmission, RuntimeLeaseRole, RuntimeSelectionActionableError,
-    RuntimeSelectionInteraction, RuntimeSwitchId, RuntimeSwitchPolicy, RuntimeSwitchStatus,
-    SendAgentMessageRequest, SessionRuntimeSelection, SessionRuntimeSelectionStatus,
-    SetDesiredAgentSessionRuntimeRequest, SwitchAgentSessionRuntimeRequest,
-    SwitchAgentSessionRuntimeResponse, TimelineItem, TimelinePayload, VibexError, VibexResult,
-    VibexSessionId, unix_timestamp_ms,
+    AgentSessionRuntimeSelectionState, AgentSessionState, GetMessageSubmissionRequest,
+    MessageSubmissionId, MessageSubmissionLiveEvent, MessageSubmissionState,
+    MessageSubmissionStatus, PendingMessageSubmission, RuntimeLeaseRole,
+    RuntimeSelectionActionableError, RuntimeSelectionInteraction, RuntimeSwitchId,
+    RuntimeSwitchPolicy, RuntimeSwitchStatus, SendAgentMessageRequest, SessionRuntimeSelection,
+    SessionRuntimeSelectionStatus, SetDesiredAgentSessionRuntimeRequest,
+    SwitchAgentSessionRuntimeRequest, SwitchAgentSessionRuntimeResponse, TimelineItem,
+    TimelinePayload, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::{
-    MessageSubmissionRecord, MessageSubmissionRepository, RuntimeSwitchRepository,
-    TimelineRepository, apply_migrations, open_database,
+    DbConnection, MessageSubmissionRecord, MessageSubmissionRepository, RuntimeSwitchRepository,
+    SessionRepository, TimelineRepository, apply_migrations, open_database,
 };
 
 use crate::manager::AgentManager;
@@ -56,7 +56,8 @@ enum PersistedDispatchResult {
         error_code: String,
         items: Vec<TimelineItem>,
     },
-    Unknown,
+    NotPersisted,
+    Ambiguous,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +197,22 @@ pub trait MessageDispatchExecutor: Send + Sync {
     /// Auto-dismisses any blocking UI surfaces waiting for user input on the
     /// session before a new human message is enqueued.
     fn dismiss_waiting_ui_surfaces(&self, _session_id: &VibexSessionId, _reason: &str) {}
+
+    /// Returns whether a live turn (such as `continue_turn` or a direct
+    /// prompt outside this queue) is currently active on `session_id`.
+    fn has_blocking_active_turn(&self, _session_id: &VibexSessionId) -> bool {
+        false
+    }
+
+    /// Waits up to `max_wait` for any blocking active turn on `session_id` to
+    /// settle. Returns `true` once no active turn is in flight.
+    async fn wait_for_blocking_active_turn(
+        &self,
+        _session_id: &VibexSessionId,
+        _max_wait: Duration,
+    ) -> bool {
+        true
+    }
 }
 
 #[async_trait]
@@ -211,6 +228,19 @@ impl MessageDispatchExecutor for AgentManager {
 
     fn dismiss_waiting_ui_surfaces(&self, session_id: &VibexSessionId, reason: &str) {
         let _ = self.dismiss_waiting_ui_surfaces_for_session(session_id, reason);
+    }
+
+    fn has_blocking_active_turn(&self, session_id: &VibexSessionId) -> bool {
+        self.session_turn_in_flight(session_id)
+    }
+
+    async fn wait_for_blocking_active_turn(
+        &self,
+        session_id: &VibexSessionId,
+        max_wait: Duration,
+    ) -> bool {
+        self.wait_for_active_turn_to_settle(session_id, max_wait)
+            .await
     }
 }
 
@@ -238,7 +268,12 @@ pub struct MessageSubmissionCoordinator {
     /// submission once its turn has been admitted (before the provider turn
     /// completes). Cleared as soon as `dispatch` finishes and terminalizes the
     /// submission row.
-    dispatched_prompts: Mutex<std::collections::HashMap<MessageSubmissionId, Vec<TimelineItem>>>,
+    dispatched_prompts: Mutex<HashMap<MessageSubmissionId, Vec<TimelineItem>>>,
+    /// Head pre-dispatch submissions already announced via
+    /// `MessageSubmissionLiveEvent::Queued`, mapped to the timestamp at which
+    /// they became active head submissions (so queued follow-ups start their
+    /// live elapsed timer at promotion rather than queue enqueue time).
+    announced_pending_submissions: Mutex<HashMap<MessageSubmissionId, i64>>,
     events: broadcast::Sender<MessageSubmissionLiveEvent>,
 }
 
@@ -282,10 +317,11 @@ impl MessageSubmissionCoordinator {
             config,
             observability,
             watched_sessions: Mutex::new(HashSet::new()),
-            dispatch_gates: Mutex::new(std::collections::HashMap::new()),
+            dispatch_gates: Mutex::new(HashMap::new()),
             runtime_lifecycle: Mutex::new(None),
             progress: tokio::sync::Notify::new(),
-            dispatched_prompts: Mutex::new(std::collections::HashMap::new()),
+            dispatched_prompts: Mutex::new(HashMap::new()),
+            announced_pending_submissions: Mutex::new(HashMap::new()),
             events,
         })
     }
@@ -294,22 +330,117 @@ impl MessageSubmissionCoordinator {
         self.events.subscribe()
     }
 
-    /// Returns durable pre-dispatch submissions that are still waiting for
-    /// runtime materialization or dispatch admission.
+    fn is_head_pre_dispatch_submission(
+        conn: &DbConnection,
+        record: &MessageSubmissionRecord,
+    ) -> VibexResult<bool> {
+        if !matches!(
+            record.status,
+            MessageSubmissionStatus::AwaitingRuntime | MessageSubmissionStatus::ReadyToDispatch
+        ) {
+            return Ok(false);
+        }
+        if MessageSubmissionRepository::get_head_non_terminal(conn, &record.session_id)?
+            .is_none_or(|head| head.submission_id != record.submission_id)
+        {
+            return Ok(false);
+        }
+        Ok(SessionRepository::get(conn, &record.session_id)?
+            .is_none_or(|session| session.state != AgentSessionState::Running))
+    }
+
+    fn announce_head_pending_submission_if_needed(&self, record: &MessageSubmissionRecord) {
+        if !matches!(
+            record.status,
+            MessageSubmissionStatus::AwaitingRuntime | MessageSubmissionStatus::ReadyToDispatch
+        ) {
+            return;
+        }
+        if self
+            .announced_pending_submissions
+            .lock()
+            .is_ok_and(|announced| announced.contains_key(&record.submission_id))
+        {
+            return;
+        }
+        let Ok(conn) = self.open_connection() else {
+            return;
+        };
+        if !Self::is_head_pre_dispatch_submission(&conn, record).unwrap_or(false) {
+            return;
+        }
+        let Ok(Some(payload)) =
+            MessageSubmissionRepository::get_payload(&conn, &record.submission_id)
+        else {
+            return;
+        };
+        let Ok(after_sequence) = TimelineRepository::latest_sequence(&conn, &record.session_id)
+        else {
+            return;
+        };
+        let announced_at_ms = unix_timestamp_ms().max(record.created_at_ms);
+        if let Ok(mut announced) = self.announced_pending_submissions.lock() {
+            if announced.contains_key(&record.submission_id) {
+                return;
+            }
+            announced.insert(record.submission_id.clone(), announced_at_ms);
+        }
+        let _ = self.events.send(MessageSubmissionLiveEvent::Queued(
+            PendingMessageSubmission {
+                submission_id: record.submission_id.clone(),
+                session_id: record.session_id.clone(),
+                message_idempotency_key: record.message_idempotency_key.clone(),
+                after_sequence,
+                submitted_at_ms: announced_at_ms,
+                text: payload.request.text,
+                attachments: payload.request.attachments,
+                mentions: payload.request.mentions,
+                provenance: payload.request.provenance,
+            },
+        ));
+    }
+
+    /// Returns durable pre-dispatch submissions that are currently at the head
+    /// of an idle/initializing session and waiting for runtime materialization
+    /// or dispatch admission.
     ///
-    /// Only `AwaitingRuntime` and `ReadyToDispatch` are included: once a
-    /// submission enters `AboutToPrompt`, `AgentManager` writes the
-    /// authoritative `UserMessage` row before calling ACP, so callers read the
-    /// real timeline row instead.
+    /// Only the head non-terminal submission per session is considered, and
+    /// only while it is in `AwaitingRuntime` or `ReadyToDispatch` and the
+    /// session is not already `Running`: queued follow-up turns behind an
+    /// active turn (`queuePosition >= 2`) must not project prematurely as active
+    /// timeline turns, and once a submission enters `AboutToPrompt`,
+    /// `AgentManager` writes the authoritative `UserMessage` row before calling
+    /// ACP so callers read the real timeline row instead.
     pub fn list_pending_submissions(&self) -> VibexResult<Vec<PendingMessageSubmission>> {
         let conn = self.open_connection()?;
         let records = MessageSubmissionRepository::list_non_terminal(&conn)?;
+        let active_ids: HashSet<MessageSubmissionId> = records
+            .iter()
+            .map(|record| record.submission_id.clone())
+            .collect();
+        let announced_timestamps: HashMap<MessageSubmissionId, i64> = self
+            .announced_pending_submissions
+            .lock()
+            .map(|mut announced| {
+                announced.retain(|submission_id, _| active_ids.contains(submission_id));
+                announced.clone()
+            })
+            .unwrap_or_default();
+        let mut seen_sessions = HashSet::new();
         let mut pending = Vec::new();
         for record in records {
+            if !seen_sessions.insert(record.session_id.clone()) {
+                continue;
+            }
             if !matches!(
                 record.status,
                 MessageSubmissionStatus::AwaitingRuntime | MessageSubmissionStatus::ReadyToDispatch
             ) {
+                continue;
+            }
+            if SessionRepository::get(&conn, &record.session_id)?
+                .is_some_and(|session| session.state == AgentSessionState::Running)
+            {
                 continue;
             }
             let Some(payload) =
@@ -318,15 +449,20 @@ impl MessageSubmissionCoordinator {
                 continue;
             };
             let after_sequence = TimelineRepository::latest_sequence(&conn, &record.session_id)?;
+            let submitted_at_ms = announced_timestamps
+                .get(&record.submission_id)
+                .copied()
+                .unwrap_or(record.created_at_ms);
             pending.push(PendingMessageSubmission {
                 submission_id: record.submission_id,
                 session_id: record.session_id,
                 message_idempotency_key: record.message_idempotency_key,
                 after_sequence,
-                submitted_at_ms: record.created_at_ms,
+                submitted_at_ms,
                 text: payload.request.text,
                 attachments: payload.request.attachments,
                 mentions: payload.request.mentions,
+                provenance: payload.request.provenance,
             });
         }
         Ok(pending)
@@ -385,6 +521,16 @@ impl MessageSubmissionCoordinator {
         self.wait_for_submission(&submission_id).await
     }
 
+    pub async fn submit_with_policy(
+        self: &Arc<Self>,
+        request: SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let submission_id =
+            self.prepare_submission_with_policy(request, required_runtime_policy)?;
+        self.wait_for_submission(&submission_id).await
+    }
+
     /// Submits a message and returns as soon as the turn is durably admitted
     /// (its `UserMessage` item is persisted and the provider turn has started)
     /// or the submission reaches a terminal state (such as a pre-dispatch
@@ -408,7 +554,17 @@ impl MessageSubmissionCoordinator {
         self: &Arc<Self>,
         request: SendAgentMessageRequest,
     ) -> VibexResult<MessageSubmissionId> {
-        self.prepare_submission_inner(request, None)
+        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, None)
+    }
+
+    /// Persists a message with an explicit runtime switch policy before its
+    /// worker is allowed to dispatch it.
+    pub fn prepare_submission_with_policy(
+        self: &Arc<Self>,
+        request: SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+    ) -> VibexResult<MessageSubmissionId> {
+        self.prepare_submission_inner(request, required_runtime_policy, None)
     }
 
     /// Persists explicitly selected human mentions and their read grants in
@@ -429,12 +585,13 @@ impl MessageSubmissionCoordinator {
         {
             request.provenance = vibex_core::MessageProvenance::HumanInput;
         }
-        self.prepare_submission_inner(request, Some(granted_by))
+        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, Some(granted_by))
     }
 
     fn prepare_submission_inner(
         self: &Arc<Self>,
         mut request: SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
         granted_by: Option<&str>,
     ) -> VibexResult<MessageSubmissionId> {
         request.message_idempotency_key = request.message_idempotency_key.trim().to_string();
@@ -456,7 +613,7 @@ impl MessageSubmissionCoordinator {
         }
 
         let proposed_id = MessageSubmissionId::new();
-        let (record, after_sequence) = {
+        let (record, after_sequence, is_head_pre_dispatch) = {
             let mut conn = self.open_connection()?;
             let after_sequence = TimelineRepository::latest_sequence(&conn, &request.session_id)?;
             let record = match granted_by {
@@ -466,11 +623,16 @@ impl MessageSubmissionCoordinator {
                     &request,
                     granted_by,
                 )?,
-                None => {
-                    MessageSubmissionRepository::enqueue(&mut conn, proposed_id.clone(), &request)?
-                }
+                None => MessageSubmissionRepository::enqueue_with_policy(
+                    &mut conn,
+                    proposed_id.clone(),
+                    &request,
+                    required_runtime_policy,
+                )?,
             };
-            (record, after_sequence)
+            let is_head_pre_dispatch = record.submission_id == proposed_id
+                && Self::is_head_pre_dispatch_submission(&conn, &record)?;
+            (record, after_sequence, is_head_pre_dispatch)
         };
         if record.submission_id != proposed_id {
             self.observability.increment(
@@ -487,19 +649,34 @@ impl MessageSubmissionCoordinator {
                     None,
                     None,
                 );
-        } else if !record.status.is_terminal() {
-            let _ = self.events.send(MessageSubmissionLiveEvent::Queued(
-                PendingMessageSubmission {
-                    submission_id: record.submission_id.clone(),
-                    session_id: record.session_id.clone(),
-                    message_idempotency_key: record.message_idempotency_key.clone(),
-                    after_sequence,
-                    submitted_at_ms: record.created_at_ms,
-                    text: request.text,
-                    attachments: request.attachments,
-                    mentions: request.mentions,
-                },
-            ));
+        } else if is_head_pre_dispatch {
+            let should_announce = self
+                .announced_pending_submissions
+                .lock()
+                .map(|mut announced| {
+                    if announced.contains_key(&record.submission_id) {
+                        false
+                    } else {
+                        announced.insert(record.submission_id.clone(), record.created_at_ms);
+                        true
+                    }
+                })
+                .unwrap_or(true);
+            if should_announce {
+                let _ = self.events.send(MessageSubmissionLiveEvent::Queued(
+                    PendingMessageSubmission {
+                        submission_id: record.submission_id.clone(),
+                        session_id: record.session_id.clone(),
+                        message_idempotency_key: record.message_idempotency_key.clone(),
+                        after_sequence,
+                        submitted_at_ms: record.created_at_ms,
+                        text: request.text,
+                        attachments: request.attachments,
+                        mentions: request.mentions,
+                        provenance: request.provenance,
+                    },
+                ));
+            }
         }
         Ok(record.submission_id)
     }
@@ -814,6 +991,7 @@ impl MessageSubmissionCoordinator {
                     continue;
                 }
             };
+            self.announce_head_pending_submission_if_needed(&record);
             match self.drive_submission(&record).await {
                 Ok(()) => {
                     transient_failures = 0;
@@ -846,6 +1024,9 @@ impl MessageSubmissionCoordinator {
             if let Ok(updated) = self.required_submission(&record.submission_id)
                 && updated.status.is_terminal()
             {
+                if let Ok(mut announced) = self.announced_pending_submissions.lock() {
+                    announced.remove(&updated.submission_id);
+                }
                 let _ = self.events.send(MessageSubmissionLiveEvent::Settled {
                     submission_id: updated.submission_id,
                     session_id: updated.session_id,
@@ -956,6 +1137,11 @@ impl MessageSubmissionCoordinator {
                     if self.handle_terminal_switch(&current, switch_id)? {
                         return Ok(());
                     }
+                } else if state.pending_switch_id.is_some() {
+                    // Wait for an existing in-flight switch (such as deferred initial
+                    // materialization) to settle before requesting a fresh session.
+                    sleep(self.config.poll_interval).await;
+                    continue;
                 } else {
                     let result = self
                         .runtime_selection
@@ -1268,7 +1454,56 @@ impl MessageSubmissionCoordinator {
     }
 
     async fn dispatch(&self, record: &MessageSubmissionRecord) -> VibexResult<()> {
-        let admission = self.pause_session_dispatch(&record.session_id).await?;
+        let dispatcher = self.dispatcher.upgrade().ok_or_else(|| {
+            VibexError::process(
+                "message_submission_dispatcher_unavailable",
+                "message submission dispatcher is unavailable",
+            )
+        })?;
+        // Wait for any active non-queued turn (such as `continue_turn` or a
+        // direct send) before entering `AboutToPrompt` and without holding the
+        // per-session dispatch pause guard, so `vibex_interrupt` and
+        // cancellation can still acquire the pause guard immediately and cancel
+        // or unblock this queued submission.
+        let admission = loop {
+            {
+                let conn = self.open_connection()?;
+                let Some(current) = MessageSubmissionRepository::get(&conn, &record.submission_id)?
+                else {
+                    return Ok(());
+                };
+                if current.status != MessageSubmissionStatus::ReadyToDispatch {
+                    return Ok(());
+                }
+            }
+            if dispatcher.has_blocking_active_turn(&record.session_id) {
+                let notified = self.progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let conn = self.open_connection()?;
+                    if MessageSubmissionRepository::get(&conn, &record.submission_id)?.is_none_or(
+                        |current| current.status != MessageSubmissionStatus::ReadyToDispatch,
+                    ) {
+                        return Ok(());
+                    }
+                }
+                tokio::select! {
+                    _ = dispatcher.wait_for_blocking_active_turn(
+                        &record.session_id,
+                        self.config.fallback_poll_interval,
+                    ) => {}
+                    _ = &mut notified => {}
+                }
+                continue;
+            }
+            let admission = self.pause_session_dispatch(&record.session_id).await?;
+            if dispatcher.has_blocking_active_turn(&record.session_id) {
+                drop(admission);
+                continue;
+            }
+            break admission;
+        };
         let runtime_state = self
             .runtime_selection
             .get_selection_state(&record.session_id)?;
@@ -1309,10 +1544,6 @@ impl MessageSubmissionCoordinator {
         }
         let expected_user_text = payload.request.text.clone();
         let expected_user_attachments = payload.request.attachments.clone();
-        let dispatch_start_sequence = {
-            let conn = self.open_connection()?;
-            TimelineRepository::latest_sequence(&conn, &record.session_id)?
-        };
         let lifecycle = self
             .runtime_lifecycle
             .lock()
@@ -1335,12 +1566,16 @@ impl MessageSubmissionCoordinator {
             ),
             None => None,
         };
-        let dispatcher = self.dispatcher.upgrade().ok_or_else(|| {
-            VibexError::process(
-                "message_submission_dispatcher_unavailable",
-                "message submission dispatcher is unavailable",
-            )
-        })?;
+        if dispatcher.has_blocking_active_turn(&record.session_id) {
+            // A non-queued turn started while materializing the runtime lease.
+            // Release the pause guard and stay in `ReadyToDispatch` so the
+            // worker loop waits for the active turn to finish cleanly.
+            return Ok(());
+        }
+        let dispatch_start_sequence = {
+            let conn = self.open_connection()?;
+            TimelineRepository::latest_sequence(&conn, &record.session_id)?
+        };
         {
             let conn = self.open_connection()?;
             if MessageSubmissionRepository::get(&conn, &record.submission_id)?
@@ -1372,6 +1607,19 @@ impl MessageSubmissionCoordinator {
         let items = match result {
             Ok(items) => items,
             Err(error) => {
+                if is_explicit_pre_dispatch_admission_error(&error) {
+                    let conn = self.open_connection()?;
+                    let detail =
+                        bounded_pre_dispatch_error_detail(&error, PRE_DISPATCH_ERROR_DETAIL);
+                    MessageSubmissionRepository::fail(
+                        &conn,
+                        &record.submission_id,
+                        MessageSubmissionStatus::AboutToPrompt,
+                        &safe_error_code(&error.code),
+                        Some(&detail),
+                    )?;
+                    return Ok(());
+                }
                 match self.persisted_dispatch_result(
                     record,
                     dispatch_start_sequence,
@@ -1408,33 +1656,35 @@ impl MessageSubmissionCoordinator {
                         )?;
                         return Ok(());
                     }
-                    PersistedDispatchResult::Unknown => {}
+                    PersistedDispatchResult::NotPersisted => {
+                        // AgentManager persists this submission's UserMessage
+                        // before it invokes the provider. Without a persisted
+                        // UserMessage for this submission, the failure happened
+                        // before provider delivery even if another concurrent
+                        // turn advanced the session's timeline sequence.
+                        let conn = self.open_connection()?;
+                        let detail =
+                            bounded_pre_dispatch_error_detail(&error, PRE_DISPATCH_ERROR_DETAIL);
+                        MessageSubmissionRepository::fail(
+                            &conn,
+                            &record.submission_id,
+                            MessageSubmissionStatus::AboutToPrompt,
+                            &safe_error_code(&error.code),
+                            Some(&detail),
+                        )?;
+                        return Ok(());
+                    }
+                    PersistedDispatchResult::Ambiguous => {
+                        let conn = self.open_connection()?;
+                        MessageSubmissionRepository::mark_ambiguous(
+                            &conn,
+                            &record.submission_id,
+                            Some(AMBIGUOUS_PROMPT_ERROR_DETAIL),
+                        )?;
+                        self.record_ambiguous(record);
+                        return Ok(());
+                    }
                 }
-                let conn = self.open_connection()?;
-                if TimelineRepository::latest_sequence(&conn, &record.session_id)?
-                    <= dispatch_start_sequence
-                {
-                    // AgentManager persists the user boundary before it calls the
-                    // provider. With no new Timeline item, the request failed in
-                    // admission/runtime validation and could not have reached ACP.
-                    let detail =
-                        bounded_pre_dispatch_error_detail(&error, PRE_DISPATCH_ERROR_DETAIL);
-                    MessageSubmissionRepository::fail(
-                        &conn,
-                        &record.submission_id,
-                        MessageSubmissionStatus::AboutToPrompt,
-                        &safe_error_code(&error.code),
-                        Some(&detail),
-                    )?;
-                    return Ok(());
-                }
-                MessageSubmissionRepository::mark_ambiguous(
-                    &conn,
-                    &record.submission_id,
-                    Some(AMBIGUOUS_PROMPT_ERROR_DETAIL),
-                )?;
-                self.record_ambiguous(record);
-                return Ok(());
             }
         };
         self.complete_dispatch(
@@ -1455,7 +1705,7 @@ impl MessageSubmissionCoordinator {
         let conn = self.open_connection()?;
         let last_sequence = TimelineRepository::latest_sequence(&conn, &record.session_id)?;
         if last_sequence <= dispatch_start_sequence {
-            return Ok(PersistedDispatchResult::Unknown);
+            return Ok(PersistedDispatchResult::NotPersisted);
         }
         let items = TimelineRepository::fetch_range(
             &conn,
@@ -1472,7 +1722,7 @@ impl MessageSubmissionCoordinator {
             )
         });
         let Some(matching_user_index) = matching_user_index else {
-            return Ok(PersistedDispatchResult::Unknown);
+            return Ok(PersistedDispatchResult::NotPersisted);
         };
         let turn_items = &items[matching_user_index + 1..];
         let exhausted_retry = turn_items.iter().any(|item| {
@@ -1528,7 +1778,7 @@ impl MessageSubmissionCoordinator {
         Ok(provider_output_persisted
             .then_some(items)
             .map(PersistedDispatchResult::Completed)
-            .unwrap_or(PersistedDispatchResult::Unknown))
+            .unwrap_or(PersistedDispatchResult::Ambiguous))
     }
 
     fn complete_dispatch(
@@ -1913,6 +2163,23 @@ fn safe_error_detail(message: &str) -> String {
         })
         .take(512)
         .collect()
+}
+
+fn is_explicit_pre_dispatch_admission_error(error: &VibexError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "agent_turn_already_running"
+            | "agent_turn_interrupted"
+            | "empty_agent_message"
+            | "session_not_found"
+            | "session_archived"
+            | "invalid_state_transition"
+            | "message_submission_runtime_state_missing"
+            | "message_submission_runtime_selection_missing"
+            | "message_submission_runtime_gate_changed"
+            | "message_submission_reasoning_effort_mismatch"
+            | "message_submission_runtime_binding_missing"
+    )
 }
 
 fn bounded_pre_dispatch_error_detail(error: &VibexError, fallback: &str) -> String {
@@ -4068,6 +4335,795 @@ mod tests {
         .expect("pre-dispatch error must resolve immediately")
         .unwrap_err();
         assert_eq!(err.code, "mock_dispatch_failed");
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn queued_followup_delegated_submission_waits_for_active_turn_and_preserves_provenance() {
+        struct TwoTurnGatedDispatcher {
+            db_path: PathBuf,
+            coordinator: Mutex<Option<Weak<MessageSubmissionCoordinator>>>,
+            first_turn_started: Arc<Notify>,
+            release_first_turn: Arc<Notify>,
+            dispatched_turns: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl MessageDispatchExecutor for TwoTurnGatedDispatcher {
+            async fn dispatch_message(
+                &self,
+                submission_id: MessageSubmissionId,
+                request: SendAgentMessageRequest,
+            ) -> VibexResult<Vec<TimelineItem>> {
+                let turn_number = self.dispatched_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut conn = open_database(&self.db_path)?;
+                SessionRepository::update_state(
+                    &conn,
+                    &request.session_id,
+                    AgentSessionState::Running,
+                )?;
+                let user = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: request.text,
+                        attachments: request.attachments,
+                        delivery: request.delivery,
+                        provenance: request.provenance,
+                        mentions: request.mentions,
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                drop(conn);
+                if let Some(coordinator) = self
+                    .coordinator
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                {
+                    coordinator.notify_prompt_persisted(&submission_id, vec![user.clone()]);
+                }
+                if turn_number == 1 {
+                    self.first_turn_started.notify_one();
+                    self.release_first_turn.notified().await;
+                }
+                let mut conn = open_database(&self.db_path)?;
+                let reply = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: format!("finished turn {turn_number}"),
+                        is_final: true,
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                SessionRepository::update_state(
+                    &conn,
+                    &request.session_id,
+                    AgentSessionState::Idle,
+                )?;
+                Ok(vec![user, reply])
+            }
+        }
+
+        let db_path = temp_db_path("delegated-followup-queue-promotion");
+        let initial = selection("gpt-5");
+        let parent_session_id = seed_session(&db_path, "bot parent session", initial.clone());
+        let session_id = seed_session(&db_path, "delegated child session", initial.clone());
+        let bot_id = vibex_core::BotId::new();
+        {
+            let conn = open_database(&db_path).unwrap();
+            vibex_db::SessionOwnershipRepository::upsert(
+                &conn,
+                &session_id,
+                &parent_session_id,
+                None,
+            )
+            .unwrap();
+            for (op_tag, tool, key) in [
+                ("operation_turn1", "vibex_delegate", "op-key-1"),
+                ("operation_turn2", "vibex_send_message", "op-key-2"),
+            ] {
+                let op_id = vibex_core::VibexOperationId::parse(op_tag).unwrap();
+                let op = vibex_core::VibexUseOperation {
+                    id: op_id.clone(),
+                    operation_ref: vibex_core::VibexUseRef::operation(&op_id),
+                    authority: "test-authority".to_string(),
+                    actor_key: parent_session_id.as_str().to_string(),
+                    tool: tool.to_string(),
+                    caller_key: key.to_string(),
+                    payload_fingerprint: key.to_string(),
+                    state: vibex_core::VibexUseOperationState::Accepted,
+                    error_code: None,
+                    error_message: None,
+                    retryable: false,
+                    resources: Vec::new(),
+                    checkpoint: std::collections::BTreeMap::new(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                };
+                vibex_db::VibexUseOperationRepository::reserve(&conn, &op, key).unwrap();
+            }
+        }
+        let runtime = Arc::new(MockRuntimeSelection {
+            db_path: db_path.clone(),
+            states: Mutex::new(HashMap::from([(
+                session_id.clone(),
+                AgentSessionRuntimeSelectionState {
+                    desired: initial.clone(),
+                    effective: initial.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: None,
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                },
+            )])),
+            scripted_reads: Mutex::new(HashMap::new()),
+            set_calls: AtomicUsize::new(0),
+            fresh_calls: AtomicUsize::new(0),
+            normalized_desired: Mutex::new(None),
+            set_desired_error: Mutex::new(None),
+            keep_failed_on_set: AtomicBool::new(false),
+        });
+        let first_turn_started = Arc::new(Notify::new());
+        let release_first_turn = Arc::new(Notify::new());
+        let dispatcher = Arc::new(TwoTurnGatedDispatcher {
+            db_path: db_path.clone(),
+            coordinator: Mutex::new(None),
+            first_turn_started: first_turn_started.clone(),
+            release_first_turn: release_first_turn.clone(),
+            dispatched_turns: AtomicUsize::new(0),
+        });
+        let dispatcher_trait: Arc<dyn MessageDispatchExecutor> = dispatcher.clone();
+        let coordinator = Arc::new(
+            MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime,
+                Arc::downgrade(&dispatcher_trait),
+                MessageSubmissionCoordinatorConfig::default(),
+            )
+            .unwrap(),
+        );
+        *dispatcher.coordinator.lock().unwrap() = Some(Arc::downgrade(&coordinator));
+        let mut events = coordinator.subscribe_events();
+
+        let delegated_provenance = |op_tag: &str| vibex_core::MessageProvenance::DelegatedInput {
+            actor_session_ref: vibex_core::VibexUseRef::session(&parent_session_id),
+            task_ref: None,
+            operation_ref: vibex_core::VibexUseRef::operation(
+                &vibex_core::VibexOperationId::parse(op_tag).unwrap(),
+            ),
+            actor_bot_id: Some(bot_id.clone()),
+            actor_bot_name: Some("方方".to_string()),
+        };
+
+        // Turn 1: initial delegated prompt on idle session announces Queued with provenance.
+        let mut turn1_req = request(&session_id, "delegated-turn-1", initial.clone());
+        turn1_req.text = "Initial delegated task".to_string();
+        turn1_req.provenance = delegated_provenance("operation_turn1");
+        let turn1_id = coordinator.prepare_submission(turn1_req).unwrap();
+
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Queued(pending) => {
+                assert_eq!(pending.submission_id, turn1_id);
+                assert_eq!(pending.provenance, delegated_provenance("operation_turn1"));
+            }
+            other => panic!("expected Queued for turn 1, got {other:?}"),
+        }
+
+        // Start executing Turn 1 and wait until it is actively running.
+        let coordinator_turn1 = coordinator.clone();
+        let turn1_wait_id = turn1_id.clone();
+        let turn1_handle =
+            tokio::spawn(
+                async move { coordinator_turn1.wait_for_submission(&turn1_wait_id).await },
+            );
+        tokio::time::timeout(Duration::from_secs(2), first_turn_started.notified())
+            .await
+            .expect("turn 1 should enter dispatch");
+
+        // Turn 2: follow-up sent via vibex_send_message while Turn 1 is still running.
+        let mut turn2_req = request(&session_id, "delegated-turn-2", initial);
+        turn2_req.text = "Follow-up delegated prompt".to_string();
+        turn2_req.provenance = delegated_provenance("operation_turn2");
+        let turn2_id = coordinator.prepare_submission(turn2_req).unwrap();
+
+        // Queued Turn 2 MUST NOT emit a premature Queued live event or appear in
+        // list_pending_submissions() while Turn 1 is still executing.
+        assert!(
+            matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "queued follow-up turn must not emit Queued while prior turn is running"
+        );
+        assert!(
+            coordinator.list_pending_submissions().unwrap().is_empty(),
+            "queued follow-up turn must not be listed as active pending while prior turn is running"
+        );
+
+        // Release Turn 1 and wait for both turns to complete.
+        release_first_turn.notify_one();
+        let turn1_items = tokio::time::timeout(Duration::from_secs(2), turn1_handle)
+            .await
+            .expect("turn 1 task should finish")
+            .unwrap()
+            .unwrap();
+        let turn1_end_sequence = turn1_items.last().unwrap().sequence;
+        let turn2_items = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.wait_for_submission(&turn2_id),
+        )
+        .await
+        .expect("turn 2 should promote and finish")
+        .unwrap();
+
+        // Turn 2's persisted timeline UserMessage must preserve DelegatedInput provenance.
+        match &turn2_items[0].payload {
+            TimelinePayload::UserMessage(msg) => {
+                assert_eq!(msg.text, "Follow-up delegated prompt");
+                assert_eq!(msg.provenance, delegated_provenance("operation_turn2"));
+            }
+            other => panic!("expected UserMessage for turn 2, got {other:?}"),
+        }
+
+        // Verify live event ordering: Settled(turn1) -> Queued(turn2 with provenance & updated
+        // after_sequence) -> Settled(turn2).
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Settled {
+                submission_id,
+                status,
+                ..
+            } => {
+                assert_eq!(submission_id, turn1_id);
+                assert_eq!(status, MessageSubmissionStatus::Completed);
+            }
+            other => panic!("expected Settled for turn 1, got {other:?}"),
+        }
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Queued(pending) => {
+                assert_eq!(pending.submission_id, turn2_id);
+                assert_eq!(pending.text, "Follow-up delegated prompt");
+                assert!(
+                    pending.after_sequence >= turn1_end_sequence,
+                    "promoted turn 2 must anchor after turn 1's sequence"
+                );
+                assert_eq!(pending.provenance, delegated_provenance("operation_turn2"));
+            }
+            other => panic!("expected promoted Queued for turn 2, got {other:?}"),
+        }
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Settled {
+                submission_id,
+                status,
+                ..
+            } => {
+                assert_eq!(submission_id, turn2_id);
+                assert_eq!(status, MessageSubmissionStatus::Completed);
+            }
+            other => panic!("expected Settled for turn 2, got {other:?}"),
+        }
+        assert!(coordinator.list_pending_submissions().unwrap().is_empty());
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn queued_submission_behind_awaiting_runtime_head_is_not_announced_or_listed() {
+        let db_path = temp_db_path("queued-behind-awaiting-runtime");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "queued behind head", initial.clone());
+        let (coordinator, _runtime, _dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+        let mut events = coordinator.subscribe_events();
+
+        let mut req1 = request(&session_id, "head-turn", initial.clone());
+        req1.text = "Head turn".to_string();
+        let sub1 = coordinator.prepare_submission(req1).unwrap();
+
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Queued(pending) => {
+                assert_eq!(pending.submission_id, sub1);
+            }
+            other => panic!("expected Queued for head turn, got {other:?}"),
+        }
+
+        let mut req2 = request(&session_id, "second-turn", initial);
+        req2.text = "Queued second turn".to_string();
+        let _sub2 = coordinator.prepare_submission(req2).unwrap();
+
+        assert!(
+            matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "second submission queued behind head AwaitingRuntime must not emit Queued"
+        );
+        let listed = coordinator.list_pending_submissions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].submission_id, sub1);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_admission_conflict_is_not_misclassified_as_ambiguous_when_timeline_advances()
+     {
+        enum Mode {
+            AlreadyRunningAfterUnrelatedTurnOutput,
+            GenericPreDispatchErrorAfterUnrelatedTurnOutput,
+            ErrorAfterPersistingMatchingUserMessage,
+        }
+
+        struct ScriptedErrorDispatcher {
+            db_path: PathBuf,
+            mode: Mutex<Mode>,
+        }
+
+        #[async_trait]
+        impl MessageDispatchExecutor for ScriptedErrorDispatcher {
+            async fn dispatch_message(
+                &self,
+                _submission_id: MessageSubmissionId,
+                request: SendAgentMessageRequest,
+            ) -> VibexResult<Vec<TimelineItem>> {
+                let mut conn = open_database(&self.db_path)?;
+                let mode = self.mode.lock().unwrap();
+                match *mode {
+                    Mode::AlreadyRunningAfterUnrelatedTurnOutput => {
+                        // Simulate a concurrent turn (e.g. `continue_turn`)
+                        // advancing the session timeline before this send fails
+                        // pre-dispatch admission.
+                        TimelineRepository::append(
+                            &mut conn,
+                            &request.session_id,
+                            TimelineSource::Agent,
+                            TimelinePayload::AgentMessage(AgentMessagePayload {
+                                text: "output from concurrent continue_turn".to_string(),
+                                is_final: true,
+                            }),
+                            None,
+                            None,
+                            TimelineRedactionState::None,
+                        )?;
+                        Err(VibexError::conflict(
+                            "agent_turn_already_running",
+                            "another turn is already running in this session",
+                        ))
+                    }
+                    Mode::GenericPreDispatchErrorAfterUnrelatedTurnOutput => {
+                        TimelineRepository::append(
+                            &mut conn,
+                            &request.session_id,
+                            TimelineSource::System,
+                            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                                level: vibex_core::SystemNoticeLevel::Info,
+                                message: "unrelated session notice".to_string(),
+                            }),
+                            None,
+                            None,
+                            TimelineRedactionState::None,
+                        )?;
+                        Err(VibexError::provider(
+                            "provider_disconnected",
+                            "provider closed before user message was persisted",
+                        ))
+                    }
+                    Mode::ErrorAfterPersistingMatchingUserMessage => {
+                        TimelineRepository::append(
+                            &mut conn,
+                            &request.session_id,
+                            TimelineSource::User,
+                            TimelinePayload::UserMessage(UserMessagePayload {
+                                text: request.text,
+                                attachments: request.attachments,
+                                ..Default::default()
+                            }),
+                            request.correlation_id.as_ref(),
+                            None,
+                            TimelineRedactionState::None,
+                        )?;
+                        Err(VibexError::provider(
+                            "provider_disconnected",
+                            "connection dropped after prompt submission",
+                        ))
+                    }
+                }
+            }
+        }
+
+        let db_path = temp_db_path("pre-dispatch-conflict-not-ambiguous");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "pre-dispatch classification", initial.clone());
+        let runtime = Arc::new(MockRuntimeSelection {
+            db_path: db_path.clone(),
+            states: Mutex::new(HashMap::from([(
+                session_id.clone(),
+                AgentSessionRuntimeSelectionState {
+                    desired: initial.clone(),
+                    effective: initial.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: None,
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                },
+            )])),
+            scripted_reads: Mutex::new(HashMap::new()),
+            set_calls: AtomicUsize::new(0),
+            fresh_calls: AtomicUsize::new(0),
+            normalized_desired: Mutex::new(None),
+            set_desired_error: Mutex::new(None),
+            keep_failed_on_set: AtomicBool::new(false),
+        });
+        let dispatcher = Arc::new(ScriptedErrorDispatcher {
+            db_path: db_path.clone(),
+            mode: Mutex::new(Mode::AlreadyRunningAfterUnrelatedTurnOutput),
+        });
+        let dispatcher_trait: Arc<dyn MessageDispatchExecutor> = dispatcher.clone();
+        let coordinator = Arc::new(
+            MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime,
+                Arc::downgrade(&dispatcher_trait),
+                MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(2),
+                    fallback_poll_interval: Duration::from_millis(2),
+                },
+            )
+            .unwrap(),
+        );
+
+        let sub1 = coordinator
+            .prepare_submission(request(
+                &session_id,
+                "conflict-after-other-turn",
+                initial.clone(),
+            ))
+            .unwrap();
+        let err1 = coordinator.wait_for_submission(&sub1).await.unwrap_err();
+        assert_eq!(err1.code, "agent_turn_already_running");
+        let rec1 = coordinator.get_submission_by_id(&sub1).unwrap();
+        assert_eq!(rec1.status, MessageSubmissionStatus::Failed);
+        assert_eq!(
+            rec1.error_code.as_deref(),
+            Some("agent_turn_already_running")
+        );
+        assert!(rec1.dispatched_at_ms.is_none());
+
+        *dispatcher.mode.lock().unwrap() = Mode::GenericPreDispatchErrorAfterUnrelatedTurnOutput;
+        let sub2 = coordinator
+            .prepare_submission(request(
+                &session_id,
+                "generic-pre-dispatch-err",
+                initial.clone(),
+            ))
+            .unwrap();
+        let err2 = coordinator.wait_for_submission(&sub2).await.unwrap_err();
+        assert_eq!(err2.code, "provider_disconnected");
+        let rec2 = coordinator.get_submission_by_id(&sub2).unwrap();
+        assert_eq!(rec2.status, MessageSubmissionStatus::Failed);
+        assert_eq!(rec2.error_code.as_deref(), Some("provider_disconnected"));
+        assert!(rec2.dispatched_at_ms.is_none());
+
+        *dispatcher.mode.lock().unwrap() = Mode::ErrorAfterPersistingMatchingUserMessage;
+        let sub3 = coordinator
+            .prepare_submission(request(&session_id, "true-ambiguous-after-user", initial))
+            .unwrap();
+        let err3 = coordinator.wait_for_submission(&sub3).await.unwrap_err();
+        assert_eq!(err3.code, "message_submission_prompt_dispatch_ambiguous");
+        let rec3 = coordinator.get_submission_by_id(&sub3).unwrap();
+        assert_eq!(
+            rec3.status,
+            MessageSubmissionStatus::AmbiguousPromptDispatch
+        );
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn queued_submission_waits_for_blocking_active_turn_and_dispatches_after_settlement() {
+        struct ActiveTurnBlockingDispatcher {
+            db_path: PathBuf,
+            active_turn: AtomicBool,
+            settled: Notify,
+            wait_entered: Notify,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl MessageDispatchExecutor for ActiveTurnBlockingDispatcher {
+            fn has_blocking_active_turn(&self, _session_id: &VibexSessionId) -> bool {
+                self.active_turn.load(Ordering::SeqCst)
+            }
+
+            async fn wait_for_blocking_active_turn(
+                &self,
+                _session_id: &VibexSessionId,
+                max_wait: Duration,
+            ) -> bool {
+                if !self.active_turn.load(Ordering::SeqCst) {
+                    return true;
+                }
+                let notified = self.settled.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                self.wait_entered.notify_waiters();
+                if !self.active_turn.load(Ordering::SeqCst) {
+                    return true;
+                }
+                let _ = tokio::time::timeout(max_wait, notified).await;
+                !self.active_turn.load(Ordering::SeqCst)
+            }
+
+            async fn dispatch_message(
+                &self,
+                _submission_id: MessageSubmissionId,
+                request: SendAgentMessageRequest,
+            ) -> VibexResult<Vec<TimelineItem>> {
+                assert!(
+                    !self.active_turn.load(Ordering::SeqCst),
+                    "queued submission must not dispatch while an unqueued turn is still active"
+                );
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut conn = open_database(&self.db_path)?;
+                let user = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: request.text,
+                        attachments: request.attachments,
+                        ..Default::default()
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                let reply = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: "dispatched after continue_turn settled".to_string(),
+                        is_final: true,
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                Ok(vec![user, reply])
+            }
+        }
+
+        let db_path = temp_db_path("wait-blocking-active-turn");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "blocking active turn", initial.clone());
+        let runtime = Arc::new(MockRuntimeSelection {
+            db_path: db_path.clone(),
+            states: Mutex::new(HashMap::from([(
+                session_id.clone(),
+                AgentSessionRuntimeSelectionState {
+                    desired: initial.clone(),
+                    effective: initial.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: None,
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                },
+            )])),
+            scripted_reads: Mutex::new(HashMap::new()),
+            set_calls: AtomicUsize::new(0),
+            fresh_calls: AtomicUsize::new(0),
+            normalized_desired: Mutex::new(None),
+            set_desired_error: Mutex::new(None),
+            keep_failed_on_set: AtomicBool::new(false),
+        });
+        let dispatcher = Arc::new(ActiveTurnBlockingDispatcher {
+            db_path: db_path.clone(),
+            active_turn: AtomicBool::new(true),
+            settled: Notify::new(),
+            wait_entered: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let dispatcher_trait: Arc<dyn MessageDispatchExecutor> = dispatcher.clone();
+        let coordinator = Arc::new(
+            MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime,
+                Arc::downgrade(&dispatcher_trait),
+                MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(10),
+                    fallback_poll_interval: Duration::from_millis(50),
+                },
+            )
+            .unwrap(),
+        );
+
+        let wait_entered = dispatcher.wait_entered.notified();
+        tokio::pin!(wait_entered);
+        wait_entered.as_mut().enable();
+
+        let submission_id = coordinator
+            .prepare_submission(request(&session_id, "queued-behind-continue", initial))
+            .unwrap();
+        let wait_handle = {
+            let coordinator = coordinator.clone();
+            let submission_id = submission_id.clone();
+            tokio::spawn(async move { coordinator.wait_for_submission(&submission_id).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), wait_entered)
+            .await
+            .expect("dispatcher should enter active-turn wait loop");
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            coordinator
+                .get_submission_by_id(&submission_id)
+                .unwrap()
+                .status,
+            MessageSubmissionStatus::ReadyToDispatch
+        );
+
+        // Waiting for a non-queued turn must not hold the session admission
+        // lock, otherwise `vibex_interrupt` would deadlock trying to pause
+        // dispatch for the same session.
+        let pause_guard = tokio::time::timeout(
+            Duration::from_secs(1),
+            coordinator.pause_session_dispatch(&session_id),
+        )
+        .await
+        .expect("pause_session_dispatch must not deadlock while waiting on active turn")
+        .unwrap();
+        drop(pause_guard);
+
+        dispatcher.active_turn.store(false, Ordering::SeqCst);
+        dispatcher.settled.notify_waiters();
+
+        let items = tokio::time::timeout(Duration::from_secs(2), wait_handle)
+            .await
+            .expect("queued submission should dispatch once active turn settles")
+            .unwrap()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            coordinator
+                .get_submission_by_id(&submission_id)
+                .unwrap()
+                .status,
+            MessageSubmissionStatus::Completed
+        );
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn queued_submission_waiting_for_blocking_active_turn_cancels_promptly() {
+        struct PersistentActiveTurnDispatcher {
+            wait_entered: Notify,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl MessageDispatchExecutor for PersistentActiveTurnDispatcher {
+            fn has_blocking_active_turn(&self, _session_id: &VibexSessionId) -> bool {
+                true
+            }
+
+            async fn wait_for_blocking_active_turn(
+                &self,
+                _session_id: &VibexSessionId,
+                max_wait: Duration,
+            ) -> bool {
+                self.wait_entered.notify_waiters();
+                tokio::time::sleep(max_wait).await;
+                false
+            }
+
+            async fn dispatch_message(
+                &self,
+                _submission_id: MessageSubmissionId,
+                _request: SendAgentMessageRequest,
+            ) -> VibexResult<Vec<TimelineItem>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("cancelled submission must never dispatch")
+            }
+        }
+
+        let db_path = temp_db_path("cancel-while-waiting-active-turn");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "cancel waiting turn", initial.clone());
+        let runtime = Arc::new(MockRuntimeSelection {
+            db_path: db_path.clone(),
+            states: Mutex::new(HashMap::from([(
+                session_id.clone(),
+                AgentSessionRuntimeSelectionState {
+                    desired: initial.clone(),
+                    effective: initial.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: None,
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                },
+            )])),
+            scripted_reads: Mutex::new(HashMap::new()),
+            set_calls: AtomicUsize::new(0),
+            fresh_calls: AtomicUsize::new(0),
+            normalized_desired: Mutex::new(None),
+            set_desired_error: Mutex::new(None),
+            keep_failed_on_set: AtomicBool::new(false),
+        });
+        let dispatcher = Arc::new(PersistentActiveTurnDispatcher {
+            wait_entered: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let dispatcher_trait: Arc<dyn MessageDispatchExecutor> = dispatcher.clone();
+        let coordinator = Arc::new(
+            MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime,
+                Arc::downgrade(&dispatcher_trait),
+                MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(10),
+                    fallback_poll_interval: Duration::from_secs(10),
+                },
+            )
+            .unwrap(),
+        );
+
+        let wait_entered = dispatcher.wait_entered.notified();
+        tokio::pin!(wait_entered);
+        wait_entered.as_mut().enable();
+
+        let submission_id = coordinator
+            .prepare_submission(request(&session_id, "cancel-while-waiting", initial))
+            .unwrap();
+        let wait_handle = {
+            let coordinator = coordinator.clone();
+            let submission_id = submission_id.clone();
+            tokio::spawn(async move { coordinator.wait_for_submission(&submission_id).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), wait_entered)
+            .await
+            .expect("dispatcher should enter active-turn wait loop");
+
+        let mut conn = open_database(&db_path).unwrap();
+        let cancelled =
+            MessageSubmissionRepository::cancel_before_dispatch_for_session(&mut conn, &session_id)
+                .unwrap();
+        assert_eq!(cancelled.len(), 1);
+        coordinator.notify_progress();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), wait_handle)
+            .await
+            .expect("cancellation must wake waiting submission promptly")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "message_submission_interrupted_before_dispatch");
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            coordinator
+                .get_submission_by_id(&submission_id)
+                .unwrap()
+                .status,
+            MessageSubmissionStatus::Cancelled
+        );
         cleanup_db(db_path);
     }
 }

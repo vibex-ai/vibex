@@ -964,6 +964,8 @@ pub struct PendingMessageSubmission {
     pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
     pub mentions: Vec<crate::VibexUseMention>,
+    #[serde(default)]
+    pub provenance: crate::MessageProvenance,
 }
 
 impl fmt::Debug for PendingMessageSubmission {
@@ -981,11 +983,13 @@ impl fmt::Debug for PendingMessageSubmission {
             .field("has_text", &!self.text.is_empty())
             .field("attachment_count", &self.attachments.len())
             .field("mention_count", &self.mentions.len())
+            .field("provenance_kind", &self.provenance.kind())
             .finish()
     }
 }
 
 /// Live lifecycle notification for a durable message submission.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum MessageSubmissionLiveEvent {

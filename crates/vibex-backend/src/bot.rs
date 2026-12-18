@@ -2,18 +2,18 @@
 //! clients.
 
 use vibex_core::{
-    AgentSession, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExportBundleResult,
-    BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry,
-    BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
-    BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest,
-    HandOverSessionResult, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
-    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest,
-    SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem, UpdateBotRequest,
-    UpdateBotRoomRequest, VibexSessionId,
+    AgentSession, BotBtwRequest, BotBtwResponse, BotDirectContextResetState, BotDreamReport,
+    BotEvent, BotExportBundleResult, BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState,
+    BotItem, BotItemId, BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary,
+    BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome,
+    BotPeerCollaborationRequest, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome,
+    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
+    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest,
+    HandOverSessionRequest, HandOverSessionResult, HandOverWorkspaceRequest,
+    HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId,
+    SendBotMessageRequest, SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem,
+    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRequest};
@@ -80,6 +80,18 @@ pub trait BotBackend: BackendBound {
         question: String,
         answer: String,
     ) -> BackendFuture<'_, AgentSession>;
+
+    fn request_direct_context_reset(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, BotDirectContextResetState>;
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, BotDirectContextResetState>;
 
     fn list_home_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotHomeSessionSummary>>;
 
@@ -161,6 +173,8 @@ pub trait BotBackend: BackendBound {
         offer_key: String,
         grant_project_id: Option<ProjectId>,
     ) -> BackendFuture<'_, BotRecord>;
+
+    fn dismiss_offer(&self, bot_id: BotId, offer_key: String) -> BackendFuture<'_, BotRecord>;
 
     fn list_waits(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotWait>>;
 

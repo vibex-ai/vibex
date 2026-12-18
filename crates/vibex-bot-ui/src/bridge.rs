@@ -742,6 +742,53 @@ impl BotSpaceSnapshot {
         matches!(status.expression, BotExpressionState::Working) && status.active_workers.is_empty()
     }
 
+    /// Returns the persisted pending lazy context-reset timestamp (if any) for
+    /// the given direct topic session (or the active direct topic for `bot_id`).
+    pub fn pending_context_reset_at_ms_for(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+    ) -> Option<i64> {
+        let target_sid = session_id
+            .cloned()
+            .or_else(|| self.active_session_id_for(bot_id))?;
+        self.topics_for_bot(bot_id)
+            .iter()
+            .find(|topic| topic.session_id == target_sid)
+            .and_then(|topic| topic.pending_context_reset_at_ms)
+    }
+
+    /// Returns true when the direct topic session has an active turn
+    /// (`Initializing`, `Running`, `NeedsInput`, or in-flight send) and must be
+    /// stopped before `/reset` can be requested.
+    pub fn is_direct_session_busy_for_reset(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+        status: &BotStatusSnapshot,
+    ) -> bool {
+        if self.is_direct_session_generating(bot_id, session_id, status) {
+            return true;
+        }
+        let target_sid = session_id
+            .cloned()
+            .or_else(|| self.active_session_id_for(bot_id));
+        if let Some(sid) = target_sid
+            && let Some(topic) = self
+                .topics_for_bot(bot_id)
+                .iter()
+                .find(|topic| topic.session_id == sid)
+        {
+            return matches!(
+                topic.state,
+                AgentSessionState::Initializing
+                    | AgentSessionState::Running
+                    | AgentSessionState::NeedsInput
+            );
+        }
+        false
+    }
+
     pub fn staged_attachments_for(&self, scope_key: &str) -> &[MessageAttachment] {
         self.composer_attachments
             .get(scope_key)
@@ -769,6 +816,48 @@ impl BotSpaceSnapshot {
 
     pub fn steering_queue_item_id(&self, scope_key: &str) -> Option<u64> {
         self.composer_queue_steering.get(scope_key).copied()
+    }
+
+    /// Projects only the fields rendered inside the right inspector drawer
+    /// (overview, memory, computer, doc editor, file preview, room members),
+    /// stripping streaming-volatile chat fields so token deltas do not tear
+    /// down and recreate inspector controls mid-click.
+    pub fn inspector_projection(&self) -> Self {
+        Self {
+            locale: self.locale,
+            dark_mode: self.dark_mode,
+            theme_palette: self.theme_palette,
+            appearance: self.appearance.clone(),
+            statuses: self.statuses.clone(),
+            rooms: self.rooms.clone(),
+            pinned_keys: self.pinned_keys.clone(),
+            custom_groups: self.custom_groups.clone(),
+            bot_group_assignments: self.bot_group_assignments.clone(),
+            bot_tags: self.bot_tags.clone(),
+            selected_session_by_bot: self.selected_session_by_bot.clone(),
+            bot_topics: self.bot_topics.clone(),
+            target: self.target.clone(),
+            direct_home_sessions: self.direct_home_sessions.clone(),
+            direct_memory: self.direct_memory.clone(),
+            direct_routines: self.direct_routines.clone(),
+            direct_dream_report: self.direct_dream_report.clone(),
+            direct_suggestions: self.direct_suggestions.clone(),
+            direct_today_digest: self.direct_today_digest.clone(),
+            workspace_dir: self.workspace_dir.clone(),
+            workspace_files: self.workspace_files.clone(),
+            file_preview: self.file_preview.clone(),
+            projects: self.projects.clone(),
+            workspaces: self.workspaces.clone(),
+            doc_editor: self.doc_editor.clone(),
+            runtime_catalog: self.runtime_catalog.clone(),
+            active_bot_runtime: self.active_bot_runtime.clone(),
+            active_bot_runtime_state: self.active_bot_runtime_state.clone(),
+            runtime_agent_icons: self.runtime_agent_icons.clone(),
+            runtime_model_icons: self.runtime_model_icons.clone(),
+            runtime_source_icons: self.runtime_source_icons.clone(),
+            favorite_runtime_models: self.favorite_runtime_models.clone(),
+            ..Self::default()
+        }
     }
 }
 
@@ -854,6 +943,17 @@ pub enum BotSpaceCommand {
     StopDirectBot {
         bot_id: BotId,
         session_id: Option<VibexSessionId>,
+    },
+    RequestDirectContextReset {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    CancelDirectContextReset {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    ShowActionError {
+        message: String,
     },
     StartFreshChat(BotId),
     SwitchHomeSession {
@@ -951,6 +1051,10 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         offer_id: String,
         grant_project_id: Option<ProjectId>,
+    },
+    DismissOffer {
+        bot_id: BotId,
+        offer_id: String,
     },
     DismissNeedsYou {
         bot_id: BotId,
@@ -1454,6 +1558,7 @@ mod tests {
                     unread_count: 1,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -1468,12 +1573,21 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: Some(9_999),
                 },
             ],
         );
 
         assert_eq!(snap.active_session_id_for(&bot_id), Some(topic_sid.clone()));
         assert_eq!(snap.direct_scope_key_for(&bot_id), scoped);
+        assert_eq!(
+            snap.pending_context_reset_at_ms_for(&bot_id, Some(&topic_sid)),
+            Some(9_999)
+        );
+        assert_eq!(
+            snap.pending_context_reset_at_ms_for(&bot_id, Some(&main_sid)),
+            None
+        );
 
         let dummy_status = BotStatusSnapshot {
             bot: vibex_core::BotRecord {
@@ -1519,7 +1633,79 @@ mod tests {
         };
 
         assert!(snap.is_direct_session_generating(&bot_id, Some(&main_sid), &dummy_status));
+        assert!(snap.is_direct_session_busy_for_reset(&bot_id, Some(&main_sid), &dummy_status));
         assert!(!snap.is_direct_session_generating(&bot_id, Some(&topic_sid), &dummy_status));
+        assert!(!snap.is_direct_session_busy_for_reset(&bot_id, Some(&topic_sid), &dummy_status));
         assert!(!snap.is_direct_bot_generating(&bot_id, &dummy_status));
+
+        // NeedsInput must also block /reset even when not actively streaming.
+        snap.bot_topics.get_mut(&bot_id).unwrap()[1].state = AgentSessionState::NeedsInput;
+        assert!(snap.is_direct_session_busy_for_reset(&bot_id, Some(&topic_sid), &dummy_status));
+    }
+
+    #[test]
+    fn inspector_projection_ignores_streaming_deltas() {
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            ..Default::default()
+        };
+
+        let base_proj = snap.inspector_projection();
+
+        // Simulate streaming deltas, revision bumps, typing activity, and inline offers.
+        snap.revision = 99;
+        snap.direct_session_running = Some(true);
+        snap.bot_previews
+            .insert(bot_id.clone(), "streaming chunk...".to_string());
+        snap.bot_last_activity_ms.insert(bot_id.clone(), 123_456);
+        snap.direct_timeline.push(vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: sid.clone(),
+            sequence: 1,
+            timestamp_ms: 1000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: vibex_core::TimelinePayload::AgentMessageDelta(
+                vibex_core::AgentMessageDeltaPayload {
+                    text_delta: "hello world".to_string(),
+                    chunk_index: 0,
+                    phase: Some(vibex_core::AgentMessagePhase::FinalAnswer),
+                },
+            ),
+        });
+        snap.direct_offers.push(BotOfferCard {
+            offer_id: "offer-1".to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: "Investigate CI".to_string(),
+            description: "Run #42 failed".to_string(),
+            action_label: "Investigate".to_string(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 1000,
+            session_id: Some(sid),
+        });
+
+        assert_eq!(
+            snap.inspector_projection(),
+            base_proj,
+            "streaming-volatile fields must not dirty the inspector projection"
+        );
+
+        // Inspector-relevant changes (e.g. opening a file preview) must still update the projection.
+        snap.file_preview = Some(BotFilePreviewSnapshot {
+            name: "README.md".to_string(),
+            path: "README.md".to_string(),
+            content: "# Hello".to_string(),
+            truncated: false,
+        });
+        assert_ne!(snap.inspector_projection(), base_proj);
     }
 }

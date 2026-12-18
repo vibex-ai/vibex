@@ -620,6 +620,27 @@ pub fn settings_search_candidates(
                 "预览",
             ],
         },
+        // Compute workers
+        SettingsSearchCandidate {
+            section: SettingsSection::ComputeWorkers,
+            title: t("Compute workers", "计算节点", "運算節點"),
+            description: t(
+                "Paired workers, agent access, jobs and wipe receipts",
+                "已配对节点、Agent 使用权限、任务与清除回执",
+                "已配對節點、Agent 使用權限、任務與清除回執",
+            ),
+            keywords: &[
+                "compute",
+                "worker",
+                "remote exec",
+                "job",
+                "build",
+                "wipe",
+                "receipt",
+                "计算",
+                "节点",
+            ],
+        },
         // Connections
         SettingsSearchCandidate {
             section: SettingsSection::Connections,

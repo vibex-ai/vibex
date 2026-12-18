@@ -86,6 +86,114 @@ impl VibexUseBudgetRepository {
         Ok(())
     }
 
+    /// Slides an active, un-cancelled task's inactivity deadline forward to
+    /// `activity_at_ms + policy.task_timeout_ms` (and walks up `parent_task_id`
+    /// so an orchestrating parent waiting on an active child also stays alive).
+    ///
+    /// Never shrinks an existing deadline and never revives a task whose
+    /// cancellation has already been requested or that has reached a terminal
+    /// phase.
+    pub fn renew_task_deadline_on_activity(
+        conn: &Connection,
+        task_id: &AgentDelegationId,
+        activity_at_ms: i64,
+    ) -> VibexResult<bool> {
+        let policy = Self::policy(conn)?;
+        let timeout_ms = i64::try_from(policy.task_timeout_ms).unwrap_or(i64::MAX);
+        let extended = activity_at_ms.saturating_add(timeout_ms);
+        let mut current = Some(task_id.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut renewed_any = false;
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) || seen.len() > 32 {
+                break;
+            }
+            let active_parent: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT parent_task_id FROM agent_delegations
+                     WHERE delegation_id = ?1
+                       AND cancellation_requested_at_ms IS NULL
+                       AND task_phase IN ('queued', 'starting', 'active', 'awaiting_review')",
+                    params![id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(storage_err(
+                    "vibex_use_budget_read_failed",
+                    "failed to read active task for deadline renewal",
+                ))?;
+            let Some(parent) = active_parent else {
+                break;
+            };
+            let changed = conn
+                .execute(
+                    "UPDATE vibex_use_task_limits
+                     SET deadline_at_ms = ?2
+                     WHERE task_id = ?1
+                       AND deadline_at_ms < ?2",
+                    params![id.as_str(), extended],
+                )
+                .map_err(storage_err(
+                    "vibex_use_budget_write_failed",
+                    "failed to extend task deadline on activity",
+                ))?;
+            if changed > 0 {
+                renewed_any = true;
+            }
+            current = parent.map(AgentDelegationId::parse).transpose()?;
+        }
+        Ok(renewed_any)
+    }
+
+    /// Slides inactivity deadlines forward for every active, un-cancelled task
+    /// currently executing on `session_id` (either as the task's child session
+    /// or via an in-flight execution owned by the task).
+    pub fn renew_session_task_deadlines(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        activity_at_ms: i64,
+    ) -> VibexResult<usize> {
+        let mut statement = conn
+            .prepare(
+                "SELECT DISTINCT d.delegation_id
+                 FROM agent_delegations d
+                 WHERE d.cancellation_requested_at_ms IS NULL
+                   AND d.task_phase IN ('queued', 'starting', 'active', 'awaiting_review')
+                   AND (
+                       d.child_session_id = ?1
+                       OR EXISTS (
+                           SELECT 1 FROM vibex_use_executions e
+                           WHERE e.session_id = ?1
+                             AND e.outcome IN ('queued', 'running')
+                             AND (e.task_id = d.delegation_id OR e.origin_task_id = d.delegation_id)
+                       )
+                   )",
+            )
+            .map_err(storage_err(
+                "vibex_use_budget_read_failed",
+                "failed to find active tasks for session activity renewal",
+            ))?;
+        let rows = statement
+            .query_map(params![session_id.as_str()], |row| row.get::<_, String>(0))
+            .map_err(storage_err(
+                "vibex_use_budget_read_failed",
+                "failed to find active tasks for session activity renewal",
+            ))?;
+        let task_ids = collect_rows(
+            rows,
+            "vibex_use_budget_read_failed",
+            "failed to decode active task ids for deadline renewal",
+        )?;
+        let mut renewed = 0usize;
+        for raw_id in task_ids {
+            let task_id = AgentDelegationId::parse(raw_id)?;
+            if Self::renew_task_deadline_on_activity(conn, &task_id, activity_at_ms)? {
+                renewed += 1;
+            }
+        }
+        Ok(renewed)
+    }
+
     /// Checks the current task at each ownership edge, so an expired parent
     /// cannot create another child while cancellation is being scheduled.
     pub fn check_session_deadline(

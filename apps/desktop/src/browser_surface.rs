@@ -2819,7 +2819,7 @@ impl BrowserSurface {
         }
         Some(
             v_flex()
-                .id("browser-activity")
+                .id("browser-activity-panel")
                 .flex_none()
                 .w_full()
                 .max_h(px(180.0))

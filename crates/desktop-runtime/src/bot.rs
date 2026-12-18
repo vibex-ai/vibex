@@ -35,39 +35,39 @@ use vibex_core::{
     BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS,
     BOT_FIRST_LOOK_GREETING_POLICY_ID, BOT_NOOP_CORRELATION_PREFIX,
     BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwRequest, BotBtwResponse,
-    BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState,
-    BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem,
-    BotItemId, BotItemQuestion, BotItemStatus, BotManagedSessionOrigin, BotManagedSessionRecord,
-    BotManagedSessionState, BotManagedSessionSummary, BotMemoryJournalEntry, BotMemoryScope,
-    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome,
-    BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
-    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
-    BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
-    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
-    BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary,
-    CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
-    DelegationWakeMode, HandOverSessionRequest, HandOverSessionResult, HandOverTarget,
-    HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment, MessageProvenance,
-    PermissionMode, ProjectId, ProviderKind, RuntimeOptionAvailability,
-    RuntimeSelectionInteraction, ScheduledTask, ScheduledTaskBotRoutineMode,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskPrecheckKind, ScheduledTaskSchedule, ScheduledTaskStatus, ScheduledTaskTarget,
-    ScheduledTaskUpdateRequest, SendAgentMessageRequest, SendBotMessageRequest,
-    SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
-    SteerAgentMessageRequest, SteerAgentMessageResult, SteerMessageOutcome, SystemNoticeLevel,
-    SystemNoticePayload, TimelineErrorPayload, TimelineItem, TimelinePayload,
-    TimelineRedactionState, TimelineSource, UpdateBotRequest, UpdateBotRoomRequest,
-    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, WorkspaceMode,
-    is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    BotDirectContextResetState, BotDreamReport, BotEvent, BotExecutionPolicy,
+    BotExportBundleResult, BotExpressionState, BotHomeSessionSummary, BotId, BotInboxMark,
+    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
+    BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
+    BotManagedSessionSummary, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot,
+    BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
+    BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension,
+    BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomRouteOutcome,
+    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution, BotStallReason,
+    BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal,
+    BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait,
+    BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
+    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode,
+    HandOverSessionRequest, HandOverSessionResult, HandOverTarget, HandOverWorkspaceRequest,
+    HandOverWorkspaceResult, MessageAttachment, MessageProvenance, PermissionMode, ProjectId,
+    ProviderKind, RuntimeOptionAvailability, RuntimeSelectionInteraction, RuntimeSwitchPolicy,
+    ScheduledTask, ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskPrecheckKind, ScheduledTaskSchedule,
+    ScheduledTaskStatus, ScheduledTaskTarget, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
+    SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
+    SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest, SteerAgentMessageResult,
+    SteerMessageOutcome, SystemNoticeLevel, SystemNoticePayload, TimelineErrorPayload,
+    TimelineItem, TimelinePayload, TimelineRedactionState, TimelineSource, UpdateBotRequest,
+    UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
+    WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
     split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository,
     BotManagedSessionRepository, BotRepository, BotRoomMessageRepository, BotRoomRepository,
-    BotSessionRepository, BotWaitRepository, DbConnection, PermissionRepository,
-    ScheduledTaskRepository, SessionControllerRepository, SessionRepository, TimelineRepository,
-    WorkspaceRepository, clear_im_bindings_for_bot, list_delegations_for_child,
+    BotSessionRepository, BotWaitRepository, DbConnection, MessageSubmissionRepository,
+    PermissionRepository, ScheduledTaskRepository, SessionControllerRepository, SessionRepository,
+    TimelineRepository, WorkspaceRepository, clear_im_bindings_for_bot, list_delegations_for_child,
     list_scheduled_tasks_for_bot, open_database, set_scheduled_task_target,
 };
 
@@ -76,6 +76,11 @@ use crate::catalog::RuntimeOptionCatalogService;
 const BOT_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 const BOT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const NEEDS_YOU_MARK_KIND: &str = "needs_you";
+const OFFER_MARK_KIND: &str = "offer";
+
+fn offer_mark_key(bot_id: &BotId, offer_id: &str) -> String {
+    format!("{}:{}", bot_id.as_str(), offer_id.trim())
+}
 const BOT_BTW_FORK_SEED_CORRELATION_ID: &str = "bot_btw_fork_seed";
 const BOT_TOPIC_SEED_CORRELATION_ID: &str = "bot_topic_seed";
 const BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND: &str = "direct_topic_kickoff";
@@ -294,6 +299,23 @@ impl BotHandle {
         self.service
             .fork_btw_to_topic(bot_id, source_session_id, question, answer)
             .await
+    }
+
+    pub fn request_direct_context_reset(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<BotDirectContextResetState> {
+        self.service
+            .request_direct_context_reset(bot_id, session_id)
+    }
+
+    pub fn cancel_direct_context_reset(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<BotDirectContextResetState> {
+        self.service.cancel_direct_context_reset(bot_id, session_id)
     }
 
     pub fn list_home_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotHomeSessionSummary>> {
@@ -569,6 +591,10 @@ impl BotHandle {
 
     pub fn accept_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
         self.service.accept_offer(bot_id, offer_id)
+    }
+
+    pub fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+        self.service.dismiss_offer(bot_id, offer_id)
     }
 
     pub fn list_waits(&self, bot_id: &BotId, pending_only: bool) -> VibexResult<Vec<BotWait>> {
@@ -1089,6 +1115,22 @@ impl BotHandle {
                 self.fork_btw_to_topic(&bot_id, &source_session_id, question, answer)
                     .await?,
             )),
+            RemoteBotAction::RequestDirectContextReset { bot_id, session_id } => {
+                encode(serde_json::to_value(
+                    self.run_blocking(move |bots| {
+                        bots.request_direct_context_reset(&bot_id, &session_id)
+                    })
+                    .await?,
+                ))
+            }
+            RemoteBotAction::CancelDirectContextReset { bot_id, session_id } => {
+                encode(serde_json::to_value(
+                    self.run_blocking(move |bots| {
+                        bots.cancel_direct_context_reset(&bot_id, &session_id)
+                    })
+                    .await?,
+                ))
+            }
             RemoteBotAction::ListHomeSessions { bot_id } => encode(serde_json::to_value(
                 self.run_blocking(move |bots| bots.list_home_sessions(&bot_id))
                     .await?,
@@ -1176,6 +1218,9 @@ impl BotHandle {
                 &offer_key,
                 grant_project_id,
             )?)),
+            RemoteBotAction::DismissOffer { bot_id, offer_key } => encode(serde_json::to_value(
+                self.dismiss_offer(&bot_id, &offer_key)?,
+            )),
             RemoteBotAction::ListWaits { bot_id } => {
                 encode(serde_json::to_value(self.list_waits(&bot_id, true)?))
             }
@@ -3053,6 +3098,132 @@ impl BotService {
         Ok(updated_session)
     }
 
+    fn validate_direct_context_reset_target(
+        &self,
+        conn: &DbConnection,
+        bot: &BotRecord,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<BotSessionLink> {
+        if bot.archived_at_ms.is_some() {
+            return Err(VibexError::validation(
+                "bot_archived",
+                "archived bots cannot reset direct chat context",
+            ));
+        }
+        let link = BotSessionRepository::get_by_session(conn, session_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_session_not_owned",
+                format!(
+                    "session `{}` does not belong to bot `{}`",
+                    session_id.as_str(),
+                    bot.id.as_str()
+                ),
+            )
+        })?;
+        if link.bot_id != bot.id {
+            return Err(VibexError::validation(
+                "bot_session_not_owned",
+                format!(
+                    "session `{}` does not belong to bot `{}`",
+                    session_id.as_str(),
+                    bot.id.as_str()
+                ),
+            ));
+        }
+        if link.kind != BotSessionKind::Home {
+            return Err(VibexError::validation(
+                "bot_reset_direct_only",
+                "context reset is only supported in direct Bot chats",
+            ));
+        }
+        let session = SessionRepository::get(conn, session_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_session_not_found",
+                format!("session `{}` not found", session_id.as_str()),
+            )
+        })?;
+        if session.deleted_at_ms.is_some() {
+            return Err(VibexError::conflict(
+                "session_deleted",
+                "cannot reset context on a deleted direct topic",
+            ));
+        }
+        if session.archived_at_ms.is_some() {
+            return Err(VibexError::conflict(
+                "session_archived",
+                "cannot reset context on an archived direct topic",
+            ));
+        }
+        let is_state_busy = matches!(
+            session.state,
+            AgentSessionState::Initializing
+                | AgentSessionState::Running
+                | AgentSessionState::NeedsInput
+        );
+        let has_active_bot_turn = self
+            .active_turn_contexts
+            .lock()
+            .ok()
+            .is_some_and(|map| map.get(session_id).is_some_and(|stack| !stack.is_empty()));
+        let has_in_flight_turn = self.manager.session_turn_in_flight(session_id);
+        let has_pending_submission =
+            MessageSubmissionRepository::has_non_terminal_for_session(conn, session_id)?;
+        if is_state_busy || has_active_bot_turn || has_in_flight_turn || has_pending_submission {
+            return Err(VibexError::conflict(
+                "bot_reset_session_busy",
+                "Please use /stop to stop the current reply before resetting context.",
+            ));
+        }
+        Ok(link)
+    }
+
+    fn request_direct_context_reset(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<BotDirectContextResetState> {
+        let bot = self.get_bot(bot_id)?;
+        let conn = self.open()?;
+        let _link = self.validate_direct_context_reset_target(&conn, &bot, session_id)?;
+        let now_ms = unix_timestamp_ms();
+        let pending_at_ms =
+            BotSessionRepository::set_pending_context_reset(&conn, &bot.id, session_id, now_ms)?;
+        if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
+        Ok(BotDirectContextResetState {
+            bot_id: bot.id,
+            session_id: session_id.clone(),
+            pending_at_ms,
+        })
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<BotDirectContextResetState> {
+        let bot = self.get_bot(bot_id)?;
+        let conn = self.open()?;
+        let _link = self.validate_direct_context_reset_target(&conn, &bot, session_id)?;
+        let cleared =
+            BotSessionRepository::clear_pending_context_reset(&conn, &bot.id, session_id)?;
+        if !cleared {
+            return Err(VibexError::conflict(
+                "bot_reset_not_pending",
+                "no pending context reset to undo",
+            ));
+        }
+        if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
+        Ok(BotDirectContextResetState {
+            bot_id: bot.id,
+            session_id: session_id.clone(),
+            pending_at_ms: None,
+        })
+    }
+
     async fn fork_btw_to_topic(
         &self,
         bot_id: &BotId,
@@ -3405,6 +3576,7 @@ impl BotService {
             BotTimelineEventKind::CreatedRoutine => "created_routine",
             BotTimelineEventKind::RunningRoutine => "running_routine",
             BotTimelineEventKind::UpdatedAvatar => "updated_avatar",
+            BotTimelineEventKind::ContextReset => "context_reset",
         };
         let correlation = format!(
             "{BOT_TIMELINE_EVENT_CORRELATION_PREFIX}{kind_slug}:{}",
@@ -3507,6 +3679,7 @@ impl BotService {
             active_workers,
             allowed_project_labels,
             session_desired_runtime,
+            pending_context_reset,
             first_turn_seed,
         ) = {
             let conn = self.open()?;
@@ -3547,13 +3720,22 @@ impl BotService {
                 .get_selection_state(&target_session_id)
                 .map(|state| state.desired)
                 .ok();
+            let pending_context_reset = matches!(authority, BotInputAuthority::Owner)
+                && delivery != UserMessageDelivery::Steer
+                && matches!(
+                    BotSessionRepository::get_context_reset_state(&conn, &target_session_id)?,
+                    Some((Some(_), _))
+                );
             // When a direct topic was forked from `/btw` or created with
             // `seedContext`, its first timeline item is an agent-authored seed
             // tagged with `bot_btw_fork_seed` or `bot_topic_seed` and the ACP
             // provider session has not materialized yet. Inject that seed into
             // `prompt_context` on the very first turn (before any `UserMessage`
-            // exists in the timeline) so the LLM sees the established background.
-            let first_turn_seed =
+            // exists in the timeline) so the LLM sees the established background
+            // — unless the user explicitly reset context via `/reset`.
+            let first_turn_seed = if pending_context_reset {
+                None
+            } else {
                 TimelineRepository::fetch_before(&conn, &target_session_id, None, 8)
                     .ok()
                     .and_then(|page| {
@@ -3581,12 +3763,14 @@ impl BotService {
                                 _ => None,
                             }
                         })
-                    });
+                    })
+            };
             (
                 open_items,
                 active_workers,
                 allowed_project_labels,
                 session_desired_runtime,
+                pending_context_reset,
                 first_turn_seed,
             )
         };
@@ -3755,13 +3939,55 @@ impl BotService {
             prompt_context,
             provenance,
         };
+        let runtime_policy = if pending_context_reset {
+            RuntimeSwitchPolicy::ForceFreshSession
+        } else {
+            RuntimeSwitchPolicy::Automatic
+        };
         let result = match on_dispatched {
             Some(tx) => {
-                self.manager
-                    .send_message_with_dispatch_signal(request, tx)
-                    .await
+                if pending_context_reset {
+                    let (inner_tx, inner_rx) = tokio::sync::oneshot::channel();
+                    let bot_events = self.events.clone();
+                    let db_path = self.db_path.clone();
+                    let bot_id = bot.id.clone();
+                    tokio::spawn(async move {
+                        if let Ok(items) = inner_rx.await {
+                            if let Ok(conn) = open_database(&db_path)
+                                && let Ok(Some(current)) = BotRepository::get(&conn, &bot_id)
+                            {
+                                let _ = bot_events.send(BotEvent::BotUpdated { bot: current });
+                            }
+                            let _ = tx.send(items);
+                        }
+                    });
+                    self.manager
+                        .send_message_with_dispatch_signal_and_policy(
+                            request,
+                            runtime_policy,
+                            inner_tx,
+                        )
+                        .await
+                } else {
+                    self.manager
+                        .send_message_with_dispatch_signal_and_policy(request, runtime_policy, tx)
+                        .await
+                }
             }
-            None => self.manager.send_message(request).await,
+            None => {
+                let res = self
+                    .manager
+                    .send_message_with_policy(request, runtime_policy)
+                    .await;
+                if pending_context_reset
+                    && res.is_ok()
+                    && let Ok(conn) = self.open()
+                    && let Ok(Some(current)) = BotRepository::get(&conn, &bot.id)
+                {
+                    self.emit(BotEvent::BotUpdated { bot: current });
+                }
+                res
+            }
         };
 
         let turn_ctx_snapshot = self.active_turn_contexts.lock().ok().and_then(|mut map| {
@@ -4163,13 +4389,18 @@ impl BotService {
                 .and_then(|map| map.get(&bot.id).map(FirstLookTracker::snapshot))
         };
 
+        let dismissed_offers = self
+            .dismissed_offer_ids_with_conn(conn, &bot.id)
+            .unwrap_or_default();
         let pending_offers = self
             .load_offers_for_slug(&bot.slug)
             .unwrap_or_default()
             .into_iter()
             .filter(|card| {
                 !card.accepted
+                    && !card.dismissed
                     && !bot.accepted_offers.contains(&card.offer_id)
+                    && !dismissed_offers.contains(&card.offer_id)
                     && marks.get(&format!("offer:{}", card.offer_id))
                         != Some(&BotInboxMarkState::Cleared)
             })
@@ -4552,6 +4783,56 @@ impl BotService {
         BotItemRepository::update(&conn, &item)?;
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
         Ok(item)
+    }
+
+    fn dismissed_offer_ids_with_conn(
+        &self,
+        conn: &DbConnection,
+        bot_id: &BotId,
+    ) -> VibexResult<HashSet<String>> {
+        let prefix = format!("{}:", bot_id.as_str());
+        let mut dismissed = HashSet::new();
+        for mark in BotInboxMarkRepository::list_by_kind(conn, OFFER_MARK_KIND)? {
+            if mark.state == BotInboxMarkState::Cleared
+                && let Some(offer_id) = mark.target_id.strip_prefix(&prefix)
+            {
+                dismissed.insert(offer_id.to_string());
+            }
+        }
+        Ok(dismissed)
+    }
+
+    fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+        let offer_id = offer_id.trim();
+        let conn = self.open()?;
+        let bot = BotRepository::get(&conn, bot_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_not_found",
+                format!("Bot {} was not found", bot_id.as_str()),
+            )
+        })?;
+        if !offer_id.is_empty() {
+            BotInboxMarkRepository::upsert(
+                &conn,
+                OFFER_MARK_KIND,
+                &offer_mark_key(bot_id, offer_id),
+                BotInboxMarkState::Cleared,
+            )?;
+            if let Ok(mut offers) = self.load_offers_for_slug(&bot.slug) {
+                let mut changed = false;
+                for card in &mut offers {
+                    if card.offer_id == offer_id && !card.dismissed {
+                        card.dismissed = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = self.write_offers_for_slug(&bot.slug, &offers);
+                }
+            }
+        }
+        self.emit(BotEvent::BotUpdated { bot: bot.clone() });
+        Ok(bot)
     }
 
     fn accept_offer(self: &Arc<Self>, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
@@ -6616,12 +6897,27 @@ impl BotService {
                 format!("failed to read bot offers: {err}"),
             )
         })?;
-        serde_json::from_str(&raw).map_err(|err| {
+        let mut offers: Vec<BotOfferCard> = serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_offers_decode_failed",
                 format!("failed to decode bot offers: {err}"),
             )
-        })
+        })?;
+        if offers.iter().any(|card| card.created_at_ms <= 0)
+            && let Some(mtime_ms) = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_millis() as i64)
+            && mtime_ms > 0
+        {
+            for card in &mut offers {
+                if card.created_at_ms <= 0 {
+                    card.created_at_ms = mtime_ms;
+                }
+            }
+        }
+        Ok(offers)
     }
 
     fn write_offers_for_slug(&self, slug: &str, offers: &[BotOfferCard]) -> VibexResult<()> {
@@ -6654,20 +6950,17 @@ impl BotService {
         mut card: BotOfferCard,
     ) -> VibexResult<BotOfferCard> {
         let bot = self.get_bot(bot_id)?;
+        let dismissed_offers = self
+            .open()
+            .ok()
+            .and_then(|conn| self.dismissed_offer_ids_with_conn(&conn, &bot.id).ok())
+            .unwrap_or_default();
         if bot.accepted_offers.contains(&card.offer_id) {
             card.accepted = true;
         }
-        let mut offers = self.load_offers_for_slug(&bot.slug)?;
-        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
-            *existing = card.clone();
-        } else {
-            offers.push(card.clone());
-            if offers.len() > 24 {
-                let overflow = offers.len() - 24;
-                offers.drain(0..overflow);
-            }
+        if dismissed_offers.contains(&card.offer_id) {
+            card.dismissed = true;
         }
-        self.write_offers_for_slug(&bot.slug, &offers)?;
         let target_session_id = session_id
             .and_then(|sid| {
                 let conn = self.open().ok()?;
@@ -6679,8 +6972,35 @@ impl BotService {
                 (session.deleted_at_ms.is_none() && session.archived_at_ms.is_none()).then_some(sid)
             })
             .or_else(|| bot.home_session_id.clone());
+        if card.session_id.is_none() {
+            card.session_id = target_session_id.clone();
+        }
+        let mut offers = self.load_offers_for_slug(&bot.slug)?;
+        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
+            if existing.dismissed {
+                card.dismissed = true;
+            }
+            if card.created_at_ms <= 0 {
+                card.created_at_ms = if existing.created_at_ms > 0 {
+                    existing.created_at_ms
+                } else {
+                    unix_timestamp_ms()
+                };
+            }
+            *existing = card.clone();
+        } else {
+            if card.created_at_ms <= 0 {
+                card.created_at_ms = unix_timestamp_ms();
+            }
+            offers.push(card.clone());
+            if offers.len() > 24 {
+                let overflow = offers.len() - 24;
+                offers.drain(0..overflow);
+            }
+        }
+        self.write_offers_for_slug(&bot.slug, &offers)?;
         self.emit(BotEvent::BotUpdated { bot });
-        if !card.accepted {
+        if !card.accepted && !card.dismissed {
             let _ = self
                 .offers_tx
                 .send((bot_id.clone(), target_session_id, card.clone()));
@@ -6690,10 +7010,18 @@ impl BotService {
 
     fn list_offers(&self, bot_id: &BotId) -> VibexResult<Vec<BotOfferCard>> {
         let bot = self.get_bot(bot_id)?;
+        let dismissed_offers = self
+            .open()
+            .ok()
+            .and_then(|conn| self.dismissed_offer_ids_with_conn(&conn, &bot.id).ok())
+            .unwrap_or_default();
         let mut offers = self.load_offers_for_slug(&bot.slug)?;
         for card in &mut offers {
             if bot.accepted_offers.contains(&card.offer_id) {
                 card.accepted = true;
+            }
+            if dismissed_offers.contains(&card.offer_id) {
+                card.dismissed = true;
             }
         }
         Ok(offers)
@@ -6762,6 +7090,9 @@ impl BotService {
                         "htmlUrl": item.html_url,
                     }),
                     accepted: false,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 };
                 let _ = self.record_offer(bot_id, offer);
             }
@@ -10276,6 +10607,9 @@ mod tests {
             action_label: "Grant".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer(&created.id, offer.clone())
             .expect("record offer");
@@ -11329,6 +11663,9 @@ mod tests {
                 action_label: "Hand over".to_string(),
                 payload: serde_json::json!({ "sessionId": human_session_1.id.as_str() }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
         )
         .expect("record takeover offer");
@@ -11651,6 +11988,94 @@ mod tests {
                 .expect("managed session record for delegated project session");
             assert_eq!(managed_rec.origin, BotManagedSessionOrigin::Created);
             assert_eq!(managed_rec.state, BotManagedSessionState::Controlled);
+            assert!(
+                SessionRepository::list_root_sessions(&conn, false)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.id == delegated_sid),
+                "Bot-delegated project session must appear in project sidebar root sessions before restart"
+            );
+        }
+
+        // 9b. Simulate app restart (reconcile_agent_delegations) and verify live vs post-restart
+        //     vibex_get_session metadata and project sidebar visibility stay 100% consistent.
+        let delegated_ref = VibexUseRef::session(&delegated_sid).as_uri();
+        let before_restart = vibex_use
+            .call(
+                actor_a.clone(),
+                VibexUseTool::GetSession,
+                serde_json::json!({ "sessionRef": delegated_ref }),
+            )
+            .await
+            .expect("vibex_get_session before restart");
+        assert!(before_restart["parentSessionRef"].is_null());
+        assert_eq!(before_restart["createdByDelegation"], false);
+
+        runtime
+            .agent()
+            .manager
+            .reconcile_agent_delegations()
+            .expect("reconcile delegations on restart");
+
+        let after_restart = vibex_use
+            .call(
+                actor_a.clone(),
+                VibexUseTool::GetSession,
+                serde_json::json!({ "sessionRef": delegated_ref }),
+            )
+            .await
+            .expect("vibex_get_session after restart");
+        assert_eq!(
+            after_restart["parentSessionRef"], before_restart["parentSessionRef"],
+            "parentSessionRef must not flip to Bot home session after restart"
+        );
+        assert_eq!(
+            after_restart["createdByDelegation"], before_restart["createdByDelegation"],
+            "createdByDelegation must remain consistent after restart"
+        );
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                SessionOwnershipRepository::parent_of(&conn, &delegated_sid)
+                    .unwrap()
+                    .is_none(),
+                "reconcile_agent_delegations must not re-attach Bot-delegated project session"
+            );
+            assert!(
+                SessionRepository::list_root_sessions(&conn, false)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.id == delegated_sid),
+                "Bot-delegated project session must remain visible in project sidebar after restart"
+            );
+            // Also verify pre-existing stale Bot->project ownership edges are healed on startup.
+            SessionOwnershipRepository::upsert(&conn, &delegated_sid, &bot_a_home_sid, None)
+                .unwrap();
+        }
+        runtime
+            .agent()
+            .manager
+            .reconcile_agent_delegations()
+            .expect("heal stale Bot->project ownership edge on restart");
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                SessionOwnershipRepository::parent_of(&conn, &delegated_sid)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                SessionRepository::list_root_sessions(&conn, false)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.id == delegated_sid)
+            );
+            assert!(
+                BotManagedSessionRepository::get(&conn, &bot_a.id, &delegated_sid)
+                    .unwrap()
+                    .is_some(),
+                "Bot custody metadata must remain intact after healing ownership edge"
+            );
         }
 
         // 10. Status snapshot & list_managed_sessions project managed sessions, and
@@ -14638,6 +15063,9 @@ mod tests {
             action_label: "Merge".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer_for_session(&bot.id, Some(live_topic.id.clone()), live_card)
             .expect("record offer on live sub-topic");
@@ -14649,6 +15077,9 @@ mod tests {
             action_label: "Approve".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer_for_session(&bot.id, Some(archived_topic.id.clone()), archived_card)
             .expect("record offer fallback for archived topic");
@@ -16287,5 +16718,895 @@ mod tests {
             .await
             .expect("Bot routine creation should succeed on Owner UI fallback turn");
         assert!(created_routine["taskId"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn direct_chat_context_reset_end_to_end_lifecycle_and_guards() {
+        use async_trait::async_trait;
+        use std::sync::atomic::AtomicBool;
+        use vibex_agent::{
+            ActiveWorkGate, ActiveWorkSnapshot, AgentProvider, ContextBridgeService,
+            JournaledOperation, OperationReconcileOutcome, PreparedAttachment, PreparedProcess,
+            ProviderCreateRequest, ProviderEvent, ProviderSessionHandle, ProviderTurnRequest,
+            ProviderTurnResult, ResolvedRuntimeSelection, RestoreAssessment,
+            RuntimeSelectionResolver, RuntimeSelectionService, RuntimeSelectionServiceConfig,
+            RuntimeSwitchCoordinator, RuntimeSwitchCoordinatorConfig, RuntimeSwitchStrategy,
+            SwitchIntent, SwitchTargetAssessment, SwitchTargetExecutor,
+        };
+        use vibex_bot::MemorySaveRequest;
+        use vibex_core::{
+            AcpAdapterId, ActiveWorkKind, AgentAuthContextId, AgentRuntimeRouteKey, BindingState,
+            NativeStateHomeId, ProviderBinding, ProviderCapabilities, ProviderNativeBinding,
+            RemoteBotAction, RuntimeAuthSource, RuntimeBinding, RuntimeModelSelection,
+            SessionRuntimeConfigState, TransportKind,
+        };
+        use vibex_db::{
+            AgentSessionRuntimeRepository, ContextBridgeRepository, SwitchOperationRecord,
+        };
+
+        #[derive(Clone)]
+        struct CapturedTurn {
+            session_id: VibexSessionId,
+            native_session_id: Option<String>,
+            text: String,
+        }
+
+        struct ResetTestSwitchRuntime {
+            adapter_id: AcpAdapterId,
+            db_path: PathBuf,
+            context_bridge: ContextBridgeService,
+            fail_fresh_session: Arc<AtomicBool>,
+        }
+
+        impl ResetTestSwitchRuntime {
+            fn attachment(&self, intent: &SwitchIntent) -> PreparedAttachment {
+                let conn = open_database(&self.db_path).expect("open db for test attachment");
+                let generation =
+                    AgentSessionRuntimeRepository::get_runtime_state(&conn, &intent.session_id)
+                        .expect("load runtime state")
+                        .map(|state| state.activation_generation.saturating_add(1))
+                        .unwrap_or(1);
+                let mut config = SessionRuntimeConfigState {
+                    preferred_model: intent.target_selection.model_id().map(str::to_string),
+                    effective_model: intent.target_selection.model_id().map(str::to_string),
+                    preferred_mode: intent.target_selection.mode_id.clone(),
+                    effective_mode: intent.target_selection.mode_id.clone(),
+                    preferred_reasoning_effort: intent.target_selection.reasoning_effort.clone(),
+                    effective_reasoning_effort: intent.target_selection.reasoning_effort.clone(),
+                    state_revision: 1,
+                    ..SessionRuntimeConfigState::default()
+                };
+                config.mark_generation_if_converged(generation);
+                let now = unix_timestamp_ms();
+                let binding_id = intent
+                    .target_binding_id
+                    .clone()
+                    .expect("target binding reserved");
+                PreparedAttachment {
+                    binding: RuntimeBinding {
+                        binding_id: binding_id.clone(),
+                        session_id: intent.session_id.clone(),
+                        agent_id: intent.target_selection.agent_id.clone(),
+                        transport_kind: TransportKind::Acp,
+                        auth_source: intent.target_selection.auth_source.clone(),
+                        auth_source_revision: intent.target_auth_source_revision,
+                        adapter_id: intent.target_adapter_id.clone(),
+                        adapter_version: "test-adapter-v1".to_string(),
+                        adapter_compatibility_identity: "test-adapter-compatible-v1".to_string(),
+                        native_session_id: Some(format!("fresh-native-{}", binding_id.as_str())),
+                        native_state_home_id: NativeStateHomeId::new(),
+                        provider_resume_identity: None,
+                        process_spawn_fingerprint: "test-process-fingerprint".to_string(),
+                        session_runtime_config_state: config,
+                        capability_snapshot: None,
+                        restore_compatibility_key: None,
+                        last_context_sequence: 0,
+                        last_summary_sequence: 0,
+                        context_bridge_version: 0,
+                        activation_generation: generation,
+                        binding_state: BindingState::Preparing,
+                        created_by_switch_id: Some(intent.switch_id.clone()),
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    },
+                    opaque_handle: "test-attachment".to_string(),
+                    restore_result: None,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl RuntimeSelectionResolver for ResetTestSwitchRuntime {
+            async fn resolve(
+                &self,
+                _session_id: &VibexSessionId,
+                selection: &SessionRuntimeSelection,
+                preferred_adapter_id: Option<&AcpAdapterId>,
+            ) -> VibexResult<ResolvedRuntimeSelection> {
+                Ok(ResolvedRuntimeSelection {
+                    adapter_id: preferred_adapter_id
+                        .cloned()
+                        .unwrap_or_else(|| self.adapter_id.clone()),
+                    auth_source_revision: 1,
+                    selection: selection.clone(),
+                    session_config: None,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl SwitchTargetExecutor for ResetTestSwitchRuntime {
+            async fn assess_target(
+                &self,
+                _intent: &SwitchIntent,
+            ) -> VibexResult<SwitchTargetAssessment> {
+                Ok(SwitchTargetAssessment {
+                    same_route: false,
+                    process_config_changed: true,
+                    session_scoped_changes_only: false,
+                    live_ops_supported: false,
+                    exact_descriptor: false,
+                    runtime_evidence_verified: false,
+                    projection_fingerprint_matches: false,
+                    active_turn: false,
+                    restore: RestoreAssessment::Incompatible,
+                    resumable_historical_binding: false,
+                    supports_client_idempotency: true,
+                })
+            }
+
+            async fn ensure_process(
+                &self,
+                _intent: &SwitchIntent,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<PreparedProcess> {
+                Ok(PreparedProcess {
+                    opaque_handle: "test-process".to_string(),
+                })
+            }
+
+            async fn reacquire_process(
+                &self,
+                _intent: &SwitchIntent,
+            ) -> VibexResult<PreparedProcess> {
+                Ok(PreparedProcess {
+                    opaque_handle: "test-process".to_string(),
+                })
+            }
+
+            async fn restore_or_create_session(
+                &self,
+                intent: &SwitchIntent,
+                _process: &PreparedProcess,
+                _strategy: RuntimeSwitchStrategy,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<PreparedAttachment> {
+                if intent.requested_policy == RuntimeSwitchPolicy::ForceFreshSession
+                    && self.fail_fresh_session.load(Ordering::SeqCst)
+                {
+                    return Err(VibexError::process(
+                        "mock_fresh_session_failed",
+                        "simulated fresh session creation failure",
+                    ));
+                }
+                Ok(self.attachment(intent))
+            }
+
+            async fn recover_attachment(
+                &self,
+                intent: &SwitchIntent,
+                _operation: &SwitchOperationRecord,
+            ) -> VibexResult<PreparedAttachment> {
+                Ok(self.attachment(intent))
+            }
+
+            async fn acquire_prepared(
+                &self,
+                _intent: &SwitchIntent,
+                binding: &RuntimeBinding,
+            ) -> VibexResult<PreparedAttachment> {
+                Ok(PreparedAttachment {
+                    binding: binding.clone(),
+                    opaque_handle: "test-attachment".to_string(),
+                    restore_result: None,
+                })
+            }
+
+            async fn apply_session_config(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn apply_live_mutation(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn build_context_delta(
+                &self,
+                intent: &SwitchIntent,
+                attachment: &PreparedAttachment,
+            ) -> VibexResult<()> {
+                let _ = self
+                    .context_bridge
+                    .prepare_for_switch(&intent.switch_id, &attachment.binding)?;
+                Ok(())
+            }
+
+            async fn revalidate_prepared(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn activate(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+                _activation_generation: i64,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn cleanup_target(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: Option<&PreparedAttachment>,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn reconcile_operation(
+                &self,
+                _intent: &SwitchIntent,
+                _operation: &SwitchOperationRecord,
+            ) -> VibexResult<OperationReconcileOutcome> {
+                Ok(OperationReconcileOutcome::NotFound)
+            }
+        }
+
+        #[async_trait]
+        impl ActiveWorkGate for ResetTestSwitchRuntime {
+            async fn probe(&self, _session_id: &VibexSessionId) -> VibexResult<ActiveWorkSnapshot> {
+                Ok(ActiveWorkSnapshot::default())
+            }
+
+            async fn set_prompt_gate(
+                &self,
+                _session_id: &VibexSessionId,
+                _closed: bool,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn cancel(
+                &self,
+                _session_id: &VibexSessionId,
+                _kind: ActiveWorkKind,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        struct MockResetProvider {
+            auth_context_id: AgentAuthContextId,
+            captured: Arc<Mutex<Vec<CapturedTurn>>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for MockResetProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "mock-reset-test")
+            }
+
+            async fn create_session(
+                &self,
+                request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                let now = unix_timestamp_ms();
+                let mut native = ProviderNativeBinding::empty();
+                native.native_session_id = Some(format!("mock-{}", BotWaitId::new().as_str()));
+                Ok(ProviderSessionHandle {
+                    binding: ProviderBinding {
+                        session_id: request.session_id,
+                        provider_kind: ProviderKind::Acp,
+                        auth_source: RuntimeAuthSource::agent_account(self.auth_context_id.clone()),
+                        auth_source_revision: 0,
+                        native,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    },
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<vibex_agent::ProviderTurnExecutionIdentity>> {
+                Ok(request.execution_identity.clone())
+            }
+
+            async fn send_turn(
+                &self,
+                handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                self.captured.lock().unwrap().push(CapturedTurn {
+                    session_id: request.session_id.clone(),
+                    native_session_id: handle.binding.native.native_session_id.clone(),
+                    text: request.text.clone(),
+                });
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
+                        AgentMessagePayload {
+                            text: format!("reply:{}", request.text),
+                            is_final: true,
+                        },
+                    ))],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let runtime_catalog = Arc::clone(&runtime.bots().service.runtime_catalog);
+        let _ = runtime.shutdown().await;
+
+        let db_path = home.path().join("bot-reset-e2e.sqlite");
+        let agent_id = AgentId::parse("claude").expect("claude agent id");
+        let adapter_id = vibex_core::default_acp_adapter_id(&agent_id);
+        let mut custom_manager = AgentManager::new(&db_path).expect("create test agent manager");
+        let auth_context_id = {
+            let conn = open_database(&db_path).expect("open migrated test db");
+            let initial = vibex_db::AgentAuthContextRepository::ensure_default(&conn, &agent_id)
+                .expect("ensure default claude auth context");
+            vibex_db::AgentAuthContextRepository::compare_and_set(
+                &conn,
+                &initial.id,
+                initial.revision,
+                vibex_core::AgentAuthContextStatus::Authenticated,
+                None,
+                Some("test-login"),
+                Some(unix_timestamp_ms()),
+                false,
+            )
+            .expect("mark test auth context authenticated")
+            .id
+        };
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(MockResetProvider {
+            auth_context_id: auth_context_id.clone(),
+            captured: Arc::clone(&captured),
+        });
+        custom_manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: adapter_id.clone(),
+                },
+                provider,
+            )
+            .expect("register mock reset provider");
+
+        let custom_manager = Arc::new(custom_manager);
+        let fail_fresh_session = Arc::new(AtomicBool::new(false));
+        let switch_runtime = Arc::new(ResetTestSwitchRuntime {
+            adapter_id,
+            db_path: db_path.clone(),
+            context_bridge: ContextBridgeService::new(&db_path).expect("context bridge service"),
+            fail_fresh_session: Arc::clone(&fail_fresh_session),
+        });
+        let switch_coordinator = RuntimeSwitchCoordinator::new(
+            &db_path,
+            switch_runtime.clone(),
+            switch_runtime.clone(),
+            RuntimeSwitchCoordinatorConfig {
+                lease_duration_ms: 10_000,
+                idle_poll_interval: Duration::from_millis(10),
+            },
+        )
+        .expect("create test switch coordinator");
+        let custom_runtime_selection = Arc::new(
+            RuntimeSelectionService::new(
+                switch_coordinator,
+                switch_runtime,
+                RuntimeSelectionServiceConfig {
+                    seamless_wait_deadline_ms: 10_000,
+                    poll_interval: Duration::from_millis(10),
+                    broadcast_capacity: 16,
+                },
+            )
+            .expect("create test runtime selection service"),
+        );
+        custom_manager
+            .install_runtime_selection_service(&custom_runtime_selection)
+            .expect("install runtime selection service");
+        let message_submission = Arc::new(
+            vibex_agent::MessageSubmissionCoordinator::new(
+                &db_path,
+                custom_runtime_selection.clone(),
+                vibex_agent::manager_message_dispatcher(&custom_manager),
+                vibex_agent::MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(10),
+                    fallback_poll_interval: Duration::from_millis(50),
+                },
+            )
+            .expect("create message submission coordinator"),
+        );
+        custom_manager
+            .install_message_submission_coordinator(&message_submission)
+            .expect("install message submission coordinator");
+
+        let bots = BotHandle::new(
+            home.path().to_path_buf(),
+            db_path.clone(),
+            custom_manager.clone(),
+            custom_runtime_selection,
+            runtime_catalog,
+            "test-host".to_string(),
+            false,
+        );
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Reset Partner".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: Some("# Soul\nKeep responses concise.".to_string()),
+                default_runtime: Some(SessionRuntimeSelection {
+                    agent_id,
+                    auth_source: RuntimeAuthSource::agent_account(auth_context_id),
+                    model: RuntimeModelSelection::AgentDefault,
+                    reasoning_effort: None,
+                    mode_id: None,
+                    config_values: Default::default(),
+                }),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+        let home_sid = bot.home_session_id.clone().expect("bot home session");
+        let side_topic = bots
+            .create_direct_topic(&bot.id, Some("Side Investigation".to_string()))
+            .await
+            .expect("create side topic");
+
+        // Persist a durable memory entry and work item to prove /reset preserves them.
+        bots.save_memory(
+            &bot.id,
+            MemorySaveRequest {
+                scope: BotMemoryScope::Global,
+                session_id: None,
+                topic: None,
+                section: None,
+                content: "PERSISTENT_MEMORY_ANCHOR_42".to_string(),
+                until: None,
+            },
+            BotInputAuthority::Owner,
+        )
+        .expect("save bot memory");
+        {
+            let mut conn = open_database(&db_path).expect("open db");
+            BotItemRepository::create(
+                &mut conn,
+                &bot.id,
+                "Track release checklist",
+                None,
+                BotItemStatus::Working,
+                Some(home_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create bot item");
+        }
+
+        // 1. Initial turn on home session establishes provider session S1.
+        bots.send_bot_message(
+            &bot.id,
+            Some(home_sid.clone()),
+            "SECRET_BEFORE_RESET_CONTEXT".to_string(),
+            Vec::new(),
+            "Owner",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("turn 1");
+        let s1_native = captured.lock().unwrap()[0]
+            .native_session_id
+            .clone()
+            .expect("turn 1 native_session_id");
+
+        // 2. Request /reset (idempotent repeat) then Undo before next message -> keeps S1.
+        let r1 = bots
+            .request_direct_context_reset(&bot.id, &home_sid)
+            .expect("request reset 1");
+        assert!(r1.pending_at_ms.is_some());
+        let r2 = bots
+            .request_direct_context_reset(&bot.id, &home_sid)
+            .expect("idempotent repeat reset");
+        assert_eq!(r2.pending_at_ms, r1.pending_at_ms);
+
+        let undone = bots
+            .cancel_direct_context_reset(&bot.id, &home_sid)
+            .expect("undo reset");
+        assert_eq!(undone.pending_at_ms, None);
+        let double_undo = bots
+            .cancel_direct_context_reset(&bot.id, &home_sid)
+            .expect_err("second undo must fail");
+        assert_eq!(double_undo.code, "bot_reset_not_pending");
+
+        bots.send_bot_message(
+            &bot.id,
+            Some(home_sid.clone()),
+            "CONTINUE_SAME_SESSION".to_string(),
+            Vec::new(),
+            "Owner",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("turn 2 after undo");
+        let s2_native = captured.lock().unwrap()[1]
+            .native_session_id
+            .clone()
+            .expect("turn 2 native_session_id");
+        assert_eq!(
+            s2_native, s1_native,
+            "Undo before sending must preserve original provider session"
+        );
+
+        // 3. Request /reset again; simulate ForceFreshSession failure -> pending flag stays intact, no divider appended.
+        let r3 = bots
+            .request_direct_context_reset(&bot.id, &home_sid)
+            .expect("request reset 3");
+        assert!(r3.pending_at_ms.is_some());
+        fail_fresh_session.store(true, Ordering::SeqCst);
+        let failed = bots
+            .send_bot_message(
+                &bot.id,
+                Some(home_sid.clone()),
+                "SHOULD_FAIL_PRE_DISPATCH".to_string(),
+                Vec::new(),
+                "Owner",
+                "desktop",
+                BotInputAuthority::Owner,
+            )
+            .await;
+        assert!(
+            failed.is_err(),
+            "simulated ForceFreshSession failure must fail"
+        );
+        fail_fresh_session.store(false, Ordering::SeqCst);
+        {
+            let conn = open_database(&db_path).expect("open db");
+            let state = BotSessionRepository::get_context_reset_state(&conn, &home_sid)
+                .expect("read reset state");
+            assert_eq!(state, Some((r3.pending_at_ms, 0)));
+            let items =
+                TimelineRepository::fetch_range(&conn, &home_sid, 1, 100).expect("timeline");
+            assert!(
+                items.iter().all(|item| {
+                    if let TimelinePayload::SystemNotice(notice) = &item.payload {
+                        BotTimelineEventPayload::try_parse_from_notice(
+                            item.provider_correlation_id.as_deref(),
+                            &notice.message,
+                        )
+                        .map(|p| p.kind != BotTimelineEventKind::ContextReset)
+                        .unwrap_or(true)
+                    } else {
+                        true
+                    }
+                }),
+                "failed pre-dispatch send must not append static ContextReset divider"
+            );
+        }
+
+        // 4. Send next message -> consumes pending reset via ForceFreshSession WITHOUT old context_bridge.
+        bots.send_bot_message(
+            &bot.id,
+            Some(home_sid.clone()),
+            "BRAND_NEW_CONTEXT_TURN".to_string(),
+            Vec::new(),
+            "Owner",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("turn 3 after reset");
+
+        let turn3 = captured.lock().unwrap()[2].clone();
+        let s3_native = turn3
+            .native_session_id
+            .clone()
+            .expect("turn 3 native_session_id");
+        assert_ne!(
+            s3_native, s1_native,
+            "reset turn must start a brand-new provider session"
+        );
+        assert_eq!(turn3.session_id, home_sid);
+        assert!(
+            turn3.text.contains("BRAND_NEW_CONTEXT_TURN"),
+            "reset turn must include the new user message"
+        );
+        assert!(
+            !turn3.text.contains("SECRET_BEFORE_RESET_CONTEXT"),
+            "reset turn must not carry prior context_bridge"
+        );
+        assert!(
+            turn3.text.contains("PERSISTENT_MEMORY_ANCHOR_42"),
+            "Bot MEMORY.md must still be assembled after /reset"
+        );
+        assert!(
+            turn3.text.contains("Track release checklist"),
+            "Bot open items must still be assembled after /reset"
+        );
+
+        // Verify no context bridge row was prepared, static ContextReset divider precedes new UserMessage,
+        // old messages & home_session_id are preserved, pending flag cleared, and Undo is now rejected.
+        {
+            let conn = open_database(&db_path).expect("open db");
+            let current_binding =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &home_sid)
+                    .expect("runtime state")
+                    .expect("some state")
+                    .current_binding_id
+                    .expect("binding id");
+            assert!(
+                ContextBridgeRepository::get_pending_for_binding(&conn, &current_binding)
+                    .expect("bridge lookup")
+                    .is_none(),
+                "no context bridge should exist for the fresh reset binding"
+            );
+            let items =
+                TimelineRepository::fetch_range(&conn, &home_sid, 1, 100).expect("timeline");
+            let old_user_seq = items
+                .iter()
+                .find_map(|i| match &i.payload {
+                    TimelinePayload::UserMessage(m) if m.text == "SECRET_BEFORE_RESET_CONTEXT" => {
+                        Some(i.sequence)
+                    }
+                    _ => None,
+                })
+                .expect("pre-reset user message preserved");
+            let reset_divider_seq = items
+                .iter()
+                .find_map(|i| match &i.payload {
+                    TimelinePayload::SystemNotice(n) => {
+                        let parsed = BotTimelineEventPayload::try_parse_from_notice(
+                            i.provider_correlation_id.as_deref(),
+                            &n.message,
+                        )?;
+                        (parsed.kind == BotTimelineEventKind::ContextReset).then_some(i.sequence)
+                    }
+                    _ => None,
+                })
+                .expect("static ContextReset divider appended");
+            let new_user_seq = items
+                .iter()
+                .find_map(|i| match &i.payload {
+                    TimelinePayload::UserMessage(m) if m.text == "BRAND_NEW_CONTEXT_TURN" => {
+                        Some(i.sequence)
+                    }
+                    _ => None,
+                })
+                .expect("post-reset user message appended");
+            assert!(old_user_seq < reset_divider_seq && reset_divider_seq < new_user_seq);
+
+            let reset_state = BotSessionRepository::get_context_reset_state(&conn, &home_sid)
+                .expect("reset state");
+            assert_eq!(reset_state, Some((None, reset_divider_seq)));
+        }
+        assert_eq!(
+            bots.get_bot(&bot.id).expect("reload bot").home_session_id,
+            Some(home_sid.clone())
+        );
+        assert_eq!(
+            bots.cancel_direct_context_reset(&bot.id, &home_sid)
+                .expect_err("cannot undo after next message sent")
+                .code,
+            "bot_reset_not_pending"
+        );
+
+        // 5. Side direct topic also supports /reset and remote RPC round-trip.
+        let side_reset_val = bots
+            .execute_remote_action(
+                RemoteBotAction::RequestDirectContextReset {
+                    bot_id: bot.id.clone(),
+                    session_id: side_topic.id.clone(),
+                },
+                "Owner".to_string(),
+            )
+            .await
+            .expect("remote request reset on side topic");
+        let side_reset: BotDirectContextResetState =
+            serde_json::from_value(side_reset_val).expect("decode reset state");
+        assert!(side_reset.pending_at_ms.is_some());
+        let side_cancel_val = bots
+            .execute_remote_action(
+                RemoteBotAction::CancelDirectContextReset {
+                    bot_id: bot.id.clone(),
+                    session_id: side_topic.id.clone(),
+                },
+                "Owner".to_string(),
+            )
+            .await
+            .expect("remote cancel reset on side topic");
+        let side_cancel: BotDirectContextResetState =
+            serde_json::from_value(side_cancel_val).expect("decode cancel state");
+        assert_eq!(side_cancel.pending_at_ms, None);
+
+        // 6. Generating / busy states (Initializing, Running, NeedsInput) reject /reset.
+        for busy_state in [
+            AgentSessionState::Initializing,
+            AgentSessionState::Running,
+            AgentSessionState::NeedsInput,
+        ] {
+            {
+                let conn = open_database(&db_path).expect("open db");
+                let state_str = match busy_state {
+                    AgentSessionState::Initializing => "initializing",
+                    AgentSessionState::Running => "running",
+                    AgentSessionState::NeedsInput => "needs_input",
+                    _ => unreachable!(),
+                };
+                conn.execute(
+                    "UPDATE agent_sessions SET state = ?2 WHERE session_id = ?1",
+                    rusqlite::params![home_sid.as_str(), state_str],
+                )
+                .expect("set busy state");
+            }
+            let err = bots
+                .request_direct_context_reset(&bot.id, &home_sid)
+                .expect_err("busy state must reject /reset");
+            assert_eq!(err.code, "bot_reset_session_busy");
+        }
+        {
+            let conn = open_database(&db_path).expect("open db");
+            conn.execute(
+                "UPDATE agent_sessions SET state = 'idle' WHERE session_id = ?1",
+                rusqlite::params![home_sid.as_str()],
+            )
+            .expect("restore idle state");
+        }
+
+        // 7. Group chat (`BotRoom` / `BotSessionKind::Thread`) rejects /reset.
+        let room = bots
+            .create_bot_room(CreateBotRoomRequest {
+                title: "Engineering Room".to_string(),
+                member_bot_ids: vec![bot.id.clone()],
+                lead_bot_id: Some(bot.id.clone()),
+                group_id: None,
+                reply_mode: None,
+            })
+            .expect("create bot room");
+        let room_session_id = bots
+            .service
+            .create_bot_thread(
+                &bot.id,
+                BotSessionKind::Thread,
+                Some(format!("{} · {}", bot.name, room.title)),
+                Some(format!("bot_room:{}", room.id)),
+            )
+            .await
+            .expect("create room bot session")
+            .id;
+        let room_err = bots
+            .request_direct_context_reset(&bot.id, &room_session_id)
+            .expect_err("group room session must reject /reset");
+        assert_eq!(room_err.code, "bot_reset_direct_only");
+    }
+
+    #[tokio::test]
+    async fn dismiss_offer_persists_and_prevents_resurrection() {
+        let (_home, runtime, bots, bot, home_sid) = setup_parallel_topic_bot_fixture().await;
+        let mut offers_rx = bots.service.offers_tx.subscribe();
+
+        let card = vibex_core::BotOfferCard {
+            offer_id: "forge_default_branch_ci_fix:org/repo:run:777".to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: "Investigate default-branch CI failure on 'main' (run #777)".to_string(),
+            description: "Build failed on main".to_string(),
+            action_label: "Investigate & Open Fix PR".to_string(),
+            payload: serde_json::json!({ "repoKey": "org/repo", "runId": 777 }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
+        };
+        let recorded = bots
+            .record_offer(&bot.id, card.clone())
+            .expect("record offer");
+        assert!(
+            recorded.created_at_ms > 0,
+            "offer should be stamped with created_at_ms"
+        );
+        assert_eq!(recorded.session_id.as_ref(), Some(&home_sid));
+        assert!(!recorded.dismissed);
+
+        let (_b, _s, ev_card) = offers_rx.try_recv().expect("initial offer broadcast");
+        assert_eq!(ev_card.offer_id, card.offer_id);
+
+        let status_before = bots.get_bot_status(&bot.id).expect("status before dismiss");
+        assert_eq!(status_before.pending_offers.len(), 1);
+
+        // Dismiss the offer and verify it disappears from pending_offers and is marked dismissed.
+        bots.dismiss_offer(&bot.id, &card.offer_id)
+            .expect("dismiss offer");
+        let status_after = bots.get_bot_status(&bot.id).expect("status after dismiss");
+        assert!(
+            status_after.pending_offers.is_empty(),
+            "dismissed offer must not appear in pending_offers"
+        );
+        let listed = bots.list_offers(&bot.id).expect("list offers");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].dismissed,
+            "list_offers must report dismissed=true"
+        );
+
+        // Re-emitting the same offer_id (e.g. from forge watcher) must stay dismissed
+        // and must NOT broadcast on offers_tx.
+        let re_emitted = bots
+            .record_offer(&bot.id, card.clone())
+            .expect("re-record dismissed offer");
+        assert!(
+            re_emitted.dismissed,
+            "re-emitted offer with dismissed offer_id must remain dismissed"
+        );
+        assert!(
+            offers_rx.try_recv().is_err(),
+            "dismissed offer must not re-broadcast on offers_tx"
+        );
+        let status_reemitted = bots
+            .get_bot_status(&bot.id)
+            .expect("status after re-emission");
+        assert!(
+            status_reemitted.pending_offers.is_empty(),
+            "dismissed offer must not resurrect in pending_offers"
+        );
+
+        let _ = runtime.shutdown().await;
     }
 }

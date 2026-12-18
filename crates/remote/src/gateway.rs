@@ -1823,7 +1823,7 @@ impl RemoteGateway {
             selected_protocol,
             server_ephemeral_public_key: session_crypto.server_ephemeral_public_key,
             session_key_confirmation: session_crypto.session_key_confirmation,
-            capabilities: gateway_capabilities(),
+            capabilities: relay_gateway_capabilities(),
             enabled_features: gateway_features(&state),
             device_permissions: remote_permissions_for_device(
                 auth.permission_level,
@@ -1894,6 +1894,11 @@ impl RemoteGateway {
                 if let Some(outbound) = session_outbound {
                     let connection_auth =
                         attachment_tasks.connection_auth(&self.inner.db_path, proof)?;
+                    let outbound = if request.is_priority() {
+                        outbound.clone()
+                    } else {
+                        attachment_tasks.bulk_or(outbound)
+                    };
                     let rpcs =
                         attachment_tasks.rpcs(state.config.max_in_flight_rpcs_per_connection);
                     let permit = match rpcs.acquire(&request) {
@@ -1905,7 +1910,6 @@ impl RemoteGateway {
                     let state = state.clone();
                     let proof = proof.clone();
                     let device_role = ticket.auth.device_role;
-                    let outbound = outbound.clone();
                     rpcs.spawn(async move {
                         let response = run_rpc_isolated(
                             state,
@@ -1951,6 +1955,12 @@ impl RemoteGateway {
                 )])
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(_)) => {
+                self.relay_authenticated_proof(context, authenticated_proof)?;
+                Ok(Vec::new())
+            }
+            // The desktop's Relay writer consumes `flow_ack_v1` before the
+            // frame reaches the gateway; one that gets here has nothing to do.
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::FlowAck(_)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
                 Ok(Vec::new())
             }
@@ -2023,7 +2033,7 @@ impl RemoteGateway {
                                 request.resource_id,
                                 request.after_sequence,
                                 context.session_epoch,
-                                outbound.clone(),
+                                attachment_tasks.bulk_or(outbound),
                             );
                             attachment_tasks.insert(request.attachment_id.clone(), task)?;
                         } else {
@@ -2043,7 +2053,7 @@ impl RemoteGateway {
                                 request.attachment_id.clone(),
                                 context.session_epoch,
                                 request.after_sequence,
-                                outbound.clone(),
+                                attachment_tasks.bulk_or(outbound),
                             );
                             attachment_tasks.insert(request.attachment_id.clone(), task)?;
                         } else {
@@ -2740,6 +2750,9 @@ pub struct RelayAttachmentTasks {
     /// The session's authentication, established at its first RPC and
     /// answering for every RPC after it; see `connection_auth`.
     connection_auth: Option<ConnectionAuth>,
+    /// Where bulk traffic goes when the desktop's Relay writer keeps it apart
+    /// from everything else; see [`RelayAttachmentTasks::set_bulk_outbound`].
+    bulk_outbound: Option<mpsc::Sender<RelayRemoteOutbound>>,
 }
 
 impl std::fmt::Debug for RelayAttachmentTasks {
@@ -2756,6 +2769,32 @@ impl std::fmt::Debug for RelayAttachmentTasks {
 }
 
 impl RelayAttachmentTasks {
+    /// Sends this session's bulk traffic on `sender` instead of the session
+    /// outbound: the responses to RPCs that are not
+    /// [`RemoteRpcRequestV2::is_priority`], and binary attachment streams
+    /// (terminal output, file downloads). Interactive responses, events,
+    /// keepalives and `Close` stay on the session outbound.
+    ///
+    /// A Relay writer that paces a slow device can then stop reading bulk
+    /// traffic when too much of it waits, and the producers block on this
+    /// channel (a background RPC keeps its pending slot until its response
+    /// is queued), while the session outbound is always read: nothing urgent
+    /// ever waits behind a backlog of bulk frames.
+    pub fn set_bulk_outbound(&mut self, sender: mpsc::Sender<RelayRemoteOutbound>) {
+        self.bulk_outbound = Some(sender);
+    }
+
+    /// The channel for bulk traffic: the one set by
+    /// [`Self::set_bulk_outbound`], else the session outbound.
+    fn bulk_or(
+        &self,
+        session_outbound: &mpsc::Sender<RelayRemoteOutbound>,
+    ) -> mpsc::Sender<RelayRemoteOutbound> {
+        self.bulk_outbound
+            .clone()
+            .unwrap_or_else(|| session_outbound.clone())
+    }
+
     /// The session's connection context for `proof`, established from the
     /// store the first time. A context that was rejected stays rejected: it
     /// answers every later RPC with its error until the session is replaced,
@@ -5227,6 +5266,9 @@ async fn handle_control(
             .await;
         }
         RemoteControlMessageV2::Pong(_) => {}
+        // `flow_ack_v1` paces the Relay writer only; a Direct socket has
+        // TCP backpressure and nothing to release.
+        RemoteControlMessageV2::FlowAck(_) => {}
         RemoteControlMessageV2::Subscribe(request) => {
             let (accepted, replay) =
                 subscribe_with_replay(state, subscriptions, request, &ticket.auth, true).await;
@@ -8222,6 +8264,15 @@ fn gateway_capabilities() -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// What a Relay session's `ServerInfo` advertises: everything a Direct
+/// connection gets, plus `flow_ack_v1`, which only the desktop's Relay writer
+/// implements.
+fn relay_gateway_capabilities() -> Vec<String> {
+    let mut capabilities = gateway_capabilities();
+    capabilities.push(vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string());
+    capabilities
 }
 
 /// The pairing features one runtime advertises.
@@ -11861,6 +11912,17 @@ mod tests {
         assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()));
     }
 
+    /// `flow_ack_v1` is a promise about the desktop's Relay writer, so only a
+    /// Relay session's `ServerInfo` makes it; a Direct client never acks.
+    #[test]
+    fn only_relay_server_info_advertises_flow_ack() {
+        let flow_ack = vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string();
+        assert!(!gateway_capabilities().contains(&flow_ack));
+        let relay = relay_gateway_capabilities();
+        assert!(relay.contains(&flow_ack));
+        assert!(gateway_capabilities().iter().all(|cap| relay.contains(cap)));
+    }
+
     /// A workspace mutation the dispatcher records reaches connected clients
     /// through the gateway's coalesced emitter, like any other catalogue change.
     #[tokio::test]
@@ -13481,6 +13543,66 @@ mod tests {
             }
             other => panic!("expected synchronous RpcResponse, got {other:?}"),
         }
+
+        // 6. With a bulk outbound set (the desktop's paced Relay writer), a
+        //    background RPC answers there, and an interactive one still
+        //    answers on the session outbound, which is never throttled.
+        let (bulk_tx, mut bulk_rx) = mpsc::channel(4);
+        attachments.set_bulk_outbound(bulk_tx);
+        release.notify_one();
+        let background_id = RequestId::new();
+        assert!(
+            gateway
+                .relay_process_json(
+                    &ctx,
+                    make_discover_rpc(background_id.clone()),
+                    &subs,
+                    Some(&auth),
+                    Some(&outbound_tx),
+                    &mut attachments,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let background = tokio::time::timeout(Duration::from_secs(1), bulk_rx.recv())
+            .await
+            .expect("a background RPC answers on the bulk outbound")
+            .unwrap();
+        assert!(matches!(
+            background,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(ref resp))
+                if resp.request_id == background_id
+        ));
+        release.notify_one();
+        let interactive_id = RequestId::new();
+        let mut interactive = make_discover_rpc(interactive_id.clone());
+        if let RemoteJsonMessageV2::RpcRequest(request) = &mut interactive {
+            request.timeout_class = vibex_core::RemoteTimeoutClass::Interactive;
+        }
+        gateway
+            .relay_process_json(
+                &ctx,
+                interactive,
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        let interactive_resp = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(resp)) = frame {
+                    return resp;
+                }
+            }
+            panic!("session_outbound closed before the interactive RpcResponse arrived");
+        })
+        .await
+        .expect("an interactive RPC answers on the session outbound");
+        assert_eq!(interactive_resp.request_id, interactive_id);
+        assert!(bulk_rx.try_recv().is_err());
     }
 
     /// A command-discovery source that parks until released and reports when
