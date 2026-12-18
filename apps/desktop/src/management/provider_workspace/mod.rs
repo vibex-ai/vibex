@@ -40,8 +40,6 @@ pub(in crate::management) use routes_delegate::RouteRequestsTableDelegate;
 pub(in crate::management) type RouteRequestsTable =
     gpui_component::table::TableState<RouteRequestsTableDelegate>;
 
-pub(in crate::management) use sidebar::workspace_agent_logos;
-
 impl ManagementCenter {
     /// The detail pane: whichever record the left column selected, or the
     /// draft the page is authoring.

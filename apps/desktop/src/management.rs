@@ -24,11 +24,9 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, ColorName, Disableable as _, ElementExt as _, Icon, IconName,
     Selectable as _, Sizable as _, Size, StyledExt as _, Theme, WindowExt as _,
-    alert::Alert,
     animation::{EffectTransition as Transition, ease_out_cubic},
     button::{Button, ButtonVariant, ButtonVariants as _, Toggle},
     checkbox::Checkbox,
-    clipboard::Clipboard,
     collapsible::Collapsible,
     description_list::{DescriptionItem, DescriptionList, DescriptionText},
     dialog::DialogEntrance,
@@ -39,13 +37,11 @@ use gpui_component::{
     form::{Field, Form},
     h_flex,
     input::{
-        Editor, EditorState, Enter as InputEnter, Escape as InputEscape, Input, InputEvent,
-        InputState, MoveLeft as InputMoveLeft, MoveRight as InputMoveRight, Textarea,
-        TextareaState,
+        EditorState, Enter as InputEnter, Escape as InputEscape, Input, InputEvent, InputState,
+        MoveLeft as InputMoveLeft, MoveRight as InputMoveRight, Textarea, TextareaState,
     },
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::NotificationType,
-    pagination::Pagination,
     scroll::{ScrollableElement as _, ScrollbarAxis},
     separator::Separator,
     switch::Switch,
@@ -88,10 +84,11 @@ use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
 use crate::app::TITLE_BAR_HEIGHT;
 use crate::assets::{agent_brand_icon, model_brand_icon};
 
+mod controller_resources;
+mod nsh_bridge;
 mod provider_workspace;
 use crate::gpui_ext::{
-    PinnedScrollbar as _, SCROLLBAR_GUTTER, ScrollGutter as _, button_with_aria_label,
-    solid_empty_border,
+    PinnedScrollbar as _, ScrollGutter as _, button_with_aria_label, solid_empty_border,
 };
 use crate::hint_layer::{self, hint_notification};
 use crate::locale::{self, ResolvedLocale};
@@ -167,28 +164,6 @@ const MANAGEMENT_PROVIDER_ROW_GAP: f32 = 8.0;
 /// Members are stacked with a hairline between them rather than the Provider
 /// card's gap, so this is the row's own height and the drag math's stride.
 const MANAGEMENT_ROUTE_MEMBER_ROW_HEIGHT: f32 = 56.0;
-/// The interface chrome the Prompt editor's body must leave visible.
-///
-/// The management title bar, the section heading, the pane's inset, the card's
-/// padding and heading, the selected record's meta row, the name field with its
-/// label, and the action row. Subtracting it from the window makes the editor
-/// as tall as the interface while the form still fits; a window too short for
-/// the remainder floors the editor and lets the pane scroll.
-const MANAGEMENT_PROMPT_BODY_CHROME_HEIGHT: f32 = 380.0;
-const MANAGEMENT_PROMPT_BODY_MIN_HEIGHT: f32 = 160.0;
-/// The height of the controls in a resource sidebar.
-///
-/// One band for the commands, the market entry and the search field. The kit's
-/// medium button size would be the obvious lever, but it also steps the label
-/// up to the base body size — a size no other sidebar text uses — so these stay
-/// on the small type scale and take the height explicitly instead.
-///
-/// It is the kit's medium control frame expressed in `rem` (`h_8`), not a raw
-/// pixel count. A hand-pinned `32.0` was two pixels taller than the medium
-/// `Input` these controls share a row with, which left a visible step under
-/// every sidebar button, and it stayed at 32 px while the rest of the interface
-/// followed the text-scale setting.
-const MANAGEMENT_SIDEBAR_CONTROL_HEIGHT: Rems = rems(2.0);
 /// The bottom drawer that offers route groups no one has created yet.
 ///
 /// The suggestions are a transient proposal, so they are docked below the
@@ -208,18 +183,10 @@ const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_SHEET_RADIUS: f32 = 16.0;
 /// grabber, and the visible promise that the panel can be pulled upward.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_WIDTH: f32 = 40.0;
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_HEIGHT: f32 = 4.0;
-/// The height the Skill preview keeps before it starts scrolling.
-///
-/// The body is shown in full rather than summarised, but it must not push the
-/// install actions off the pane, so it scrolls inside its own box instead.
-const MANAGEMENT_SKILL_DOCUMENT_MAX_HEIGHT: f32 = 260.0;
 /// Agent cards the loading placeholder stands in for. The catalog arrives with
 /// the aggregated snapshot, so its size is unknown until then; the placeholder
 /// fills the list rather than guessing it.
 const MANAGEMENT_AGENT_LOADING_CARDS: usize = 6;
-/// Resource rows the MCP and Skill sidebars stand in for while the snapshot
-/// loads.
-const MANAGEMENT_RESOURCE_LOADING_ROWS: usize = 4;
 /// Provider rows the detail pane stands in for while the snapshot loads.
 const MANAGEMENT_PROVIDER_LOADING_ROWS: usize = 5;
 const MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH: f32 = 520.0;
@@ -239,8 +206,6 @@ const MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE: f32 = 36.0;
 /// The picture size inside that slot. It leaves the card's vertical padding
 /// untouched while matching the Agent logo scale.
 const MANAGEMENT_SIDEBAR_IMAGE_SIZE: f32 = 28.0;
-/// Bundled resource glyphs sit optically smaller than filled brand images.
-const MANAGEMENT_RESOURCE_GLYPH_SIZE: f32 = 20.0;
 const MANAGEMENT_PROVIDER_REORDER_ANIMATION_MS: u64 = 160;
 const MANAGEMENT_PROVIDER_ROW_ACTION_SIZE: f32 = 40.0;
 const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
@@ -472,8 +437,6 @@ enum McpMarketRequest {
     Search,
     /// The reader picked another page of the same result set.
     Page,
-    /// The reader narrowed the same result set to one transport family.
-    Filter,
 }
 
 impl McpMarketRequest {
@@ -688,8 +651,6 @@ struct ManagementCopy {
     provider_configuration: &'static str,
     no_agents: &'static str,
     no_agents_description: &'static str,
-    import_mcp: &'static str,
-    import_skill: &'static str,
 }
 
 fn management_copy() -> ManagementCopy {
@@ -709,8 +670,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "Model provider configuration",
             no_agents: "No Agent added",
             no_agents_description: "Add an Agent from the list.",
-            import_mcp: "Import Existing MCP",
-            import_skill: "Import Existing Skills",
         },
         ResolvedLocale::ZhCn => ManagementCopy {
             agents: "Agent",
@@ -727,8 +686,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "模型供应商配置",
             no_agents: "尚未添加 Agent",
             no_agents_description: "从列表中添加一个 Agent。",
-            import_mcp: "导入已有 MCP",
-            import_skill: "导入已有 Skill",
         },
         ResolvedLocale::ZhTw => ManagementCopy {
             agents: "Agent",
@@ -745,8 +702,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "模型供應商配置",
             no_agents: "尚未新增 Agent",
             no_agents_description: "從列表中新增一個 Agent。",
-            import_mcp: "匯入已有 MCP",
-            import_skill: "匯入已有 Skill",
         },
         ResolvedLocale::Ja => ManagementCopy {
             agents: "エージェント",
@@ -763,8 +718,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "モデルプロバイダーの構成",
             no_agents: "エージェントは追加されていません",
             no_agents_description: "リストからエージェントを追加します。",
-            import_mcp: "既存の MCP をインポート",
-            import_skill: "既存のスキルをインポートする",
         },
         ResolvedLocale::Ko => ManagementCopy {
             agents: "대리인",
@@ -781,8 +734,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "모델 제공자 구성",
             no_agents: "추가된 에이전트 없음",
             no_agents_description: "목록에서 에이전트를 추가합니다.",
-            import_mcp: "기존 MCP 가져오기",
-            import_skill: "기존 기술 가져오기",
         },
         ResolvedLocale::De => ManagementCopy {
             agents: "Agent",
@@ -799,8 +750,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "Konfiguration des Modellanbieters",
             no_agents: "Kein Agent hinzugefügt",
             no_agents_description: "Fügen Sie einen Agenten aus der Liste hinzu.",
-            import_mcp: "Vorhandenes MCP importieren",
-            import_skill: "Vorhandene Fähigkeiten importieren",
         },
         ResolvedLocale::Fr => ManagementCopy {
             agents: "Agent",
@@ -817,8 +766,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "Configuration du fournisseur de modèles",
             no_agents: "Aucun agent ajouté",
             no_agents_description: "Ajoutez un agent dans la liste.",
-            import_mcp: "Importer un MCP existant",
-            import_skill: "Importer des compétences existantes",
         },
         ResolvedLocale::Es => ManagementCopy {
             agents: "Agente",
@@ -835,8 +782,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "Configuración del proveedor de modelos",
             no_agents: "No se agregó ningún agente",
             no_agents_description: "Agregue un agente de la lista.",
-            import_mcp: "Importar MCP existente",
-            import_skill: "Importar habilidades existentes",
         },
         ResolvedLocale::PtBr => ManagementCopy {
             agents: "Agente",
@@ -853,8 +798,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "Configuração do provedor de modelo",
             no_agents: "Nenhum agente adicionado",
             no_agents_description: "Adicione um agente da lista.",
-            import_mcp: "Importar MCP Existente",
-            import_skill: "Importar habilidades existentes",
         },
         ResolvedLocale::Ru => ManagementCopy {
             agents: "Агент",
@@ -871,8 +814,6 @@ fn management_copy() -> ManagementCopy {
             provider_configuration: "Конфигурация поставщика модели",
             no_agents: "Агент не добавлен",
             no_agents_description: "Добавьте агента из списка.",
-            import_mcp: "Импортировать существующий MCP",
-            import_skill: "Импортировать существующие навыки",
         },
     }
 }
@@ -1460,21 +1401,15 @@ impl ManagementMutation {
 enum ManagedDeleteTarget {
     Agent { id: String, label: String },
     Provider { id: String, label: String },
-    Mcp { id: String, label: String },
-    Skill { id: String, label: String },
-    Prompt { id: String, label: String },
     Hook { id: String, label: String },
 }
 
 impl ManagedDeleteTarget {
     fn label(&self) -> &str {
         match self {
-            Self::Agent { label, .. }
-            | Self::Provider { label, .. }
-            | Self::Mcp { label, .. }
-            | Self::Skill { label, .. }
-            | Self::Prompt { label, .. }
-            | Self::Hook { label, .. } => label,
+            Self::Agent { label, .. } | Self::Provider { label, .. } | Self::Hook { label, .. } => {
+                label
+            }
         }
     }
 }
@@ -2093,9 +2028,6 @@ pub struct ManagementCenter {
     /// show the same one — so the owner is what a card leads with, and the same
     /// owner is only fetched once.
     skill_market_icon_pending: BTreeSet<String>,
-    /// The MCP grid's scroll offset, so a page change can return to the top
-    /// instead of dropping the reader into the middle of the new page.
-    mcp_market_scroll: ScrollHandle,
     mcp_market_loading: bool,
     mcp_market_error: Option<String>,
     /// Bumped for every market request, so a reply that lost the race cannot
@@ -2124,8 +2056,6 @@ pub struct ManagementCenter {
     skill_market_summary_pending: BTreeSet<String>,
     /// Which page of the fetched window the grid is showing.
     skill_market_page: usize,
-    /// The Skill grid's scroll offset, so a page change can return to the top.
-    skill_market_scroll: ScrollHandle,
     skill_market_loading: bool,
     skill_market_error: Option<String>,
     /// Bumped for every Skill search, so a reply that lost the race cannot
@@ -2354,6 +2284,7 @@ pub struct ManagementCenter {
     hook_command: Entity<InputState>,
     backup_path: Entity<InputState>,
     restore_target: Entity<InputState>,
+    nsh: nsh_bridge::ManagementNshState,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -3178,7 +3109,6 @@ impl ManagementCenter {
             mcp_market_icons: BTreeMap::new(),
             mcp_market_icon_pending: BTreeSet::new(),
             skill_market_icon_pending: BTreeSet::new(),
-            mcp_market_scroll: ScrollHandle::new(),
             mcp_market_loading: false,
             mcp_market_error: None,
             mcp_market_generation: 0,
@@ -3193,7 +3123,6 @@ impl ManagementCenter {
             skill_market_summaries: BTreeMap::new(),
             skill_market_summary_pending: BTreeSet::new(),
             skill_market_page: 1,
-            skill_market_scroll: ScrollHandle::new(),
             skill_market_loading: false,
             skill_market_error: None,
             skill_market_generation: 0,
@@ -3469,6 +3398,7 @@ impl ManagementCenter {
             hook_command,
             backup_path,
             restore_target,
+            nsh: nsh_bridge::ManagementNshState::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -3693,6 +3623,8 @@ impl ManagementCenter {
 
     pub fn clear_runtime(&mut self, cx: &mut Context<Self>) {
         self.clear_agent_auth_terminal(cx);
+        self.nsh.stop(cx);
+        self.nsh.market_icon_data_uris.clear();
         self.runtime = None;
         self.backend = None;
         self.generation = self.generation.saturating_add(1);
@@ -5944,6 +5876,7 @@ impl ManagementCenter {
             match section {
                 ManagementSection::Mcp => self.open_mcp_market(cx),
                 ManagementSection::Skills => self.open_skill_market(cx),
+                ManagementSection::PromptsHooks => self.nsh.bump_prompt_editor(),
                 _ => {}
             }
         }
@@ -9953,7 +9886,7 @@ impl ManagementCenter {
                             }),
                         )),
                 )
-                .on_ok(move |_, window, cx| {
+                .on_ok(move |_, _window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         let Some(backend) = this.backend.clone() else {
                             return;
@@ -10012,87 +9945,6 @@ impl ManagementCenter {
                                         .into())
                                     },
                                 );
-                            }
-                            ManagedDeleteTarget::Mcp { id, .. } => {
-                                if let Ok(mcp_server_id) =
-                                    vibex_core::McpServerId::parse(id.clone())
-                                {
-                                    this.begin_simple_task(
-                                        ManagementMutation::McpAction(format!("delete:{id}")),
-                                        cx,
-                                        async move {
-                                            backend
-                                                .management()
-                                                .delete_mcp_server(MutationRequest::new(
-                                                    vibex_core::McpServerDeleteRequest {
-                                                        mcp_server_id,
-                                                    },
-                                                ))
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?;
-                                            Ok(management_locale_text_for(
-                                                active_locale,
-                                                "MCP server deleted",
-                                                "MCP 服务已删除",
-                                                "MCP 服務已刪除",
-                                            )
-                                            .into())
-                                        },
-                                    );
-                                }
-                            }
-                            ManagedDeleteTarget::Skill { id, .. } => {
-                                if let Ok(skill_id) = vibex_core::SkillId::parse(id.clone()) {
-                                    this.begin_simple_task(
-                                        ManagementMutation::SkillAction(format!("delete:{id}")),
-                                        cx,
-                                        async move {
-                                            backend
-                                                .management()
-                                                .delete_skill(MutationRequest::new(
-                                                    vibex_core::SkillDeleteRequest { skill_id },
-                                                ))
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?;
-                                            Ok(management_locale_text_for(
-                                                active_locale,
-                                                "Skill deleted",
-                                                "Skill 已删除",
-                                                "Skill 已刪除",
-                                            )
-                                            .into())
-                                        },
-                                    );
-                                }
-                            }
-                            ManagedDeleteTarget::Prompt { id, .. } => {
-                                if let Ok(prompt_id) = vibex_core::PromptId::parse(id.clone()) {
-                                    if this.selected_prompt_id.as_deref() == Some(id.as_str()) {
-                                        // The editor must not keep editing a
-                                        // record the list is about to drop.
-                                        this.begin_new_prompt(window, cx);
-                                    }
-                                    this.begin_simple_task(
-                                        ManagementMutation::PromptAction(format!("delete:{id}")),
-                                        cx,
-                                        async move {
-                                            backend
-                                                .management()
-                                                .delete_prompt(MutationRequest::new(
-                                                    vibex_core::PromptDeleteRequest { prompt_id },
-                                                ))
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?;
-                                            Ok(management_locale_text_for(
-                                                active_locale,
-                                                "Prompt deleted",
-                                                "提示词已删除",
-                                                "提示詞已刪除",
-                                            )
-                                            .into())
-                                        },
-                                    );
-                                }
                             }
                             ManagedDeleteTarget::Hook { id, .. } => {
                                 if let Ok(hook_id) = vibex_core::HookId::parse(id.clone()) {
@@ -11647,6 +11499,9 @@ impl ManagementCenter {
                             // next Save updates that record instead of creating
                             // a second copy of it.
                             this.selected_prompt_id = Some(prompt.id.as_str().to_string());
+                            this.navigation
+                                .mark_dirty(ManagementSection::PromptsHooks, false);
+                            this.nsh.bump_prompt_editor();
                         }
                         this.notice = Some(success.message);
                         cx.notify();
@@ -11861,212 +11716,6 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    /// Persists the MCP editor, creating or updating as appropriate.
-    fn save_mcp_editor(&mut self, cx: &mut Context<Self>) {
-        let display_name = self.mcp_name_draft.read(cx).value().trim().to_string();
-        if display_name.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "An MCP server needs a name",
-                    "MCP 服务需要名称",
-                    "MCP 服務需要名稱",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let transport_kind = self.mcp_transport_draft;
-        let command = self.mcp_command_draft.read(cx).value().trim().to_string();
-        let url = self.mcp_url_draft.read(cx).value().trim().to_string();
-        let args = management_lines(self.mcp_args_draft.read(cx).value().as_ref());
-        let env = management_key_value_lines(self.mcp_env_draft.read(cx).value().as_ref());
-        let headers = if transport_kind == vibex_core::McpServerTransportKind::Stdio {
-            Vec::new()
-        } else {
-            match management_header_lines(self.mcp_headers_draft.read(cx).value().as_ref()) {
-                Ok(headers) => headers,
-                Err(_) => {
-                    self.error = Some(
-                        management_error_text(
-                            "Each header line must use Name: value format",
-                            "每行请求头需使用 Name: value 格式",
-                            "每行請求標頭需使用 Name: value 格式",
-                        )
-                        .into(),
-                    );
-                    cx.notify();
-                    return;
-                }
-            }
-        };
-        let description = self
-            .mcp_description_draft
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if transport_kind == vibex_core::McpServerTransportKind::Stdio && command.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "A stdio MCP server needs a command",
-                    "stdio MCP 服务需要命令",
-                    "stdio MCP 服務需要命令",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if transport_kind != vibex_core::McpServerTransportKind::Stdio && url.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "An HTTP or SSE MCP server needs a URL",
-                    "HTTP 或 SSE MCP 服务需要 URL",
-                    "HTTP 或 SSE MCP 服務需要 URL",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let scope_kind = self.mcp_scope_draft;
-        let editing_id = self.editing_mcp_server_id.clone();
-        let command_option =
-            (transport_kind == vibex_core::McpServerTransportKind::Stdio).then(|| command.clone());
-        let url_option =
-            (transport_kind != vibex_core::McpServerTransportKind::Stdio).then(|| url.clone());
-        let description = (!description.is_empty()).then_some(description);
-        let enabled_agents = self
-            .snapshot
-            .agents
-            .iter()
-            .filter(|agent| {
-                agent.added && agent.id.as_str() == self.selected_mcp_source_agent().as_str()
-            })
-            .map(|agent| vibex_core::McpServerAgentMatrix {
-                agent_id: agent.id.clone(),
-                enabled: true,
-                source_kind: vibex_core::ResourceAgentMatrixSourceKind::Manual,
-                updated_at_ms: vibex_core::unix_timestamp_ms(),
-            })
-            .collect::<Vec<_>>();
-        let action = match &editing_id {
-            Some(id) => format!("edit:{id}"),
-            None => "create".to_string(),
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(ManagementMutation::McpAction(action), cx, async move {
-            let request = match editing_id {
-                Some(id) => {
-                    let mcp_server_id = vibex_core::McpServerId::parse(id.clone())?;
-                    backend
-                        .management()
-                        .update_mcp_server(MutationRequest::new(
-                            vibex_core::McpServerUpdateRequest {
-                                mcp_server_id,
-                                display_name: Some(display_name),
-                                transport_kind: Some(transport_kind),
-                                status: None,
-                                scope_kind: Some(scope_kind),
-                                project_id: None,
-                                workspace_id: None,
-                                command: command_option,
-                                args: Some(args),
-                                env: Some(
-                                    env.iter()
-                                        .map(|(name, value)| vibex_core::McpServerEnvEntry {
-                                            name: name.clone(),
-                                            value: value.clone(),
-                                        })
-                                        .collect(),
-                                ),
-                                url: url_option,
-                                headers: Some(
-                                    headers
-                                        .iter()
-                                        .map(|(name, value)| vibex_core::McpServerHeaderEntry {
-                                            name: name.clone(),
-                                            value: value.clone(),
-                                        })
-                                        .collect(),
-                                ),
-                                description,
-                                tags: None,
-                            },
-                        ))
-                        .await
-                        .map_err(crate::app::remote_error_into_vibex)?;
-                    None
-                }
-                None => Some(
-                    backend
-                        .management()
-                        .create_mcp_server(MutationRequest::new(
-                            vibex_core::McpServerCreateRequest {
-                                display_name,
-                                transport_kind,
-                                status: vibex_core::McpServerStatus::Enabled,
-                                scope_kind,
-                                project_id: None,
-                                workspace_id: None,
-                                command: command_option,
-                                args,
-                                env: env
-                                    .iter()
-                                    .map(|(name, value)| vibex_core::McpServerEnvEntry {
-                                        name: name.clone(),
-                                        value: value.clone(),
-                                    })
-                                    .collect(),
-                                url: url_option,
-                                headers: headers
-                                    .iter()
-                                    .map(|(name, value)| vibex_core::McpServerHeaderEntry {
-                                        name: name.clone(),
-                                        value: value.clone(),
-                                    })
-                                    .collect(),
-                                description,
-                                tags: Vec::new(),
-                                secret_references: Vec::new(),
-                                provider_matrix: Vec::new(),
-                            },
-                        ))
-                        .await
-                        .map_err(crate::app::remote_error_into_vibex)?,
-                ),
-            };
-            if let (Some(server), enabled_agents) = (request, enabled_agents)
-                && !enabled_agents.is_empty()
-            {
-                backend
-                    .management()
-                    .set_mcp_server_agent_matrix(MutationRequest::new(
-                        vibex_core::McpServerSetAgentMatrixRequest {
-                            mcp_server_id: server.id.clone(),
-                            agent_matrix: enabled_agents,
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)?;
-            }
-            Ok(management_locale_text_for(
-                active_locale,
-                "MCP server saved",
-                "MCP 服务已保存",
-                "MCP 服務已儲存",
-            )
-            .to_string())
-        });
-        self.mcp_editor_open = false;
-        self.editing_mcp_server_id = None;
-    }
-
     /// Skill editor: opens for a new Skill or for an existing one.
     fn open_skill_editor(
         &mut self,
@@ -12127,106 +11776,6 @@ impl ManagementCenter {
         self.skill_editor_open = false;
         self.editing_skill_id = None;
         cx.notify();
-    }
-
-    /// Persists the Skill editor, creating or updating as appropriate.
-    fn save_skill_editor(&mut self, cx: &mut Context<Self>) {
-        let display_name = self.skill_name_draft.read(cx).value().trim().to_string();
-        if display_name.is_empty() {
-            self.error = Some(
-                management_error_text("A Skill needs a name", "Skill 需要名称", "Skill 需要名稱")
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let description = self
-            .skill_description_draft
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let body = self.skill_body_draft.read(cx).value().to_string();
-        if body.trim().is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "A Skill needs instructions",
-                    "Skill 需要说明内容",
-                    "Skill 需要說明內容",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let description = (!description.is_empty()).then_some(description);
-        let editing_id = self.editing_skill_id.clone();
-        let preview: String = body.chars().take(2048).collect();
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::SkillAction(match &editing_id {
-                Some(id) => format!("edit:{id}"),
-                None => "create".to_string(),
-            }),
-            cx,
-            async move {
-                match editing_id {
-                    Some(id) => {
-                        let skill_id = vibex_core::SkillId::parse(id.clone())?;
-                        backend
-                            .management()
-                            .update_skill(MutationRequest::new(vibex_core::SkillUpdateRequest {
-                                skill_id,
-                                display_name: Some(display_name),
-                                source_kind: None,
-                                status: None,
-                                scope_kind: None,
-                                project_id: None,
-                                workspace_id: None,
-                                source_uri: None,
-                                description,
-                                tags: None,
-                                content_preview: Some(preview),
-                                body: Some(body),
-                            }))
-                            .await
-                            .map_err(crate::app::remote_error_into_vibex)?;
-                    }
-                    None => {
-                        backend
-                            .management()
-                            .create_skill(MutationRequest::new(vibex_core::SkillCreateRequest {
-                                display_name,
-                                source_kind: vibex_core::SkillSourceKind::Manual,
-                                status: vibex_core::SkillStatus::Enabled,
-                                scope_kind: vibex_core::SkillScopeKind::User,
-                                project_id: None,
-                                workspace_id: None,
-                                source_uri: None,
-                                description,
-                                tags: Vec::new(),
-                                content_preview: Some(preview),
-                                body: Some(body),
-                                provider_matrix: Vec::new(),
-                            }))
-                            .await
-                            .map_err(crate::app::remote_error_into_vibex)?;
-                    }
-                }
-                Ok(management_locale_text_for(
-                    active_locale,
-                    "Skill saved",
-                    "Skill 已保存",
-                    "Skill 已儲存",
-                )
-                .to_string())
-            },
-        );
-        self.skill_editor_open = false;
-        self.editing_skill_id = None;
     }
 
     /// Agent a newly created MCP server is enabled for.
@@ -12352,6 +11901,7 @@ impl ManagementCenter {
         self.mcp_market_next_cursor = None;
         self.mcp_market_icon_pending.clear();
         self.cancel_mcp_market_auto_search();
+        self.nsh.bump_mcp_market_query();
         self.request_mcp_market(McpMarketRequest::Search, cx);
     }
 
@@ -12540,6 +12090,8 @@ impl ManagementCenter {
                     if icon.bytes.is_empty() {
                         return;
                     }
+                    this.nsh
+                        .store_market_icon(entry_id.clone(), icon.mime.as_deref(), &icon.bytes);
                     this.mcp_market_icons.insert(
                         entry_id,
                         Arc::new(gpui::Image::from_bytes(format, icon.bytes)),
@@ -12588,29 +12140,14 @@ impl ManagementCenter {
                     if asset.bytes.is_empty() {
                         return;
                     }
+                    this.nsh
+                        .store_market_icon(url.clone(), asset.mime.as_deref(), &asset.bytes);
                     this.mcp_market_icons
                         .insert(url, Arc::new(gpui::Image::from_bytes(format, asset.bytes)));
                     cx.notify();
                 });
             })
             .detach();
-        }
-    }
-
-    /// Open an entry's own page in the browser.
-    ///
-    /// The URL comes out of a registry record, so it is validated before it
-    /// reaches the platform opener exactly like every other external link.
-    fn open_mcp_market_link(&mut self, url: String, cx: &mut Context<Self>) {
-        match validate_external_open_url(&url)
-            .and_then(|validated| crate::platform::open_external_url(&validated.url))
-        {
-            Ok(()) => {}
-            Err(error) => {
-                self.mcp_market_error =
-                    Some(management_market_error_text(&error.code, &error.message));
-                cx.notify();
-            }
         }
     }
 
@@ -12646,136 +12183,6 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    fn confirm_mcp_market_install(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.mcp_market_install_target.clone() else {
-            return;
-        };
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let mut agent_ids = Vec::new();
-        for agent_id in &self.mcp_market_install_agents {
-            if let Ok(parsed) = vibex_core::AgentId::parse(agent_id) {
-                agent_ids.push(parsed);
-            }
-        }
-        if agent_ids.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "Select at least one Agent",
-                    "请至少选择一个 Agent",
-                    "請至少選擇一個 Agent",
-                )
-                .to_string(),
-            );
-            return;
-        }
-        let mut submitted_values = Vec::new();
-        for (name, input) in &self.mcp_market_install_env {
-            let value = input.read(cx).value().trim().to_string();
-            if !value.is_empty() {
-                submitted_values.push(vibex_core::McpServerEnvEntry {
-                    name: name.clone(),
-                    value,
-                });
-            }
-        }
-        let entry_id = entry.id.clone();
-        let display_name = entry.name.clone();
-        let candidate = market_entry_to_candidate(&entry, &submitted_values);
-        // Header-targeted credentials live on `candidate.headers` only; keep
-        // `env_values` scoped to environment entries so Desktop and TUI send
-        // the same request shape.
-        let env_values = candidate.env.clone();
-        let active_locale = locale::current_locale();
-        self.mutation = Some(ManagementMutation::McpAction(format!(
-            "marketInstall:{entry_id}"
-        )));
-        self.error = None;
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .install_mcp_market_entry(MutationRequest::new(
-                    vibex_core::McpMarketInstallRequest {
-                        entry_id,
-                        agent_ids,
-                        env_values,
-                        candidate,
-                    },
-                ))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(result)) => {
-                        this.selected_mcp_id = Some(result.server.id.as_str().to_string());
-                        this.mcp_market_install_target = None;
-                        this.mcp_market_open = false;
-                        let skipped = result.skipped_agent_ids.len();
-                        this.notice = Some(match active_locale {
-                            ResolvedLocale::En => format!(
-                                "Installed {display_name} for {} Agent(s){}",
-                                result.enabled_agent_ids.len(),
-                                if skipped == 0 {
-                                    String::new()
-                                } else {
-                                    format!(", skipped {skipped} that cannot receive MCP")
-                                }
-                            ),
-                            ResolvedLocale::ZhCn => format!(
-                                "已为 {} 个 Agent 安装 {display_name}{}",
-                                result.enabled_agent_ids.len(),
-                                if skipped == 0 {
-                                    String::new()
-                                } else {
-                                    format!("，跳过 {skipped} 个无法接收 MCP 的 Agent")
-                                }
-                            ),
-                            ResolvedLocale::ZhTw => format!(
-                                "已為 {} 個 Agent 安裝 {display_name}{}",
-                                result.enabled_agent_ids.len(),
-                                if skipped == 0 {
-                                    String::new()
-                                } else {
-                                    format!("，跳過 {skipped} 個無法接收 MCP 的 Agent")
-                                }
-                            ),
-                            _ => format!(
-                                "Installed {display_name} for {} Agent(s){}",
-                                result.enabled_agent_ids.len(),
-                                if skipped == 0 {
-                                    String::new()
-                                } else {
-                                    format!(", skipped {skipped} that cannot receive MCP")
-                                }
-                            ),
-                        });
-                        this.refresh(cx);
-                    }
-                    Ok(Err(error)) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                    }
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "MCP market install failed",
-                                "MCP 市场安装失败",
-                                "MCP 市場安裝失敗",
-                            )
-                        ));
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     fn open_skill_market(&mut self, cx: &mut Context<Self>) {
         if self.mutation.is_some() {
             return;
@@ -12787,6 +12194,7 @@ impl ManagementCenter {
         self.skill_market_document = None;
         self.skill_market_install_armed = false;
         self.skill_market_install_agents = self.market_default_agents();
+        self.nsh.bump_skill_market_query();
         self.search_skill_market(cx);
     }
 
@@ -13020,6 +12428,8 @@ impl ManagementCenter {
                     if asset.bytes.is_empty() {
                         return;
                     }
+                    this.nsh
+                        .store_market_icon(url.clone(), asset.mime.as_deref(), &asset.bytes);
                     this.mcp_market_icons
                         .insert(url, Arc::new(gpui::Image::from_bytes(format, asset.bytes)));
                     cx.notify();
@@ -13908,126 +13318,6 @@ impl ManagementCenter {
                 ))
             },
         );
-    }
-
-    /// Creates the Prompt in the form, or saves the one it is editing.
-    ///
-    /// One form serves both because a quick phrase and a reusable Prompt are
-    /// the same record: the composer inserts it, and this card names and edits
-    /// it. Editing therefore replaces the create button's contract rather than
-    /// opening a second editor.
-    fn save_prompt(&mut self, cx: &mut Context<Self>) {
-        let active_locale = locale::current_locale();
-        let display_name = self.prompt_name.read(cx).value().trim().to_string();
-        let display_name = if display_name.is_empty() {
-            management_locale_text_for(
-                active_locale,
-                "Reusable prompt",
-                "可复用提示词",
-                "可重用提示詞",
-            )
-            .to_string()
-        } else {
-            display_name
-        };
-        let body = self.prompt_body.read(cx).value().trim().to_string();
-        let body = if body.is_empty() {
-            management_locale_text_for(
-                active_locale,
-                "Review this workspace.",
-                "检查此工作区。",
-                "檢查此工作區。",
-            )
-            .to_string()
-        } else {
-            body
-        };
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let editing_prompt_id = self
-            .selected_prompt_id
-            .clone()
-            .and_then(|id| vibex_core::PromptId::parse(id).ok());
-        match editing_prompt_id {
-            Some(prompt_id) => self.begin_task_with_success(
-                ManagementMutation::PromptAction(format!("update:{}", prompt_id.as_str())),
-                cx,
-                async move {
-                    backend
-                        .management()
-                        .update_prompt(MutationRequest::new(vibex_core::PromptUpdateRequest {
-                            prompt_id,
-                            display_name: Some(display_name),
-                            kind: None,
-                            status: None,
-                            scope_kind: None,
-                            project_id: None,
-                            workspace_id: None,
-                            body: Some(body),
-                            description: None,
-                            tags: None,
-                        }))
-                        .await
-                        .map_err(crate::app::remote_error_into_vibex)
-                        .map(|prompt| {
-                            let message = match active_locale {
-                                ResolvedLocale::En => {
-                                    format!("Saved Prompt {}", prompt.display_name)
-                                }
-                                ResolvedLocale::ZhCn => {
-                                    format!("已保存提示词 {}", prompt.display_name)
-                                }
-                                ResolvedLocale::ZhTw => {
-                                    format!("已儲存提示詞 {}", prompt.display_name)
-                                }
-                                _ => {
-                                    format!("Saved Prompt {}", prompt.display_name)
-                                }
-                            };
-                            ManagementTaskSuccess::with_prompt(message, prompt)
-                        })
-                },
-            ),
-            None => self.begin_task_with_success(
-                ManagementMutation::PromptAction("create".into()),
-                cx,
-                async move {
-                    backend
-                        .management()
-                        .create_prompt(MutationRequest::new(vibex_core::PromptCreateRequest {
-                            display_name,
-                            kind: vibex_core::PromptKind::ReusablePrompt,
-                            status: vibex_core::PromptStatus::Enabled,
-                            scope_kind: vibex_core::PromptScopeKind::User,
-                            project_id: None,
-                            workspace_id: None,
-                            body,
-                            description: None,
-                            tags: Vec::new(),
-                        }))
-                        .await
-                        .map_err(crate::app::remote_error_into_vibex)
-                        .map(|prompt| {
-                            let message = match active_locale {
-                                ResolvedLocale::En => {
-                                    format!("Created Prompt {}", prompt.display_name)
-                                }
-                                ResolvedLocale::ZhCn => {
-                                    format!("已创建提示词 {}", prompt.display_name)
-                                }
-                                ResolvedLocale::ZhTw => {
-                                    format!("已建立提示詞 {}", prompt.display_name)
-                                }
-                                _ => {
-                                    format!("Created Prompt {}", prompt.display_name)
-                                }
-                            };
-                            ManagementTaskSuccess::with_prompt(message, prompt)
-                        })
-                },
-            ),
-        }
     }
 
     /// Whether the Prompt editor holds text that `saved` does not.
@@ -21498,9 +20788,9 @@ impl ManagementCenter {
             ManagementSection::Providers | ManagementSection::Gateway => {
                 self.render_provider_workspace(window, cx)
             }
-            ManagementSection::Mcp => self.render_mcp(cx),
-            ManagementSection::Skills => self.render_skills(cx),
-            ManagementSection::PromptsHooks => self.render_prompts(window, cx),
+            ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks => div().into_any_element(),
             ManagementSection::Advanced => self.render_advanced(window, cx),
             ManagementSection::Scheduled => self.render_scheduled(window, cx),
             ManagementSection::Automation => self.render_automation(cx),
@@ -21518,9 +20808,9 @@ impl ManagementCenter {
             ManagementSection::Providers | ManagementSection::Gateway => {
                 self.render_provider_workspace_sidebar(cx)
             }
-            ManagementSection::Mcp => self.render_mcp_sidebar(cx),
-            ManagementSection::Skills => self.render_skills_sidebar(cx),
-            ManagementSection::PromptsHooks => self.render_prompts_sidebar(cx),
+            ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks => div().into_any_element(),
             ManagementSection::Advanced => self.render_advanced_sidebar(window, cx),
             _ => unreachable!("primary management section must be normalized"),
         }
@@ -21874,1904 +21164,6 @@ impl ManagementCenter {
                     .overflow_y_scroll()
                     .pr_1()
                     .child(agent_rows.child(add_card)),
-            )
-            .into_any_element()
-    }
-
-    /// Editor for a new or existing MCP server.
-    ///
-    /// Values are written into the Vibex record; delivery to each Agent happens
-    /// through the MCP resource's own Agent matrix, which feeds either the ACP
-    /// wire or that Agent's native MCP configuration file.
-    fn render_mcp_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let creating = self.editing_mcp_server_id.is_none();
-        let transport = self.mcp_transport_draft;
-        let scope = self.mcp_scope_draft;
-
-        let mut transport_row = h_flex().w_full().gap_1();
-        for (candidate, label) in [
-            (
-                vibex_core::McpServerTransportKind::Stdio,
-                management_locale_text("stdio", "stdio", "stdio"),
-            ),
-            (
-                vibex_core::McpServerTransportKind::Http,
-                management_locale_text("HTTP", "HTTP", "HTTP"),
-            ),
-            (
-                vibex_core::McpServerTransportKind::Sse,
-                management_locale_text("SSE", "SSE", "SSE"),
-            ),
-        ] {
-            transport_row = transport_row.child(
-                Button::new(SharedString::from(format!(
-                    "mcp-editor-transport-{candidate:?}"
-                )))
-                .small()
-                .ghost()
-                .flex_1()
-                .selected(transport == candidate)
-                .label(label)
-                .disabled(pending)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.mcp_transport_draft != candidate {
-                        this.mcp_transport_draft = candidate;
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-
-        let mut scope_row = h_flex().w_full().gap_1();
-        for (candidate, label) in [
-            (
-                vibex_core::McpServerScopeKind::User,
-                management_locale_text("User", "用户", "使用者"),
-            ),
-            (
-                vibex_core::McpServerScopeKind::Workspace,
-                management_locale_text("Workspace", "工作区", "工作區"),
-            ),
-        ] {
-            scope_row = scope_row.child(
-                Button::new(SharedString::from(format!(
-                    "mcp-editor-scope-{candidate:?}"
-                )))
-                .small()
-                .ghost()
-                .flex_1()
-                .selected(scope == candidate)
-                .label(label)
-                .disabled(pending)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.mcp_scope_draft != candidate {
-                        this.mcp_scope_draft = candidate;
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-
-        let stdio = transport == vibex_core::McpServerTransportKind::Stdio;
-        let mut form = v_flex()
-            .w_full()
-            .gap_2()
-            .child(management_input_field(
-                management_locale_text("Name", "名称", "名稱"),
-                &self.mcp_name_draft,
-                false,
-                cx,
-            ))
-            .child(transport_row)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(management_field_label(management_locale_text(
-                        "Scope", "范围", "範圍",
-                    )))
-                    .child(scope_row),
-            );
-        if stdio {
-            form = form
-                .child(management_input_field(
-                    management_locale_text("Command", "命令", "命令"),
-                    &self.mcp_command_draft,
-                    false,
-                    cx,
-                ))
-                .child(management_textarea_field(
-                    management_locale_text("Arguments", "参数", "參數"),
-                    &self.mcp_args_draft,
-                    cx,
-                ))
-                .child(management_textarea_field(
-                    management_locale_text("Environment", "环境变量", "環境變數"),
-                    &self.mcp_env_draft,
-                    cx,
-                ));
-        } else {
-            form = form
-                .child(management_input_field(
-                    management_locale_text("URL", "URL", "URL"),
-                    &self.mcp_url_draft,
-                    false,
-                    cx,
-                ))
-                .child(management_textarea_field(
-                    management_locale_text("Headers", "请求头", "請求標頭"),
-                    &self.mcp_headers_draft,
-                    cx,
-                ));
-        }
-        form = form.child(management_input_field(
-            management_locale_text("Description", "描述", "描述"),
-            &self.mcp_description_draft,
-            false,
-            cx,
-        ));
-
-        let title = if creating {
-            management_locale_text("New MCP server", "新建 MCP 服务", "新建 MCP 服務")
-        } else {
-            management_locale_text("Edit MCP server", "编辑 MCP 服务", "編輯 MCP 服務")
-        };
-        let content = v_flex()
-            .w_full()
-            .gap_2()
-            .child(form)
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("mcp-editor-cancel")
-                            .small()
-                            .ghost()
-                            .label(management_locale_text("Cancel", "取消", "取消"))
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_mcp_editor(cx))),
-                    )
-                    .child(
-                        Button::new("mcp-editor-save")
-                            .small()
-                            .primary()
-                            .label(management_locale_text("Save", "保存", "儲存"))
-                            .loading(pending)
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_mcp_editor(cx))),
-                    ),
-            )
-            .into_any_element();
-        management_card(title, management_mcp_editor_description(), content, cx)
-    }
-
-    /// Editor for a new or existing Skill.
-    ///
-    /// The body is stored in full rather than as a preview, because native
-    /// Skill export writes it verbatim as the Agent-side `SKILL.md`.
-    fn render_skill_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let creating = self.editing_skill_id.is_none();
-        let title = if creating {
-            management_locale_text("New Skill", "新建 Skill", "新建 Skill")
-        } else {
-            management_locale_text("Edit Skill", "编辑 Skill", "編輯 Skill")
-        };
-        let content = v_flex()
-            .w_full()
-            .gap_2()
-            .child(management_input_field(
-                management_locale_text("Name", "名称", "名稱"),
-                &self.skill_name_draft,
-                false,
-                cx,
-            ))
-            .child(management_input_field(
-                management_locale_text("Description", "描述", "描述"),
-                &self.skill_description_draft,
-                false,
-                cx,
-            ))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(management_field_label(management_locale_text(
-                        "Instructions",
-                        "Skill 说明",
-                        "Skill 說明",
-                    )))
-                    .child(Textarea::new(&self.skill_body_draft).h(px(220.0)).w_full()),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("skill-editor-cancel")
-                            .small()
-                            .ghost()
-                            .label(management_locale_text("Cancel", "取消", "取消"))
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_skill_editor(cx))),
-                    )
-                    .child(
-                        Button::new("skill-editor-save")
-                            .small()
-                            .primary()
-                            .label(management_locale_text("Save", "保存", "儲存"))
-                            .loading(pending)
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_skill_editor(cx))),
-                    ),
-            )
-            .into_any_element();
-        management_card(title, management_skill_editor_description(), content, cx)
-    }
-
-    fn render_mcp_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let copy = management_copy();
-        let query = self.mcp_search.read(cx).value().trim().to_lowercase();
-        let servers = self
-            .snapshot
-            .mcp_servers
-            .iter()
-            .filter(|server| {
-                query.is_empty()
-                    || format!(
-                        "{} {} {} {:?} {:?} {} {} {}",
-                        server.display_name,
-                        server.id.as_str(),
-                        server.description.as_deref().unwrap_or_default(),
-                        server.transport_kind,
-                        server.scope_kind,
-                        server.command.as_deref().unwrap_or_default(),
-                        server.url.as_deref().unwrap_or_default(),
-                        server.tags.join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&query)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut rows = v_flex().w_full().gap_1();
-        if servers.is_empty() {
-            if self.loading && self.snapshot.mcp_servers.is_empty() {
-                // This list has no loading gate of its own, so without this it
-                // states "No MCP servers" while the snapshot is still in
-                // flight. The empty check keeps a refresh's rows on screen.
-                rows = rows.children(management_resource_placeholders(cx));
-            } else {
-                rows = rows.child(compact_empty_state(
-                    management_no_mcp_title(),
-                    management_no_mcp_description(),
-                    cx,
-                ));
-            }
-        }
-        for server in servers {
-            let id = server.id.as_str().to_string();
-            let select_id = id.clone();
-            let selected = self.selected_mcp_id.as_deref() == Some(id.as_str());
-            let enabled_agents = server
-                .agent_matrix
-                .iter()
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.agent_id.as_str().to_string())
-                .collect::<BTreeSet<_>>();
-            let agent_logos = provider_workspace::workspace_agent_logos(
-                &format!("management-mcp-row-{id}"),
-                &enabled_agents,
-                |agent| self.agent_label_or_id(agent),
-                cx,
-            );
-            let enabled = server.status == vibex_core::McpServerStatus::Enabled;
-            let market_icon = mcp_market_icon_url(&server.tags)
-                .and_then(|url| self.mcp_market_icons.get(url).cloned())
-                .or_else(|| {
-                    mcp_market_entry_id(&server.tags)
-                        .and_then(|entry_id| self.mcp_market_icons.get(entry_id).cloned())
-                });
-            rows = rows.child(management_resource_row(
-                SharedString::from(format!("management-mcp-select-{select_id}")),
-                "icons/vibex/boxes.svg",
-                market_icon,
-                ManagementResourceRowText {
-                    title: server.display_name.clone(),
-                    // The same word the market card uses for the same fact. The
-                    // row used to print the protocol's own name (`http`) while
-                    // the card that installed it said "remote service", so one
-                    // server was described two ways in one section.
-                    subtitle: format!(
-                        "{} · {}",
-                        market_transport_label(server.transport_kind),
-                        management_mcp_scope_label(server.scope_kind)
-                    ),
-                    agent_count: enabled_agents.len(),
-                    agent_logos,
-                },
-                enabled,
-                selected,
-                move |this: &mut ManagementCenter, _window, cx| {
-                    this.selected_mcp_id = Some(select_id.clone());
-                    // The list is the way back to a resource: picking one has to
-                    // dismiss whichever other pane the right side was showing.
-                    this.mcp_market_open = false;
-                    this.mcp_import_open = false;
-                    this.mcp_editor_open = false;
-                    this.mcp_market_install_target = None;
-                    this.mcp_discovery = None;
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .gap_3()
-            .child(management_resource_sidebar_actions(
-                management_mcp_resources_title(),
-                vec![
-                    management_sidebar_action(
-                        "management-mcp-new",
-                        Icon::new(IconName::Plus),
-                        management_locale_text("New", "新建", "新建"),
-                        management_locale_text("New MCP server", "新建 MCP 服务", "新建 MCP 服務"),
-                        cx.listener(|this, _, window, cx| this.open_mcp_editor(None, window, cx)),
-                    ),
-                    management_sidebar_action(
-                        "management-mcp-import-sidebar",
-                        Icon::default().path("icons/vibex/import.svg"),
-                        management_locale_text("Import", "导入", "匯入"),
-                        copy.import_mcp,
-                        cx.listener(|this, _, window, cx| this.open_mcp_import(window, cx)),
-                    ),
-                ],
-                cx,
-            ))
-            .child(management_market_entry_button(
-                "management-mcp-market",
-                management_locale_text("Browse MCP market", "浏览 MCP 市场", "瀏覽 MCP 市場"),
-                self.mcp_market_open,
-                cx.listener(|this, _, _, cx| this.open_mcp_market(cx)),
-                cx,
-            ))
-            .child(management_search_input(&self.mcp_search, cx))
-            .child(
-                div()
-                    .id("management-mcp-list-scroll")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(rows),
-            )
-            .into_any_element()
-    }
-
-    /// The MCP market, rendered in the section body rather than as an overlay.
-    ///
-    /// The pane carries no back affordance of its own: the sidebar buttons are
-    /// the only way this section switches between its views.
-    fn render_mcp_market(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let loading = self.mcp_market_loading;
-        let error = self.mcp_market_error.clone();
-        let entries = self.mcp_market_entries.clone();
-        let install_target = self.mcp_market_install_target.clone();
-        let query_input = self.mcp_market_query.clone();
-        let transport_filter = self.mcp_market_transport;
-        // A server the user already saved is marked rather than hidden:
-        // reinstalling is a legitimate way to pick up a changed command.
-        let installed_mcp_names: BTreeSet<String> = self
-            .snapshot
-            .mcp_servers
-            .iter()
-            .map(|server| server.display_name.clone())
-            .collect();
-
-        if let Some(target) = install_target {
-            return self.render_mcp_market_install_form(&target, pending, cx);
-        }
-
-        // The runtime cut the page and counted what it read, so the query and
-        // the transport filter are its job rather than something this view does
-        // to a window it fetched. A registry that answered with a cursor has
-        // more behind this page, so the pager offers one page past what was
-        // read and asking for it is what walks the cursor further.
-        let total = self.mcp_market_total;
-        let page_total = if self.mcp_market_has_more {
-            total.saturating_add(MARKET_PAGE_SIZE)
-        } else {
-            total
-        };
-        let page = market_page(self.mcp_market_page, page_total);
-        let shown = entries;
-        let shown_count = shown.len();
-        let filtered = transport_filter.is_some();
-
-        // `section_body_owns_its_scroll` keeps this pane out of the outer
-        // scroll container, so `size_full` is the window's height: the grid is
-        // the only thing that scrolls and the pager stays under it.
-        let mut content = v_flex().size_full().min_h_0().gap_3();
-
-        let heading = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .child(management_market_glyph("icons/vibex/package.svg", cx))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .child(management_locale_text("MCP market", "MCP 市场", "MCP 市場")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Browse the official registry. The exact command is shown before anything is saved.",
-                                "浏览官方注册表，保存前会完整展示将要执行的命令。",
-                                "瀏覽官方登錄表，儲存前會完整展示將要執行的命令。",
-                            )),
-                    ),
-            );
-        // The Search button owns the only busy indicator on this pane. The
-        // title used to grow a second one whenever the view was loading, which
-        // put two spinners on screen for one request.
-        content = content.child(heading);
-
-        content = content.child(management_market_toolbar(
-            "management-mcp-market-search",
-            &query_input,
-            loading,
-            pending,
-            cx.listener(|this, _, window, cx| this.search_mcp_market(window, cx)),
-            Some(management_market_transport_filters(
-                "management-mcp-market-filter",
-                transport_filter,
-                pending,
-                cx.listener(|this, transport, _, cx| {
-                    if this.mcp_market_transport == *transport {
-                        return;
-                    }
-                    this.mcp_market_transport = *transport;
-                    // Narrowing the grid is a new reading position, so the
-                    // pager starts over instead of opening mid-list.
-                    this.mcp_market_page = 1;
-                    this.mcp_market_next_cursor = None;
-                    this.request_mcp_market(McpMarketRequest::Filter, cx);
-                }),
-                cx,
-            )),
-            cx,
-        ));
-
-        if let Some(error) = &error {
-            content = content.child(management_market_banner(
-                "management-mcp-market-error",
-                error.clone(),
-            ));
-        }
-
-        let first_load = loading && shown.is_empty();
-        if !first_load && (total > 0 || filtered) {
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    .items_center()
-                    // Same lane as the grid, so the trailing "still indexing"
-                    // note ends on the column's right edge.
-                    .pr(SCROLLBAR_GUTTER)
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            // The result summary is the answer the query
-                            // produced, so it reads at body size. At the caption
-                            // size it was quieter than the filter chips that
-                            // narrowed it.
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_market_result_count(shown_count, total)),
-                    )
-                    .when(self.mcp_market_has_more, |row| {
-                        // The registry answered with a cursor, so more results
-                        // exist than this page shows. Saying which is more
-                        // honest than a total that would silently change.
-                        row.child(
-                            div()
-                                .flex_none()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(management_locale_text(
-                                    "More results on the registry",
-                                    "注册表还有更多结果",
-                                    "登錄表還有更多結果",
-                                )),
-                        )
-                    }),
-            );
-        }
-
-        let mut grid = h_flex().w_full().flex_wrap().items_stretch().gap_3();
-        if first_load {
-            grid = grid.children(management_market_placeholders(MARKET_PAGE_SIZE / 2, cx));
-        } else if shown.is_empty() {
-            let action = filtered.then(|| {
-                Button::new("management-mcp-market-clear-filter")
-                    .small()
-                    .secondary()
-                    .label(management_locale_text(
-                        "Clear filter",
-                        "清除筛选",
-                        "清除篩選",
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.mcp_market_transport = None;
-                        this.mcp_market_page = 1;
-                        this.mcp_market_next_cursor = None;
-                        this.request_mcp_market(McpMarketRequest::Filter, cx);
-                    }))
-                    .into_any_element()
-            });
-            grid = grid.child(management_market_empty_row(
-                management_locale_text(
-                    "No MCP servers found",
-                    "没有找到 MCP 服务",
-                    "沒有找到 MCP 服務",
-                ),
-                if filtered {
-                    management_locale_text(
-                        "Nothing the registry returned uses this transport. Clear the filter to see the rest.",
-                        "注册表返回的结果中还没有使用该连接方式的服务，清除筛选即可查看其余条目。",
-                        "登錄表傳回的結果中還沒有使用該連線方式的服務，清除篩選即可查看其餘條目。",
-                    )
-                } else {
-                    management_locale_text(
-                        "Try a different name, or search for what the server does.",
-                        "换一个名称试试，或搜索该服务的用途。",
-                        "換一個名稱試試，或搜尋該服務的用途。",
-                    )
-                },
-                action,
-                cx,
-            ));
-        }
-
-        for entry in shown {
-            let installed = installed_mcp_names.contains(&entry.name);
-            let name = entry.name.clone();
-            let description = entry
-                .description
-                .clone()
-                .filter(|description| !description.trim().is_empty())
-                .unwrap_or_else(|| management_unconfigured_label().to_string());
-            let meta = market_entry_publisher_line(&entry);
-            let quiet_meta = market_entry_meta_line(&entry);
-            let state = market_entry_state(&entry, installed);
-            // What the card is actually offering: the launcher it would run or
-            // the address it would connect to.
-            let endpoint = market_entry_command_line(&entry);
-            // The registry publishes a website, a repository, or both; a card
-            // links to whichever it has rather than showing neither.
-            let link = entry.homepage.clone().or_else(|| entry.repository.clone());
-            let entry_id = entry.id.clone();
-            let install_entry = entry.clone();
-            let install_id = entry.id.clone();
-            // A picture the registry published is the entry's own mark; an
-            // entry without one keeps the glyph for what it is.
-            let icon = self.mcp_market_icons.get(&entry.id).cloned();
-
-            let link_element = link.clone().map(|url| {
-                let open_link = url.clone();
-                let entry_id = entry_id.clone();
-                (
-                    url,
-                    Button::new(SharedString::from(format!(
-                        "management-mcp-market-link-{entry_id}"
-                    )))
-                    .xsmall()
-                    .link()
-                    .icon(IconName::ExternalLink)
-                    .label(management_locale_text("Homepage", "主页", "首頁"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        // The card is the install gesture; following the
-                        // publisher's page is a different one, so it must not
-                        // also start an install.
-                        cx.stop_propagation();
-                        this.open_mcp_market_link(open_link.clone(), cx)
-                    }))
-                    .into_any_element(),
-                )
-            });
-
-            grid = grid.child(management_market_card(
-                entry_id,
-                MarketCardMark {
-                    glyph_path: market_transport_icon_path(entry.transport),
-                    icon,
-                },
-                name,
-                state,
-                meta,
-                Some(MarketCardDescription::Text(description)),
-                Some(market_transport_label(entry.transport).to_string()),
-                quiet_meta,
-                market_entry_env_summary(&entry),
-                (!endpoint.trim().is_empty()).then(|| MarketCardEndpoint {
-                    text: endpoint,
-                    icon_path: market_transport_icon_path(entry.transport),
-                }),
-                link_element,
-                Button::new(SharedString::from(format!(
-                    "management-mcp-market-install-{install_id}"
-                )))
-                .small()
-                .secondary()
-                .label(if installed {
-                    management_locale_text("Reinstall", "重新安装", "重新安裝")
-                } else {
-                    management_locale_text("Install", "安装", "安裝")
-                })
-                .disabled(pending)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    // The card answers the same question; the press must mean
-                    // one install rather than two.
-                    cx.stop_propagation();
-                    this.begin_mcp_market_install(install_entry.clone(), window, cx)
-                }))
-                .into_any_element(),
-                // Anywhere else on the card is the same answer as the button:
-                // pointing at the card promises the install, and pressing it
-                // starts one.
-                {
-                    let install_entry = entry.clone();
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        if this.mutation.is_some() {
-                            return;
-                        }
-                        this.begin_mcp_market_install(install_entry.clone(), window, cx)
-                    })
-                },
-                cx,
-            ));
-        }
-
-        content = content.child(
-            div()
-                .id("management-mcp-market-grid")
-                .min_h_0()
-                .flex_1()
-                .track_scroll(&self.mcp_market_scroll)
-                .overflow_y_scroll()
-                .scroll_gutter()
-                .child(grid)
-                // The bar is bound to the same handle the pager resets, so a
-                // page change moves the bar with the content.
-                .pinned_scrollbar(&self.mcp_market_scroll, ScrollbarAxis::Vertical),
-        );
-
-        if !first_load && page_total > 0 {
-            let entity = cx.weak_entity();
-            content = content.child(management_market_pager(
-                "management-mcp-market-pager",
-                page,
-                page_total,
-                move |page, _, cx| {
-                    let page = *page;
-                    let _ = entity.update(cx, |this, cx| {
-                        if this.mcp_market_page == page {
-                            return;
-                        }
-                        this.mcp_market_page = page;
-                        // A new page is a new reading position; keeping the old
-                        // offset would drop the reader into its middle.
-                        this.mcp_market_scroll
-                            .set_offset(gpui::point(px(0.0), px(0.0)));
-                        this.request_mcp_market(McpMarketRequest::Page, cx);
-                    });
-                },
-                cx,
-            ));
-        }
-        content.into_any_element()
-    }
-
-    /// The install panel for one market entry.
-    ///
-    /// It replaces the grid rather than floating over it, so the entry being
-    /// configured is the only thing on the pane; the header keeps the entry's
-    /// own identity in view and carries the way back to the results.
-    fn render_mcp_market_install_form(
-        &mut self,
-        target: &vibex_core::McpMarketEntry,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let agents = self.snapshot.agents.clone();
-        let selected = self.mcp_market_install_agents.clone();
-        let inputs = self.mcp_market_install_env.clone();
-        let installed = self
-            .snapshot
-            .mcp_servers
-            .iter()
-            .any(|server| server.display_name == target.name);
-        let state = market_entry_state(target, installed);
-        let link = target
-            .homepage
-            .clone()
-            .or_else(|| target.repository.clone());
-        let link_element = link.map(|url| {
-            let open_link = url.clone();
-            let entry_id = target.id.clone();
-            Button::new(SharedString::from(format!(
-                "management-mcp-market-detail-link-{entry_id}"
-            )))
-            .xsmall()
-            .link()
-            .icon(IconName::ExternalLink)
-            .label(management_locale_text("Homepage", "主页", "首頁"))
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.open_mcp_market_link(open_link.clone(), cx)),
-            )
-            .into_any_element()
-        });
-
-        let heading = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .child(management_market_back_button(
-                "management-mcp-market-install-back",
-                management_locale_text("Back to results", "返回结果", "返回結果"),
-                cx.listener(|this, _, _, cx| {
-                    this.mcp_market_install_target = None;
-                    this.mcp_market_install_env.clear();
-                    cx.notify();
-                }),
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_sm()
-                    .font_medium()
-                    .child(management_locale_text("Install", "安装", "安裝")),
-            );
-
-        let mut form = v_flex()
-            .w_full()
-            .min_h_0()
-            .gap_4()
-            .child(heading)
-            .child(management_market_detail_header(
-                // The entry keeps its own mark on the form it was opened from,
-                // so the page answers "which one am I installing" at a glance.
-                match self.mcp_market_icons.get(&target.id).cloned() {
-                    Some(icon) => management_market_plate(
-                        gpui::img(icon)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain)
-                            .into_any_element(),
-                        cx,
-                    ),
-                    None => {
-                        management_market_glyph(market_transport_icon_path(target.transport), cx)
-                    }
-                },
-                target.name.clone(),
-                state,
-                market_entry_publisher_line(target),
-                target
-                    .description
-                    .clone()
-                    .filter(|description| !description.trim().is_empty()),
-                link_element,
-                cx,
-            ))
-            .child(management_market_section(
-                management_locale_text("Command to be saved", "将要保存的命令", "將要儲存的命令"),
-                Some(management_locale_text(
-                    "This is exactly what Vibex will run or connect to.",
-                    "Vibex 将执行的启动命令或连接地址。",
-                    "Vibex 將執行的啟動命令或連線位址。",
-                )),
-                None,
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(management_market_command_preview(
-                        &market_entry_command_line(target),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                market_transport_kind_label(target.transport),
-                                market_transport_label(target.transport)
-                            )),
-                    )
-                    .into_any_element(),
-                cx,
-            ));
-
-        // Credentials come before the scope: what the server needs to run is
-        // part of deciding whether to install it, while who may use it is the
-        // answer to that decision.
-        if !target.env.is_empty() {
-            let mut env_rows = v_flex().w_full().gap_3();
-            for requirement in &target.env {
-                if let Some(input) = inputs.get(&requirement.name) {
-                    let mut label = h_flex().min_w_0().gap_1p5().child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .child(requirement.name.clone()),
-                    );
-                    if requirement.required {
-                        label = label.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(management_locale_text("Required", "必填", "必填")),
-                        );
-                    }
-                    // A header is sent on the connection; saying so keeps it
-                    // from being mistaken for an environment variable.
-                    if requirement.target == Some(vibex_core::MarketEnvTarget::Header) {
-                        label = label.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(management_locale_text("Header", "请求头", "請求標頭")),
-                        );
-                    }
-                    env_rows = env_rows.child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .child(label)
-                            .children(requirement.description.clone().map(|description| {
-                                div()
-                                    .w_full()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(description)
-                            }))
-                            .child(
-                                // A credential is typed, not scanned, so the
-                                // field takes the same comfortable height as the
-                                // market's own controls.
-                                Input::new(input)
-                                    .w_full()
-                                    .when(requirement.secret, |input| input.mask_toggle()),
-                            ),
-                    );
-                }
-            }
-            form = form.child(management_market_section(
-                management_locale_text("Environment variables", "环境变量", "環境變數"),
-                Some(management_locale_text(
-                    "Stored with the server and passed to it when it starts.",
-                    "将随服务一起保存，并在其启动时传入。",
-                    "將隨服務一起儲存，並在其啟動時傳入。",
-                )),
-                None,
-                env_rows.into_any_element(),
-                cx,
-            ));
-        }
-
-        form = form.child(management_market_enablement_section(
-            "management-mcp-market",
-            agents,
-            &selected,
-            pending,
-            |this: &mut ManagementCenter, agent_id, checked, _window, cx| {
-                if checked {
-                    this.mcp_market_install_agents.insert(agent_id.to_string());
-                } else {
-                    this.mcp_market_install_agents.remove(agent_id);
-                }
-                cx.notify();
-            },
-            |this: &mut ManagementCenter, enable, _window, cx| {
-                if enable {
-                    let all = this.market_default_agents();
-                    this.mcp_market_install_agents = all;
-                } else {
-                    this.mcp_market_install_agents.clear();
-                }
-                cx.notify();
-            },
-            cx,
-        ));
-
-        form.child(
-            h_flex()
-                .w_full()
-                .flex_none()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .border_t_1()
-                .border_color(cx.theme().border.opacity(0.70))
-                .pt_3()
-                .child(
-                    Button::new("management-mcp-market-install-cancel")
-                        .small()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mcp_market_install_target = None;
-                            this.mcp_market_install_env.clear();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("management-mcp-market-install-confirm")
-                        .small()
-                        .primary()
-                        .label(management_locale_text("Install", "安装", "安裝"))
-                        .loading(pending)
-                        .disabled(pending)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.confirm_mcp_market_install(cx)),
-                        ),
-                ),
-        )
-        .into_any_element()
-    }
-
-    /// The Skill market, rendered in the section body rather than as an overlay.
-    ///
-    /// It shares the MCP market's shape — toolbar, result grid, one footer —
-    /// because they are the same task against two registries, and a user who
-    /// has learned one should not have to learn the other.
-    fn render_skills_market(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let loading = self.skill_market_loading;
-        let preview_loading = self.skill_market_preview_loading;
-        let error = self.skill_market_error.clone();
-        let entries = self.skill_market_entries.clone();
-        let install_target = self.skill_market_install_target.clone();
-        let document = self.skill_market_document.clone();
-        let query_input = self.skill_market_query.clone();
-        let sort = self.skill_market_sort;
-        let next_cursor = self.skill_market_next_cursor.clone();
-        let loading_more = self.skill_market_loading_more;
-        // The registry's search refuses fewer than two characters, so a shorter
-        // query shows the ranked browse list rather than an empty result.
-        let browsing = query_input.read(cx).value().trim().chars().count() < 2;
-
-        if let Some(target) = install_target {
-            return self.render_skill_market_install_form(
-                &target,
-                document.as_ref(),
-                preview_loading,
-                pending,
-                cx,
-            );
-        }
-
-        let total = entries.len();
-        let page = market_page(self.skill_market_page, total);
-        let shown = market_page_slice(&entries, page).to_vec();
-        let shown_count = shown.len();
-        let installed_skill_uris: BTreeSet<String> = self
-            .snapshot
-            .skills
-            .iter()
-            .filter_map(|skill| skill.source_uri.clone())
-            .collect();
-
-        // Same contract as the MCP market: the pane does not scroll this view,
-        // so the pager stays on screen while the grid scrolls under it.
-        let mut content = v_flex().size_full().min_h_0().gap_3();
-        let heading = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .child(management_market_glyph("icons/vibex/book-open.svg", cx))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .child(management_locale_text("Skill market", "Skill 市场", "Skill 市場")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Browse published Skills. The full text is previewed before install.",
-                                "浏览已发布的 Skill，安装前可预览全文。",
-                                "瀏覽已發佈的 Skill，安裝前可預覽全文。",
-                            )),
-                    ),
-            );
-        // One busy indicator for the pane: the Search button's, exactly as in
-        // the MCP market.
-        content = content.child(heading);
-
-        content = content.child(management_market_toolbar(
-            "management-skill-market-search",
-            &query_input,
-            loading,
-            pending,
-            cx.listener(|this, _, _, cx| this.search_skill_market(cx)),
-            // The ranking is the registry's, so it is part of the request. A
-            // ranked search is the registry's own relevance order, which is why
-            // the chips are only offered while browsing.
-            browsing.then(|| {
-                management_market_sort_filters(
-                    "management-skill-market-sort",
-                    sort,
-                    pending || loading,
-                    cx.listener(|this, sort, _, cx| {
-                        if this.skill_market_sort == *sort {
-                            return;
-                        }
-                        this.skill_market_sort = *sort;
-                        // A different ranking is a different list, so the grid
-                        // returns to the top before the new one arrives.
-                        this.skill_market_scroll
-                            .set_offset(gpui::point(px(0.0), px(0.0)));
-                        this.search_skill_market(cx);
-                    }),
-                    cx,
-                )
-            }),
-            cx,
-        ));
-
-        if let Some(error) = &error {
-            content = content.child(management_market_banner(
-                "management-skill-market-error",
-                error.clone(),
-            ));
-        }
-
-        let first_load = loading && entries.is_empty();
-        if !first_load && total > 0 {
-            content = content.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    // Same lane as the grid below, so the column keeps one
-                    // right edge.
-                    .pr(SCROLLBAR_GUTTER)
-                    // Same size as the MCP market's summary line: the two
-                    // markets are the same task against two registries.
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{} · {}",
-                        management_market_result_count(shown_count, total),
-                        if browsing {
-                            management_locale_text(
-                                "Type 2 or more characters to search.",
-                                "输入 2 个及以上字符即可搜索。",
-                                "輸入 2 個及以上字元即可搜尋。",
-                            )
-                        } else {
-                            management_locale_text(
-                                "Ranked by relevance.",
-                                "按相关度排序。",
-                                "按相關度排序。",
-                            )
-                        }
-                    )),
-            );
-        }
-
-        let mut grid = h_flex().w_full().flex_wrap().items_stretch().gap_3();
-        if first_load {
-            grid = grid.children(management_market_placeholders(MARKET_PAGE_SIZE / 2, cx));
-        } else if shown.is_empty() {
-            grid = grid.child(management_market_empty_row(
-                management_locale_text(
-                    "No Skills match this search",
-                    "没有匹配的 Skill",
-                    "沒有匹配的 Skill",
-                ),
-                management_locale_text(
-                    "Try a shorter query, or a word from the Skill's name.",
-                    "换一个更短的查询，或使用 Skill 名称中的词。",
-                    "換一個更短的查詢，或使用 Skill 名稱中的詞。",
-                ),
-                None,
-                cx,
-            ));
-        }
-
-        for entry in shown {
-            let installed = installed_skill_uris.contains(&format!("market:{}", entry.id));
-            let entry_id = entry.id.clone();
-            let install_entry = entry.clone();
-            let install_id = entry.id.clone();
-            // The catalog ranks by installs and publishes nothing else, so the
-            // count is the whole of what the card can say about reach.
-            let counter = (entry.installs > 0).then(|| market_installs_label(entry.installs));
-            let repository = format!("https://github.com/{}", entry.source);
-            let link = Some((
-                repository.clone(),
-                Button::new(SharedString::from(format!(
-                    "management-skill-market-link-{install_id}"
-                )))
-                .xsmall()
-                .link()
-                .icon(IconName::ExternalLink)
-                .label(management_locale_text("Repository", "代码库", "程式庫"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // The card's press is the install; the repository is a
-                    // different destination and must not also start one.
-                    cx.stop_propagation();
-                    this.open_mcp_market_link(repository.clone(), cx)
-                }))
-                .into_any_element(),
-            ));
-            // The catalog publishes no description, so the card shows the one
-            // the catalog's page for the Skill gives it. Until that answer
-            // lands the card keeps the shape the text will take, and a Skill
-            // the catalog has no line for says so rather than leaving a blank
-            // where every other card has a sentence.
-            let summary = self.skill_market_summaries.get(&entry.id);
-            let description = match summary {
-                Some(summary) if !summary.trim().is_empty() => {
-                    MarketCardDescription::Text(summary.clone())
-                }
-                Some(_) => MarketCardDescription::Text(
-                    management_locale_text("No description published", "未发布简介", "未發佈簡介")
-                        .to_string(),
-                ),
-                None => MarketCardDescription::Loading,
-            };
-            grid = grid.child(management_market_card(
-                entry_id,
-                MarketCardMark {
-                    glyph_path: "icons/vibex/book-open.svg",
-                    icon: entry
-                        .icon_url
-                        .as_ref()
-                        .and_then(|url| self.mcp_market_icons.get(url).cloned()),
-                },
-                entry.name.clone(),
-                installed.then_some(MarketEntryState::Installed),
-                // The repository is what tells two Skills of one name apart,
-                // and it is where the card's picture comes from.
-                Some(entry.source.clone()),
-                Some(description),
-                entry
-                    .official
-                    .then(|| management_locale_text("Official", "官方", "官方").to_string()),
-                counter,
-                None,
-                Some(MarketCardEndpoint {
-                    text: entry.slug.clone(),
-                    icon_path: "icons/vibex/book-open.svg",
-                }),
-                link,
-                Button::new(SharedString::from(format!(
-                    "management-skill-market-install-{install_id}"
-                )))
-                .small()
-                .secondary()
-                .label(if installed {
-                    management_locale_text("Reinstall", "重新安装", "重新安裝")
-                } else {
-                    management_locale_text("Install", "安装", "安裝")
-                })
-                .disabled(pending)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // The card answers the same question; the press must mean
-                    // one install rather than two.
-                    cx.stop_propagation();
-                    this.begin_skill_market_install(install_entry.clone(), cx)
-                }))
-                .into_any_element(),
-                // Anywhere else on the card is the same answer as the button.
-                {
-                    let install_entry = entry.clone();
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.mutation.is_some() {
-                            return;
-                        }
-                        this.begin_skill_market_install(install_entry.clone(), cx)
-                    })
-                },
-                cx,
-            ));
-        }
-
-        content = content.child(
-            div()
-                .id("management-skill-market-grid")
-                .min_h_0()
-                .flex_1()
-                .track_scroll(&self.skill_market_scroll)
-                .overflow_y_scroll()
-                .scroll_gutter()
-                .child(grid)
-                // The bar is bound to the same handle the pager resets, so a
-                // page change moves the bar with the content.
-                .pinned_scrollbar(&self.skill_market_scroll, ScrollbarAxis::Vertical),
-        );
-
-        if !first_load && total > 0 {
-            let entity = cx.weak_entity();
-            content = content.child(management_market_pager(
-                "management-skill-market-pager",
-                page,
-                total,
-                move |page, _, cx| {
-                    let page = *page;
-                    let _ = entity.update(cx, |this, cx| {
-                        if this.skill_market_page == page {
-                            return;
-                        }
-                        this.skill_market_page = page;
-                        // The fetched window is paged locally, so the grid
-                        // itself has to return to the top of the new page.
-                        this.skill_market_scroll
-                            .set_offset(gpui::point(px(0.0), px(0.0)));
-                        // The next page's Skills have not been read yet, so
-                        // their descriptions are asked for when they appear
-                        // rather than all of them up front.
-                        this.load_skill_market_summaries(cx);
-                        cx.notify();
-                    });
-                },
-                cx,
-            ));
-        }
-
-        // The registry serves one page per cursor, so reaching the catalog
-        // beyond what is already in hand is a request rather than a scroll.
-        // The pager above pages what has been fetched; this extends it, and the
-        // control is offered only when the registry named a further page.
-        if !first_load && browsing && next_cursor.is_some() {
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .justify_center()
-                    .pr(SCROLLBAR_GUTTER)
-                    .child(
-                        Button::new("management-skill-market-load-more")
-                            .small()
-                            .secondary()
-                            .label(management_locale_text("Load more", "加载更多", "載入更多"))
-                            .loading(loading_more)
-                            .disabled(pending || loading_more)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_more_skill_market(cx);
-                            })),
-                    ),
-            );
-        }
-        content.into_any_element()
-    }
-
-    /// The preview and confirmation panel for one Skill.
-    ///
-    /// The document is what will be written, so it is shown in full before the
-    /// commit rather than summarised: the install is only honest if the user
-    /// could have read what they agreed to.
-    fn render_skill_market_install_form(
-        &mut self,
-        target: &vibex_core::SkillMarketEntry,
-        document: Option<&vibex_core::SkillMarketDocument>,
-        preview_loading: bool,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let installed = self
-            .snapshot
-            .skills
-            .iter()
-            .any(|skill| skill.source_uri.as_deref() == Some(&format!("market:{}", target.id)));
-        // The generic "could not be loaded" is all the empty pane used to say;
-        // the code and message the runtime refused with are what a reader can
-        // quote, so they travel into the pane with it.
-        let load_error = self.skill_market_error.clone();
-        // A press already made while the folder was being read is still
-        // pending, so the button keeps reporting that it was taken.
-        let armed = self.skill_market_install_armed;
-
-        let heading = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .child(management_market_back_button(
-                "management-skill-market-install-back",
-                management_locale_text("Back to results", "返回结果", "返回結果"),
-                cx.listener(|this, _, _, cx| {
-                    this.skill_market_install_target = None;
-                    this.skill_market_document = None;
-                    this.skill_market_install_armed = false;
-                    // The install pane and the results pane share one error
-                    // slot, so the failure that emptied the preview must not
-                    // outlive it: leaving it set would show a market failure
-                    // over a grid that loaded perfectly well.
-                    this.skill_market_error = None;
-                    cx.notify();
-                }),
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_sm()
-                    .font_medium()
-                    .child(management_locale_text("Install", "安装", "安裝")),
-            );
-
-        let mut form = v_flex().w_full().min_h_0().gap_4().child(heading).child(
-            management_market_detail_header(
-                // The form answers "which one am I installing" at a glance, so
-                // it keeps the picture the card led with.
-                match target
-                    .icon_url
-                    .as_ref()
-                    .and_then(|url| self.mcp_market_icons.get(url).cloned())
-                {
-                    Some(icon) => management_market_plate(
-                        gpui::img(icon)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain)
-                            .into_any_element(),
-                        cx,
-                    ),
-                    None => management_market_glyph("icons/vibex/book-open.svg", cx),
-                },
-                target.name.clone(),
-                installed.then_some(MarketEntryState::Installed),
-                Some(match target.installs {
-                    0 => target.source.clone(),
-                    installs => format!("{} · {}", target.source, market_installs_label(installs)),
-                }),
-                self.skill_market_summaries
-                    .get(&target.id)
-                    .cloned()
-                    .or_else(|| target.summary.clone()),
-                None,
-                cx,
-            ),
-        );
-
-        let preview: AnyElement = if preview_loading {
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(skeleton::skeleton_bar(12.0, 0.85, cx))
-                .child(skeleton::skeleton_bar(12.0, 0.94, cx))
-                .child(skeleton::skeleton_bar(12.0, 0.62, cx))
-                .child(skeleton::skeleton_bar(12.0, 0.78, cx))
-                .into_any_element()
-        } else if let Some(document) = document {
-            div()
-                // The body is the one thing on this pane that can outgrow its
-                // box, so it scrolls on its own. The id is what gives the
-                // region a scroll offset to keep: without it the wheel has
-                // nowhere to move the text to.
-                .id("management-skill-market-document")
-                .w_full()
-                .max_h(px(MANAGEMENT_SKILL_DOCUMENT_MAX_HEIGHT))
-                .overflow_y_scrollbar()
-                .scroll_gutter()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted.opacity(0.20))
-                .p_3()
-                .text_sm()
-                .child(document.body.clone())
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(management_locale_text(
-                    "The Skill text could not be loaded.",
-                    "无法加载 Skill 内容。",
-                    "無法載入 Skill 內容。",
-                ))
-                .into_any_element()
-        };
-
-        form = form.child(management_market_section(
-            management_locale_text("Skill body", "skill 正文", "skill 正文"),
-            Some(management_locale_text(
-                "This is the whole document the Skill will contain. Scroll to read it.",
-                "以下即为该 Skill 将包含的完整内容，滚动即可查看全文。",
-                "以下即為該 Skill 將包含的完整內容，捲動即可查看全文。",
-            )),
-            None,
-            preview,
-            cx,
-        ));
-
-        if let Some(error) = &load_error {
-            form = form.child(management_market_banner(
-                "management-skill-market-install-error",
-                error.clone(),
-            ));
-        }
-
-        if document.is_some_and(|document| document.too_large) {
-            form = form.child(management_market_banner(
-                "management-skill-market-too-large",
-                management_locale_text(
-                    "This document is too large to install",
-                    "该文档过大，无法安装",
-                    "該文件過大，無法安裝",
-                )
-                .to_string(),
-            ));
-        }
-
-        // A published Skill is a folder. The assets travel with the manifest
-        // and are listed here rather than hidden, because "what will be
-        // written" is the thing the install is being approved for — and a file
-        // that was refused has to be visible before the commit, not after.
-        if let Some(document) = document
-            && (!document.files.is_empty() || !document.skipped_files.is_empty())
-        {
-            form = form.child(management_skill_bundle_section(document, cx));
-        }
-
-        let agents = self.snapshot.agents.clone();
-        let selected = self.skill_market_install_agents.clone();
-        form = form.child(management_market_enablement_section(
-            "management-skill-market",
-            agents,
-            &selected,
-            pending,
-            |this: &mut ManagementCenter, agent_id, checked, _window, cx| {
-                if checked {
-                    this.skill_market_install_agents
-                        .insert(agent_id.to_string());
-                } else {
-                    this.skill_market_install_agents.remove(agent_id);
-                }
-                cx.notify();
-            },
-            |this: &mut ManagementCenter, enable, _window, cx| {
-                if enable {
-                    let all = this.market_default_agents();
-                    this.skill_market_install_agents = all;
-                } else {
-                    this.skill_market_install_agents.clear();
-                }
-                cx.notify();
-            },
-            cx,
-        ));
-
-        // The button is live while the folder is still being read: a press is
-        // remembered and install runs once the document arrives. Only a
-        // document that can never be installed, or an install already in
-        // flight, disables it.
-        let too_large = document.is_some_and(|document| document.too_large);
-        form.child(
-            h_flex()
-                .w_full()
-                .flex_none()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .border_t_1()
-                .border_color(cx.theme().border.opacity(0.70))
-                .pt_3()
-                .child(
-                    Button::new("management-skill-market-install-cancel")
-                        .small()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.skill_market_install_target = None;
-                            this.skill_market_document = None;
-                            this.skill_market_install_armed = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("management-skill-market-install-confirm")
-                        .small()
-                        .primary()
-                        .label(management_locale_text("Install", "安装", "安裝"))
-                        .loading(pending || armed)
-                        .disabled(pending || too_large)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.confirm_skill_market_install(cx)),
-                        ),
-                ),
-        )
-        .into_any_element()
-    }
-
-    /// The native-import view, rendered in the section body rather than as an
-    /// overlay. `mcp` picks which discovery response it lists.
-    fn render_import_view(&mut self, mcp: bool, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let discovering = match mcp {
-            true => matches!(
-                &self.mutation,
-                Some(ManagementMutation::McpAction(action)) if action == "discover"
-            ),
-            false => matches!(
-                &self.mutation,
-                Some(ManagementMutation::SkillAction(action)) if action == "discover"
-            ),
-        };
-        let candidates = if mcp {
-            self.mcp_discovery
-                .as_ref()
-                .map(|response| {
-                    response
-                        .discoveries
-                        .iter()
-                        .map(|item| {
-                            (
-                                item.discovery_id.clone(),
-                                item.candidate
-                                    .as_ref()
-                                    .map(|candidate| candidate.display_name.clone())
-                                    .unwrap_or_else(|| item.import_key.clone()),
-                                item.source_path.clone(),
-                                item.status,
-                                item.status == vibex_core::ResourceDiscoveryStatus::Importable
-                                    && item.candidate.is_some(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        } else {
-            self.skill_discovery
-                .as_ref()
-                .map(|response| {
-                    response
-                        .discoveries
-                        .iter()
-                        .map(|item| {
-                            (
-                                item.discovery_id.clone(),
-                                item.display_name.clone(),
-                                item.source_path.clone(),
-                                item.status,
-                                item.status == vibex_core::ResourceDiscoveryStatus::Importable,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let icon = if mcp {
-            IconName::Network
-        } else {
-            IconName::BookOpen
-        };
-        let title = if mcp {
-            management_locale_text("Import existing MCP", "导入已有 MCP", "匯入已有 MCP")
-        } else {
-            management_locale_text("Import existing Skills", "导入已有 Skill", "匯入已有 Skill")
-        };
-
-        let mut rows = v_flex().w_full().gap_2();
-        if discovering {
-            rows = rows.child(management_market_loading_row(cx));
-        } else if candidates.is_empty() {
-            rows = rows.child(
-                solid_empty_border(
-                    EmptyState::new()
-                        .flex_none()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .p_4(),
-                )
-                .header(EmptyHeader::new().title(EmptyTitle::new().child(
-                    management_locale_text(
-                        "No import candidates",
-                        "没有可导入的候选项",
-                        "沒有可匯入的候選項",
-                    ),
-                ))),
-            );
-        }
-        for (id, candidate_title, subtitle, status, importable) in candidates {
-            let action = format!("import:{id}");
-            let importing = if mcp {
-                matches!(
-                    &self.mutation,
-                    Some(ManagementMutation::McpAction(active)) if active == &action
-                )
-            } else {
-                matches!(
-                    &self.mutation,
-                    Some(ManagementMutation::SkillAction(active)) if active == &action
-                )
-            };
-            let import_id = id.clone();
-            rows = rows.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.70))
-                    .p_3()
-                    .child(Icon::new(icon.clone()).size(px(16.0)))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(candidate_title),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(management_status_badge(
-                        management_resource_discovery_status_label(status).to_string(),
-                        cx,
-                    ))
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-import-candidate-{id}"
-                        )))
-                        .small()
-                        .secondary()
-                        .label(management_locale_text("Import", "导入", "匯入"))
-                        .loading(importing)
-                        .disabled(pending || !importable)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if mcp {
-                                this.import_mcp_discovery(import_id.clone(), cx)
-                            } else {
-                                this.import_skill_discovery(import_id.clone(), cx)
-                            }
-                        })),
-                    ),
-            );
-        }
-
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .scroll_gutter()
-                    .child(rows),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .justify_end()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt_3()
-                    .child(
-                        Button::new("management-import-rescan")
-                            .small()
-                            .secondary()
-                            .icon(IconName::Search)
-                            .label(if discovering {
-                                management_locale_text("Detecting...", "正在探测...", "正在探測...")
-                            } else {
-                                management_locale_text("Detect", "探测", "探測")
-                            })
-                            .loading(discovering)
-                            .disabled(pending)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if mcp {
-                                    this.mcp_discovery = None;
-                                    this.discover_mcp_servers(cx);
-                                } else {
-                                    this.skill_discovery = None;
-                                    this.discover_skills(cx);
-                                }
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_skills_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let copy = management_copy();
-        let query = self.skill_search.read(cx).value().trim().to_lowercase();
-        let skills = self
-            .snapshot
-            .skills
-            .iter()
-            .filter(|skill| {
-                query.is_empty()
-                    || format!(
-                        "{} {} {} {:?} {:?} {} {}",
-                        skill.display_name,
-                        skill.id.as_str(),
-                        skill.description.as_deref().unwrap_or_default(),
-                        skill.source_kind,
-                        skill.scope_kind,
-                        skill.source_uri.as_deref().unwrap_or_default(),
-                        skill.tags.join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&query)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut rows = v_flex().w_full().gap_1();
-        if skills.is_empty() {
-            if self.loading && self.snapshot.skills.is_empty() {
-                // Same as the MCP list: no loading gate of its own, so it would
-                // otherwise claim "No Skills" while the snapshot is in flight.
-                rows = rows.children(management_resource_placeholders(cx));
-            } else {
-                rows = rows.child(compact_empty_state(
-                    management_no_skills_title(),
-                    management_no_skills_description(),
-                    cx,
-                ));
-            }
-        }
-        for skill in skills {
-            let id = skill.id.as_str().to_string();
-            let select_id = id.clone();
-            let selected = self.selected_skill_id.as_deref() == Some(id.as_str());
-            let enabled_agents = skill
-                .agent_matrix
-                .iter()
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.agent_id.as_str().to_string())
-                .collect::<BTreeSet<_>>();
-            let agent_logos = provider_workspace::workspace_agent_logos(
-                &format!("management-skill-row-{id}"),
-                &enabled_agents,
-                |agent| self.agent_label_or_id(agent),
-                cx,
-            );
-            let enabled = skill.status == vibex_core::SkillStatus::Enabled;
-            let market_icon = skill
-                .source_uri
-                .as_deref()
-                .and_then(skill_market_icon_url_for_source_uri)
-                .and_then(|url| self.mcp_market_icons.get(&url).cloned());
-            rows = rows.child(management_resource_row(
-                SharedString::from(format!("management-skill-select-{select_id}")),
-                "icons/vibex/library.svg",
-                market_icon,
-                ManagementResourceRowText {
-                    title: skill.display_name.clone(),
-                    subtitle: format!(
-                        "{} · {}",
-                        management_skill_source_kind_label(skill.source_kind),
-                        management_skill_scope_label(skill.scope_kind)
-                    ),
-                    agent_count: enabled_agents.len(),
-                    agent_logos,
-                },
-                enabled,
-                selected,
-                move |this: &mut ManagementCenter, _window, cx| {
-                    this.selected_skill_id = Some(select_id.clone());
-                    this.skill_market_open = false;
-                    this.skill_import_open = false;
-                    this.skill_editor_open = false;
-                    this.skill_market_install_target = None;
-                    this.skill_market_document = None;
-                    this.skill_market_install_armed = false;
-                    this.skill_discovery = None;
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .gap_3()
-            .child(management_resource_sidebar_actions(
-                management_skills_title(),
-                vec![
-                    management_sidebar_action(
-                        "management-skill-new",
-                        Icon::new(IconName::Plus),
-                        management_locale_text("New", "新建", "新建"),
-                        management_locale_text("New Skill", "新建 Skill", "新建 Skill"),
-                        cx.listener(|this, _, window, cx| this.open_skill_editor(None, window, cx)),
-                    ),
-                    management_sidebar_action(
-                        "management-skill-import-sidebar",
-                        Icon::default().path("icons/vibex/import.svg"),
-                        management_locale_text("Import", "导入", "匯入"),
-                        copy.import_skill,
-                        cx.listener(|this, _, window, cx| this.open_skill_import(window, cx)),
-                    ),
-                ],
-                cx,
-            ))
-            .child(management_market_entry_button(
-                "management-skill-market",
-                management_locale_text("Browse Skill market", "浏览 Skill 市场", "瀏覽 Skill 市場"),
-                self.skill_market_open,
-                cx.listener(|this, _, _, cx| this.open_skill_market(cx)),
-                cx,
-            ))
-            .child(management_search_input(&self.skill_search, cx))
-            .child(
-                div()
-                    .id("management-skill-list-scroll")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(rows),
             )
             .into_any_element()
     }
@@ -32891,775 +30283,6 @@ impl ManagementCenter {
             .into_any_element()
     }
 
-    fn render_mcp(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.mcp_market_open {
-            return self.render_mcp_market(cx);
-        }
-        if self.mcp_import_open {
-            return self.render_import_view(true, cx);
-        }
-        if self.mcp_editor_open {
-            let editor = self.render_mcp_editor(cx);
-            return v_flex().w_full().gap_2().child(editor).into_any_element();
-        }
-        let pending = self.mutation.is_some();
-        let servers = self
-            .snapshot
-            .mcp_servers
-            .iter()
-            .filter(|server| self.selected_mcp_id.as_deref() == Some(server.id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let matrix_agents = self
-            .snapshot
-            .agents
-            .iter()
-            .filter(|agent| agent.added)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut rows = v_flex().gap_2();
-        for server in servers.clone() {
-            let id = server.id.as_str().to_string();
-            let validate_id = id.clone();
-            let delete_id = id.clone();
-            let delete_label = server.display_name.clone();
-            let enabled = server.status == vibex_core::McpServerStatus::Enabled;
-            let source = format!(
-                "{} · {}",
-                server.transport_kind,
-                server
-                    .command
-                    .as_deref()
-                    .or(server.url.as_deref())
-                    .map(str::to_string)
-                    .unwrap_or_else(management_unconfigured_label)
-            );
-            let description = server
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|description| !description.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| management_mcp_description().to_string());
-            let validating = matches!(
-                &self.mutation,
-                Some(ManagementMutation::McpAction(action))
-                    if action == &format!("validate:{id}")
-            );
-            let edit_id = id.clone();
-            let deleting = matches!(
-                &self.mutation,
-                Some(ManagementMutation::McpAction(action))
-                    if action == &format!("delete:{id}")
-            );
-            let validation = self
-                .mcp_validation
-                .as_ref()
-                .filter(|(resource_id, _, _)| resource_id == &id)
-                .map(|(_, message, failed)| (message.clone(), *failed));
-            let mut agent_matrix_rows = h_flex().w_full().min_w_0().flex_wrap().gap_2();
-            for agent in matrix_agents.clone() {
-                let agent_id = agent.id.clone();
-                let server_id = id.clone();
-                let matrix_entry = server
-                    .agent_matrix
-                    .iter()
-                    .find(|entry| entry.agent_id == agent_id);
-                let enabled_for_agent = matrix_entry.is_some_and(|entry| entry.enabled);
-                let matrix_source = matrix_entry
-                    .map(|entry| management_resource_matrix_source_label(entry.source_kind))
-                    .unwrap_or("manual");
-                let tooltip = format!(
-                    "{} · {} · {}",
-                    agent.label,
-                    if enabled_for_agent {
-                        management_locale_text("Enabled", "已启用", "已啟用")
-                    } else {
-                        management_locale_text("Disabled", "未启用", "未啟用")
-                    },
-                    matrix_source
-                );
-                agent_matrix_rows = agent_matrix_rows.child(management_agent_capsule(
-                    AgentCapsule::new(
-                        SharedString::from(format!(
-                            "mcp-agent-matrix-{server_id}-{}",
-                            agent_id.as_str()
-                        )),
-                        agent.id.as_str(),
-                        agent.label.clone(),
-                        enabled_for_agent,
-                        SharedString::from(tooltip),
-                    )
-                    .disabled(pending),
-                    cx.listener(move |this, _, _, cx| {
-                        this.set_mcp_agent_matrix(
-                            server_id.clone(),
-                            agent_id.clone(),
-                            !enabled_for_agent,
-                            cx,
-                        )
-                    }),
-                    cx,
-                ));
-            }
-            rows = rows.child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .rounded(px(8.0))
-                    .bg(theme::module_surface(cx.theme().is_dark()))
-                    .p_3()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(server.display_name.clone()),
-                            )
-                            .child(management_status_badge(
-                                management_enabled_label(enabled).to_string(),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(description),
-                    )
-                    .child(key_value(
-                        management_locale_text("Source", "来源", "來源"),
-                        &source,
-                        cx,
-                    ))
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("mcp-edit-{edit_id}")))
-                                    .small()
-                                    .secondary()
-                                    .label(management_edit_label())
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_mcp_editor(Some(edit_id.clone()), window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "mcp-validate-{validate_id}"
-                                )))
-                                .small()
-                                .secondary()
-                                .label(management_validate_label())
-                                .loading(validating)
-                                .disabled(pending)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.validate_mcp_server(validate_id.clone(), cx)
-                                    },
-                                )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("mcp-delete-{delete_id}")))
-                                    .small()
-                                    .danger()
-                                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                    .loading(deleting)
-                                    .tooltip(management_delete_mcp_label())
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm_managed_delete(
-                                            ManagedDeleteTarget::Mcp {
-                                                id: delete_id.clone(),
-                                                label: delete_label.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .when_some(validation, |card, (message, failed)| {
-                        card.child(status_line(
-                            if failed {
-                                locale::localize_error_message(&message)
-                            } else {
-                                locale::localize_ui_message(&message)
-                            },
-                            failed,
-                            cx,
-                        ))
-                    })
-                    .when(!matrix_agents.is_empty(), |card| {
-                        let matrix_all_id = id.clone();
-                        card.child(
-                            v_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(management_agent_enablement_heading(
-                                    "management-mcp-agent-scope",
-                                    pending,
-                                    move |this, enabled, _window, cx| {
-                                        this.set_mcp_agent_matrix_all(
-                                            matrix_all_id.clone(),
-                                            enabled,
-                                            cx,
-                                        )
-                                    },
-                                    cx,
-                                ))
-                                .child(agent_matrix_rows),
-                        )
-                    }),
-            );
-        }
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_4()
-            .child(if servers.is_empty() {
-                compact_empty_state(
-                    management_no_mcp_selection_title(),
-                    management_no_mcp_selection_description(),
-                    cx,
-                )
-            } else {
-                rows.into_any_element()
-            })
-            .into_any_element()
-    }
-
-    fn render_skills(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.skill_market_open {
-            return self.render_skills_market(cx);
-        }
-        if self.skill_import_open {
-            return self.render_import_view(false, cx);
-        }
-        if self.skill_editor_open {
-            let editor = self.render_skill_editor(cx);
-            return v_flex().w_full().gap_2().child(editor).into_any_element();
-        }
-        let pending = self.mutation.is_some();
-        let skills = self
-            .snapshot
-            .skills
-            .iter()
-            .filter(|skill| self.selected_skill_id.as_deref() == Some(skill.id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let matrix_agents = self
-            .snapshot
-            .agents
-            .iter()
-            .filter(|agent| agent.added)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut rows = v_flex().gap_2();
-        for skill in skills.clone() {
-            let id = skill.id.as_str().to_string();
-            let validate_id = id.clone();
-            let delete_id = id.clone();
-            let delete_label = skill.display_name.clone();
-            let enabled = skill.status == vibex_core::SkillStatus::Enabled;
-            let source = skill
-                .source_uri
-                .as_deref()
-                .map(str::trim)
-                .filter(|source| !source.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| management_skill_source_kind_label(skill.source_kind).into());
-            let description = skill
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|description| !description.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| management_skills_description().to_string());
-            let validating = matches!(
-                &self.mutation,
-                Some(ManagementMutation::SkillAction(action))
-                    if action == &format!("validate:{id}")
-            );
-            let edit_id = id.clone();
-            let deleting = matches!(
-                &self.mutation,
-                Some(ManagementMutation::SkillAction(action))
-                    if action == &format!("delete:{id}")
-            );
-            let validation = self
-                .skill_validation
-                .as_ref()
-                .filter(|(resource_id, _, _)| resource_id == &id)
-                .map(|(_, message, failed)| (message.clone(), *failed));
-            let mut agent_matrix_rows = h_flex().w_full().min_w_0().flex_wrap().gap_2();
-            for agent in matrix_agents.clone() {
-                let agent_id = agent.id.clone();
-                let skill_id = id.clone();
-                let matrix_entry = skill
-                    .agent_matrix
-                    .iter()
-                    .find(|entry| entry.agent_id == agent_id);
-                let enabled_for_agent = matrix_entry.is_some_and(|entry| entry.enabled);
-                let matrix_source = matrix_entry
-                    .map(|entry| management_resource_matrix_source_label(entry.source_kind))
-                    .unwrap_or("manual");
-                let tooltip = format!(
-                    "{} · {} · {}",
-                    agent.label,
-                    if enabled_for_agent {
-                        management_locale_text("Enabled", "已启用", "已啟用")
-                    } else {
-                        management_locale_text("Disabled", "未启用", "未啟用")
-                    },
-                    matrix_source
-                );
-                agent_matrix_rows = agent_matrix_rows.child(management_agent_capsule(
-                    AgentCapsule::new(
-                        SharedString::from(format!(
-                            "skill-agent-matrix-{skill_id}-{}",
-                            agent_id.as_str()
-                        )),
-                        agent.id.as_str(),
-                        agent.label.clone(),
-                        enabled_for_agent,
-                        SharedString::from(tooltip),
-                    )
-                    .disabled(pending),
-                    cx.listener(move |this, _, _, cx| {
-                        this.set_skill_agent_matrix(
-                            skill_id.clone(),
-                            agent_id.clone(),
-                            !enabled_for_agent,
-                            cx,
-                        )
-                    }),
-                    cx,
-                ));
-            }
-            rows =
-                rows.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .rounded(px(8.0))
-                        .bg(theme::module_surface(cx.theme().is_dark()))
-                        .p_3()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(skill.display_name.clone()),
-                                )
-                                .child(management_status_badge(
-                                    management_enabled_label(enabled).to_string(),
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(description),
-                        )
-                        .child(key_value(
-                            management_locale_text("Source", "来源", "來源"),
-                            &source,
-                            cx,
-                        ))
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "skill-edit-{edit_id}"
-                                    )))
-                                    .small()
-                                    .secondary()
-                                    .label(management_edit_label())
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_skill_editor(Some(edit_id.clone()), window, cx)
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "skill-validate-{validate_id}"
-                                    )))
-                                    .small()
-                                    .secondary()
-                                    .label(management_validate_label())
-                                    .loading(validating)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.validate_skill(validate_id.clone(), cx)
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "skill-delete-{delete_id}"
-                                    )))
-                                    .small()
-                                    .danger()
-                                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                    .loading(deleting)
-                                    .tooltip(management_delete_skill_label())
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm_managed_delete(
-                                            ManagedDeleteTarget::Skill {
-                                                id: delete_id.clone(),
-                                                label: delete_label.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                                ),
-                        )
-                        .when_some(validation, |card, (message, failed)| {
-                            card.child(status_line(
-                                if failed {
-                                    locale::localize_error_message(&message)
-                                } else {
-                                    locale::localize_ui_message(&message)
-                                },
-                                failed,
-                                cx,
-                            ))
-                        })
-                        .when(!matrix_agents.is_empty(), |card| {
-                            let matrix_all_id = id.clone();
-                            card.child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(management_agent_enablement_heading(
-                                        "management-skill-agent-scope",
-                                        pending,
-                                        move |this, enabled, _window, cx| {
-                                            this.set_skill_agent_matrix_all(
-                                                matrix_all_id.clone(),
-                                                enabled,
-                                                cx,
-                                            )
-                                        },
-                                        cx,
-                                    ))
-                                    .child(agent_matrix_rows),
-                            )
-                        }),
-                );
-        }
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_4()
-            .child(if skills.is_empty() {
-                compact_empty_state(
-                    management_no_skill_selection_title(),
-                    management_no_skill_selection_description(),
-                    cx,
-                )
-            } else {
-                rows.into_any_element()
-            })
-            .into_any_element()
-    }
-
-    /// The editor for the reusable Prompts that back the composer's / menu.
-    ///
-    /// The sidebar owns the list and the selection; this card is the one place
-    /// a Prompt is written, so creating one and editing one share the same
-    /// fields, labels, and commit button. The body is Markdown and is sized
-    /// from the interface, so the editor is as tall as the window rather than a
-    /// fixed box.
-    fn render_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let editing = self.selected_prompt_id.is_some();
-        let selected = self.selected_prompt().cloned();
-        let body_height = management_prompt_body_height(f32::from(window.viewport_size().height));
-
-        let mut form = v_flex().w_full().min_w_0().gap_3();
-        if let Some(prompt) = &selected {
-            form = form.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                management_prompt_kind_label(prompt.kind),
-                                management_prompt_scope_label(prompt.scope_kind)
-                            )),
-                    )
-                    .child(management_status_badge(
-                        management_prompt_status_label(prompt.status).to_string(),
-                        cx,
-                    )),
-            );
-        }
-        form = form
-            .child(management_input_field(
-                management_locale_text("Name", "名称", "名稱"),
-                &self.prompt_name,
-                false,
-                cx,
-            ))
-            .child(management_markdown_body_field(
-                management_locale_text("Prompt body", "提示词内容", "提示詞內容"),
-                &self.prompt_body,
-                body_height,
-                cx,
-            ));
-
-        // Only the selected Prompt has a state to flip or a record to delete;
-        // a new one has neither until it is created.
-        let mut record_actions = h_flex().gap_2();
-        if let Some(prompt) = &selected {
-            let id = prompt.id.as_str().to_string();
-            let status_prompt = prompt.clone();
-            let status_toggle = if prompt.status == vibex_core::PromptStatus::Enabled {
-                vibex_core::PromptStatus::Disabled
-            } else {
-                vibex_core::PromptStatus::Enabled
-            };
-            let toggling = matches!(
-                &self.mutation,
-                Some(ManagementMutation::PromptAction(action))
-                    if action == &format!("status:{id}")
-            );
-            let delete_id = id.clone();
-            let delete_label = prompt.display_name.clone();
-            let deleting = matches!(
-                &self.mutation,
-                Some(ManagementMutation::PromptAction(action))
-                    if action == &format!("delete:{id}")
-            );
-            record_actions = record_actions
-                .child(
-                    Button::new(SharedString::from(format!("prompt-status-{id}")))
-                        .small()
-                        .secondary()
-                        .label(match status_toggle {
-                            vibex_core::PromptStatus::Enabled => {
-                                management_locale_text("Enable", "启用", "啟用")
-                            }
-                            _ => management_locale_text("Disable", "停用", "停用"),
-                        })
-                        .loading(toggling)
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_prompt_status(&status_prompt, status_toggle, cx)
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("prompt-delete-{id}")))
-                        .small()
-                        .danger()
-                        .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                        .label(management_locale_text("Delete", "删除", "刪除"))
-                        .loading(deleting)
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_managed_delete(
-                                ManagedDeleteTarget::Prompt {
-                                    id: delete_id.clone(),
-                                    label: delete_label.clone(),
-                                },
-                                window,
-                                cx,
-                            )
-                        })),
-                );
-        }
-        form = form.child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(record_actions)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .when(editing, |this| {
-                            this.child(
-                                Button::new("prompt-cancel-edit")
-                                    .small()
-                                    .ghost()
-                                    .label(management_locale_text("Cancel", "取消", "取消"))
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.begin_new_prompt(window, cx)
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("prompt-save")
-                                .small()
-                                .primary()
-                                .label(match editing {
-                                    true => management_locale_text("Save", "保存", "儲存"),
-                                    false => management_locale_text("Create", "创建", "建立"),
-                                })
-                                .loading(matches!(
-                                    self.mutation,
-                                    Some(ManagementMutation::PromptAction(ref action))
-                                        if action == "create" || action.starts_with("update:")
-                                ))
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, _, cx| this.save_prompt(cx))),
-                        ),
-                ),
-        );
-
-        management_card(
-            management_locale_text("Prompt", "Prompt", "Prompt"),
-            management_locale_text(
-                "Reusable prompts that the composer's / menu inserts as quick phrases.",
-                "可复用提示词，输入框的 / 菜单会把它们作为快捷短语插入。",
-                "可重用提示詞，輸入框的 / 選單會將它們作為快捷短語插入。",
-            ),
-            form.into_any_element(),
-            cx,
-        )
-    }
-
-    /// The Prompts tab's list of every reusable Prompt.
-    ///
-    /// It is the same list as the MCP and Skill sidebars — one card per
-    /// record, the search field under the list's commands — so the three tabs
-    /// read as one management surface rather than three designs.
-    fn render_prompts_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.prompt_search.read(cx).value().trim().to_lowercase();
-        let prompts = self
-            .snapshot
-            .prompts
-            .iter()
-            .filter(|prompt| {
-                query.is_empty()
-                    || format!(
-                        "{} {} {:?} {:?} {}",
-                        prompt.display_name,
-                        prompt.body,
-                        prompt.kind,
-                        prompt.scope_kind,
-                        prompt.tags.join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&query)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut rows = v_flex().w_full().gap_1();
-        if prompts.is_empty() {
-            if self.loading && self.snapshot.prompts.is_empty() {
-                // Same as the MCP and Skill lists: no loading gate of its own,
-                // so it would otherwise claim "No Prompts" while the snapshot
-                // is still in flight.
-                rows = rows.children(management_resource_placeholders(cx));
-            } else {
-                rows = rows.child(compact_empty_state(
-                    management_no_prompts_title(),
-                    management_no_prompts_description(),
-                    cx,
-                ));
-            }
-        }
-        for prompt in prompts {
-            let id = prompt.id.as_str().to_string();
-            let select_id = id.clone();
-            let selected = self.selected_prompt_id.as_deref() == Some(id.as_str());
-            let enabled = prompt.status == vibex_core::PromptStatus::Enabled;
-            let open_prompt = prompt.clone();
-            rows = rows.child(management_resource_row(
-                SharedString::from(format!("management-prompt-select-{select_id}")),
-                "icons/vibex/file-text.svg",
-                None,
-                ManagementResourceRowText {
-                    title: prompt.display_name.clone(),
-                    // A Prompt is its body, so the row previews the text the
-                    // composer would insert rather than repeating the kind and
-                    // scope every record already shares.
-                    subtitle: management_prompt_preview(&prompt.body),
-                    agent_count: 0,
-                    agent_logos: None,
-                },
-                enabled,
-                selected,
-                move |this: &mut ManagementCenter, window, cx| {
-                    // Re-selecting the open Prompt must not overwrite edits
-                    // the user has not saved yet.
-                    if this.selected_prompt_id.as_deref() == Some(select_id.as_str()) {
-                        return;
-                    }
-                    this.begin_prompt_edit(&open_prompt, window, cx);
-                },
-                cx,
-            ));
-        }
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .gap_3()
-            .child(management_resource_sidebar_actions(
-                management_prompts_title(),
-                vec![management_sidebar_action(
-                    "management-prompt-new",
-                    Icon::new(IconName::Plus),
-                    management_locale_text("New", "新建", "新建"),
-                    management_locale_text("New Prompt", "新建 Prompt", "新建 Prompt"),
-                    cx.listener(|this, _, window, cx| this.begin_new_prompt(window, cx)),
-                )],
-                cx,
-            ))
-            .child(management_search_input(&self.prompt_search, cx))
-            .child(
-                div()
-                    .id("management-prompt-list-scroll")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(rows),
-            )
-            .into_any_element()
-    }
-
     /// Hooks stay on the Advanced tab: they are a runtime installation detail
     /// rather than a composer object, so they do not follow Prompts out.
     fn render_hooks_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -36727,6 +33350,9 @@ impl Render for ManagementRouteGroupDialog {
 impl Render for ManagementCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.present_feedback(window, cx);
+        if self.active_section_uses_nsh() {
+            return self.render_nsh_surface(window, cx);
+        }
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
@@ -36860,6 +33486,7 @@ impl Render for ManagementCenter {
                 });
             })
             .child(layout)
+            .into_any_element()
     }
 }
 
@@ -37492,57 +34119,6 @@ fn management_field_label(label: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
-/// A labeled textarea field, matching `management_input_field`'s shape.
-fn management_textarea_field(
-    label: impl Into<SharedString>,
-    state: &Entity<TextareaState>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let _ = cx;
-    Form::new()
-        .child(
-            Field::new()
-                .label(label.into())
-                .child(Textarea::new(state).h(px(96.0)).w_full()),
-        )
-        .into_any_element()
-}
-
-/// A labeled Markdown body sized to the interface rather than by its content.
-///
-/// The label repeats `Field`'s label typography, but the control is not put
-/// inside a `Field`: a Field sizes its control to its content, which would
-/// leave the editor's own height undecided. The body is given the window's
-/// height less the chrome above and below it, so the editor is as tall as the
-/// interface and its own text scrolls inside.
-fn management_markdown_body_field(
-    label: impl Into<SharedString>,
-    state: &Entity<EditorState>,
-    height: f32,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let _ = cx;
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .child(div().text_sm().font_medium().child(label.into()))
-        .child(Editor::new(state).w_full().h(px(height)))
-        .into_any_element()
-}
-
-/// How tall the Prompt body is in a window of `viewport_height`.
-///
-/// The editor should be the interface's height, so only the chrome that has to
-/// stay visible is subtracted: the management title bar, the section's own
-/// heading and inset, the card's padding and heading, the selected record's
-/// meta row, the name field and the action row. There is no upper bound — a
-/// maximized window gets a maximized editor — while the lower bound keeps the
-/// field from collapsing in a short window, where the pane scrolls instead.
-fn management_prompt_body_height(viewport_height: f32) -> f32 {
-    (viewport_height - MANAGEMENT_PROMPT_BODY_CHROME_HEIGHT).max(MANAGEMENT_PROMPT_BODY_MIN_HEIGHT)
-}
-
 /// Sources a native export can name.
 ///
 /// `AgentDefault` comes first because MCP servers and Skills belong to the
@@ -37580,26 +34156,6 @@ fn management_native_export_sources() -> Vec<(vibex_core::ProviderNativeExportSo
         (vibex_core::ProviderNativeExportSource::OpenClaw, "OpenClaw"),
         (vibex_core::ProviderNativeExportSource::Hermes, "Hermes"),
     ]
-}
-
-fn management_edit_label() -> &'static str {
-    management_locale_text("Edit", "编辑", "編輯")
-}
-
-fn management_mcp_editor_description() -> &'static str {
-    management_locale_text(
-        "MCP servers are stored once and enabled per Agent. Each enabled Agent receives them through its own channel: the ACP wire at session start, or its native MCP configuration file.",
-        "MCP 服务只存一份，按 Agent 启用。启用的 Agent 通过各自通道接收：走 ACP 通道的在会话启动时收到，读取原生配置的写入其 MCP 配置文件。",
-        "MCP 服務只存一份，按 Agent 啟用。啟用的 Agent 透過各自通道接收：走 ACP 通道的在會話啟動時收到，讀取原生設定的寫入其 MCP 設定檔。",
-    )
-}
-
-fn management_skill_editor_description() -> &'static str {
-    management_locale_text(
-        "Skills are stored once and enabled per Agent.",
-        "Skill 只存一份，按 Agent 启用。",
-        "Skill 只存一份，按 Agent 啟用。",
-    )
 }
 
 /// Splits a textarea into non-empty trimmed lines.
@@ -40435,47 +36991,6 @@ fn profile_pane_shell(
     pane.into_any_element()
 }
 
-/// One option in a row of mutually exclusive choices.
-///
-/// A choice has to look like a control before it is clicked. At rest the chip
-/// carries a boundary and a muted label; under the pointer it lifts; chosen, it
-/// takes the primary tint, a primary boundary, and the heavier label weight, so
-/// the answer is legible from shape and weight as well as from color.
-///
-/// What a market entry costs the machine it is installed on.
-///
-/// The registry's transport is the one classification that changes the
-/// decision: a `stdio` server runs a process here, a remote one only opens a
-/// connection. It is the single chip a card carries, so it says the
-/// consequence rather than repeating the protocol's own name.
-fn market_transport_label(transport: vibex_core::McpServerTransportKind) -> &'static str {
-    match transport {
-        vibex_core::McpServerTransportKind::Stdio => {
-            management_locale_text("Local process", "本地进程", "本機程序")
-        }
-        vibex_core::McpServerTransportKind::Http | vibex_core::McpServerTransportKind::Sse => {
-            management_locale_text("Remote service", "远程服务", "遠端服務")
-        }
-    }
-}
-
-/// The protocol behind the chip, for the tooltip and the detail panel.
-fn market_transport_kind_label(transport: vibex_core::McpServerTransportKind) -> &'static str {
-    match transport {
-        vibex_core::McpServerTransportKind::Stdio => "stdio",
-        vibex_core::McpServerTransportKind::Http => "http",
-        vibex_core::McpServerTransportKind::Sse => "sse",
-    }
-}
-
-/// One glyph per transport, so a card is identifiable before it is read.
-fn market_transport_icon_path(transport: vibex_core::McpServerTransportKind) -> &'static str {
-    match transport {
-        vibex_core::McpServerTransportKind::Stdio => "icons/vibex/square-terminal.svg",
-        _ => "icons/vibex/globe.svg",
-    }
-}
-
 /// What a market grid can be narrowed to, in filter order.
 ///
 /// The filter names the consequence rather than the protocol, so `http` and
@@ -40487,17 +37002,7 @@ enum MarketTransportFilter {
     Remote,
 }
 
-const MARKET_TRANSPORT_FILTERS: [MarketTransportFilter; 2] =
-    [MarketTransportFilter::Local, MarketTransportFilter::Remote];
-
 impl MarketTransportFilter {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Local => management_locale_text("Local process", "本地进程", "本機程序"),
-            Self::Remote => management_locale_text("Remote service", "远程服务", "遠端服務"),
-        }
-    }
-
     /// The wire form the runtime filters the index by.
     ///
     /// The filter is applied there rather than here because the view only ever
@@ -40511,44 +37016,12 @@ impl MarketTransportFilter {
     }
 }
 
-/// An install count, shortened the way a ranking number is read.
-///
-/// The index returns raw totals that reach into the millions; a card fitting
-/// the figure beside a repository name does not need the last six digits to
-/// make its point.
-fn market_installs_label(installs: u64) -> String {
-    let compact = match installs {
-        0..=999 => installs.to_string(),
-        1_000..=999_999 => format!("{:.1}k", installs as f64 / 1_000.0),
-        _ => format!("{:.1}M", installs as f64 / 1_000_000.0),
-    };
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{compact} installs"),
-        ResolvedLocale::ZhCn => format!("{compact} 次安装"),
-        ResolvedLocale::ZhTw => format!("{compact} 次安裝"),
-        _ => format!("{compact} installs"),
-    }
-}
-
-fn market_entry_command_line(entry: &vibex_core::McpMarketEntry) -> String {
-    match entry.transport {
-        vibex_core::McpServerTransportKind::Stdio => {
-            let mut parts = Vec::new();
-            if let Some(command) = &entry.command {
-                parts.push(command.clone());
-            }
-            parts.extend(entry.args.clone());
-            parts.join(" ")
-        }
-        _ => entry.url.clone().unwrap_or_default(),
-    }
-}
-
 /// The date part of an RFC3339 timestamp, which is all a card needs.
 ///
 /// The registry publishes timestamps with sub-second precision and a `Z`; a
 /// market card only wants to say roughly how current an entry is, so anything
 /// that is not plainly `YYYY-MM-DD` is dropped rather than shown raw.
+#[cfg(test)]
 fn market_timestamp_date(timestamp: &str) -> Option<String> {
     let date = timestamp.trim().get(..10)?;
     let bytes = date.as_bytes();
@@ -40566,6 +37039,7 @@ fn market_timestamp_date(timestamp: &str) -> Option<String> {
 /// A registry name is reverse-DNS, so its first segment is the publisher, and
 /// the registry's own `updatedAt` says whether the entry is maintained. Both
 /// were being thrown away, which is most of why the cards read as bare.
+#[cfg(test)]
 fn market_entry_publisher_line(entry: &vibex_core::McpMarketEntry) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(author) = entry
@@ -40589,6 +37063,7 @@ fn market_entry_publisher_line(entry: &vibex_core::McpMarketEntry) -> Option<Str
 ///
 /// An entry with required credentials should not look like a one-click install
 /// until the user is already in the form.
+#[cfg(test)]
 fn market_entry_env_summary(entry: &vibex_core::McpMarketEntry) -> Option<String> {
     let total = entry.env.len();
     if total == 0 {
@@ -40619,6 +37094,7 @@ fn market_entry_env_summary(entry: &vibex_core::McpMarketEntry) -> Option<String
 /// them: the lifecycle a publisher declared outranks the local install,
 /// because a deprecated server is exactly the case where "you already have
 /// this" is the less important half of the sentence.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MarketEntryState {
     Removed,
@@ -40626,6 +37102,7 @@ enum MarketEntryState {
     Installed,
 }
 
+#[cfg(test)]
 impl MarketEntryState {
     fn label(&self) -> &'static str {
         match self {
@@ -40637,6 +37114,7 @@ impl MarketEntryState {
 }
 
 /// Classify an entry into the single state its card shows.
+#[cfg(test)]
 fn market_entry_state(
     entry: &vibex_core::McpMarketEntry,
     installed: bool,
@@ -40661,6 +37139,7 @@ fn market_entry_state(
 /// What published the launcher and which version it pins are how a person
 /// tells two similarly named servers apart; they are metadata, not state, so
 /// they read as muted text beside the transport chip instead of as more tags.
+#[cfg(test)]
 fn market_entry_meta_line(entry: &vibex_core::McpMarketEntry) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(kind) = entry
@@ -40686,6 +37165,7 @@ fn market_entry_meta_line(entry: &vibex_core::McpMarketEntry) -> Option<String> 
 ///
 /// The tag is written by the install service so it survives restarts and does
 /// not depend on the market page still being loaded when the sidebar renders.
+#[cfg(test)]
 fn mcp_market_entry_id(tags: &[String]) -> Option<&str> {
     tags.iter()
         .find_map(|tag| tag.strip_prefix("market:"))
@@ -40791,516 +37271,6 @@ fn market_entry_to_candidate(
     }
 }
 
-/// The rounded plate an entry's transport glyph sits on.
-/// The plate a market icon sits on, at the size the detail header uses.
-fn management_market_plate(content: AnyElement, cx: &App) -> AnyElement {
-    h_flex()
-        .size(px(34.0))
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.60))
-        .bg(cx.theme().background)
-        .child(content)
-        .into_any_element()
-}
-
-fn management_market_glyph(icon_path: &str, cx: &App) -> AnyElement {
-    h_flex()
-        .size(px(34.0))
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.60))
-        .bg(cx.theme().muted.opacity(0.30))
-        .child(
-            Icon::default()
-                .path(icon_path)
-                .size(px(16.0))
-                .text_color(cx.theme().muted_foreground),
-        )
-        .into_any_element()
-}
-
-/// A classification chip: the transport an entry installs as.
-///
-/// Outline-only and muted on purpose. A card carries at most one of these, so
-/// the tag that reports state is the only thing on it allowed to be loud.
-fn management_market_chip(label: impl Into<SharedString>) -> AnyElement {
-    Tag::color(ColorName::Neutral)
-        .outline()
-        .xsmall()
-        .child(label.into())
-        .into_any_element()
-}
-
-/// The state tag on a market card, in the one tone its meaning deserves.
-fn management_market_state_tag(state: &MarketEntryState, _cx: &App) -> AnyElement {
-    let tag = match state {
-        // "You already have this" is information, not a warning, so it keeps
-        // the quieter outline treatment.
-        MarketEntryState::Installed => Tag::color(ColorName::Green).outline(),
-        MarketEntryState::Deprecated => Tag::color(ColorName::Amber),
-        MarketEntryState::Removed => Tag::color(ColorName::Red),
-    };
-    tag.xsmall().child(state.label()).into_any_element()
-}
-
-/// The launcher or address a market card puts under its title.
-///
-/// The glyph is the entry's transport, so the reader can tell an address from a
-/// command before parsing the text, and it is one of the paths already bundled
-/// with the app rather than a new asset.
-struct MarketCardEndpoint {
-    text: String,
-    icon_path: &'static str,
-}
-
-/// One market result, as a card.
-///
-/// The card is a chooser, not a container. It answers one question — "is this
-/// the server I want?" — so its reading order follows that question: identity
-/// first, then what the entry does, then the facts that tell it apart from a
-/// neighbour. Everything that did not answer the question was removed: the
-/// fallback transport glyph shares the picture's rounded plate, the address is a
-/// line of text instead of a panel inside the panel, and the footer has no rule
-/// of its own because the card's boundary already separates it from the grid.
-///
-/// The card is a control: the whole card chooses its entry, and the Install
-/// button is the same gesture with a name on it. The card used to blend its
-/// background under the pointer while offering no click, which promised an
-/// action that did not exist; now that pointing at the card is what begins an
-/// install, the hover wash is the promise being kept rather than a tease. The
-/// nested Link and Install button stop the click from reaching the card, so one
-/// press means one thing.
-///
-/// Every card in a row keeps the same height and puts its actions on the same
-/// baseline: the description and metadata take the slack, and the footer is
-/// pinned to the bottom, so a short entry does not leave its Install button
-/// floating halfway up the row.
-///
-/// The mark a market card leads with.
-///
-/// A registry entry can publish its own picture; when it does, that picture is
-/// the card's identity and the transport glyph moves beside the address line.
-/// An entry with none keeps the glyph in the same plate, so both kinds of card
-/// share one footprint and the grid does not reflow when a picture arrives.
-#[derive(Clone, Default)]
-struct MarketCardMark {
-    glyph_path: &'static str,
-    icon: Option<Arc<gpui::Image>>,
-}
-
-/// What a card has to say about the entry, when the answer may still be on its
-/// way.
-///
-/// The Skill catalog publishes no description, so a Skill card asks for one
-/// after it is drawn. A card that renders nothing meanwhile and then grows two
-/// lines of text reflows the whole row under the reader; the placeholder holds
-/// the space the description will take.
-#[derive(Clone)]
-enum MarketCardDescription {
-    /// The description is being read; the card keeps its shape until it lands.
-    Loading,
-    Text(String),
-}
-
-/// The one plate both a publisher picture and a fallback glyph occupy.
-fn management_market_card_mark(content: AnyElement, cx: &App) -> AnyElement {
-    div()
-        .size(px(36.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.60))
-        .bg(cx.theme().background)
-        .child(content)
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn management_market_card(
-    id: String,
-    mark: MarketCardMark,
-    name: String,
-    state: Option<MarketEntryState>,
-    meta: Option<String>,
-    description: Option<MarketCardDescription>,
-    chip: Option<String>,
-    quiet_meta: Option<String>,
-    caution: Option<String>,
-    endpoint: Option<MarketCardEndpoint>,
-    link: Option<(String, AnyElement)>,
-    install: AnyElement,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    // Identity owns the strongest type on the card. The grid is a name picker,
-    // so the name takes the step above the body text rather than sitting on it.
-    let accessible_name = name.clone();
-    let identity = div()
-        .min_w_0()
-        .flex_1()
-        .truncate()
-        .text_base()
-        .font_semibold()
-        .child(name);
-
-    // Who published the entry, how current it is, and which package it pins are
-    // one class of fact. They share a single muted line instead of claiming a
-    // row each and pushing the description down the card.
-    let facts_line = match (meta, quiet_meta) {
-        (Some(meta), Some(quiet)) => Some(format!("{meta} · {quiet}")),
-        (meta, quiet) => meta.or(quiet),
-    };
-
-    // The lead is the entry's own picture when it has one, otherwise the
-    // transport glyph. Both use the same plate so a missing picture does not
-    // make one card's identity smaller or move the name beside it.
-    let lead = match mark.icon.clone() {
-        Some(icon) => management_market_card_mark(
-            gpui::img(icon)
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
-            cx,
-        ),
-        None => management_market_card_mark(
-            Icon::default()
-                .path(mark.glyph_path)
-                .size(px(16.0))
-                .text_color(cx.theme().muted_foreground)
-                .into_any_element(),
-            cx,
-        ),
-    };
-
-    let mut body = v_flex()
-        .min_w_0()
-        .flex_1()
-        .gap_2()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(lead)
-                .child(identity)
-                .children(
-                    state
-                        .as_ref()
-                        .map(|state| management_market_state_tag(state, cx)),
-                ),
-        )
-        .children(facts_line.map(|facts| {
-            div()
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(facts)
-        }))
-        .children(description.map(|description| {
-            // What the server does is what decides the click, so it is read
-            // before the address it happens to run on.
-            match description {
-                MarketCardDescription::Loading => {
-                    skeleton::skeleton_bar(12.0, 0.92, cx).into_any_element()
-                }
-                MarketCardDescription::Text(description) => div()
-                    .w_full()
-                    .text_sm()
-                    // `line_clamp` on its own clips the last line at the wrap
-                    // point, so a long description ended mid-word with no mark
-                    // that anything was missing. The ellipsis is what makes the
-                    // clamp read as a summary rather than as a broken string.
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(description)
-                    .into_any_element(),
-            }
-        }));
-
-    // The transport and the address are one line: the chip classifies the entry
-    // and the monospace value identifies it. The leading glyph is what makes the
-    // value read as an address rather than as another line of metadata.
-    if chip.is_some() || endpoint.is_some() {
-        let mut endpoint_row = h_flex().w_full().min_w_0().items_center().gap_2();
-        if let Some(chip) = chip {
-            endpoint_row = endpoint_row.child(management_market_chip(chip));
-        }
-        if let Some(endpoint) = endpoint {
-            endpoint_row = endpoint_row
-                .child(
-                    Icon::default()
-                        .path(endpoint.icon_path)
-                        .size(px(12.0))
-                        .flex_none()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(endpoint.text),
-                );
-        }
-        body = body.child(endpoint_row);
-    }
-
-    if let Some(caution) = caution {
-        // A server that needs a credential before it runs is not a one-click
-        // install, and saying so on the card is fairer than saying it only once
-        // the form is open.
-        body = body.child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_1p5()
-                .text_xs()
-                .text_color(cx.theme().warning)
-                .child(Icon::new(IconName::TriangleAlert).size(px(12.0)))
-                .child(div().min_w_0().child(caution)),
-        );
-    }
-
-    let mut footer = h_flex().w_full().min_w_0().items_center().gap_2();
-    match link {
-        Some((_, element)) => footer = footer.child(element),
-        None => footer = footer.child(div()),
-    }
-    footer = footer.child(div().flex_1()).child(install);
-    body = body
-        // Absorbs whatever height the tallest card in the row adds, so the
-        // footer lands on the bottom edge instead of floating mid-card. The gap
-        // is what separates it from the content; a rule here would repeat the
-        // card's own boundary one line above itself.
-        .child(div().flex_1())
-        .child(footer.pt_2());
-
-    let surface = theme::module_surface(cx.theme().is_dark());
-    // The hover tone is the card's own surface warmed by the app's shared wash
-    // rather than a second plate: the card keeps its identity while it answers
-    // the pointer.
-    let hover_surface = surface.blend(theme::hover_wash(cx.theme().is_dark()));
-
-    v_flex()
-        .id(SharedString::from(format!("management-market-entry-{id}")))
-        .role(Role::Button)
-        .aria_label(accessible_name)
-        .min_w(px(MANAGEMENT_MARKET_CARD_MIN_WIDTH))
-        .flex_1()
-        .min_h(px(MANAGEMENT_MARKET_CARD_MIN_HEIGHT))
-        .rounded(cx.theme().radius_lg)
-        .bg(surface)
-        .p_3()
-        // Pointing at the card is the promise; the press is the same install the
-        // button names. The wash is the kit's hover tone rather than a color of
-        // its own, so a card hover reads like every other row in the app.
-        .cursor_pointer()
-        .focusable()
-        .tab_index(0)
-        .hover(move |style| style.bg(hover_surface))
-        // The ring is drawn outside the box rather than as a border: a card that
-        // grew a hairline when focused would move everything inside it by a
-        // pixel at the moment the reader arrives.
-        .focus_visible(|style| {
-            style.shadow(vec![
-                gpui::BoxShadow::new(px(0.0), px(0.0), cx.theme().ring).spread_radius(px(2.0)),
-            ])
-        })
-        .on_click(on_click)
-        .child(body)
-        .into_any_element()
-}
-
-/// Turn a market failure into something a person can act on.
-///
-/// The registry is slow and sometimes unreachable, and the raw transport error
-/// for both reads the same — "error sending request" — which tells a user
-/// nothing about whether to wait or check their network.
-fn management_market_error_text(code: &str, message: &str) -> String {
-    let hint = match code {
-        "market_unreachable" => Some(management_locale_text(
-            "The registry could not be reached. It is slow under load, so retrying often works; check the network if it keeps failing.",
-            "无法连接注册表。注册表在负载高时响应较慢，重试通常可以成功；若持续失败请检查网络。",
-            "無法連線登錄表。登錄表在負載高時回應較慢，重試通常可以成功；若持續失敗請檢查網路。",
-        )),
-        "market_rejected" => Some(management_locale_text(
-            "The registry refused the request. It may be rate limiting; try again shortly.",
-            "注册表拒绝了请求，可能正在限流，请稍后重试。",
-            "登錄表拒絕了請求，可能正在限流，請稍後重試。",
-        )),
-        "market_response_too_large" | "market_malformed" => Some(management_locale_text(
-            "The registry returned something this build cannot read.",
-            "注册表返回了当前版本无法解析的内容。",
-            "登錄表傳回了目前版本無法解析的內容。",
-        )),
-        _ => None,
-    };
-    match hint {
-        Some(hint) => format!("{hint} ({code})"),
-        None => format!("{code}: {message}"),
-    }
-}
-
-/// A market failure, said in the kit's own alert rather than a hand-rolled box.
-///
-/// The banner is dismissible so a stale failure does not sit over a grid that
-/// has since loaded, and it keeps the registry's own code in the title where a
-/// bug report can quote it.
-fn management_market_banner(id: &'static str, message: String) -> AnyElement {
-    Alert::error(id, message)
-        .small()
-        // The banner is part of the same column as the grid, so it stops where
-        // the cards stop rather than running under the scrollbar's lane.
-        .pr(SCROLLBAR_GUTTER)
-        .icon(IconName::TriangleAlert)
-        .title(management_locale_text(
-            "The market could not be read",
-            "无法读取市场",
-            "無法讀取市場",
-        ))
-        .into_any_element()
-}
-
-/// The placeholders a market grid shows on its first load.
-///
-/// Cards, not rows: the placeholder has to occupy the same grid the results
-/// will, or the pane resizes the moment they land.
-fn management_market_placeholders(count: usize, cx: &App) -> Vec<AnyElement> {
-    (0..count)
-        .map(|index| {
-            v_flex()
-                .id(("management-market-placeholder", index))
-                .min_w(px(MANAGEMENT_MARKET_CARD_MIN_WIDTH))
-                .flex_1()
-                .min_h(px(MANAGEMENT_MARKET_CARD_MIN_HEIGHT))
-                .gap_3()
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.70))
-                .p_3()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap_2p5()
-                        .child(skeleton::skeleton_bar(34.0, 0.11, cx))
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap_2()
-                                .child(skeleton::skeleton_bar(12.0, 0.55, cx))
-                                .child(skeleton::skeleton_bar(10.0, 0.38, cx))
-                                .child(skeleton::skeleton_bar(10.0, 0.92, cx)),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(skeleton::skeleton_bar(10.0, 0.30, cx))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .child(skeleton::skeleton_bar(12.0, 0.18, cx))
-                                .child(skeleton::skeleton_bar(12.0, 0.20, cx)),
-                        ),
-                )
-                .into_any_element()
-        })
-        .collect()
-}
-
-/// A one-line progress row for a view that has no grid to stand in for.
-///
-/// The markets use card placeholders instead; this is for the import views,
-/// which have nothing to size a placeholder against.
-fn management_market_loading_row(cx: &App) -> AnyElement {
-    h_flex()
-        .w_full()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.70))
-        .bg(cx.theme().muted.opacity(0.25))
-        .p_3()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(Spinner::new().small())
-        .child(management_locale_text(
-            "Searching the market…",
-            "正在搜索市场…",
-            "正在搜尋市場…",
-        ))
-        .into_any_element()
-}
-
-/// The grid's empty state: what happened, and the one thing that changes it.
-fn management_market_empty_row(
-    title: &'static str,
-    description: &'static str,
-    action: Option<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    let mut empty = EmptyState::new()
-        .w_full()
-        .min_h(px(220.0))
-        .gap_1p5()
-        .rounded(cx.theme().radius_lg)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.70))
-        .header(
-            EmptyHeader::new()
-                .media(
-                    EmptyMedia::new()
-                        .with_variant(EmptyMediaVariant::Icon)
-                        .mb_0()
-                        .size(px(34.0))
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().muted.opacity(0.45))
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/package.svg")
-                                .size(px(17.0))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .title(EmptyTitle::new().font_semibold().child(title))
-                .description(
-                    EmptyDescription::new()
-                        .max_w(px(360.0))
-                        .text_xs()
-                        .child(description),
-                ),
-        );
-    if let Some(action) = action {
-        empty = empty.child(EmptyContent::new().child(action));
-    }
-    empty.into_any_element()
-}
-
 /// Entries a market grid shows on one page.
 ///
 /// The MCP market asks the runtime for exactly one page and the runtime asks
@@ -41317,30 +37287,6 @@ const MARKET_PAGE_SIZE: usize = 20;
 /// what it holds locally, and the rest of the catalog is reached by following
 /// the cursor the registry hands back with each page.
 const SKILL_MARKET_FETCH_LIMIT: u32 = 60;
-
-/// Bundle entries the install preview lists by name.
-///
-/// A published Skill can carry thousands of text files, and the preview is a
-/// plain column rather than a virtualized list, so rendering every one of them
-/// would stall the pane. The first of each kind of row is shown; the rest are
-/// counted in one trailing line, which is what keeps "what will be written"
-/// disclosed without making the pane carry every path.
-const MANAGEMENT_SKILL_BUNDLE_ROWS: usize = 100;
-
-/// The width a market card refuses to go under.
-///
-/// The pane is whatever the sidebar leaves, so the grid has to fit two cards at
-/// a common window width and three at a wide one; a card narrower than this
-/// cannot hold its glyph, its address and its action on one line.
-const MANAGEMENT_MARKET_CARD_MIN_WIDTH: f32 = 260.0;
-
-/// The height a market card keeps even when an entry has little to say.
-///
-/// Cards in a row stretch to the tallest one, so this is only a floor: it stops
-/// a row of one-line entries from collapsing into a strip. The body's trailing
-/// spacer is what actually pins the footer once a taller neighbour sets the
-/// height.
-const MANAGEMENT_MARKET_CARD_MIN_HEIGHT: f32 = 150.0;
 
 /// Pages a fetched window divides into.
 ///
@@ -41375,276 +37321,34 @@ fn market_page_slice<T>(entries: &[T], page: usize) -> &[T] {
     entries.get(start..end).unwrap_or_default()
 }
 
-/// The count line above a market grid.
-fn management_market_result_count(shown: usize, total: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("Showing {shown} of {total}"),
-        ResolvedLocale::ZhCn => format!("已显示 {shown} / {total}"),
-        ResolvedLocale::ZhTw => format!("已顯示 {shown} / {total}"),
-        _ => format!("Showing {shown} of {total}"),
-    }
-}
-
-/// The pager strip along the bottom of a market pane.
+/// Turn a market failure into something a person can act on.
 ///
-/// The strip owns the whole footer: it spans the pane's width with the grid's
-/// own top border, and the control sits centered in it, so the results above
-/// are the only thing competing for the reader's attention.
-fn management_market_pager(
-    id: &'static str,
-    page: usize,
-    total: usize,
-    on_page: impl Fn(&usize, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_none()
-        .items_center()
-        .border_t_1()
-        .border_color(cx.theme().border.opacity(0.70))
-        .pt_2p5()
-        .child(
-            Pagination::new(id)
-                .small()
-                // The strip already supplies the separation from the grid.
-                .py_0()
-                .w_full()
-                .justify_center()
-                .current_page(page)
-                .total_pages(market_page_count(total))
-                .visible_pages(5)
-                .on_click(on_page),
-        )
-        .into_any_element()
-}
-
-/// The exact launcher the install would save, shown before it is saved.
-///
-/// Monospace, on a recessed surface, with the copy affordance attached to the
-/// value rather than to the section: the command is the one thing on this pane
-/// a user may need to paste somewhere else.
-fn management_market_command_preview(command: &str, cx: &App) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_none()
-        .items_start()
-        .gap_2()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().muted.opacity(0.25))
-        .py_2()
-        .pl_3()
-        .pr_1()
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .font_family(cx.theme().mono_font_family.clone())
-                .font_weight(code_font_weight(cx))
-                .text_xs()
-                .text_color(cx.theme().foreground.opacity(0.85))
-                .child(command.to_string()),
-        )
-        .child(
-            Clipboard::new("management-market-command-copy")
-                .value(command.to_string())
-                .tooltip(management_locale_text(
-                    "Copy command",
-                    "复制命令",
-                    "複製命令",
-                )),
-        )
-        .into_any_element()
-}
-
-/// A section heading inside the market's detail panel.
-///
-/// `actions` are shortcuts that answer the whole section at once — they sit on
-/// the heading's trailing edge rather than under the list, because they act on
-/// the section as a whole and the list is what deserves the vertical space.
-/// What a Skill bundle carries beside its manifest.
-///
-/// The files are part of the Skill — its references, scripts and templates —
-/// so they are listed by path and size rather than summarised as a count. A
-/// file the host refused is listed too, with the reason, because a Skill whose
-/// scripts quietly did not arrive is not the Skill that was described.
-fn management_skill_bundle_section(
-    document: &vibex_core::SkillMarketDocument,
-    cx: &App,
-) -> AnyElement {
-    let mut list = v_flex().w_full().min_w_0().gap_1();
-    for file in document.files.iter().take(MANAGEMENT_SKILL_BUNDLE_ROWS) {
-        list = list.child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::File)
-                        .size(px(14.0))
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_xs()
-                        .child(file.path.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(management_byte_size(file.bytes)),
-                ),
-        );
-    }
-    if let Some(rest) = document
-        .files
-        .len()
-        .checked_sub(MANAGEMENT_SKILL_BUNDLE_ROWS)
-        .filter(|rest| *rest > 0)
-    {
-        list = list.child(management_skill_bundle_more_row(format!("+ {rest}"), cx));
-    }
-    for skipped in document
-        .skipped_files
-        .iter()
-        .take(MANAGEMENT_SKILL_BUNDLE_ROWS)
-    {
-        list = list.child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_start()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size(px(14.0))
-                        .text_color(cx.theme().warning),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(cx.theme().warning)
-                        .child(skipped.clone()),
-                ),
-        );
-    }
-    if let Some(rest) = document
-        .skipped_files
-        .len()
-        .checked_sub(MANAGEMENT_SKILL_BUNDLE_ROWS)
-        .filter(|rest| *rest > 0)
-    {
-        list = list.child(management_skill_bundle_more_row(format!("+ {rest}"), cx));
-    }
-
-    let count = document.files.len();
-    management_market_section(
-        management_locale_text("Bundled files", "附带文件", "附帶檔案"),
-        Some(management_locale_text(
-            "These files are written beside SKILL.md.",
-            "这些文件会随 SKILL.md 一起写入。",
-            "這些檔案會隨 SKILL.md 一起寫入。",
+/// The registry is slow and sometimes unreachable, and the raw transport error
+/// for both reads the same — "error sending request" — which tells a user
+/// nothing about whether to wait or check their network.
+fn management_market_error_text(code: &str, message: &str) -> String {
+    let hint = match code {
+        "market_unreachable" => Some(management_locale_text(
+            "The registry could not be reached. It is slow under load, so retrying often works; check the network if it keeps failing.",
+            "无法连接注册表。注册表在负载高时响应较慢，重试通常可以成功；若持续失败请检查网络。",
+            "無法連線登錄表。登錄表在負載高時回應較慢，重試通常可以成功；若持續失敗請檢查網路。",
         )),
-        Some(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!(
-                    "{count} · {}",
-                    management_byte_size(document.bundle_bytes)
-                ))
-                .into_any_element(),
-        ),
-        list.into_any_element(),
-        cx,
-    )
-}
-
-/// The trailing row that says how many bundle entries were not listed.
-///
-/// It stands in the same column as the rows it summarises so the list reads as
-/// one list, but it carries no path: the point is that the reader knows the
-/// list was truncated and by how much.
-fn management_skill_bundle_more_row(label: String, cx: &App) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .child(
-            Icon::new(IconName::File)
-                .size(px(14.0))
-                .text_color(cx.theme().muted_foreground),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .into_any_element()
-}
-
-/// A byte count as a short human-readable size.
-fn management_byte_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    match bytes {
-        bytes if bytes >= MIB => format!("{:.1} MB", bytes as f64 / MIB as f64),
-        bytes if bytes >= KIB => format!("{:.1} KB", bytes as f64 / KIB as f64),
-        bytes => format!("{bytes} B"),
+        "market_rejected" => Some(management_locale_text(
+            "The registry refused the request. It may be rate limiting; try again shortly.",
+            "注册表拒绝了请求，可能正在限流，请稍后重试。",
+            "登錄表拒絕了請求，可能正在限流，請稍後重試。",
+        )),
+        "market_response_too_large" | "market_malformed" => Some(management_locale_text(
+            "The registry returned something this build cannot read.",
+            "注册表返回了当前版本无法解析的内容。",
+            "登錄表傳回了目前版本無法解析的內容。",
+        )),
+        _ => None,
+    };
+    match hint {
+        Some(hint) => format!("{hint} ({code})"),
+        None => format!("{code}: {message}"),
     }
-}
-
-fn management_market_section(
-    title: &'static str,
-    description: Option<&'static str>,
-    actions: Option<AnyElement>,
-    content: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_start()
-                .gap_2()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap(px(2.0))
-                        .child(div().text_sm().font_semibold().child(title))
-                        .children(description.map(|description| {
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(description)
-                        })),
-                )
-                .children(actions),
-        )
-        .child(content)
-        .into_any_element()
 }
 
 /// The two shortcuts that answer a whole Agent audience at once.
@@ -41695,362 +37399,6 @@ fn management_agent_scope_actions(
         .into_any_element()
 }
 
-/// The heading of a resource's Agent audience, with the two all-or-nothing
-/// shortcuts on its trailing edge.
-fn management_agent_enablement_heading(
-    id_prefix: &str,
-    pending: bool,
-    on_set_all: impl Fn(&mut ManagementCenter, bool, &mut Window, &mut Context<ManagementCenter>)
-    + Clone
-    + 'static,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .child(management_agent_enablement_label()),
-        )
-        .child(management_agent_scope_actions(
-            id_prefix, pending, on_set_all, cx,
-        ))
-        .into_any_element()
-}
-
-/// The enable-for section both market install forms share.
-///
-/// The capsules are the ones the resource's own detail panel draws — the
-/// Agent's logo, its name, and its fill for the state — so a scope chosen
-/// during install reads exactly like the one edited afterwards. The two
-/// shortcuts on the heading are the whole answer in one click, which is what
-/// most installs want.
-fn management_market_enablement_section(
-    id_prefix: &'static str,
-    agents: Vec<AgentSnapshotEntry>,
-    selected: &BTreeSet<String>,
-    pending: bool,
-    on_toggle: impl Fn(&mut ManagementCenter, &str, bool, &mut Window, &mut Context<ManagementCenter>)
-    + Clone
-    + 'static,
-    on_set_all: impl Fn(&mut ManagementCenter, bool, &mut Window, &mut Context<ManagementCenter>)
-    + Clone
-    + 'static,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let mut rows = h_flex().w_full().min_w_0().flex_wrap().gap_2();
-    let mut any_agent = false;
-    for agent in agents.into_iter().filter(|agent| agent.added) {
-        any_agent = true;
-        let agent_id = agent.id.as_str().to_string();
-        let checked = selected.contains(&agent_id);
-        let toggle = on_toggle.clone();
-        let toggle_id = agent_id.clone();
-        let tooltip = format!(
-            "{} · {}",
-            agent.label,
-            if checked {
-                management_locale_text("Enabled", "已启用", "已啟用")
-            } else {
-                management_locale_text("Disabled", "未启用", "未啟用")
-            }
-        );
-        rows = rows.child(management_agent_capsule(
-            AgentCapsule::new(
-                SharedString::from(format!("{id_prefix}-agent-{agent_id}")),
-                agent.id.as_str(),
-                agent.label.clone(),
-                checked,
-                SharedString::from(tooltip),
-            )
-            .disabled(pending),
-            cx.listener(move |this, _, window, cx| {
-                toggle(this, &toggle_id, !checked, window, cx);
-            }),
-            cx,
-        ));
-    }
-
-    let actions = management_agent_scope_actions(id_prefix, pending, on_set_all, cx);
-
-    management_market_section(
-        management_locale_text("Enable for", "启用范围", "啟用範圍"),
-        Some(management_locale_text(
-            "The Agents that may use this once it is saved.",
-            "保存后可以使用该资源的 Agent。",
-            "儲存後可以使用該資源的 Agent。",
-        )),
-        Some(actions.into_any_element()),
-        if any_agent {
-            rows.into_any_element()
-        } else {
-            div()
-                .w_full()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(management_locale_text(
-                    "No Agent has been added yet, so this will be saved without one.",
-                    "尚未添加任何 Agent，该资源将不带启用范围保存。",
-                    "尚未新增任何 Agent，該資源將不帶啟用範圍儲存。",
-                ))
-                .into_any_element()
-        },
-        cx,
-    )
-}
-
-/// The identity band at the top of a market detail panel.
-///
-/// The link to the entry's own page rides on the title row rather than under
-/// the description: it belongs to the entry's identity, and putting it there
-/// keeps the description free to be read on its own.
-#[allow(clippy::too_many_arguments)]
-fn management_market_detail_header(
-    glyph: AnyElement,
-    name: String,
-    state: Option<MarketEntryState>,
-    meta: Option<String>,
-    description: Option<String>,
-    link: Option<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    let identity = div()
-        .min_w_0()
-        .flex_1()
-        .truncate()
-        .text_lg()
-        .font_semibold()
-        .child(name);
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_start()
-                .gap_3()
-                .child(glyph)
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap(px(2.0))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .gap_2()
-                                .child(identity)
-                                .children(
-                                    state
-                                        .as_ref()
-                                        .map(|state| management_market_state_tag(state, cx)),
-                                ),
-                        )
-                        .children(meta.map(|meta| {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(meta)
-                        })),
-                )
-                .children(link),
-        )
-        .children(description.map(|description| {
-            div()
-                .w_full()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(description)
-        }))
-        .into_any_element()
-}
-
-/// The toolbar above a market grid: a live query field, the command that runs
-/// the current query immediately, and the filters that narrow the result
-/// underneath.
-///
-/// The field searches on its own once typing pauses, so the button is the
-/// explicit re-run rather than the only way to ask. The filters sit on their
-/// own line: they narrow the answer the query already produced, so they read as
-/// a second, quieter decision under the search instead of competing with it for
-/// the same row.
-fn management_market_toolbar(
-    search_id: &'static str,
-    query_input: &Entity<InputState>,
-    loading: bool,
-    disabled: bool,
-    on_search: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    filters: Option<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .flex_none()
-        // The grid below reserves the overlay scrollbar's lane, so this row
-        // reserves the same one: the search field and the cards share a right
-        // edge instead of ending 12px apart.
-        .pr(SCROLLBAR_GUTTER)
-        .gap_2()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(div().min_w(px(220.0)).flex_1().child(
-                    Input::new(query_input).w_full().cleanable(true).prefix(
-                        Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
-                    ),
-                ))
-                .child(
-                    Button::new(search_id)
-                        // The icon slot is what shows the button's progress: while
-                        // the request is in flight the spinner takes the place of
-                        // the glyph, so the search says it is working in the same
-                        // place the user pressed.
-                        .small()
-                        .secondary()
-                        .h(MANAGEMENT_SIDEBAR_CONTROL_HEIGHT)
-                        .px_4()
-                        .icon(IconName::Search)
-                        .label(management_locale_text("Search", "搜索", "搜尋"))
-                        .loading(loading)
-                        .disabled(disabled)
-                        .on_click(on_search),
-                ),
-        )
-        .children(filters)
-        .into_any_element()
-}
-
-/// The transport filter as a row of mutually exclusive chips.
-///
-/// "All" is a chip of its own rather than an absence of selection, so the
-/// current narrowing is always visible and always reversible from the same
-/// place it was applied.
-fn management_market_transport_filters(
-    id_prefix: &'static str,
-    selected: Option<MarketTransportFilter>,
-    disabled: bool,
-    on_select: impl Fn(&Option<MarketTransportFilter>, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let on_select = std::rc::Rc::new(on_select);
-    let mut row = h_flex()
-        .min_w_0()
-        .flex_none()
-        .gap_1()
-        .child(management_option_chip(
-            SharedString::from(format!("{id_prefix}-all")),
-            SharedString::from(management_locale_text("All", "全部", "全部")),
-            selected.is_none(),
-            disabled,
-            None,
-            {
-                let on_select = on_select.clone();
-                move |_, window, cx| on_select(&None, window, cx)
-            },
-            cx,
-        ));
-    for filter in MARKET_TRANSPORT_FILTERS {
-        let checked = selected == Some(filter);
-        row = row.child(management_option_chip(
-            SharedString::from(format!("{id_prefix}-{filter:?}")),
-            SharedString::from(filter.label()),
-            checked,
-            disabled,
-            None,
-            {
-                let on_select = on_select.clone();
-                move |_, window, cx| on_select(&Some(filter), window, cx)
-            },
-            cx,
-        ));
-    }
-    row.into_any_element()
-}
-
-/// The Skill market's ranking as a row of mutually exclusive chips.
-///
-/// The registry ranks its own catalog, so the ranking is part of the request
-/// rather than a sort applied to the page already in hand: switching it asks
-/// again from the first page. Only the browse list offers it — a ranked search
-/// is the registry's own relevance order and has nothing to re-rank.
-fn management_market_sort_filters(
-    id_prefix: &'static str,
-    selected: vibex_core::SkillMarketSort,
-    disabled: bool,
-    on_select: impl Fn(&vibex_core::SkillMarketSort, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let on_select = std::rc::Rc::new(on_select);
-    let mut row = h_flex().min_w_0().flex_none().gap_1();
-    for sort in MARKET_SKILL_SORTS {
-        let checked = selected == sort;
-        row = row.child(management_option_chip(
-            SharedString::from(format!("{id_prefix}-{sort:?}")),
-            SharedString::from(management_skill_sort_label(sort)),
-            checked,
-            disabled,
-            None,
-            {
-                let on_select = on_select.clone();
-                move |_, window, cx| on_select(&sort, window, cx)
-            },
-            cx,
-        ));
-    }
-    row.into_any_element()
-}
-
-/// The ways the Skill market lets a browse list be ordered.
-///
-/// The catalog has one ranking of its own — most installed first — so there is
-/// one ordering to pick between rather than a vocabulary of counters it does
-/// not publish.
-const MARKET_SKILL_SORTS: [vibex_core::SkillMarketSort; 2] = [
-    vibex_core::SkillMarketSort::Recommended,
-    vibex_core::SkillMarketSort::Installs,
-];
-
-fn management_skill_sort_label(sort: vibex_core::SkillMarketSort) -> &'static str {
-    use vibex_core::SkillMarketSort as Sort;
-    match sort {
-        Sort::Recommended => management_locale_text("Recommended", "推荐", "推薦"),
-        Sort::Installs => management_locale_text("Installs", "安装量", "安裝量"),
-    }
-}
-
-/// The way back out of a market view.
-///
-/// The market replaces the section body, so it owns the affordance that
-/// returns to whatever the sidebar had selected rather than leaving the
-/// sidebar buttons as the only exit.
-fn management_market_back_button(
-    id: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    Button::new(id)
-        .small()
-        .ghost()
-        .icon(IconName::ArrowLeft)
-        .label(label)
-        .on_click(on_click)
-        .into_any_element()
-}
 fn management_option_chip(
     id: SharedString,
     label: SharedString,
@@ -42416,318 +37764,6 @@ fn management_sidebar_card_style(selected: bool, cx: &App) -> ManagementSidebarC
         } else {
             cx.theme().primary.opacity(0.08)
         },
-    }
-}
-
-/// The content a management sidebar row draws about its resource.
-struct ManagementResourceRowText {
-    /// The resource's own name.
-    title: String,
-    /// Where it came from, how it connects, or what it contains.
-    subtitle: String,
-    /// How many Agents enabled the resource. It feeds the accessible label
-    /// while the logos beside the row carry the same answer visually.
-    agent_count: usize,
-    /// The Agents that enabled the resource, as a trailing logo row. A Prompt
-    /// has no per-Agent enablement, so it draws nothing here.
-    agent_logos: Option<AnyElement>,
-}
-
-/// One installed resource in a management sidebar.
-///
-/// It is the card the Agent sidebar draws — 8px radius, hairline border, a
-/// leading glyph, a title line, and one muted line under it — so the three
-/// sidebars read as one list instead of three separate designs. Selection is a
-/// tinted surface rather than an outline box, which keeps the eye on one spine
-/// down the rows.
-#[allow(clippy::too_many_arguments)]
-fn management_resource_row(
-    id: SharedString,
-    glyph_path: &'static str,
-    icon: Option<Arc<gpui::Image>>,
-    text: ManagementResourceRowText,
-    enabled: bool,
-    selected: bool,
-    on_activate: impl Fn(&mut ManagementCenter, &mut Window, &mut Context<ManagementCenter>)
-    + Clone
-    + 'static,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let ManagementResourceRowText {
-        title,
-        subtitle,
-        agent_count,
-        agent_logos,
-    } = text;
-    // "Enabled" is the expected state, so it stays quiet; only a resource that
-    // cannot be used says so. The label is localized: the row used to print the
-    // projection's own `enabled`/`disabled` key.
-    let status_tag = (!enabled).then(|| {
-        Tag::color(ColorName::Amber)
-            .xsmall()
-            .child(management_locale_text("Disabled", "已停用", "已停用"))
-    });
-    let status_label = if enabled {
-        management_locale_text("Enabled", "已启用", "已啟用")
-    } else {
-        management_locale_text("Disabled", "已停用", "已停用")
-    };
-    let accessible_label = if agent_count == 0 {
-        format!("{title}, {status_label}, {subtitle}")
-    } else {
-        format!(
-            "{title}, {status_label}, {subtitle}, {}",
-            management_enabled_agent_count(agent_count)
-        )
-    };
-    let card_style = management_sidebar_card_style(selected, cx);
-
-    let click = on_activate.clone();
-    let keyboard = on_activate;
-    h_flex()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(accessible_label)
-        .focusable()
-        .tab_index(0)
-        .cursor_pointer()
-        .relative()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_1()
-        .overflow_hidden()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(card_style.border)
-        .bg(card_style.background)
-        .px_2()
-        .py_2()
-        .hover(move |style| style.bg(card_style.hover_background))
-        .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                keyboard(this, window, cx);
-                cx.stop_propagation();
-            }
-        }))
-        // The mark owns a leading column so the two text lines form one block
-        // centred against the full card height.
-        .child(management_resource_sidebar_glyph(
-            glyph_path,
-            icon.as_ref(),
-            selected,
-            cx,
-        ))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_medium()
-                                .child(title),
-                        )
-                        .children(status_tag)
-                        .child(div().flex_1()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(subtitle),
-                ),
-        )
-        .children(agent_logos)
-        .into_any_element()
-}
-
-/// The header of a management sidebar: the resource name and the commands that
-/// add one.
-///
-/// The commands are labelled buttons rather than icon-only controls: creating
-/// and importing are the two ways a resource enters the list, and a glyph alone
-/// does not say which is which. The count that used to sit beside the title is
-/// gone — the list under it already answers how many there are.
-fn management_resource_sidebar_actions(
-    title: &'static str,
-    actions: Vec<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    management_resource_sidebar_actions_sized(title, None, actions, cx)
-}
-
-/// The same header with an explicit minimum height.
-///
-/// The Providers column stacks more above its list than the MCP column does —
-/// a gateway row and a record switch — so its heading gets a taller band. The
-/// name stays centred in it, which is what keeps it aligned with the commands
-/// beside it once those grow past the line height.
-fn management_resource_sidebar_actions_sized(
-    title: &'static str,
-    min_height: Option<Rems>,
-    actions: Vec<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .when_some(min_height, |row, height| row.min_h(height))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                // The section name sits on the same 14px scale as the commands
-                // beside it and the search field under it; at 12px it read as a
-                // caption for the row rather than the name of the list.
-                .text_sm()
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .child(title),
-        )
-        .children(actions)
-        .into_any_element()
-}
-
-/// A sidebar command: an icon and the verb it performs, sized to the control
-/// band it sits in rather than to the toolbar scale.
-///
-/// The visible label is the short verb; the tooltip and the accessible name
-/// carry the full object, because "New" in a sidebar says which sidebar and
-/// "New MCP server" says what is about to be created.
-fn management_sidebar_action(
-    id: &'static str,
-    icon: Icon,
-    label: &'static str,
-    accessible_label: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let accessible_label = SharedString::from(accessible_label);
-    button_with_aria_label(
-        Button::new(id)
-            .small()
-            .secondary()
-            .h(MANAGEMENT_SIDEBAR_CONTROL_HEIGHT)
-            .px_3()
-            // The glyph is drawn as content rather than through `icon()`: the
-            // kit derives that slot from the button size, which would pin it to
-            // the small 14px while the label already owns that scale.
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(icon.size(px(16.0)))
-                    .child(div().text_sm().child(label)),
-            )
-            .tooltip(accessible_label.clone())
-            .on_click(on_click),
-        accessible_label,
-    )
-    .into_any_element()
-}
-
-/// The one button that opens a market from its sidebar.
-///
-/// It stays visibly engaged while the market is showing, so the sidebar always
-/// answers which view the section body is on.
-fn management_market_entry_button(
-    id: &'static str,
-    label: &'static str,
-    open: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    Button::new(id)
-        // The same control band as the New and Import commands above it and the
-        // search field below: one height, one type scale.
-        .small()
-        .secondary()
-        .w_full()
-        .h(MANAGEMENT_SIDEBAR_CONTROL_HEIGHT)
-        .px_3()
-        .child(
-            // The button's own content row centers what it is given, so the
-            // left alignment has to be claimed by a full-width child rather
-            // than by `justify_start` on the button itself.
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    Icon::default()
-                        .path("icons/vibex/package.svg")
-                        .size(px(16.0)),
-                )
-                .child(div().text_sm().child(label)),
-        )
-        .when(open, |button| button.bg(cx.theme().primary.opacity(0.12)))
-        .on_click(on_click)
-        .into_any_element()
-}
-
-fn management_resource_sidebar_glyph(
-    path: &'static str,
-    icon: Option<&Arc<gpui::Image>>,
-    selected: bool,
-    cx: &App,
-) -> AnyElement {
-    let foreground = if selected {
-        cx.theme().foreground.opacity(0.92)
-    } else {
-        cx.theme().muted_foreground
-    };
-    div()
-        .size(px(MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(match icon {
-            Some(icon) => gpui::img(icon.clone())
-                .size(px(MANAGEMENT_SIDEBAR_IMAGE_SIZE))
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
-            None => Icon::default()
-                .path(path)
-                .size(px(MANAGEMENT_RESOURCE_GLYPH_SIZE))
-                .text_color(foreground)
-                .into_any_element(),
-        })
-        .into_any_element()
-}
-
-fn management_resource_discovery_status_label(
-    status: vibex_core::ResourceDiscoveryStatus,
-) -> &'static str {
-    match status {
-        vibex_core::ResourceDiscoveryStatus::Importable => {
-            management_locale_text("Importable", "可导入", "可匯入")
-        }
-        vibex_core::ResourceDiscoveryStatus::AlreadyImported => {
-            management_locale_text("Already imported", "已导入", "已匯入")
-        }
-        vibex_core::ResourceDiscoveryStatus::Unsupported => {
-            management_locale_text("Unsupported", "不支持", "不支援")
-        }
-        vibex_core::ResourceDiscoveryStatus::Error => {
-            management_locale_text("Error", "错误", "錯誤")
-        }
     }
 }
 
@@ -43390,42 +38426,6 @@ fn management_agent_card_placeholders(cx: &App) -> Vec<AnyElement> {
         .collect()
 }
 
-/// Placeholder rows for the MCP and Skill sidebars while the snapshot loads.
-///
-/// Both lists are cards at [`MANAGEMENT_PROVIDER_ROW_HEIGHT`] with an 8px
-/// radius, a hairline border, and a 36px leading glyph beside a title and a
-/// subtitle line — the same shape the Agent sidebar uses — so the rows that
-/// replace these land on the same pitch.
-fn management_resource_placeholders(cx: &App) -> Vec<AnyElement> {
-    (0..MANAGEMENT_RESOURCE_LOADING_ROWS)
-        .map(|_| {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.70))
-                .bg(cx.theme().background.opacity(0.70))
-                .px(px(10.0))
-                .py_2()
-                .child(skeleton::skeleton_bar(36.0, 0.09, cx))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap(px(2.0))
-                        .child(skeleton::skeleton_bar(12.0, 0.44, cx))
-                        .child(skeleton::skeleton_bar(10.0, 0.30, cx)),
-                )
-                .into_any_element()
-        })
-        .collect()
-}
-
 /// Placeholder rows for the provider configuration list.
 ///
 /// Rows use [`MANAGEMENT_PROVIDER_ROW_HEIGHT`] and
@@ -43867,31 +38867,6 @@ fn management_profile_count(count: usize) -> String {
         ResolvedLocale::ZhTw => format!("{count} 個配置"),
         _ => format!("{count} configuration(s)"),
     }
-}
-
-fn management_enabled_agent_count(count: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{count} enabled agents"),
-        ResolvedLocale::ZhCn => format!("{count} 个已启用 Agent"),
-        ResolvedLocale::ZhTw => format!("{count} 個已啟用 Agent"),
-        _ => format!("{count} enabled agents"),
-    }
-}
-
-fn management_mcp_resources_title() -> &'static str {
-    management_locale_text("MCP management", "MCP 管理", "MCP 管理")
-}
-
-fn management_skills_title() -> &'static str {
-    management_locale_text("Skill management", "Skill 管理", "Skill 管理")
-}
-
-fn management_prompts_title() -> &'static str {
-    management_locale_text("Prompt management", "Prompt 管理", "Prompt 管理")
-}
-
-fn management_agent_enablement_label() -> &'static str {
-    management_locale_text("Agent enablement", "Agent 启用范围", "Agent 啟用範圍")
 }
 
 fn management_agent_toggle_selector_label() -> &'static str {
@@ -44431,42 +39406,6 @@ fn management_no_matching_agents_description() -> &'static str {
     )
 }
 
-fn management_no_mcp_title() -> &'static str {
-    management_locale_text("No MCP servers", "暂无 MCP 服务", "暫無 MCP 服務")
-}
-
-fn management_no_mcp_description() -> &'static str {
-    management_locale_text(
-        "Import or add an MCP server.",
-        "导入或添加一个 MCP 服务。",
-        "匯入或新增一個 MCP 服務。",
-    )
-}
-
-fn management_no_skills_title() -> &'static str {
-    management_locale_text("No Skills", "暂无 Skill", "暫無 Skill")
-}
-
-fn management_no_skills_description() -> &'static str {
-    management_locale_text(
-        "Import or add a reusable Skill.",
-        "导入或添加一个可复用 Skill。",
-        "匯入或新增一個可重用 Skill。",
-    )
-}
-
-fn management_no_prompts_title() -> &'static str {
-    management_locale_text("No Prompts", "暂无提示词", "暫無提示詞")
-}
-
-fn management_no_prompts_description() -> &'static str {
-    management_locale_text(
-        "Create a reusable Prompt.",
-        "创建一个可复用提示词。",
-        "建立一個可重用提示詞。",
-    )
-}
-
 fn management_unconfigured_label() -> String {
     management_locale_text("Not configured", "未配置", "未配置").to_string()
 }
@@ -44477,18 +39416,6 @@ fn management_enabled_label(enabled: bool) -> &'static str {
     } else {
         management_locale_text("Disabled", "已停用", "已停用")
     }
-}
-
-fn management_validate_label() -> &'static str {
-    management_locale_text("Validate", "验证", "驗證")
-}
-
-fn management_delete_mcp_label() -> &'static str {
-    management_locale_text("Delete MCP server", "删除 MCP 服务", "刪除 MCP 服務")
-}
-
-fn management_delete_skill_label() -> &'static str {
-    management_locale_text("Delete Skill", "删除 Skill", "刪除 Skill")
 }
 
 fn management_profile_status_label(status: vibex_core::ProviderProfileStatus) -> &'static str {
@@ -44566,56 +39493,6 @@ fn management_skill_validation_status_label(
             management_locale_text_for(active_locale, "Failed", "失败", "失敗")
         }
     }
-}
-
-fn management_prompt_status_label(status: vibex_core::PromptStatus) -> &'static str {
-    match status {
-        vibex_core::PromptStatus::Enabled => management_enabled_label(true),
-        vibex_core::PromptStatus::Disabled => management_enabled_label(false),
-        vibex_core::PromptStatus::Archived => {
-            management_locale_text("Archived", "已归档", "已封存")
-        }
-    }
-}
-
-/// What a Prompt is, in the reader's language.
-///
-/// The row used to print the projection's own `reusable_prompt` key, which is
-/// an API identifier rather than a name.
-fn management_prompt_kind_label(kind: vibex_core::PromptKind) -> &'static str {
-    match kind {
-        vibex_core::PromptKind::ReusablePrompt => {
-            management_locale_text("Reusable prompt", "可复用提示词", "可重用提示詞")
-        }
-        vibex_core::PromptKind::SlashCommand => {
-            management_locale_text("Slash command", "斜杠命令", "斜線命令")
-        }
-        vibex_core::PromptKind::SystemSnippet => {
-            management_locale_text("System snippet", "系统片段", "系統片段")
-        }
-    }
-}
-
-/// How far a Prompt reaches, in the reader's language.
-fn management_prompt_scope_label(scope: vibex_core::PromptScopeKind) -> &'static str {
-    match scope {
-        vibex_core::PromptScopeKind::Global => management_locale_text("Global", "全局", "全域"),
-        vibex_core::PromptScopeKind::User => management_locale_text("User", "用户", "使用者"),
-        vibex_core::PromptScopeKind::Project => management_locale_text("Project", "项目", "專案"),
-        vibex_core::PromptScopeKind::Workspace => {
-            management_locale_text("Workspace", "工作区", "工作區")
-        }
-    }
-}
-
-/// The first line of a Prompt body, which is what its sidebar row can show
-/// without turning the list into a wall of text.
-fn management_prompt_preview(body: &str) -> String {
-    body.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_else(|| management_locale_text("No content", "暂无内容", "暫無內容"))
-        .to_string()
 }
 
 /// The name and body the Prompt editor's `Save` submits.
@@ -44704,43 +39581,6 @@ fn management_model_count(count: usize) -> String {
         ResolvedLocale::ZhCn => format!("{count} 个模型"),
         ResolvedLocale::ZhTw => format!("{count} 個模型"),
         _ => format!("{count} model(s)"),
-    }
-}
-
-fn management_skill_source_kind_label(source: vibex_core::SkillSourceKind) -> &'static str {
-    match source {
-        vibex_core::SkillSourceKind::Manual => "manual",
-        vibex_core::SkillSourceKind::GitRepo => "git_repo",
-        vibex_core::SkillSourceKind::LocalFolder => "local_folder",
-        vibex_core::SkillSourceKind::Marketplace => "marketplace",
-    }
-}
-
-fn management_mcp_scope_label(scope: vibex_core::McpServerScopeKind) -> &'static str {
-    match scope {
-        vibex_core::McpServerScopeKind::Global => "global",
-        vibex_core::McpServerScopeKind::User => "user",
-        vibex_core::McpServerScopeKind::Project => "project",
-        vibex_core::McpServerScopeKind::Workspace => "workspace",
-    }
-}
-
-fn management_skill_scope_label(scope: vibex_core::SkillScopeKind) -> &'static str {
-    match scope {
-        vibex_core::SkillScopeKind::Global => "global",
-        vibex_core::SkillScopeKind::User => "user",
-        vibex_core::SkillScopeKind::Project => "project",
-        vibex_core::SkillScopeKind::Workspace => "workspace",
-    }
-}
-
-fn management_resource_matrix_source_label(
-    source: vibex_core::ResourceAgentMatrixSourceKind,
-) -> &'static str {
-    match source {
-        vibex_core::ResourceAgentMatrixSourceKind::Manual => "manual",
-        vibex_core::ResourceAgentMatrixSourceKind::NativeImport => "native_import",
-        vibex_core::ResourceAgentMatrixSourceKind::LegacyBackfill => "legacy_backfill",
     }
 }
 
@@ -44860,50 +39700,6 @@ fn management_append_runtime_option_probe(
             error.code
         ),
     }
-}
-
-fn management_mcp_description() -> &'static str {
-    management_locale_text(
-        "Managed servers, validation, and Agent enablement.",
-        "管理服务、验证状态及 Agent 启用范围。",
-        "管理服務、驗證狀態及 Agent 啟用範圍。",
-    )
-}
-
-fn management_skills_description() -> &'static str {
-    management_locale_text(
-        "Reusable Skills, discovery, and Agent enablement.",
-        "管理可复用 Skill、发现来源及 Agent 启用范围。",
-        "管理可重用 Skill、探索來源及 Agent 啟用範圍。",
-    )
-}
-
-fn management_no_mcp_selection_title() -> &'static str {
-    management_locale_text(
-        "No MCP server selected",
-        "未选择 MCP 服务器",
-        "未選擇 MCP 伺服器",
-    )
-}
-
-fn management_no_mcp_selection_description() -> &'static str {
-    management_locale_text(
-        "Select or import a server to manage Agent enablement.",
-        "选择或导入服务器以管理 Agent 启用状态。",
-        "選擇或匯入伺服器以管理 Agent 啟用狀態。",
-    )
-}
-
-fn management_no_skill_selection_title() -> &'static str {
-    management_locale_text("No Skill selected", "未选择 Skill", "未選擇 Skill")
-}
-
-fn management_no_skill_selection_description() -> &'static str {
-    management_locale_text(
-        "Select or import a Skill to manage Agent enablement.",
-        "选择或导入 Skill 以管理 Agent 启用状态。",
-        "選擇或匯入 Skill 以管理 Agent 啟用狀態。",
-    )
 }
 
 async fn load_agent_snapshot(backend: BackendFacade) -> VibexResult<Vec<AgentSnapshotEntry>> {
@@ -46265,7 +41061,7 @@ mod tests {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
         let auth_scope = source
@@ -46433,55 +41229,38 @@ mod tests {
     /// has not arrived yet must not reflow the grid.
     #[test]
     fn a_market_card_leads_with_the_entrys_own_picture() {
-        let source = include_str!("management.rs");
-        let card = source
-            .split_once("fn management_market_card(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_market_error_text("))
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let slot = shared
+            .split_once("pub fn resource_mark_slot(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Compact row of enabled Agent"))
             .map(|(body, _)| body)
-            .expect("the market card renderer should remain inspectable");
+            .expect("the shared NSH mark slot should remain inspectable");
         assert!(
-            card.contains("mark.icon.clone()"),
+            slot.contains("image(ImageSrc::from(uri.to_string()))"),
             "the card should draw the picture the entry published"
         );
         assert!(
-            card.contains("ObjectFit::Contain"),
-            "a product mark must not be cropped to fill the plate"
-        );
-        // The fallback is the same glyph the card had before pictures existed,
-        // so an entry without one keeps its transport mark.
-        assert!(
-            card.contains("mark.glyph_path"),
+            slot.contains("svg(fallback_icon)"),
             "an entry without a picture should keep its glyph"
         );
+        assert!(slot.contains(".size(px(box_px))"));
+        assert!(slot.contains(".items_center()"));
+        assert!(slot.contains(".justify_center()"));
+        assert!(slot.contains(".rounded(px(radius))"));
+
+        let mcp_market = include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs");
         assert!(
-            card.contains("Some(icon) => management_market_card_mark("),
-            "the publisher picture should use the shared card plate"
+            mcp_market.contains("snap.market_icons"),
+            "the MCP market grid should hand the card the picture it already loaded"
         );
         assert!(
-            card.contains("None => management_market_card_mark("),
-            "the fallback glyph should use the same plate as a publisher picture"
+            mcp_market.contains("resource_mark_slot(icon_uri, icons::plug(), 36.0, theme)"),
+            "the MCP market card should use the 36px shared mark slot"
         );
-        let fallback_plate = source
-            .split_once("fn management_market_card_mark(")
-            .and_then(|(_, tail)| {
-                tail.split_once(
-                    "\n#[allow(clippy::too_many_arguments)]\nfn management_market_card(",
-                )
-            })
-            .map(|(body, _)| body)
-            .expect("the market card mark plate should remain inspectable");
-        assert!(fallback_plate.contains(".size(px(36.0))"));
-        assert!(fallback_plate.contains(".items_center()"));
-        assert!(fallback_plate.contains(".justify_center()"));
-        assert!(fallback_plate.contains(".rounded(cx.theme().radius)"));
-        let market = source
-            .split_once("    fn render_mcp_market(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp_market_install_form("))
-            .map(|(body, _)| body)
-            .expect("the MCP market should remain inspectable");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
         assert!(
-            market.contains("self.mcp_market_icons.get(&entry.id)"),
-            "the grid should hand the card the picture it already loaded"
+            nsh_bridge.contains("store_market_icon"),
+            "the desktop host bridge should cache decoded market icons for NSH"
         );
     }
 
@@ -46502,6 +41281,11 @@ mod tests {
     fn config_center_requests_never_block_the_frame() {
         for (name, source) in [
             ("management.rs", include_str!("management.rs")),
+            (
+                "controller_resources.rs",
+                include_str!("management/controller_resources.rs"),
+            ),
+            ("nsh_bridge.rs", include_str!("management/nsh_bridge.rs")),
             (
                 "provider_workspace/provider.rs",
                 include_str!("management/provider_workspace/provider.rs"),
@@ -46546,6 +41330,11 @@ mod tests {
     fn off_thread_requests_are_detached_not_aborted() {
         for (name, source) in [
             ("management.rs", include_str!("management.rs")),
+            (
+                "controller_resources.rs",
+                include_str!("management/controller_resources.rs"),
+            ),
+            ("nsh_bridge.rs", include_str!("management/nsh_bridge.rs")),
             (
                 "provider_workspace/provider.rs",
                 include_str!("management/provider_workspace/provider.rs"),
@@ -46637,25 +41426,15 @@ fn save(cx: &mut Context<Self>) {
     /// what it says it does.
     #[test]
     fn a_skill_card_carries_every_element_a_reader_picks_by() {
-        let source = include_str!("management.rs");
-        let market = source
-            .split_once("    fn render_skills_market(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// The preview and confirmation panel for one Skill.")
-            })
-            .map(|(body, _)| body)
-            .expect("the Skill market should remain inspectable");
+        let market = include_str!("../../../crates/vibex-management-ui/src/skills/market.rs");
         for element in [
             "entry.name.clone()",
-            "entry.source.clone()",
+            "entry.source",
             "entry.slug.clone()",
-            "market_installs_label(entry.installs)",
-            // The picture and the official tick are read off the entry through
-            // a field access rustfmt may split across lines, so the assertion
-            // names the field rather than one spelling of the call.
+            "format_compact_number(entry.installs)",
             ".icon_url",
-            "self.skill_market_summaries",
-            ".official",
+            "market_summaries",
+            "entry.official",
         ] {
             assert!(market.contains(element), "the Skill card lost {element}");
         }
@@ -46665,48 +41444,23 @@ fn save(cx: &mut Context<Self>) {
     /// a different control inside the card is not that gesture.
     #[test]
     fn both_market_grids_make_the_whole_card_install() {
-        let source = include_str!("management.rs");
-        let renderer = |open: &str, close: &str| {
-            source
-                .split_once(open)
-                .and_then(|(_, tail)| tail.split_once(close))
-                .map(|(body, _)| body)
-                .unwrap_or_else(|| panic!("{open} should remain inspectable"))
-        };
-        for (name, market) in [
-            (
-                "MCP",
-                renderer(
-                    "    fn render_mcp_market(",
-                    "\n    fn render_mcp_market_install_form(",
-                ),
-            ),
+        let mcp = include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs");
+        let skills = include_str!("../../../crates/vibex-management-ui/src/skills/market.rs");
+        for (name, market, command) in [
+            ("MCP", mcp, "ManagementCommand::BeginMcpMarketInstall"),
             (
                 "Skill",
-                renderer(
-                    "    fn render_skills_market(",
-                    "\n    /// The preview and confirmation panel for one Skill.",
-                ),
+                skills,
+                "ManagementCommand::BeginSkillMarketInstall",
             ),
         ] {
             assert!(
-                market.contains("begin_mcp_market_install(install_entry.clone()")
-                    || market.contains("begin_skill_market_install(install_entry.clone()"),
-                "the {name} card's press should start the install"
+                market.matches(command).count() >= 2,
+                "both the {name} card body and its Install button should trigger {command}"
             );
-            // The card's own press and the button's press both carry the entry,
-            // so the card needs a copy of its own rather than borrowing one that
-            // the button already moved.
             assert!(
-                market.matches("entry.clone()").count() >= 2,
-                "the {name} card and its button each need their own copy of the entry"
-            );
-            // Following the publisher's page or the repository is a different
-            // destination from installing, so it must not fall through to the
-            // card underneath it.
-            assert!(
-                market.contains("cx.stop_propagation();"),
-                "the {name} card's inner controls must keep their press to themselves"
+                market.contains("ManagementCommand::OpenExternalUrl"),
+                "the {name} card should keep external links separate from install"
             );
         }
     }
@@ -46807,94 +41561,62 @@ fn save(cx: &mut Context<Self>) {
         assert_eq!(market_entry_meta_line(&remote), None);
     }
 
-    /// The card's own contract, asserted against its source.
-    ///
-    /// Each of these is a defect the card shipped with, and each one is
-    /// invisible in a diff but obvious on screen, so they are pinned here rather
-    /// than left to a screenshot.
+    /// The card's own contract, asserted against its NSH source.
     #[test]
     fn market_card_stays_a_chooser_rather_than_a_container() {
-        let source = include_str!("management.rs");
-        let card = source
-            .split_once("fn management_market_card(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_market_error_text("))
-            .map(|(body, _)| body)
-            .expect("market card renderer should remain inspectable");
-
-        // A clamped description without an ellipsis is cut at the wrap point, so
-        // the last line ended mid-word with no mark that anything was missing.
-        let clamp = card
-            .find(".line_clamp(")
-            .expect("the description is clamped to keep the grid even");
-        assert!(
-            card[clamp..].contains(".text_ellipsis()"),
-            "a clamped description needs an ellipsis, or it reads as a broken string"
-        );
-
-        // The card is a control, so pointing at it has to answer. It used to
-        // blend its background under the pointer while offering no click.
-        assert!(
-            card.contains(".hover("),
-            "a clickable card must show the pointer it answers"
-        );
-        assert!(
-            card.contains(".on_click(on_click)"),
-            "the whole card answers the press, not only its button"
-        );
-        assert!(
-            card.contains(".focusable()") && card.contains(".role(Role::Button)"),
-            "a card that can be pressed must be reachable and named by keyboard"
-        );
-
-        // The footer is separated by spacing. A rule there repeated the card's
-        // own boundary one line above itself.
-        assert!(
-            !card.contains("border_t_1"),
-            "the card's footer must not draw a second rule inside the card"
-        );
-
-        // Identity owns the strongest type step on the card, because the grid is
-        // a name picker.
-        assert!(
-            card.contains(".text_base()") && card.contains(".font_semibold()"),
-            "the entry's name should outrank its body text"
-        );
+        for (name, source) in [
+            (
+                "MCP",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs"),
+            ),
+            (
+                "Skill",
+                include_str!("../../../crates/vibex-management-ui/src/skills/market.rs"),
+            ),
+        ] {
+            assert!(
+                source.contains(".hover("),
+                "{name} clickable card must show hover feedback"
+            );
+            assert!(
+                source.contains("button()") && source.contains(".on_press("),
+                "{name} whole card body must be a pressable button"
+            );
+            assert!(
+                !source.contains(".border"),
+                "{name} market card must remain strictly borderless"
+            );
+            assert!(
+                source.contains("FontWeight::SEMIBOLD") && source.contains(".truncate()"),
+                "{name} entry name should outrank body text and truncate cleanly"
+            );
+        }
     }
 
     #[test]
     fn market_grids_page_the_whole_result_set() {
         let source = include_str!("management.rs");
-        let renderer = |open: &str, close: &str| {
-            source
-                .split_once(open)
-                .and_then(|(_, tail)| tail.split_once(close))
-                .map(|(body, _)| body)
-                .unwrap_or_else(|| panic!("{open} should remain inspectable"))
-        };
-        let mcp = renderer(
-            "    fn render_mcp_market(",
-            "\n    fn render_mcp_market_install_form(",
-        );
-        let skills = renderer(
-            "    fn render_skills_market(",
-            "\n    /// The native-import view",
-        );
+        let mcp = include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs");
+        let skills = include_str!("../../../crates/vibex-management-ui/src/skills/market.rs");
 
         // The registry is asked for one page at a time, so the view never cuts
         // a page out of a window it fetched: the count it pages through is the
         // registry's own match count.
         assert!(
-            mcp.contains("self.mcp_market_total"),
+            mcp.contains("mcp.market_total"),
             "the MCP pager should count what the registry matched"
         );
         assert!(
             !mcp.contains("market_page_slice("),
             "the MCP market should not slice a fetched window: it pages the registry"
         );
-        let request = renderer(
-            "    fn request_mcp_market(",
-            "\n    /// Load the picture of every market entry",
-        );
+        let request = source
+            .split_once("    fn request_mcp_market(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Load the picture of every market entry")
+            })
+            .map(|(body, _)| body)
+            .expect("request_mcp_market should remain inspectable");
         assert!(
             request.contains("offset: Some("),
             "the MCP request should address the page by offset"
@@ -46917,36 +41639,18 @@ fn save(cx: &mut Context<Self>) {
             skills.contains("market_page_slice("),
             "the Skill market should page the window it fetched"
         );
-        assert!(
-            skills.contains("market_page("),
-            "the Skill market should clamp its page to the window in hand"
-        );
 
         for (open, render) in [("MCP market", mcp), ("Skill market", skills)] {
             assert!(
-                render.contains("management_market_pager("),
-                "{open} should draw the pager under its grid"
+                render.contains("pagination_bar("),
+                "{open} should draw the shared NSH pager under its grid"
             );
             assert!(
-                render.contains(".track_scroll("),
-                "{open} should return its grid to the top when the page changes"
+                render.contains("scroll()"),
+                "{open} should own its scrollable grid viewport"
             );
-            // The pager is the only navigation a grid may offer; a "show more"
-            // button would be a second, competing one.
             assert!(!render.contains("Show more"), "{open} still reveals more");
         }
-
-        let pager = source
-            .split_once("fn management_market_pager(")
-            .and_then(|(_, tail)| tail.split_once("\n/// The exact launcher"))
-            .map(|(body, _)| body)
-            .expect("the market pager should remain inspectable");
-        // The kit's own pager, spanning the strip rather than a lone button.
-        assert!(pager.contains("Pagination::new(id)"));
-        assert!(pager.contains(".current_page(page)"));
-        assert!(pager.contains(".total_pages(market_page_count(total))"));
-        assert!(pager.contains(".on_click(on_page)"));
-        assert!(pager.contains(".w_full()"));
     }
 
     pub(super) fn provider_options(entries: &[(&str, &str)]) -> vibex_core::ProviderOptions {
@@ -47233,13 +41937,16 @@ fn save(cx: &mut Context<Self>) {
             .split_once("\n#[cfg(test)]\nmod tests {")
             .map(|(production, _)| production)
             .expect("management tests should remain inspectable");
-        let content = production
-            .split_once("    fn render_content(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_context_sidebar("))
-            .map(|(body, _)| body)
-            .expect("management content router should remain inspectable");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
         assert!(
-            content.contains("ManagementSection::PromptsHooks => self.render_prompts(window, cx)")
+            nsh_bridge.contains("ManagementSection::PromptsHooks"),
+            "NSH bridge should own the Prompts section"
+        );
+        let prompts_ui = include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
+        assert!(
+            prompts_ui.contains("pub fn render_prompts_detail(")
+                && prompts_ui.contains("pub fn render_prompts_sidebar("),
+            "vibex-management-ui should own the Prompt sidebar and detail editor"
         );
 
         let advanced = production
@@ -47248,42 +41955,37 @@ fn save(cx: &mut Context<Self>) {
             .map(|(body, _)| body)
             .expect("advanced renderer should remain inspectable");
         assert!(advanced.contains("self.render_hooks_card(cx)"));
-        assert!(!advanced.contains("self.render_prompts(cx)"));
+        assert!(!advanced.contains("self.render_prompts("));
     }
 
     /// Prompts are listed the way MCP servers and Skills are: one card per
     /// record in the sidebar, and the body for the record it selects.
     #[test]
     fn prompt_sidebar_lists_prompts_like_every_other_resource() {
-        let source = include_str!("management.rs");
-        let production = source
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .map(|(production, _)| production)
-            .expect("management tests should remain inspectable");
-        let sidebar = production
-            .split_once("    fn render_prompts_sidebar(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
+        let prompts_ui = include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
+        let sidebar = prompts_ui
+            .split_once("pub fn render_prompts_sidebar(")
+            .and_then(|(_, tail)| tail.split_once("\npub fn render_prompts_detail("))
             .map(|(body, _)| body)
-            .expect("the prompts sidebar should remain inspectable");
-        assert!(sidebar.contains("management_resource_row("));
-        assert!(sidebar.contains("management_search_input(&self.prompt_search, cx)"));
-        assert!(sidebar.contains("this.begin_new_prompt(window, cx)"));
+            .expect("the NSH prompts sidebar should remain inspectable");
+        assert!(sidebar.contains("ManagementCommand::SelectPrompt"));
+        assert!(sidebar.contains("prompt_body_preview("));
+        assert!(sidebar.contains("search_bar("));
+        assert!(sidebar.contains("ManagementCommand::NewPrompt"));
 
-        let editor = production
-            .split_once("    fn render_prompts(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_prompts_sidebar("))
-            .map(|(body, _)| body)
-            .expect("the prompt editor should remain inspectable");
-        assert!(editor.contains("this.save_prompt(cx)"));
-        // A Prompt body is Markdown, so it is written in the component's
-        // Markdown editor rather than the single-line input the name field
-        // uses, and it is sized from the interface so the editor is as tall as
-        // the window instead of a 96px box.
-        assert!(editor.contains("management_markdown_body_field("));
-        assert!(editor.contains("management_prompt_body_height("));
-        assert!(!editor.contains("management_textarea_field("));
+        let editor = prompts_ui
+            .split_once("pub fn render_prompts_detail(")
+            .map(|(_, tail)| tail)
+            .expect("the NSH prompt editor should remain inspectable");
+        assert!(editor.contains("ManagementCommand::SavePrompt"));
+        assert!(editor.contains(".multiline(true)"));
+        assert!(editor.contains("on_key_with("));
         // The sidebar owns the list, so the body must not draw a second copy.
-        assert!(!editor.contains("management_resource_row("));
+        assert!(!editor.contains("ManagementCommand::SelectPrompt"));
+
+        let controller = include_str!("management/controller_resources.rs");
+        assert!(controller.contains("ManagementCommand::NewPrompt"));
+        assert!(controller.contains("ManagementCommand::SavePrompt"));
     }
 
     /// MCP servers and Skills are delivered through each Agent's own channel,
@@ -47295,16 +41997,8 @@ fn save(cx: &mut Context<Self>) {
             .split_once("\n#[cfg(test)]\nmod tests {")
             .map(|(production, _)| production)
             .expect("management tests should remain inspectable");
-        let mcp = production
-            .split_once("    fn render_mcp(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_skills("))
-            .map(|(body, _)| body)
-            .expect("MCP renderer should remain inspectable");
-        let skills = production
-            .split_once("    fn render_skills(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_prompts("))
-            .map(|(body, _)| body)
-            .expect("Skills renderer should remain inspectable");
+        let mcp = include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs");
+        let skills = include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs");
 
         assert!(!mcp.contains("render_native_export_card("));
         assert!(!skills.contains("render_native_export_card("));
@@ -47581,33 +42275,20 @@ fn save(cx: &mut Context<Self>) {
         assert_eq!(maximum, 192.0);
     }
 
-    /// The Prompt body is as tall as the interface, with only the chrome that
-    /// must stay visible taken out, so a bigger window gives the editor more
-    /// rows instead of leaving it at a fixed height.
+    /// The Prompt body fills the remaining viewport height (with a minimum floor),
+    /// so a bigger window gives the editor more rows instead of leaving it at a fixed box.
     #[test]
     fn the_prompt_editor_is_as_tall_as_the_interface() {
-        // A maximized window has no upper cap: the editor grows with it.
-        assert_eq!(
-            management_prompt_body_height(1_440.0),
-            1_440.0 - MANAGEMENT_PROMPT_BODY_CHROME_HEIGHT
-        );
-        assert!(
-            management_prompt_body_height(1_600.0) > management_prompt_body_height(1_080.0),
-            "a taller interface must give the editor more rows"
-        );
-        // A short window floors the editor and lets the pane scroll.
-        assert_eq!(
-            management_prompt_body_height(400.0),
-            MANAGEMENT_PROMPT_BODY_MIN_HEIGHT
-        );
-
-        let source = include_str!("management.rs");
-        let field = source
-            .split_once("fn management_markdown_body_field(")
-            .and_then(|(_, tail)| tail.split_once("\n/// How tall the Prompt body is"))
+        let prompts_ui = include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
+        let body_editor = prompts_ui
+            .split_once("let body_editor = view()")
+            .and_then(|(_, tail)| tail.split_once("\n    let b_cancel = bridge.clone();"))
             .map(|(body, _)| body)
-            .expect("the Markdown body field should remain inspectable");
-        assert!(field.contains("Editor::new(state).w_full().h(px(height))"));
+            .expect("the NSH prompt body editor should remain inspectable");
+        assert!(body_editor.contains(".flex_1()"));
+        assert!(body_editor.contains(".min_h(px(160.0))"));
+        assert!(body_editor.contains(".multiline(true)"));
+        assert!(body_editor.contains(".size_full()"));
     }
 
     #[test]
@@ -47810,44 +42491,58 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let actions = source
             .split_once("fn management_agent_scope_actions(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n/// The heading of a resource's Agent audience")
-            })
+            .and_then(|(_, tail)| tail.split_once("\nfn management_option_chip("))
             .map(|(body, _)| body)
-            .expect("the shared Agent scope actions should remain inspectable");
+            .expect("the shared GPUI Agent scope actions should remain inspectable");
         for label in [
             "management_locale_text(\"Enable all\", \"全部启用\", \"全部啟用\")",
             "\"Disable all\"",
             "\"全部取消\"",
         ] {
-            assert!(actions.contains(label), "the shortcuts must keep {label}");
+            assert!(
+                actions.contains(label),
+                "the GPUI shortcuts must keep {label}"
+            );
         }
-        assert!(source.contains("management-mcp-agent-scope"));
-        assert!(source.contains("management-skill-agent-scope"));
         assert!(source.contains("fn set_mcp_agent_matrix_all("));
         assert!(source.contains("fn set_skill_agent_matrix_all("));
         assert!(source.contains("updated_mcp_agent_matrix_all("));
         assert!(source.contains("updated_skill_agent_matrix_all("));
-        for body in [
-            "fn render_mcp(",
-            "fn render_skills(",
-            "fn management_market_enablement_section(",
+
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let matrix = shared
+            .split_once("pub fn agent_enablement_matrix_card(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Normalized candidate row"))
+            .map(|(body, _)| body)
+            .expect("the shared NSH Agent enablement matrix card should remain inspectable");
+        assert!(matrix.contains("\"Enable all\""));
+        assert!(matrix.contains("\"Disable all\""));
+        for (name, surface) in [
+            (
+                "MCP detail",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs"),
+            ),
+            (
+                "MCP market",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs"),
+            ),
+            (
+                "Skills detail",
+                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs"),
+            ),
+            (
+                "Skills market",
+                include_str!("../../../crates/vibex-management-ui/src/skills/market.rs"),
+            ),
         ] {
-            let section = source
-                .split_once(body)
-                .map(|(_, tail)| tail)
-                .unwrap_or_else(|| panic!("{body} should remain inspectable"));
-            let section = section
-                .split_once("\n    fn ")
-                .or_else(|| section.split_once("\nfn "))
-                .map(|(body, _)| body)
-                .unwrap_or(section);
             assert!(
-                section.contains("management_agent_scope_actions(")
-                    || section.contains("management_agent_enablement_heading("),
-                "{body} must offer the Agent scope shortcuts"
+                surface.contains("agent_enablement_matrix_card("),
+                "{name} must offer the shared Agent scope shortcuts"
             );
         }
+        let controller = include_str!("management/controller_resources.rs");
+        assert!(controller.contains("ManagementCommand::SetMcpAllAgentsEnabled"));
+        assert!(controller.contains("ManagementCommand::SetSkillAllAgentsEnabled"));
     }
 
     /// Every per-Agent feature in the Config Center asks "which Agents?" with
@@ -47893,28 +42588,41 @@ fn save(cx: &mut Context<Self>) {
             "a capsule that carries a star must not also draw the plain check"
         );
 
-        // The three surfaces that ask which Agents a feature reaches all draw
-        // the capsule, and none of them still draws a per-Agent switch.
-        for (name, marker) in [
-            ("MCP server detail", "mcp-agent-matrix-{server_id}-"),
-            ("Skill detail", "skill-agent-matrix-{skill_id}-"),
-            ("market install", "{id_prefix}-agent-{agent_id}"),
+        // NSH MCP/Skills detail and market install surfaces all use the shared
+        // `agent_enablement_matrix_card` backed by `agent_capsule` (no Switch).
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let matrix = shared
+            .split_once("pub fn agent_enablement_matrix_card(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Normalized candidate row"))
+            .map(|(body, _)| body)
+            .expect("the NSH Agent enablement matrix card should remain inspectable");
+        assert!(matrix.contains("agent_capsule("));
+        assert!(!matrix.contains("Switch::new("));
+        for (name, surface) in [
+            (
+                "MCP detail",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs"),
+            ),
+            (
+                "MCP market",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs"),
+            ),
+            (
+                "Skills detail",
+                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs"),
+            ),
+            (
+                "Skills market",
+                include_str!("../../../crates/vibex-management-ui/src/skills/market.rs"),
+            ),
         ] {
-            assert!(source.contains(marker), "{name} must keep {marker}");
-        }
-        for body in ["fn render_mcp(", "fn management_market_enablement_section("] {
-            let section = source
-                .split_once(body)
-                .map(|(_, tail)| tail)
-                .unwrap_or_else(|| panic!("{body} should remain inspectable"));
-            let section = section
-                .split_once("\n    fn ")
-                .or_else(|| section.split_once("\nfn "))
-                .map(|(body, _)| body)
-                .unwrap_or(section);
             assert!(
-                !section.contains("Switch::new("),
-                "{body} must not keep a per-Agent switch"
+                surface.contains("agent_enablement_matrix_card("),
+                "{name} must draw the shared Agent capsule matrix"
+            );
+            assert!(
+                !surface.contains("Switch::new("),
+                "{name} must not keep a per-Agent switch"
             );
         }
     }
@@ -50013,7 +44721,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
 
@@ -50028,7 +44736,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
         let capability_gate = render
@@ -50044,7 +44752,7 @@ fn save(cx: &mut Context<Self>) {
 
         let sidebar = source
             .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp_sidebar("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
             .map(|(body, _)| body)
             .expect("Agent sidebar renderer should remain inspectable");
         assert!(sidebar.contains("model_provider_configuration_supported"));
@@ -50059,7 +44767,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
 
@@ -50127,7 +44835,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
         let authentication = source
@@ -50167,7 +44875,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
 
@@ -50376,7 +45084,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
 
@@ -50451,7 +45159,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
         assert!(render.contains("provider-drag-handle-"));
@@ -50653,7 +45361,7 @@ fn save(cx: &mut Context<Self>) {
             .expect("Installation renderer should remain inspectable");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
         let action_helper = source
@@ -51181,52 +45889,36 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn resource_editors_are_reachable_and_save_through_the_backend() {
-        let source = include_str!("management.rs");
-        let mcp_editor = source
-            .split_once("    fn render_mcp_editor(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_skill_editor("))
-            .map(|(body, _)| body)
-            .expect("MCP editor renderer should remain inspectable");
-        let skill_editor = source
-            .split_once("    fn render_skill_editor(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp_sidebar("))
-            .map(|(body, _)| body)
-            .expect("Skill editor renderer should remain inspectable");
-        let mcp_save = source
-            .split_once("    fn save_mcp_editor(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn open_skill_editor("))
-            .map(|(body, _)| body)
-            .expect("MCP save handler should remain inspectable");
-        let skill_save = source
-            .split_once("    fn save_skill_editor(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn selected_mcp_source_agent("))
-            .map(|(body, _)| body)
-            .expect("Skill save handler should remain inspectable");
+        let mcp_mod = include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs");
+        let skills_mod = include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs");
+        let mcp_editor = include_str!("../../../crates/vibex-management-ui/src/mcp/editor.rs");
+        let skill_editor = include_str!("../../../crates/vibex-management-ui/src/skills/editor.rs");
+        let controller = include_str!("management/controller_resources.rs");
 
-        // Both editors have to be reachable from the sidebars, not just defined.
-        assert!(source.contains("management-mcp-new"));
-        assert!(source.contains("management-skill-new"));
-        assert!(source.contains("open_mcp_editor(Some(edit_id.clone())"));
-        assert!(source.contains("open_skill_editor(Some(edit_id.clone())"));
+        // Both editors have to be reachable from the sidebars & details, not just defined.
+        assert!(mcp_mod.contains("ManagementCommand::OpenMcpEditor { server_id: None }"));
+        assert!(mcp_mod.contains("ManagementCommand::OpenMcpEditor {"));
+        assert!(skills_mod.contains("ManagementCommand::OpenSkillEditor { skill_id: None }"));
+        assert!(skills_mod.contains("ManagementCommand::OpenSkillEditor {"));
 
         // Switching transport has to change which fields are collected, or a
         // stdio server could be saved with a URL and the reverse.
-        assert!(mcp_editor.contains("mcp-editor-transport-{candidate:?}"));
-        assert!(mcp_editor.contains("if stdio {"));
-        assert!(mcp_editor.contains("mcp_command_draft"));
+        assert!(mcp_editor.contains("if transport == McpServerTransportKind::Stdio"));
+        assert!(mcp_editor.contains("ManagementCommand::SaveMcpEditor("));
 
         // Creating and updating both ride the backend facade.
-        assert!(mcp_save.contains("create_mcp_server("));
-        assert!(mcp_save.contains("update_mcp_server("));
+        assert!(controller.contains("create_mcp_server("));
+        assert!(controller.contains("update_mcp_server("));
         // A new server is enabled for the current Agent, so it is usable
         // without a second trip to the matrix.
-        assert!(mcp_save.contains("set_mcp_server_agent_matrix("));
-        assert!(skill_save.contains("create_skill("));
-        assert!(skill_save.contains("update_skill("));
+        assert!(controller.contains("set_mcp_server_agent_matrix("));
+        assert!(controller.contains("create_skill("));
+        assert!(controller.contains("update_skill("));
         // The body is what native export writes, so an empty one has to be
         // refused rather than saved as an empty SKILL.md.
-        assert!(skill_save.contains("body: Some(body)"));
-        assert!(skill_editor.contains("skill_body_draft"));
+        assert!(controller.contains("body: Some(body)"));
+        assert!(skill_editor.contains("ManagementCommand::SaveSkillEditor("));
+        assert!(skill_editor.contains("multiline_field("));
     }
 
     #[test]
@@ -51280,7 +45972,7 @@ fn save(cx: &mut Context<Self>) {
             .expect("custom Agent mutation should remain inspectable");
         let providers = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("Provider renderer should remain inspectable");
 
@@ -51363,53 +46055,41 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn management_sidebars_hide_scrollbars_without_reserving_a_gutter() {
-        let source = include_str!("management.rs");
         let provider_sidebar = include_str!("management/provider_workspace/sidebar.rs");
-        let resource_sidebars = [
+        let nsh_sidebars = [
             (
                 "mcp",
-                source
-                    .split_once("    fn render_mcp_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\n    /// The MCP market"))
+                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs")
+                    .split_once("pub fn render_mcp_sidebar(")
+                    .and_then(|(_, tail)| tail.split_once("\npub fn render_mcp_detail("))
                     .map(|(body, _)| body)
-                    .expect("MCP sidebar renderer should remain inspectable"),
-                "management-mcp-list-scroll",
+                    .expect("NSH MCP sidebar renderer should remain inspectable"),
             ),
             (
                 "skills",
-                source
-                    .split_once("    fn render_skills_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
+                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs")
+                    .split_once("pub fn render_skills_sidebar(")
+                    .and_then(|(_, tail)| tail.split_once("\npub fn render_skills_detail("))
                     .map(|(body, _)| body)
-                    .expect("Skills sidebar renderer should remain inspectable"),
-                "management-skill-list-scroll",
+                    .expect("NSH Skills sidebar renderer should remain inspectable"),
             ),
             (
                 "prompts",
-                source
-                    .split_once("    fn render_prompts_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
+                include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs")
+                    .split_once("pub fn render_prompts_sidebar(")
+                    .and_then(|(_, tail)| tail.split_once("\npub fn render_prompts_detail("))
                     .map(|(body, _)| body)
-                    .expect("Prompts sidebar renderer should remain inspectable"),
-                "management-prompt-list-scroll",
+                    .expect("NSH Prompts sidebar renderer should remain inspectable"),
             ),
         ];
 
-        for (name, sidebar, id) in resource_sidebars {
+        for (name, sidebar) in nsh_sidebars {
             assert!(
-                sidebar.contains(&format!(".id(\"{id}\")")),
-                "{name} sidebar needs a stable scroll identity"
+                sidebar.contains("scroll()"),
+                "{name} sidebar must use NSH scroll() without reserving a scrollbar gutter"
             );
             assert!(
-                sidebar.contains(".overflow_y_scroll()"),
-                "{name} sidebar must keep scrolling"
-            );
-            assert!(
-                !sidebar.contains(".overflow_y_scrollbar()"),
-                "{name} sidebar must hide its scrollbar"
-            );
-            assert!(
-                !sidebar.contains(".scroll_gutter()"),
+                !sidebar.contains("scroll_gutter"),
                 "{name} sidebar must not reserve a scrollbar gutter"
             );
         }
@@ -51430,7 +46110,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let style = source
             .split_once("fn management_sidebar_card_style(")
-            .and_then(|(_, tail)| tail.split_once("\n/// The content a management sidebar row"))
+            .and_then(|(_, tail)| tail.split_once("\n/// The search field for a toolbar band"))
             .map(|(body, _)| body)
             .expect("the shared card style should remain inspectable");
         assert!(style.contains(".opacity(if selected { 0.0 } else { 0.65 })"));
@@ -51440,34 +46120,21 @@ fn save(cx: &mut Context<Self>) {
 
         let agent = source
             .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp_sidebar("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
             .map(|(body, _)| body)
             .expect("the Agent sidebar should remain inspectable");
         assert!(agent.contains("management_sidebar_card_style(selected, cx)"));
 
-        let resource = source
-            .split_once("fn management_resource_row(")
-            .and_then(|(_, tail)| tail.split_once("\n/// The header of a management sidebar"))
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let resource = shared
+            .split_once("pub fn resource_sidebar_row(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Full-width tonal action button"))
             .map(|(body, _)| body)
-            .expect("the resource card should remain inspectable");
-        assert!(resource.contains("h_flex()"));
-        assert!(resource.contains(".items_center()"));
-        assert!(resource.contains("management_sidebar_card_style(selected, cx)"));
-        assert!(resource.contains("management_resource_sidebar_glyph("));
-        assert!(!resource.contains("cx.theme().primary.opacity(0.45)"));
-
-        let mark = source
-            .split_once("fn management_resource_sidebar_glyph(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\nfn management_resource_discovery_status_label(")
-            })
-            .map(|(body, _)| body)
-            .expect("the resource mark should remain inspectable");
-        assert!(mark.contains("MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE"));
-        assert!(mark.contains("MANAGEMENT_SIDEBAR_IMAGE_SIZE"));
-        assert!(mark.contains("gpui::ObjectFit::Contain"));
-        assert!(!mark.contains(".bg("));
-        assert!(!mark.contains(".rounded("));
+            .expect("the NSH resource card should remain inspectable");
+        assert!(resource.contains(".flex_row()"));
+        assert!(resource.contains("resource_mark_slot(icon_uri, fallback_icon, 36.0, theme)"));
+        assert!(resource.contains(".hover("));
+        assert!(!resource.contains(".border"));
 
         let provider = include_str!("management/provider_workspace/sidebar.rs");
         assert!(provider.contains("management_sidebar_card_style(selected, cx)"));
@@ -51480,51 +46147,51 @@ fn save(cx: &mut Context<Self>) {
     /// remainder count, instead of a sentence that grows with the audience.
     #[test]
     fn resource_cards_show_enabled_agents_as_logos() {
-        let source = include_str!("management.rs");
-        let production = source
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .map(|(production, _)| production)
-            .expect("management tests should remain inspectable");
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let cluster = shared
+            .split_once("pub fn agent_logo_cluster(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Borderless tonal sidebar card row"))
+            .map(|(body, _)| body)
+            .expect("the NSH agent logo cluster should remain inspectable");
+        assert!(cluster.contains("let max_visible = 5usize;"));
+        assert!(cluster.contains("icons::agent_brand_logo("));
+        assert!(cluster.contains("format!(\"+{extra}\")"));
+
+        let resource = shared
+            .split_once("pub fn resource_sidebar_row(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Full-width tonal action button"))
+            .map(|(body, _)| body)
+            .expect("the NSH resource card should remain inspectable");
+        assert!(resource.contains("agent_logo_cluster(enabled_agent_ids, agents, theme)"));
+
         let sidebars = [
             (
                 "MCP",
-                production
-                    .split_once("    fn render_mcp_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\n    /// The MCP market"))
+                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs")
+                    .split_once("pub fn render_mcp_sidebar(")
+                    .and_then(|(_, tail)| tail.split_once("\npub fn render_mcp_detail("))
                     .map(|(body, _)| body)
-                    .expect("MCP sidebar renderer should remain inspectable"),
+                    .expect("NSH MCP sidebar renderer should remain inspectable"),
             ),
             (
                 "Skill",
-                production
-                    .split_once("    fn render_skills_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
+                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs")
+                    .split_once("pub fn render_skills_sidebar(")
+                    .and_then(|(_, tail)| tail.split_once("\npub fn render_skills_detail("))
                     .map(|(body, _)| body)
-                    .expect("Skills sidebar renderer should remain inspectable"),
+                    .expect("NSH Skills sidebar renderer should remain inspectable"),
             ),
         ];
         for (name, sidebar) in sidebars {
             assert!(
-                sidebar.contains("workspace_agent_logos("),
-                "{name} cards must draw the enabled Agents as logos"
+                sidebar.contains("&enabled_agents,"),
+                "{name} cards must hand the enabled Agents to the shared resource row"
             );
             assert!(
-                sidebar.contains("agent_logos,"),
-                "{name} cards must hand the logo row to the shared resource card"
-            );
-            assert!(
-                !sidebar.contains("management_enabled_agent_count("),
-                "{name} cards must not print the enabled-Agent count as text"
+                sidebar.contains("resource_sidebar_row("),
+                "{name} cards must use the shared resource_sidebar_row"
             );
         }
-
-        let resource = production
-            .split_once("fn management_resource_row(")
-            .and_then(|(_, tail)| tail.split_once("\n/// The header of a management sidebar"))
-            .map(|(body, _)| body)
-            .expect("the resource card should remain inspectable");
-        assert!(resource.contains(".children(agent_logos)"));
-        assert!(!resource.contains("meta"));
     }
 
     #[test]
@@ -51562,19 +46229,13 @@ fn save(cx: &mut Context<Self>) {
         }
         assert!(production.contains(".filter_map(|server| mcp_market_icon_url(&server.tags))"));
         assert!(production.contains(".filter_map(|skill| skill.source_uri.as_deref())"));
-        let mcp_sidebar = source
-            .split_once("    fn render_mcp_sidebar(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// The MCP market"))
-            .map(|(body, _)| body)
-            .expect("the MCP sidebar should remain inspectable");
-        assert!(mcp_sidebar.contains("mcp_market_entry_id(&server.tags)"));
-        assert!(mcp_sidebar.contains("mcp_market_icon_url(&server.tags)"));
-        let skill_sidebar = source
-            .split_once("    fn render_skills_sidebar(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
-            .map(|(body, _)| body)
-            .expect("the Skill sidebar should remain inspectable");
-        assert!(skill_sidebar.contains("skill_market_icon_url_for_source_uri"));
+        let mcp_ui = include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs");
+        assert!(mcp_ui.contains("mcp_market_entry_id(&server.tags)"));
+        assert!(mcp_ui.contains("resource_market_icon_url(&server.tags)"));
+        let skills_ui = include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs");
+        assert!(skills_ui.contains("skill_market_icon_url_for_source_uri"));
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        assert!(nsh_bridge.contains("store_market_icon"));
         let apply_snapshot = source
             .split_once("    fn apply_snapshot(")
             .and_then(|(_, tail)| tail.split_once("\n    /// Puts one Prompt"))
@@ -51589,7 +46250,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render_agents = source
             .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp_sidebar("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
             .map(|(body, _)| body)
             .expect("Agent sidebar renderer should remain inspectable");
 
@@ -51625,7 +46286,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let render_agents = source
             .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp_sidebar("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
             .map(|(body, _)| body)
             .expect("Agent sidebar renderer should remain inspectable");
 
@@ -54927,7 +49588,7 @@ mod gateway_surface_tests {
         let source = include_str!("management.rs");
         let render = source
             .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_mcp("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
             .map(|(body, _)| body)
             .expect("the provider page should remain inspectable");
         assert!(render.contains("render_agent_route_groups(window, cx)"));

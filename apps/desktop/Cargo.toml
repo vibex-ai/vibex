@@ -108,6 +108,7 @@ nsh-platform-gpui.workspace = true
 vibex-bot-ui = { path = "../../crates/vibex-bot-ui" }
 vibex-forge-ui = { path = "../../crates/vibex-forge-ui" }
 vibex-nsh-ui = { path = "../../crates/vibex-nsh-ui" }
+vibex-management-ui = { path = "../../crates/vibex-management-ui" }
 vibex-settings-ui = { path = "../../crates/vibex-settings-ui" }
 vibex-usage-ui = { path = "../../crates/vibex-usage-ui" }
 vibex-topbar-ui = { path = "../../crates/vibex-topbar-ui" }

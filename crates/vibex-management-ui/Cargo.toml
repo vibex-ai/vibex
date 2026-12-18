@@ -1,0 +1,17 @@
+[package]
+name = "vibex-management-ui"
+version = "0.1.17"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Borderless Native Shell (nsh) Config Center UI for Vibex."
+
+[dependencies]
+nsh-base.workspace = true
+nsh-core.workspace = true
+vibex-brands = { path = "../vibex-brands" }
+vibex-core = { path = "../core" }
+vibex-desktop-model = { path = "../desktop-model" }
+vibex-locale = { path = "../vibex-locale" }
+vibex-nsh-ui = { path = "../vibex-nsh-ui" }
