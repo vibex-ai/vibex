@@ -126,14 +126,18 @@ Owners: `crates/desktop-runtime/src/first_start.rs`,
 
 ### 3.1 Zero-Subprocess Lightweight Model Discovery
 
-`lightweight_models::discover_lightweight_models(agent_id, home_dir)` reads
+`lightweight_models::discover_lightweight_models_with_env(agent_id, home_dir, host_env)` reads
 configured models directly from local CLI config files without spawning an ACP
 session:
-- OpenCode: `~/.config/opencode/opencode.json` (`model`, `small_model`,
-  `provider.*.models`)
-- Hermes: `~/.hermes/config.yaml` and `~/.hermes/settings.json`
-- Pi: `~/.pi/agent/settings.json`
+- OpenCode: `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json` & `~/.opencode/opencode.json`
+  (`model`, `small_model`, `provider.*.models`)
+- Hermes: `${HERMES_HOME:-~/.hermes}/{config.yaml, settings.json}`
+- Pi: `${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json`
 - Cursor: `~/.cursor/cli-config.json`
+- DeepSeek Harness: `${DSH_HOME:-~/.dsh}/{acp-standalone-model.json, settings.yaml}`
+- Cline: `~/.cline/data/globalState.json` (`actModeApiModelId`, `planModeApiModelId`)
+- CodeBuddy Code: `~/.codebuddy/settings.json`
+- Gemini CLI: `~/.gemini/settings.json` (`model.name` or `model`)
 
 When Tier-0 promotion creates a provisional `AgentAuthModelCatalogSnapshot` for
 an authenticated Agent and no cached catalog exists yet, these discovered models
@@ -164,13 +168,23 @@ config and credential files non-recursively with a strict filename allowlist and
 a **500 ms trailing debounce** (`NATIVE_CONFIG_DEBOUNCE`):
 
 - `$HOME/.claude.json` (strictly filtered to `.claude.json` only)
-- `$HOME/.claude/{settings.json, settings.local.json, .credentials.json}`
+- `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/{settings.json, settings.local.json, .credentials.json}`
 - `${CODEX_HOME:-$HOME/.codex}/{config.toml, auth.json}`
-- `$HOME/.gemini/{settings.json, oauth_creds.json}`
-- `$HOME/.config/opencode/opencode.json`
-- `$HOME/.hermes/{config.yaml, settings.json}`
-- `$HOME/.pi/agent/settings.json`
-- `$HOME/.cursor/cli-config.json`
+- `$HOME/.gemini/{settings.json, oauth_creds.json, google_accounts.json, antigravity_accounts.json}`
+- `$HOME/.gemini/antigravity-acp/{acp_token.json, acp_business_token.json, settings.json}` & `$HOME/.gemini/antigravity/auth.json` & `${XDG_CONFIG_HOME:-$HOME/.config}/antigravity/credential-user-scope`
+- `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json`, `$HOME/.opencode/opencode.json`, `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/auth.json`
+- `${HERMES_HOME:-$HOME/.hermes}/{config.yaml, settings.json, auth.json}`
+- `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/{settings.json, auth.json}`
+- `$HOME/.cursor/{cli-config.json, auth.json}`
+- `$HOME/.zcode/v2/{credentials.json, coding-plan-cache.json, config.json}`
+- `${DSH_HOME:-$HOME/.dsh}/{.credentials.yaml, settings.yaml, acp-standalone-model.json}`
+- `${KIMI_CODE_HOME:-${KIMI_HOME:-$HOME/.kimi}}/{credentials.json, config.toml, credentials/kimi-code.json}`
+- `$HOME/.cline/data/{secrets.json, globalState.json}`
+- `${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml`
+- `$HOME/.grok/{user-settings.json, config.json}`
+- `$HOME/.devin/{auth.json, config.json}` & `${XDG_CONFIG_HOME:-$HOME/.config}/devin/{auth.json, config.json}`
+- `$HOME/.codebuddy/{user-state.json, settings.json}`
+- `$HOME/.qwen/oauth_creds.json`
 
 When an external terminal completes `claude login`, `codex login`, or edits CLI
 settings, the debounced event triggers `DesktopRuntime::reconcile_agent_readiness()`.
