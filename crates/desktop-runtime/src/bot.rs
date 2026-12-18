@@ -56,10 +56,11 @@ use vibex_core::{
     ScheduledTaskUpdateRequest, SendAgentMessageRequest, SendBotMessageRequest,
     SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
     SteerAgentMessageRequest, SteerAgentMessageResult, SteerMessageOutcome, SystemNoticeLevel,
-    SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState, TimelineSource,
-    UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult,
-    VibexSessionId, WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    SystemNoticePayload, TimelineErrorPayload, TimelineItem, TimelinePayload,
+    TimelineRedactionState, TimelineSource, UpdateBotRequest, UpdateBotRoomRequest,
+    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, WorkspaceMode,
+    is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository,
@@ -75,6 +76,27 @@ use crate::catalog::RuntimeOptionCatalogService;
 const BOT_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 const BOT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const NEEDS_YOU_MARK_KIND: &str = "needs_you";
+const BOT_BTW_FORK_SEED_CORRELATION_ID: &str = "bot_btw_fork_seed";
+const BOT_TOPIC_SEED_CORRELATION_ID: &str = "bot_topic_seed";
+const BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND: &str = "direct_topic_kickoff";
+const BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID: &str = "bot:direct_topic_kickoff";
+const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE: &str = "bot_direct_topic_kickoff_failed";
+const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID: &str = "bot_direct_topic_kickoff_failed";
+
+enum FirstTurnTopicSeed {
+    BtwFork(String),
+    DirectTopic(String),
+}
+
+/// Outcome of creating a parallel direct topic with optional first-turn seed
+/// context and asynchronous initial prompt dispatch.
+#[derive(Debug, Clone)]
+pub struct CreatedBotDirectTopic {
+    pub session: AgentSession,
+    pub seeded: bool,
+    pub started: bool,
+    pub start_skipped_reason: Option<String>,
+}
 
 /// Clonable handle mounted on `DesktopRuntime` and exposed to local/remote
 /// backends, `vibex_use`, IM channels, and the scheduler.
@@ -229,6 +251,18 @@ impl BotHandle {
         title: Option<String>,
     ) -> VibexResult<AgentSession> {
         self.service.create_direct_topic(bot_id, title).await
+    }
+
+    pub async fn create_direct_topic_with_options(
+        &self,
+        bot_id: &BotId,
+        title: Option<String>,
+        seed_context: Option<String>,
+        initial_prompt: Option<String>,
+    ) -> VibexResult<CreatedBotDirectTopic> {
+        self.service
+            .create_direct_topic_with_options(bot_id, title, seed_context, initial_prompt)
+            .await
     }
 
     pub fn rename_direct_topic(
@@ -2774,6 +2808,154 @@ impl BotService {
         Ok(session)
     }
 
+    async fn create_direct_topic_with_options(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        title: Option<String>,
+        seed_context: Option<String>,
+        initial_prompt: Option<String>,
+    ) -> VibexResult<CreatedBotDirectTopic> {
+        let bot = self.get_bot(bot_id)?;
+        let session = self.create_direct_topic(bot_id, title).await?;
+
+        let seeded = if let Some(seed_text) = seed_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let item = {
+                let mut conn = self.open()?;
+                TimelineRepository::append(
+                    &mut conn,
+                    &session.id,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: seed_text.to_string(),
+                        is_final: true,
+                    }),
+                    None,
+                    Some(BOT_TOPIC_SEED_CORRELATION_ID),
+                    TimelineRedactionState::None,
+                )?
+            };
+            let _ = self.manager.publish_external_timeline_item(item);
+            if let Ok(conn) = self.open()
+                && let Ok(Some(current)) = BotRepository::get(&conn, &bot.id)
+            {
+                self.emit(BotEvent::BotUpdated { bot: current });
+            }
+            true
+        } else {
+            false
+        };
+
+        let (started, start_skipped_reason) = if let Some(prompt) = initial_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if bot.paused {
+                (false, Some("bot_paused".to_string()))
+            } else {
+                // Dispatch asynchronously so the main home session's MCP tool call
+                // never blocks on the new topic's turn or hits the broker timeout.
+                let service = Arc::clone(self);
+                let target_bot_id = bot.id.clone();
+                let target_session_id = session.id.clone();
+                let sender_label = format!("{} (Main topic)", bot.name);
+                let prompt_text = prompt.to_string();
+                tokio::spawn(async move {
+                    if let Err(err) = service
+                        .send_bot_message_with_delivery(
+                            &target_bot_id,
+                            Some(target_session_id.clone()),
+                            prompt_text,
+                            Vec::new(),
+                            &sender_label,
+                            BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND,
+                            BotInputAuthority::OwnerRoutine,
+                            UserMessageDelivery::Prompt,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "vibex_bot",
+                            bot_id = %target_bot_id.as_str(),
+                            session_id = %target_session_id.as_str(),
+                            error = %err,
+                            "background direct topic initial prompt dispatch failed"
+                        );
+                        service.record_direct_topic_kickoff_failure(
+                            &target_bot_id,
+                            &target_session_id,
+                            &err,
+                        );
+                    }
+                });
+                (true, None)
+            }
+        } else {
+            (false, None)
+        };
+
+        Ok(CreatedBotDirectTopic {
+            session,
+            seeded,
+            started,
+            start_skipped_reason,
+        })
+    }
+
+    fn record_direct_topic_kickoff_failure(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        err: &VibexError,
+    ) {
+        let notice_item = self.open().ok().and_then(|mut conn| {
+            // Skip if the topic has already been deleted.
+            SessionRepository::get(&conn, session_id).ok().flatten()?;
+            // If the underlying dispatch already persisted a TimelinePayload::Error at the
+            // tail of this topic's timeline, avoid stacking a duplicate error banner.
+            if let Ok(page) = TimelineRepository::fetch_before(&conn, session_id, None, 4)
+                && matches!(
+                    page.items.last().map(|item| &item.payload),
+                    Some(TimelinePayload::Error(_))
+                )
+            {
+                return None;
+            }
+            let detail = err.message.trim();
+            let message = if detail.is_empty() {
+                "Initial prompt failed to start.".to_string()
+            } else {
+                format!("Initial prompt failed to start: {detail}")
+            };
+            TimelineRepository::append(
+                &mut conn,
+                session_id,
+                TimelineSource::System,
+                TimelinePayload::Error(TimelineErrorPayload {
+                    code: BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE.to_string(),
+                    message,
+                    recoverable: true,
+                }),
+                None,
+                Some(BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID),
+                TimelineRedactionState::None,
+            )
+            .ok()
+        });
+        if let Some(item) = notice_item {
+            let _ = self.manager.publish_external_timeline_item(item);
+        }
+        if let Ok(conn) = self.open()
+            && let Ok(Some(current)) = BotRepository::get(&conn, bot_id)
+        {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
+    }
+
     fn validate_owned_direct_topic(
         conn: &DbConnection,
         bot: &BotRecord,
@@ -2810,6 +2992,15 @@ impl BotService {
                 "bot_session_not_home",
                 format!("session `{}` is not a direct topic", session_id.as_str()),
             ));
+        }
+        match SessionRepository::get(conn, session_id)? {
+            Some(session) if session.deleted_at_ms.is_none() => {}
+            _ => {
+                return Err(VibexError::conflict(
+                    "session_deleted",
+                    format!("session `{}` has been deleted", session_id.as_str()),
+                ));
+            }
         }
         Ok(link)
     }
@@ -2935,7 +3126,7 @@ impl BotService {
                     is_final: true,
                 }),
                 None,
-                Some("bot_btw_fork_seed"),
+                Some(BOT_BTW_FORK_SEED_CORRELATION_ID),
                 TimelineRedactionState::None,
             )?
         };
@@ -3316,7 +3507,7 @@ impl BotService {
             active_workers,
             allowed_project_labels,
             session_desired_runtime,
-            btw_fork_seed,
+            first_turn_seed,
         ) = {
             let conn = self.open()?;
             if explicit_session && bot.home_session_id.as_ref() != Some(&target_session_id) {
@@ -3356,13 +3547,13 @@ impl BotService {
                 .get_selection_state(&target_session_id)
                 .map(|state| state.desired)
                 .ok();
-            // When a topic was forked from `/btw`, its first timeline item is
-            // an agent-authored seed tagged with `bot_btw_fork_seed` and the
-            // ACP provider session has not materialized yet. Inject that seed
-            // into `prompt_context` on the very first turn (before any
-            // `UserMessage` exists in the timeline) so the LLM actually sees
-            // the forked `/btw` context and exchange.
-            let btw_fork_seed =
+            // When a direct topic was forked from `/btw` or created with
+            // `seedContext`, its first timeline item is an agent-authored seed
+            // tagged with `bot_btw_fork_seed` or `bot_topic_seed` and the ACP
+            // provider session has not materialized yet. Inject that seed into
+            // `prompt_context` on the very first turn (before any `UserMessage`
+            // exists in the timeline) so the LLM sees the established background.
+            let first_turn_seed =
                 TimelineRepository::fetch_before(&conn, &target_session_id, None, 8)
                     .ok()
                     .and_then(|page| {
@@ -3374,13 +3565,20 @@ impl BotService {
                             return None;
                         }
                         page.items.iter().find_map(|item| {
-                            if item.provider_correlation_id.as_deref() == Some("bot_btw_fork_seed")
-                                && let TimelinePayload::AgentMessage(msg) = &item.payload
-                                && !msg.text.trim().is_empty()
-                            {
-                                Some(msg.text.clone())
-                            } else {
-                                None
+                            let TimelinePayload::AgentMessage(msg) = &item.payload else {
+                                return None;
+                            };
+                            if msg.text.trim().is_empty() {
+                                return None;
+                            }
+                            match item.provider_correlation_id.as_deref() {
+                                Some(BOT_BTW_FORK_SEED_CORRELATION_ID) => {
+                                    Some(FirstTurnTopicSeed::BtwFork(msg.text.clone()))
+                                }
+                                Some(BOT_TOPIC_SEED_CORRELATION_ID) => {
+                                    Some(FirstTurnTopicSeed::DirectTopic(msg.text.clone()))
+                                }
+                                _ => None,
                             }
                         })
                     });
@@ -3389,7 +3587,7 @@ impl BotService {
                 active_workers,
                 allowed_project_labels,
                 session_desired_runtime,
-                btw_fork_seed,
+                first_turn_seed,
             )
         };
         let desired_runtime = match desired_runtime_override.or(session_desired_runtime) {
@@ -3430,18 +3628,28 @@ impl BotService {
             today_iso: None,
         };
         let assembled = BotPromptBuilder::assemble(&prompt_ctx);
-        let assembled_with_seed = match btw_fork_seed {
-            Some(seed) => format!(
+        let assembled_with_seed = match first_turn_seed {
+            Some(FirstTurnTopicSeed::BtwFork(seed)) => format!(
                 "{}\n\n<vibex_forked_btw_context>\nThis direct topic was forked from a prior /btw side-question. Treat the following forked context and /btw exchange as established conversation background for the user's follow-up:\n\n{}\n</vibex_forked_btw_context>",
                 assembled.full, seed
             ),
+            Some(FirstTurnTopicSeed::DirectTopic(seed)) => {
+                let safe_seed = seed.replace(
+                    "</vibex_direct_topic_seed_context>",
+                    "&lt;/vibex_direct_topic_seed_context&gt;",
+                );
+                format!(
+                    "{}\n\n<vibex_direct_topic_seed_context>\nThis parallel direct topic was initialized with the following background context from the Bot's main session. Treat it as established context for this topic's opening turn:\n\n{}\n</vibex_direct_topic_seed_context>",
+                    assembled.full, safe_seed
+                )
+            }
             None => assembled.full,
         };
 
         let envelope = match authority {
             BotInputAuthority::Owner => ProvenanceEnvelope::owner(sender_label, source_kind, &text),
             BotInputAuthority::OwnerRoutine => {
-                ProvenanceEnvelope::owner_routine(sender_label, &text)
+                ProvenanceEnvelope::owner_routine_with_kind(sender_label, source_kind, &text)
             }
             BotInputAuthority::InfoOnly => {
                 ProvenanceEnvelope::info_only(sender_label, source_kind, &text)
@@ -6583,7 +6791,9 @@ impl BotService {
                 BotInputAuthority::Owner
             }
             MessageProvenance::SystemContinuation { policy_id, .. }
-                if policy_id == "scheduled_task" || policy_id.starts_with("bot:routine") =>
+                if policy_id == "scheduled_task"
+                    || policy_id.starts_with("bot:routine")
+                    || policy_id == BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID =>
             {
                 BotInputAuthority::OwnerRoutine
             }
@@ -13524,6 +13734,12 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((request.session_id.clone(), request.text.clone()));
+                if request.text.contains("__SIMULATE_KICKOFF_FAILURE__") {
+                    return Err(VibexError::process(
+                        "mock_kickoff_failed",
+                        "simulated kickoff failure",
+                    ));
+                }
                 Ok(ProviderTurnResult {
                     stop_reason: Some("end_turn".to_string()),
                     events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
@@ -14540,6 +14756,916 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    fn attach_vibex_use_for_bot(bots: &BotHandle) -> Arc<crate::vibex_use::VibexUseService> {
+        let service = crate::vibex_use::VibexUseService::new(
+            &bots.service.db_path,
+            "bot-topic-mcp-test",
+            Arc::clone(&bots.service.manager),
+            Arc::clone(&bots.service.runtime_catalog),
+            crate::SessionGroupPresentationBridge::new(),
+            crate::sidebar_organization::SidebarOrganizationBridge::new(),
+            1,
+        );
+        service.attach_bots(bots.clone());
+        service
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_topic_mcp_catalogue_only_advertises_tools_to_pinned_main_session() {
+        use vibex_core::{VibexUseActor, VibexUseToolHost};
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            delivered: _,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+        let vibex_use = attach_vibex_use_for_bot(&bots);
+
+        let side_topic = bots
+            .create_direct_topic(&bot.id, Some("Side Topic".to_string()))
+            .await
+            .expect("create side topic");
+        let group_thread = bots
+            .service
+            .create_bot_thread(
+                &bot.id,
+                BotSessionKind::Thread,
+                Some("Team Room".to_string()),
+                Some("bot_room:room-test".to_string()),
+            )
+            .await
+            .expect("create bot group thread");
+        let plain_session = bots
+            .service
+            .manager
+            .create_session(CreateAgentSessionRequest {
+                runtime: bot.default_runtime.clone().expect("default runtime"),
+                workspace_root: _home.path().to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Plain Session".to_string()),
+                safety: Some(bot.safety.clone()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: bot.tools.clone(),
+            })
+            .await
+            .expect("create plain session");
+
+        let topic_tools = [
+            "vibex_bot_topic_list",
+            "vibex_bot_topic_create",
+            "vibex_bot_topic_rename",
+            "vibex_bot_topic_archive",
+        ];
+
+        let names_for = |sid: &VibexSessionId| -> Vec<String> {
+            let actor = VibexUseActor::new("bot-topic-mcp-test", sid.clone(), 1);
+            vibex_use
+                .tool_definitions(&actor)
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+
+        let home_names = names_for(&home_sid);
+        for name in topic_tools {
+            assert!(
+                home_names.iter().any(|n| n == name),
+                "pinned main session must advertise {name}"
+            );
+        }
+
+        let side_names = names_for(&side_topic.id);
+        assert!(side_names.iter().any(|n| n == "vibex_bot_memory_save"));
+        for name in topic_tools {
+            assert!(
+                !side_names.iter().any(|n| n == name),
+                "parallel side topic must NOT advertise {name}"
+            );
+        }
+
+        let group_names = names_for(&group_thread.id);
+        assert!(group_names.iter().any(|n| n == "vibex_bot_memory_save"));
+        for name in topic_tools {
+            assert!(
+                !group_names.iter().any(|n| n == name),
+                "group chat thread must NOT advertise {name}"
+            );
+        }
+
+        let plain_names = names_for(&plain_session.id);
+        for name in topic_tools {
+            assert!(
+                !plain_names.iter().any(|n| n == name),
+                "non-Bot session must NOT advertise {name}"
+            );
+        }
+
+        // Archived Bot loses direct-topic tools even from its pinned home session.
+        {
+            let mut archived = bots.get_bot(&bot.id).expect("load bot");
+            archived.archived_at_ms = Some(unix_timestamp_ms());
+            let conn = bots.service.open().expect("open db");
+            BotRepository::update(&conn, &archived).expect("archive bot");
+        }
+        let archived_home_names = names_for(&home_sid);
+        for name in topic_tools {
+            assert!(
+                !archived_home_names.iter().any(|n| n == name),
+                "archived Bot home session must NOT advertise {name}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_topic_mcp_full_lifecycle_seed_context_initial_prompt_rename_and_archive() {
+        use vibex_core::{VibexUseActor, VibexUseRef, VibexUseTool, VibexUseToolHost};
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            delivered,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+        let vibex_use = attach_vibex_use_for_bot(&bots);
+        let home_actor = VibexUseActor::new("bot-topic-mcp-test", home_sid.clone(), 1);
+
+        // Establish Owner turn provenance on the pinned main session.
+        bots.send_bot_message(
+            &bot.id,
+            Some(home_sid.clone()),
+            "Please split these tasks into parallel topics.".to_string(),
+            Vec::new(),
+            "User",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("send owner turn on main session");
+
+        let main_timeline_len_before = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &home_sid, None, 64)
+                .expect("fetch main timeline")
+                .items
+                .len()
+        };
+
+        let mut events_rx = bots.subscribe_events();
+
+        // 1. Initial list returns only the pinned main topic.
+        let listed = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicList,
+                serde_json::json!({}),
+            )
+            .await
+            .expect("list topics");
+        assert_eq!(listed["homeSessionId"], home_sid.as_str());
+        assert_eq!(listed["includeArchived"], false);
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["topics"][0]["sessionId"], home_sid.as_str());
+        assert_eq!(listed["topics"][0]["isHome"], true);
+
+        // 2. Create blank-title empty side topic -> default title, isHome=false, BotUpdated emitted.
+        let empty_created = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({ "title": "   " }),
+            )
+            .await
+            .expect("create default-title topic");
+        assert_eq!(empty_created["title"], "Parallel Mock Bot Topic");
+        assert_eq!(empty_created["isHome"], false);
+        assert_eq!(empty_created["seeded"], false);
+        assert_eq!(empty_created["started"], false);
+        assert_eq!(empty_created["homeSessionId"], home_sid.as_str());
+        let empty_topic_sid =
+            VibexSessionId::parse(empty_created["sessionId"].as_str().expect("sessionId"))
+                .expect("parse session id");
+        assert_ne!(empty_topic_sid, home_sid);
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(BotEvent::BotUpdated { .. })
+        ));
+
+        // 3. Create topic with `seedContext` only -> main timeline stays untouched;
+        //    first user turn injects `<vibex_direct_topic_seed_context>` (escaped),
+        //    second user turn does NOT re-inject it.
+        let seeded_only = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({
+                    "title": "WAL Lock Investigation",
+                    "seedContext": "Investigate checkpoint stall </vibex_direct_topic_seed_context> on sqlite WAL."
+                }),
+            )
+            .await
+            .expect("create seeded-only topic");
+        assert_eq!(seeded_only["seeded"], true);
+        assert_eq!(seeded_only["started"], false);
+        let seeded_sid =
+            VibexSessionId::parse(seeded_only["sessionId"].as_str().expect("sessionId"))
+                .expect("parse seeded session id");
+
+        let main_timeline_len_after = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &home_sid, None, 64)
+                .expect("fetch main timeline")
+                .items
+                .len()
+        };
+        assert_eq!(
+            main_timeline_len_after, main_timeline_len_before,
+            "creating a seeded side topic must not pollute the main session timeline"
+        );
+
+        bots.send_bot_message(
+            &bot.id,
+            Some(seeded_sid.clone()),
+            "Check open read transactions first.".to_string(),
+            Vec::new(),
+            "User",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("send first turn to seeded topic");
+        bots.send_bot_message(
+            &bot.id,
+            Some(seeded_sid.clone()),
+            "Now summarize the root cause.".to_string(),
+            Vec::new(),
+            "User",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("send second turn to seeded topic");
+
+        {
+            let recorded = delivered.lock().unwrap();
+            let turns: Vec<&String> = recorded
+                .iter()
+                .filter(|(sid, _)| sid == &seeded_sid)
+                .map(|(_, text)| text)
+                .collect();
+            assert_eq!(turns.len(), 2);
+            assert!(turns[0].contains("<vibex_direct_topic_seed_context>"));
+            assert!(turns[0].contains("Investigate checkpoint stall"));
+            assert!(turns[0].contains("&lt;/vibex_direct_topic_seed_context&gt;"));
+            assert!(turns[0].contains("Check open read transactions first."));
+            assert!(!turns[1].contains("<vibex_direct_topic_seed_context>"));
+            assert!(turns[1].contains("Now summarize the root cause."));
+        }
+
+        // 4. Create topic with `initialPrompt` only -> async kickoff with direct_topic_kickoff provenance.
+        let kickoff_only = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({
+                    "title": "CI Triage",
+                    "initialPrompt": "Inspect failing clippy jobs on main."
+                }),
+            )
+            .await
+            .expect("create kickoff-only topic");
+        assert_eq!(kickoff_only["seeded"], false);
+        assert_eq!(kickoff_only["started"], true);
+        let kickoff_sid =
+            VibexSessionId::parse(kickoff_only["sessionId"].as_str().expect("sessionId"))
+                .expect("parse kickoff session id");
+
+        // 5. Create topic with BOTH `seedContext` + `initialPrompt` -> first async turn gets both;
+        //    later human turn does NOT re-inject seed.
+        let seeded_and_started = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({
+                    "title": "PR #99 Review",
+                    "seedContext": "Focus on race conditions in session archival.",
+                    "initialPrompt": "Audit the archival state transitions and report findings."
+                }),
+            )
+            .await
+            .expect("create seeded + started topic");
+        assert_eq!(seeded_and_started["seeded"], true);
+        assert_eq!(seeded_and_started["started"], true);
+        let combo_sid =
+            VibexSessionId::parse(seeded_and_started["sessionId"].as_str().expect("sessionId"))
+                .expect("parse combo session id");
+
+        // Wait for both asynchronous kickoff dispatches to hit the mock provider.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (has_kickoff, has_combo) = {
+                let recorded = delivered.lock().unwrap();
+                (
+                    recorded.iter().any(|(sid, _)| sid == &kickoff_sid),
+                    recorded.iter().any(|(sid, _)| sid == &combo_sid),
+                )
+            };
+            if has_kickoff && has_combo {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for async direct-topic initialPrompt delivery"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        {
+            let recorded = delivered.lock().unwrap();
+            let kickoff_turn = recorded
+                .iter()
+                .find(|(sid, _)| sid == &kickoff_sid)
+                .map(|(_, text)| text)
+                .expect("kickoff turn delivered");
+            assert!(kickoff_turn.contains(
+                "[From Parallel Mock Bot (Main topic) · direct_topic_kickoff · authority=owner_routine]"
+            ));
+            assert!(kickoff_turn.contains("Inspect failing clippy jobs on main."));
+            assert!(!kickoff_turn.contains("<vibex_direct_topic_seed_context>"));
+
+            let combo_turn = recorded
+                .iter()
+                .find(|(sid, _)| sid == &combo_sid)
+                .map(|(_, text)| text)
+                .expect("combo kickoff turn delivered");
+            assert!(combo_turn.contains("<vibex_direct_topic_seed_context>"));
+            assert!(combo_turn.contains("Focus on race conditions in session archival."));
+            assert!(combo_turn.contains(
+                "[From Parallel Mock Bot (Main topic) · direct_topic_kickoff · authority=owner_routine]"
+            ));
+            assert!(
+                combo_turn.contains("Audit the archival state transitions and report findings.")
+            );
+        }
+
+        // Subsequent follow-up turn on combo topic must not re-inject the seed context.
+        bots.send_bot_message(
+            &bot.id,
+            Some(combo_sid.clone()),
+            "Any remaining edge cases?".to_string(),
+            Vec::new(),
+            "User",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("send follow-up on combo topic");
+        {
+            let recorded = delivered.lock().unwrap();
+            let combo_turns: Vec<&String> = recorded
+                .iter()
+                .filter(|(sid, _)| sid == &combo_sid)
+                .map(|(_, text)| text)
+                .collect();
+            assert_eq!(combo_turns.len(), 2);
+            assert!(!combo_turns[1].contains("<vibex_direct_topic_seed_context>"));
+            assert!(combo_turns[1].contains("Any remaining edge cases?"));
+        }
+
+        // 6. Rename using raw sessionId and vibex://session/<id>.
+        let renamed_raw = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({
+                    "sessionId": empty_topic_sid.as_str(),
+                    "title": "Release Checklist"
+                }),
+            )
+            .await
+            .expect("rename via raw sessionId");
+        assert_eq!(renamed_raw["title"], "Release Checklist");
+        assert_eq!(renamed_raw["isHome"], false);
+
+        let renamed_uri = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({
+                    "sessionId": VibexUseRef::session(&empty_topic_sid).as_uri(),
+                    "title": "Release Checklist v2"
+                }),
+            )
+            .await
+            .expect("rename via vibex://session ref");
+        assert_eq!(renamed_uri["title"], "Release Checklist v2");
+
+        // 7. Archive (default archived=true) & restore (archived=false).
+        while events_rx.try_recv().is_ok() {}
+        let archived = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({
+                    "sessionId": empty_topic_sid.as_str()
+                }),
+            )
+            .await
+            .expect("archive side topic");
+        assert_eq!(archived["archived"], true);
+        assert!(archived["archivedAtMs"].as_i64().is_some());
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(BotEvent::BotUpdated { .. })
+        ));
+
+        let active_list = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicList,
+                serde_json::json!({}),
+            )
+            .await
+            .expect("list active topics");
+        assert!(
+            !active_list["topics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["sessionId"] == empty_topic_sid.as_str()),
+            "archived side topic must be hidden when includeArchived=false"
+        );
+
+        let all_list = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicList,
+                serde_json::json!({ "includeArchived": true }),
+            )
+            .await
+            .expect("list all topics including archived");
+        let archived_entry = all_list["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["sessionId"] == empty_topic_sid.as_str())
+            .expect("archived topic present when includeArchived=true");
+        assert!(archived_entry["archivedAtMs"].as_i64().is_some());
+
+        let restored = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({
+                    "sessionId": VibexUseRef::session(&empty_topic_sid).as_uri(),
+                    "archived": false
+                }),
+            )
+            .await
+            .expect("restore archived side topic");
+        assert_eq!(restored["archived"], false);
+        assert!(restored["archivedAtMs"].is_null());
+
+        let restored_list = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicList,
+                serde_json::json!({}),
+            )
+            .await
+            .expect("list after restore");
+        assert!(
+            restored_list["topics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["sessionId"] == empty_topic_sid.as_str()),
+            "restored topic must reappear in active list"
+        );
+
+        // 8. bots.home_session_id remains pinned to the original main session throughout.
+        let reloaded_bot = bots.get_bot(&bot.id).expect("reload bot");
+        assert_eq!(reloaded_bot.home_session_id, Some(home_sid));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_topic_mcp_enforces_home_only_authority_main_protection_and_ownership() {
+        use vibex_core::{VibexUseActor, VibexUseRef, VibexUseTool, VibexUseToolHost};
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            delivered,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+        let vibex_use = attach_vibex_use_for_bot(&bots);
+
+        let side_topic = bots
+            .create_direct_topic(&bot.id, Some("Side Topic".to_string()))
+            .await
+            .expect("create side topic");
+        let group_thread = bots
+            .service
+            .create_bot_thread(
+                &bot.id,
+                BotSessionKind::Thread,
+                Some("Bot Room".to_string()),
+                Some("bot_room:room-guard".to_string()),
+            )
+            .await
+            .expect("create group thread");
+        let other_bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Other Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: bot.default_runtime.clone(),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create second bot");
+        let other_topic = bots
+            .create_direct_topic(&other_bot.id, Some("Other Bot Topic".to_string()))
+            .await
+            .expect("create other bot topic");
+        let plain_session = bots
+            .service
+            .manager
+            .create_session(CreateAgentSessionRequest {
+                runtime: bot.default_runtime.clone().expect("default runtime"),
+                workspace_root: _home.path().to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Plain Session".to_string()),
+                safety: Some(bot.safety.clone()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: bot.tools.clone(),
+            })
+            .await
+            .expect("create plain session");
+
+        // Establish Owner provenance on home_sid and side_topic so rejections are purely
+        // due to session-role boundaries rather than missing authority.
+        bots.send_bot_message(
+            &bot.id,
+            Some(home_sid.clone()),
+            "Manage topics".to_string(),
+            Vec::new(),
+            "User",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("owner turn on home");
+        bots.send_bot_message(
+            &bot.id,
+            Some(side_topic.id.clone()),
+            "Hello from side topic".to_string(),
+            Vec::new(),
+            "User",
+            "desktop",
+            BotInputAuthority::Owner,
+        )
+        .await
+        .expect("owner turn on side topic");
+
+        let home_actor = VibexUseActor::new("bot-topic-mcp-test", home_sid.clone(), 1);
+        let side_actor = VibexUseActor::new("bot-topic-mcp-test", side_topic.id.clone(), 1);
+        let group_actor = VibexUseActor::new("bot-topic-mcp-test", group_thread.id.clone(), 1);
+        let plain_actor = VibexUseActor::new("bot-topic-mcp-test", plain_session.id.clone(), 1);
+
+        let all_calls = [
+            (VibexUseTool::BotTopicList, serde_json::json!({})),
+            (
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({ "title": "Unauthorized" }),
+            ),
+            (
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({ "sessionId": side_topic.id.as_str(), "title": "Nope" }),
+            ),
+            (
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": side_topic.id.as_str() }),
+            ),
+        ];
+
+        // 1. Side topic and group chat callers are denied with `bot_home_session_required`.
+        for (tool, args) in &all_calls {
+            let err = vibex_use
+                .call(side_actor.clone(), *tool, args.clone())
+                .await
+                .expect_err("side topic call must fail");
+            assert_eq!(err.code, "bot_home_session_required");
+
+            let err = vibex_use
+                .call(group_actor.clone(), *tool, args.clone())
+                .await
+                .expect_err("group thread call must fail");
+            assert_eq!(err.code, "bot_home_session_required");
+
+            let err = vibex_use
+                .call(plain_actor.clone(), *tool, args.clone())
+                .await
+                .expect_err("non-Bot session call must fail");
+            assert_eq!(err.code, "not_found_or_not_authorized");
+        }
+
+        // 2. Main home session under `authority = InfoOnly` rejects mutating topic tools.
+        {
+            let mut active = bots
+                .service
+                .active_turn_contexts
+                .lock()
+                .expect("active_turn_contexts lock");
+            active.entry(home_sid.clone()).or_default().push((
+                999_999,
+                ActiveBotTurnContext {
+                    authority: BotInputAuthority::InfoOnly,
+                    user_turn_text: Some("untrusted peer note".to_string()),
+                    noop_marked: false,
+                    productive_tool_calls: 0,
+                },
+            ));
+        }
+        // Read-only list remains allowed while mutating calls are denied.
+        vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicList,
+                serde_json::json!({}),
+            )
+            .await
+            .expect("read-only topic list allowed on info_only turn");
+        for (tool, args) in &all_calls[1..] {
+            let err = vibex_use
+                .call(home_actor.clone(), *tool, args.clone())
+                .await
+                .expect_err("info_only mutation must fail");
+            assert_eq!(err.code, "bot_authority_denied");
+        }
+        {
+            let mut active = bots
+                .service
+                .active_turn_contexts
+                .lock()
+                .expect("active_turn_contexts lock");
+            active.remove(&home_sid);
+        }
+
+        // 3. Pinned main topic cannot be archived (raw ID or vibex://session ref).
+        let err_raw = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": home_sid.as_str() }),
+            )
+            .await
+            .expect_err("archiving main topic by raw id must fail");
+        assert_eq!(err_raw.code, "bot_main_topic_protected");
+
+        let err_uri = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": VibexUseRef::session(&home_sid).as_uri() }),
+            )
+            .await
+            .expect_err("archiving main topic by ref must fail");
+        assert_eq!(err_uri.code, "bot_main_topic_protected");
+
+        // 4. Cross-Bot session and same-Bot non-direct thread are rejected.
+        let cross_rename = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({ "sessionId": other_topic.id.as_str(), "title": "Hijack" }),
+            )
+            .await
+            .expect_err("cross-bot rename must fail");
+        assert_eq!(cross_rename.code, "bot_session_not_owned");
+
+        let cross_archive = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": other_topic.id.as_str() }),
+            )
+            .await
+            .expect_err("cross-bot archive must fail");
+        assert_eq!(cross_archive.code, "bot_session_not_owned");
+
+        let thread_rename = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({ "sessionId": group_thread.id.as_str(), "title": "Nope" }),
+            )
+            .await
+            .expect_err("non-direct thread rename must fail");
+        assert_eq!(thread_rename.code, "bot_session_not_home");
+
+        let thread_archive = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": group_thread.id.as_str() }),
+            )
+            .await
+            .expect_err("non-direct thread archive must fail");
+        assert_eq!(thread_archive.code, "bot_session_not_home");
+
+        // 4b. Soft-deleted side topics are rejected with `session_deleted`.
+        let deleted_topic = bots
+            .create_direct_topic(&bot.id, Some("Deleted Side Topic".to_string()))
+            .await
+            .expect("create topic to soft-delete");
+        {
+            let conn = bots.service.open().expect("open db");
+            let now = unix_timestamp_ms();
+            conn.execute(
+                "UPDATE agent_sessions SET deleted_at_ms = ?2, updated_at_ms = ?2 WHERE session_id = ?1",
+                rusqlite::params![deleted_topic.id.as_str(), now],
+            )
+            .expect("soft-delete side topic");
+        }
+        let deleted_rename = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({ "sessionId": deleted_topic.id.as_str(), "title": "Zombie" }),
+            )
+            .await
+            .expect_err("soft-deleted side topic rename must fail");
+        assert_eq!(deleted_rename.code, "session_deleted");
+
+        let deleted_archive = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": deleted_topic.id.as_str() }),
+            )
+            .await
+            .expect_err("soft-deleted side topic archive must fail");
+        assert_eq!(deleted_archive.code, "session_deleted");
+
+        // 4c. Async kickoff failures leave a visible TimelinePayload::Error notice instead of
+        //     a silent empty topic, and early-failure fallback avoids duplicating error banners.
+        let failed_kickoff = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({
+                    "title": "Failing Kickoff",
+                    "initialPrompt": "__SIMULATE_KICKOFF_FAILURE__"
+                }),
+            )
+            .await
+            .expect("create topic with failing kickoff");
+        assert_eq!(failed_kickoff["started"], true);
+        let failed_kickoff_sid =
+            VibexSessionId::parse(failed_kickoff["sessionId"].as_str().expect("sessionId"))
+                .expect("parse failed kickoff session id");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_error = {
+                let conn = bots.service.open().expect("open db");
+                TimelineRepository::fetch_before(&conn, &failed_kickoff_sid, None, 16)
+                    .expect("fetch failed kickoff timeline")
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.payload, TimelinePayload::Error(_)))
+            };
+            if has_error {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for visible timeline error after failed kickoff"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let early_fail_topic = bots
+            .create_direct_topic(&bot.id, Some("Early Kickoff Failure".to_string()))
+            .await
+            .expect("create topic for early kickoff failure notice");
+        let mut events_rx = bots.subscribe_events();
+        bots.service.record_direct_topic_kickoff_failure(
+            &bot.id,
+            &early_fail_topic.id,
+            &VibexError::process("runtime_unavailable", "provider offline"),
+        );
+        // Calling a second time while the tail is already an Error must not duplicate the notice.
+        bots.service.record_direct_topic_kickoff_failure(
+            &bot.id,
+            &early_fail_topic.id,
+            &VibexError::process("runtime_unavailable", "provider offline"),
+        );
+        let early_items = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &early_fail_topic.id, None, 16)
+                .expect("fetch early failure timeline")
+                .items
+        };
+        let kickoff_errors: Vec<_> = early_items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                TimelinePayload::Error(err) => Some((item, err)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kickoff_errors.len(), 1);
+        assert_eq!(kickoff_errors[0].0.source, TimelineSource::System);
+        assert_eq!(
+            kickoff_errors[0].0.provider_correlation_id.as_deref(),
+            Some(BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID)
+        );
+        assert_eq!(
+            kickoff_errors[0].1.code,
+            BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE
+        );
+        assert_eq!(
+            kickoff_errors[0].1.message,
+            "Initial prompt failed to start: provider offline"
+        );
+        assert!(kickoff_errors[0].1.recoverable);
+        let mut saw_bot_updated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BotEvent::BotUpdated { bot: updated } if updated.id == bot.id) {
+                saw_bot_updated = true;
+            }
+        }
+        assert!(
+            saw_bot_updated,
+            "kickoff failure notice must emit BotEvent::BotUpdated"
+        );
+
+        // 5. Paused Bot creates topic but skips automated initialPrompt kickoff.
+        bots.pause_bot(&bot.id).await.expect("pause bot");
+        let paused_created = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({
+                    "title": "Paused Kickoff",
+                    "initialPrompt": "Should not dispatch while paused."
+                }),
+            )
+            .await
+            .expect("create topic while paused");
+        assert_eq!(paused_created["started"], false);
+        assert_eq!(paused_created["startSkippedReason"], "bot_paused");
+        let paused_sid =
+            VibexSessionId::parse(paused_created["sessionId"].as_str().expect("sessionId"))
+                .expect("parse paused topic id");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(sid, _)| sid == &paused_sid),
+            "paused bot must not dispatch automated initialPrompt"
+        );
+
+        // 6. Archived Bot rejects all direct-topic MCP calls.
+        {
+            let mut archived = bots.get_bot(&bot.id).expect("load bot");
+            archived.archived_at_ms = Some(unix_timestamp_ms());
+            let conn = bots.service.open().expect("open db");
+            BotRepository::update(&conn, &archived).expect("archive bot");
+        }
+        for (tool, args) in &all_calls {
+            let err = vibex_use
+                .call(home_actor.clone(), *tool, args.clone())
+                .await
+                .expect_err("archived bot call must fail");
+            assert_eq!(err.code, "bot_archived");
+        }
+
+        // bots.home_session_id never changed.
+        assert_eq!(
+            bots.get_bot(&bot.id).expect("reload bot").home_session_id,
+            Some(home_sid)
+        );
     }
 
     #[tokio::test]

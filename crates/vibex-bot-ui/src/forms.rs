@@ -199,6 +199,62 @@ pub(crate) fn humanize_tool_activity(
         } else {
             locale.tr("Set up PR monitoring", "已开启 PR 盯盘", "已開啟 PR 追蹤")
         }
+    } else if lower.contains("bot_topic_list") {
+        if running {
+            locale.tr(
+                "Checking your direct topics…",
+                "正在查看直聊话题列表…",
+                "正在檢視直聊話題清單…",
+            )
+        } else {
+            locale.tr(
+                "Checked direct topics",
+                "已查看直聊话题列表",
+                "已檢視直聊話題清單",
+            )
+        }
+    } else if lower.contains("bot_topic_create") {
+        if running {
+            locale.tr(
+                "Opening a parallel side topic…",
+                "正在新开一个并行旁聊…",
+                "正在新開一個並行旁聊…",
+            )
+        } else {
+            locale.tr(
+                "Opened a parallel side topic",
+                "已新开并行旁聊",
+                "已新開並行旁聊",
+            )
+        }
+    } else if lower.contains("bot_topic_rename") {
+        if running {
+            locale.tr(
+                "Renaming a direct topic…",
+                "正在重命名直聊话题…",
+                "正在重新命名直聊話題…",
+            )
+        } else {
+            locale.tr(
+                "Renamed direct topic",
+                "已重命名直聊话题",
+                "已重新命名直聊話題",
+            )
+        }
+    } else if lower.contains("bot_topic_archive") {
+        if running {
+            locale.tr(
+                "Updating side topic archive status…",
+                "正在更新旁聊归档状态…",
+                "正在更新旁聊封存狀態…",
+            )
+        } else {
+            locale.tr(
+                "Updated side topic archive status",
+                "已更新旁聊归档状态",
+                "已更新旁聊封存狀態",
+            )
+        }
     } else if lower.starts_with("browser_") || lower.contains("_browser_") {
         if running {
             locale.tr(
@@ -2839,6 +2895,30 @@ mod tests {
             humanize_tool_activity("vibex_bot_update_avatar", "", false, BotSpaceLocale::En)
                 .expect("avatar label");
         assert!(avatar.contains("3D avatar"));
+
+        let topic_list =
+            humanize_tool_activity("vibex_bot_topic_list", "", true, BotSpaceLocale::En)
+                .expect("topic list label");
+        assert!(topic_list.contains("direct topics"));
+
+        let topic_create = humanize_tool_activity(
+            "Agent-delegation_vibex_bot_topic_create",
+            "",
+            false,
+            BotSpaceLocale::En,
+        )
+        .expect("topic create label");
+        assert!(topic_create.contains("side topic"));
+
+        let topic_rename =
+            humanize_tool_activity("vibex_bot_topic_rename", "", false, BotSpaceLocale::En)
+                .expect("topic rename label");
+        assert!(topic_rename.contains("Renamed"));
+
+        let topic_archive =
+            humanize_tool_activity("vibex_bot_topic_archive", "", false, BotSpaceLocale::En)
+                .expect("topic archive label");
+        assert!(topic_archive.contains("archive"));
     }
 
     #[test]
