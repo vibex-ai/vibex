@@ -14043,6 +14043,9 @@ mod tests {
             serde_json::from_value(started.payload.expect("export starts")["transfer"].clone())
                 .unwrap();
         let transfer_request = serde_json::json!({ "transferId": transfer.transfer_id });
+        // Every poll is audited (authentication and permission), so poll
+        // slowly enough that the rows below stay in the listed window even
+        // when packing is slow on a loaded runner.
         let mut ready = None;
         for _ in 0..600 {
             let polled = call(
@@ -14057,7 +14060,7 @@ mod tests {
                 ready = Some(status);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         let ready = ready.expect("the export finishes packing");
         assert_eq!(ready.state, ProjectPortExportState::Ready, "{ready:?}");
@@ -14137,7 +14140,7 @@ mod tests {
             &conn,
             &RemoteAuditListRequest {
                 device_id: Some(admin.device_id.clone()),
-                limit: Some(100),
+                limit: Some(500),
             },
         )
         .unwrap();
