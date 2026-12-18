@@ -56,6 +56,13 @@ fn apply_preset_to_form(preset: &ProviderPresetView, local: ProvidersLocalState)
         preset_display_name: Some(preset.display_name.clone()),
         region_id: None,
         display_name: preset.display_name.clone(),
+        category: match preset.category {
+            PresetCategoryKind::Vendor => "vendor",
+            PresetCategoryKind::Relay => "relay",
+            PresetCategoryKind::Local => "local",
+            PresetCategoryKind::UserDefined => "",
+        }
+        .to_string(),
         note: preset.plan_note.clone().unwrap_or_default(),
         website: preset.website.clone().unwrap_or_default(),
         wire_api: preset.wire_api,
@@ -428,14 +435,23 @@ fn render_preset_tile(
     );
     let preset_click = preset.clone();
 
-    // Badges (separate from categories): Template / No Key / Plan / Region / Local / Official
+    // Spec (provider-workbench.md): each source tile carries one derived badge
+    // (Template / Plan / Region / Local / Official) instead of stacking chips.
     let mut badges = view().flex_row().items_center().flex_wrap().gap(px(4.0));
     if preset.is_user_defined {
         badges = badges.child(status_badge(
             locale.tr("Template", "模板", "範本"),
             theme.info,
         ));
-    } else if preset.category == PresetCategoryKind::Local {
+    } else if preset.plan_note.is_some() {
+        badges = badges.child(muted_pill(locale.tr("Plan", "套餐", "方案"), false, theme));
+    } else if !preset.regions.is_empty() {
+        badges = badges.child(muted_pill(
+            locale.tr("Region", "多区域", "多區域"),
+            false,
+            theme,
+        ));
+    } else if preset.category == PresetCategoryKind::Local || preset.no_key {
         badges = badges.child(status_badge(
             locale.tr("Local", "本地", "本機"),
             theme.success,
@@ -443,23 +459,6 @@ fn render_preset_tile(
     } else {
         badges = badges.child(muted_pill(
             locale.tr("Official", "官方", "官方"),
-            false,
-            theme,
-        ));
-    }
-    if preset.no_key {
-        badges = badges.child(muted_pill(
-            locale.tr("No Key", "免密钥", "免金鑰"),
-            false,
-            theme,
-        ));
-    }
-    if preset.plan_note.is_some() {
-        badges = badges.child(muted_pill(locale.tr("Plan", "套餐", "方案"), false, theme));
-    }
-    if !preset.regions.is_empty() {
-        badges = badges.child(muted_pill(
-            locale.tr("Region", "多区域", "多區域"),
             false,
             theme,
         ));

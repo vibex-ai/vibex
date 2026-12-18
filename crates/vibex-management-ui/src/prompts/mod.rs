@@ -496,15 +496,17 @@ pub fn render_prompts_detail(
         .items_center()
         .justify_end()
         .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            busy,
-            false,
-            32.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::NewPrompt),
-        ))
+        .children(is_editing.then(|| {
+            secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy,
+                false,
+                32.0,
+                theme,
+                move || b_cancel.send(ManagementCommand::NewPrompt),
+            )
+        }))
         .child(primary_btn(
             if is_editing {
                 locale.tr("Save", "保存", "儲存")

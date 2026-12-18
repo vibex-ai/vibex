@@ -583,7 +583,8 @@ pub fn render_gateway_routing_tab(
         }
     }
 
-    // Footer: 7-day privacy copy + Load older + Clear
+    // Footer: 7-day privacy copy + Load older + Clear (only when unfiltered per spec)
+    let is_filtered = !query.is_empty() || outcome_filter != RouteRequestOutcomeFilter::All;
     let b_older = bridge.clone();
     let table_footer = view()
         .w_full()
@@ -622,17 +623,19 @@ pub fn render_gateway_routing_tab(
                         },
                     ))
                 })
-                .child(danger_btn(
-                    locale.tr("Clear", "清空记录", "清空記錄"),
-                    Some(icons::trash()),
-                    false,
-                    busy || live.requests.is_empty(),
-                    26.0,
-                    theme,
-                    move || {
-                        confirm_modal.set(Some(ConfirmModalState::ClearGatewayRequests));
-                    },
-                )),
+                .when(!is_filtered, |el| {
+                    el.child(danger_btn(
+                        locale.tr("Clear", "清空记录", "清空記錄"),
+                        Some(icons::trash()),
+                        false,
+                        busy || live.requests.is_empty(),
+                        26.0,
+                        theme,
+                        move || {
+                            confirm_modal.set(Some(ConfirmModalState::ClearGatewayRequests));
+                        },
+                    ))
+                }),
         );
 
     let shown_badge = muted_pill(

@@ -244,17 +244,14 @@ fn render_skills_market_catalog(
                 .skills
                 .iter()
                 .any(|s| s.source_uri.as_deref() == Some(origin.as_str()));
-            let summary = entry
-                .summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    skills
-                        .market_summaries
-                        .get(&entry.id)
-                        .map(String::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                });
+            let summary = match entry.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(text) => SkillSummaryState::Loaded(text),
+                None => match skills.market_summaries.get(&entry.id) {
+                    Some(s) if !s.trim().is_empty() => SkillSummaryState::Loaded(s.as_str()),
+                    Some(_) => SkillSummaryState::Empty,
+                    None => SkillSummaryState::Loading,
+                },
+            };
             let icon_uri = entry
                 .icon_url
                 .as_deref()
@@ -328,9 +325,15 @@ fn render_skills_market_catalog(
         .into_element()
 }
 
+enum SkillSummaryState<'a> {
+    Loaded(&'a str),
+    Loading,
+    Empty,
+}
+
 fn render_skill_market_card(
     entry: &SkillMarketEntry,
-    summary: Option<&str>,
+    summary: SkillSummaryState<'_>,
     installed: bool,
     icon_uri: Option<&str>,
     locale: NshLocale,
@@ -361,7 +364,8 @@ fn render_skill_market_card(
             locale.tr("Installed", "已安装", "已安裝"),
             theme.success,
         ));
-    } else if entry.official {
+    }
+    if entry.official {
         title_row = title_row.child(status_badge(
             locale.tr("Official", "官方", "官方"),
             theme.info,
@@ -383,13 +387,43 @@ fn render_skill_market_card(
         entry.source.clone()
     };
 
-    let desc_text = summary.unwrap_or_else(|| {
-        locale.tr(
-            "No description published",
-            "发布者未提供简介",
-            "發布者未提供簡介",
-        )
-    });
+    let desc_el = match summary {
+        SkillSummaryState::Loaded(s) => view()
+            .w_full()
+            .max_h(px(35.0))
+            .overflow_hidden()
+            .child(
+                text(s.to_string())
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(theme.fg_secondary),
+            )
+            .into_element(),
+        SkillSummaryState::Loading => view()
+            .w_full()
+            .h(px(35.0))
+            .flex_col()
+            .justify_center()
+            .gap(px(5.0))
+            .child(skeleton_bar(Some(210.0), 11.0, theme))
+            .child(skeleton_bar(Some(140.0), 11.0, theme))
+            .into_element(),
+        SkillSummaryState::Empty => view()
+            .w_full()
+            .max_h(px(35.0))
+            .overflow_hidden()
+            .child(
+                text(locale.tr(
+                    "No description published",
+                    "发布者未提供简介",
+                    "發布者未提供簡介",
+                ))
+                .text_size(px(12.0))
+                .line_height(px(17.5))
+                .text_color(theme.fg_muted),
+            )
+            .into_element(),
+    };
 
     let mut card_body = view()
         .w_full()
@@ -417,18 +451,7 @@ fn render_skill_market_card(
                         ),
                 ),
         )
-        .child(
-            view().w_full().max_h(px(35.0)).overflow_hidden().child(
-                text(desc_text.to_string())
-                    .text_size(px(12.0))
-                    .line_height(px(17.5))
-                    .text_color(if summary.is_some() {
-                        theme.fg_secondary
-                    } else {
-                        theme.fg_muted
-                    }),
-            ),
-        );
+        .child(desc_el);
 
     if !entry.slug.trim().is_empty() {
         card_body = card_body.child(
@@ -701,15 +724,34 @@ fn render_skill_install_review(
         );
         items
     } else {
+        let retry_id = target.id.clone();
+        let b_retry = bridge.clone();
+        let err_msg = skills.market_error.clone().unwrap_or_else(|| {
+            locale
+                .tr(
+                    "The Skill text could not be loaded.",
+                    "无法读取该 Skill 的正文内容。",
+                    "無法讀取該 Skill 的正文內容。",
+                )
+                .to_string()
+        });
         vec![callout_banner(
             icons::alert_triangle(),
-            locale.tr(
-                "The Skill text could not be loaded.",
-                "无法读取该 Skill 的正文内容。",
-                "無法讀取該 Skill 的正文內容。",
-            ),
+            err_msg,
             theme.danger,
-            None,
+            Some(secondary_btn(
+                locale.tr("Retry", "重试", "重試"),
+                Some(icons::refresh()),
+                busy,
+                true,
+                26.0,
+                theme,
+                move || {
+                    b_retry.send(ManagementCommand::BeginSkillMarketInstall {
+                        entry_id: retry_id.clone(),
+                    });
+                },
+            )),
             theme,
         )]
     };

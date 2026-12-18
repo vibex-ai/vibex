@@ -161,34 +161,39 @@ impl ManagementCenter {
             })
             .collect();
 
-        let recommended_route_groups: Vec<RecommendedRouteGroupView> = self
-            .recommended_route_groups()
-            .into_iter()
-            .map(|item| {
-                let member_summaries: Vec<String> = item
-                    .members
-                    .iter()
-                    .map(|m| {
-                        let pname = self.workspace_provider_label(&m.provider_profile_id, None);
-                        format!("{pname} / {}", m.model_id)
-                    })
-                    .collect();
-                let count = member_summaries.len().to_string();
-                let reason = locale.tr_fmt(
-                    "{n} providers serve this model",
-                    "{n} 个供应商均提供此模型",
-                    "{n} 個供應商均提供此模型",
-                    &[("n", count)],
-                );
-                RecommendedRouteGroupView {
-                    key: item.model_id.clone(),
-                    display_name: item.model_id,
-                    reason,
-                    strategy: vibex_core::RouteStrategy::Ordered,
-                    member_summaries,
-                }
-            })
-            .collect();
+        let recommended_route_groups: Vec<RecommendedRouteGroupView> = if self
+            .route_group_recommendations_dismissed
+        {
+            Vec::new()
+        } else {
+            self.recommended_route_groups()
+                .into_iter()
+                .map(|item| {
+                    let member_summaries: Vec<String> = item
+                        .members
+                        .iter()
+                        .map(|m| {
+                            let pname = self.workspace_provider_label(&m.provider_profile_id, None);
+                            format!("{pname} / {}", m.model_id)
+                        })
+                        .collect();
+                    let count = member_summaries.len().to_string();
+                    let reason = locale.tr_fmt(
+                        "{n} providers serve this model",
+                        "{n} 个供应商均提供此模型",
+                        "{n} 個供應商均提供此模型",
+                        &[("n", count)],
+                    );
+                    RecommendedRouteGroupView {
+                        key: item.model_id.clone(),
+                        display_name: item.model_id,
+                        reason,
+                        strategy: vibex_core::RouteStrategy::Ordered,
+                        member_summaries,
+                    }
+                })
+                .collect()
+        };
 
         let catalog_footer = self.build_catalog_footer(locale);
 
@@ -261,8 +266,8 @@ impl ManagementCenter {
             selected_route_group,
             gateway_detail,
             model_import_modal: self.nsh.model_import_modal.clone(),
-            error: self.error.clone(),
-            notice: self.notice.clone(),
+            error: self.effective_error(),
+            notice: self.effective_notice(),
         }
     }
 
@@ -363,7 +368,7 @@ impl ManagementCenter {
     fn build_catalog_footer(&self, locale: NshLocale) -> ModelCatalogFooterView {
         let refreshing = matches!(
             &self.mutation,
-            Some(ManagementMutation::ProviderProbe(action)) if action == "refresh-catalog"
+            Some(ManagementMutation::ProviderProbe(action)) if action == "models-catalog-refresh"
         );
         let (availability, summary_label) = match self.catalog_status.as_ref() {
             Some(status) => {
@@ -611,7 +616,7 @@ impl ManagementCenter {
                 let model_wire = model
                     .metadata
                     .iter()
-                    .find(|m| m.key == "wire_protocol_id")
+                    .find(|m| m.key == "wireApi" || m.key == "wire_protocol_id")
                     .and_then(|m| ProviderModelWireApi::from_wire_protocol_id(&m.value));
                 let effective_wire_api = model_wire.unwrap_or(default_wire);
                 let reasoning_efforts = model
@@ -619,6 +624,12 @@ impl ManagementCenter {
                     .reasoning_efforts
                     .as_ref()
                     .map(|re| re.declared_levels().map(|(level, _)| level).collect())
+                    .unwrap_or_default();
+                let reasoning_efforts_text = model
+                    .capabilities
+                    .reasoning_efforts
+                    .as_ref()
+                    .map(ToString::to_string)
                     .unwrap_or_default();
                 let active_suggestion = self
                     .provider_model_edit_id
@@ -710,8 +721,9 @@ impl ManagementCenter {
                     is_default: profile.default_model_id.as_deref() == Some(model.id.as_str()),
                     wire_api: model_wire,
                     effective_wire_api,
-                    reasoning: model.capabilities.reasoning.unwrap_or(false),
+                    reasoning: model.capabilities.reasoning,
                     reasoning_efforts,
+                    reasoning_efforts_text,
                     catalog_suggested_efforts,
                     supports_image: model.capabilities.image_input,
                     supports_pdf: model.capabilities.pdf_input,
@@ -736,7 +748,8 @@ impl ManagementCenter {
 
         let probing_endpoints = matches!(
             &self.mutation,
-            Some(ManagementMutation::ProviderProbe(action)) if action == "probe-endpoints"
+            Some(ManagementMutation::ProviderProbe(action))
+                if action == &format!("endpoint-probe:{pid}")
         );
         let current_api_url = primary_api_endpoint(profile);
         let endpoint_probes: Vec<ProviderEndpointProbeView> =
@@ -758,16 +771,17 @@ impl ManagementCenter {
                 Vec::new()
             };
 
-        let overrides_json =
-            serde_json::to_string_pretty(&profile.metadata).unwrap_or_else(|_| "{}".to_string());
+        let overrides_json = serialize_provider_overrides_json(&profile.metadata);
 
         let testing = matches!(
             &self.mutation,
-            Some(ManagementMutation::ProviderProbe(action)) if action.starts_with("test")
+            Some(ManagementMutation::ProviderProbe(action))
+                if action == &format!("shared-test:{pid}")
         );
         let fetching_models = matches!(
             &self.mutation,
-            Some(ManagementMutation::ProviderProbe(action)) if action.starts_with("fetch")
+            Some(ManagementMutation::ProviderProbe(action))
+                if action == &format!("shared-models:{pid}")
         );
 
         let allow_insecure_tls_locked = provider_tls_override_locked(
@@ -1010,12 +1024,12 @@ impl ManagementCenter {
         let testing = matches!(
             &self.mutation,
             Some(ManagementMutation::ProviderProbe(action))
-                if action == &format!("test-key:{key_id}")
+                if action == &format!("key-test:{key_id}")
         );
         let proxy_testing = matches!(
             &self.mutation,
             Some(ManagementMutation::ProviderProbe(action))
-                if action == &format!("test-proxy:{key_id}")
+                if action == &format!("key-proxy-test:{key_id}")
         );
 
         let has_value = super::provider_credential_has_value(cred);
@@ -1724,6 +1738,11 @@ fn preset_to_form_seed(preset: &ProviderPreset) -> ProviderFormSeed {
         preset_display_name: Some(preset.display_name.clone()),
         region_id,
         display_name: preset.display_name.clone(),
+        category: preset
+            .category
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| if preset.no_key { "local" } else { "vendor" }.to_string()),
         note: String::new(),
         website: preset.website.clone().unwrap_or_default(),
         wire_api,
@@ -1778,16 +1797,13 @@ fn profile_to_form_seed(profile: &ModelProviderProfile) -> ProviderFormSeed {
     };
     let mut headers_map = serde_json::Map::new();
     for h in &profile.headers {
+        // SecretReference headers are preserved directly on save by
+        // `nsh_save_provider_form`; omitting them here avoids turning redacted
+        // hints into duplicate literal headers.
         let value_str = match &h.value {
             ModelProviderHeaderValue::NonSecretLiteral(v) => v.clone(),
             ModelProviderHeaderValue::DynamicVariable(var) => format!("${{{}}}", var.id()),
-            ModelProviderHeaderValue::SecretReference(_) => {
-                if h.redacted_hint.is_empty() {
-                    "••••".to_string()
-                } else {
-                    h.redacted_hint.clone()
-                }
-            }
+            ModelProviderHeaderValue::SecretReference(_) => continue,
         };
         headers_map.insert(h.name.clone(), serde_json::Value::String(value_str));
     }
@@ -1802,6 +1818,7 @@ fn profile_to_form_seed(profile: &ModelProviderProfile) -> ProviderFormSeed {
         preset_display_name: None,
         region_id: None,
         display_name: profile.display_name.clone(),
+        category: profile.metadata.category.clone().unwrap_or_default(),
         note: profile.metadata.note.clone().unwrap_or_default(),
         website: profile.metadata.website_url.clone().unwrap_or_default(),
         wire_api,
@@ -1824,6 +1841,52 @@ fn profile_to_form_seed(profile: &ModelProviderProfile) -> ProviderFormSeed {
             .map(|m| m.id.clone())
             .collect(),
         create_default_model: profile.default_model_id.clone().unwrap_or_default(),
+    }
+}
+
+/// Serialize only the 8 editable Advanced Overrides fields into the exact JSON
+/// shape expected by `nsh_save_provider_overrides_json`, including mapping
+/// `modelAliases` as a `{ "alias": "upstream" }` object rather than an array.
+pub(super) fn serialize_provider_overrides_json(
+    metadata: &vibex_core::ModelProviderMetadata,
+) -> String {
+    let mut map = serde_json::Map::new();
+    if let Some(mode) = metadata.auth_header_mode.as_deref() {
+        map.insert("authHeaderMode".to_string(), serde_json::json!(mode));
+    }
+    if let Some(mode) = metadata.user_agent_mode.as_deref() {
+        map.insert("userAgentMode".to_string(), serde_json::json!(mode));
+    }
+    if metadata.tls_accept_invalid {
+        map.insert("tlsAcceptInvalid".to_string(), serde_json::json!(true));
+    }
+    if let Some(ms) = metadata.connect_timeout_ms {
+        map.insert("connectTimeoutMs".to_string(), serde_json::json!(ms));
+    }
+    if let Some(ms) = metadata.request_timeout_ms {
+        map.insert("requestTimeoutMs".to_string(), serde_json::json!(ms));
+    }
+    if let Some(ms) = metadata.stream_idle_timeout_ms {
+        map.insert("streamIdleTimeoutMs".to_string(), serde_json::json!(ms));
+    }
+    if metadata.auto_refresh_models {
+        map.insert("autoRefreshModels".to_string(), serde_json::json!(true));
+    }
+    if !metadata.model_aliases.is_empty() {
+        let mut aliases = serde_json::Map::new();
+        for entry in &metadata.model_aliases {
+            aliases.insert(entry.alias.clone(), serde_json::json!(entry.upstream));
+        }
+        map.insert(
+            "modelAliases".to_string(),
+            serde_json::Value::Object(aliases),
+        );
+    }
+    if map.is_empty() {
+        "{}".to_string()
+    } else {
+        serde_json::to_string_pretty(&serde_json::Value::Object(map))
+            .unwrap_or_else(|_| "{}".to_string())
     }
 }
 
@@ -1905,5 +1968,43 @@ fn parse_reasoning_effort(raw: &str) -> Option<ProviderReasoningEffortLevel> {
         "xhigh" | "extra_high" => Some(ProviderReasoningEffortLevel::Xhigh),
         "max" => Some(ProviderReasoningEffortLevel::Max),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialize_provider_overrides_json_projects_eight_fields_and_object_aliases() {
+        let mut metadata = vibex_core::ModelProviderMetadata::default();
+        metadata.auth_header_mode = Some("x-api-key".into());
+        metadata.user_agent_mode = Some("custom".into());
+        metadata.tls_accept_invalid = true;
+        metadata.connect_timeout_ms = Some(5000);
+        metadata.request_timeout_ms = Some(60000);
+        metadata.stream_idle_timeout_ms = Some(30000);
+        metadata.auto_refresh_models = true;
+        metadata.model_aliases = vec![vibex_core::ProviderModelAlias {
+            alias: "fast".into(),
+            upstream: "gpt-4o-mini".into(),
+        }];
+        // Unrelated metadata fields must not leak into overrides JSON.
+        metadata.note = Some("internal note".into());
+        metadata.catalog_id = Some("openai".into());
+
+        let json = serialize_provider_overrides_json(&metadata);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid overrides JSON");
+        assert_eq!(value["authHeaderMode"], "x-api-key");
+        assert_eq!(value["userAgentMode"], "custom");
+        assert_eq!(value["tlsAcceptInvalid"], true);
+        assert_eq!(value["connectTimeoutMs"], 5000);
+        assert_eq!(value["requestTimeoutMs"], 60000);
+        assert_eq!(value["streamIdleTimeoutMs"], 30000);
+        assert_eq!(value["autoRefreshModels"], true);
+        assert_eq!(value["modelAliases"]["fast"], "gpt-4o-mini");
+        assert!(value.get("note").is_none());
+        assert!(value.get("catalogId").is_none());
+        assert!(value.get("catalog_id").is_none());
     }
 }

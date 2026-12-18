@@ -10,6 +10,7 @@ description = "Borderless Native Shell (nsh) Config Center UI for Vibex."
 [dependencies]
 nsh-base.workspace = true
 nsh-core.workspace = true
+serde_json.workspace = true
 vibex-brands = { path = "../vibex-brands" }
 vibex-core = { path = "../core" }
 vibex-desktop-model = { path = "../desktop-model" }

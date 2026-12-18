@@ -11050,6 +11050,7 @@ version = "0.1.17"
 dependencies = [
  "nsh-base",
  "nsh-core",
+ "serde_json",
  "vibex-brands",
  "vibex-core",
  "vibex-desktop-model",

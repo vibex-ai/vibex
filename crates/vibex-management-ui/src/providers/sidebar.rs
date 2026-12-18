@@ -829,10 +829,9 @@ fn render_batch_bar(
     let sel_r = local.selected_route_ids.get();
     let selected_count = sel_p.len() + sel_r.len();
 
-    let all_selected = !visible_provider_ids.is_empty()
-        || !visible_route_ids.is_empty()
-            && visible_provider_ids.iter().all(|id| sel_p.contains(id))
-            && visible_route_ids.iter().all(|id| sel_r.contains(id));
+    let all_selected = (!visible_provider_ids.is_empty() || !visible_route_ids.is_empty())
+        && visible_provider_ids.iter().all(|id| sel_p.contains(id))
+        && visible_route_ids.iter().all(|id| sel_r.contains(id));
 
     let p_vec: Vec<String> = sel_p.iter().cloned().collect();
     let r_vec: Vec<String> = sel_r.iter().cloned().collect();

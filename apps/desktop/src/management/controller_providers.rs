@@ -156,7 +156,18 @@ impl ManagementCenter {
 
             // ── Sidebar Global Commands ──────────────────────────────────
             ManagementCommand::ImportSharedProviders => {
-                self.import_shared_providers(Vec::new(), None, cx);
+                let importable_agents: Vec<String> = self
+                    .snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.added
+                            && vibex_core::is_user_visible_agent(&agent.id)
+                            && vibex_core::supports_native_provider_import(&agent.id)
+                    })
+                    .map(|agent| agent.id.as_str().to_string())
+                    .collect();
+                self.import_shared_providers(importable_agents, None, cx);
                 self.open_native_import_modal(cx);
             }
             ManagementCommand::CloseNativeImportModal => {
@@ -198,13 +209,13 @@ impl ManagementCenter {
             ManagementCommand::FetchDraftProviderModels {
                 wire_api,
                 base_url,
-                models_url: _,
+                models_url,
                 api_key,
                 proxy_url: _,
                 direct_connect: _,
                 headers_json: _,
             } => {
-                self.nsh_fetch_draft_provider_models(wire_api, base_url, api_key, cx);
+                self.nsh_fetch_draft_provider_models(wire_api, base_url, models_url, api_key, cx);
             }
             ManagementCommand::SaveProviderForm(submit) => {
                 self.nsh_save_provider_form(*submit, cx);
@@ -909,13 +920,21 @@ impl ManagementCenter {
         &mut self,
         wire_api: ProviderModelWireApi,
         base_url: String,
+        models_url: Option<String>,
         api_key: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let base_url = base_url.trim().to_string();
+        let base_url = {
+            let primary = base_url.trim();
+            if primary.is_empty() {
+                models_url.as_deref().unwrap_or_default().trim().to_string()
+            } else {
+                primary.to_string()
+            }
+        };
         if base_url.is_empty() {
             return;
         }
@@ -926,10 +945,15 @@ impl ManagementCenter {
         else {
             return;
         };
-        let provider_options = with_provider_option(
+        let mut provider_options = with_provider_option(
             ProviderOptions::empty(),
             "wireApi",
             Some(wire_api.wire_protocol_id().to_string()),
+        );
+        provider_options = with_provider_option(
+            provider_options,
+            &wire_api.protocol_base_url_option_key(),
+            Some(base_url.clone()),
         );
         self.nsh.create_fetching_models = true;
         self.nsh.create_fetch_generation = self.nsh.create_fetch_generation.wrapping_add(1);
@@ -965,8 +989,13 @@ impl ManagementCenter {
                     return;
                 }
                 this.nsh.create_fetching_models = false;
-                if let Ok(models) = outcome {
-                    this.nsh.create_fetched_models = models;
+                match outcome {
+                    Ok(models) => {
+                        this.nsh.create_fetched_models = models;
+                    }
+                    Err(err) => {
+                        this.error = Some(format!("{}: {}", err.code, err.message));
+                    }
                 }
                 cx.notify();
             });
@@ -1094,6 +1123,7 @@ impl ManagementCenter {
         let website_url = non_empty_trimmed(&submit.website);
         let catalog_id = non_empty_trimmed(&submit.catalog_id);
         let icon = non_empty_trimmed(&submit.icon);
+        let submitted_category = non_empty_trimmed(&submit.category);
 
         if let Some(editing_id) = submit.profile_id {
             let Ok(parsed_id) = ModelProviderProfileId::parse(editing_id) else {
@@ -1119,6 +1149,7 @@ impl ManagementCenter {
             profile.metadata.website_url = website_url;
             profile.metadata.catalog_id = catalog_id;
             profile.metadata.icon = icon;
+            profile.metadata.category = submitted_category;
             profile.metadata.only_through_route_groups = submit.route_groups_only;
             // Re-enforce TLS lock if catalog_id became catalogued non-local.
             if provider_tls_override_locked(
@@ -1181,7 +1212,8 @@ impl ManagementCenter {
             .as_ref()
             .filter(|p| !p.is_user_defined())
             .map(|p| p.id.clone());
-        let category = preset.as_ref().map(|p| self.provider_preset_record_kind(p));
+        let category = submitted_category
+            .or_else(|| preset.as_ref().map(|p| self.provider_preset_record_kind(p)));
 
         let metadata = ModelProviderMetadata {
             note,
@@ -1469,7 +1501,7 @@ impl ManagementCenter {
         }
     }
 
-    fn try_unbind_model_source(
+    pub(super) fn try_unbind_model_source(
         &mut self,
         agent_id: AgentId,
         source: UnbindModelSource,
@@ -1536,6 +1568,19 @@ impl ManagementCenter {
             .filter(|a| self.resolved_agent_default_source(a.as_str()).is_some())
             .map(|a| a.as_str().to_string())
             .collect();
+        let sole_source_agents: BTreeSet<String> = if !bound {
+            agents
+                .iter()
+                .filter(|a| {
+                    existing_bindings.contains_key(a.as_str())
+                        && self.count_agent_model_sources(a.as_str()) <= 1
+                })
+                .map(|a| a.as_str().to_string())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let kept_sole_count = sole_source_agents.len();
 
         self.mutation = Some(ManagementMutation::Gateway);
         self.error = None;
@@ -1558,7 +1603,10 @@ impl ManagementCenter {
                                 },
                             ))
                             .await;
-                    } else if !bound && let Some(bound_legacy) = already {
+                    } else if !bound
+                        && !sole_source_agents.contains(agent_id.as_str())
+                        && let Some(bound_legacy) = already
+                    {
                         let _ = backend
                             .management()
                             .delete_agent_model_provider_profile(MutationRequest::new(
@@ -1577,6 +1625,18 @@ impl ManagementCenter {
                 this.mutation = None;
                 if let Err(err) = outcome {
                     this.error = Some(format!("{}: {}", err.code, err.message));
+                } else if kept_sole_count > 0 {
+                    this.notice = Some(match locale::current_locale() {
+                        ResolvedLocale::ZhCn => {
+                            format!("已保留 {kept_sole_count} 个仅剩此唯一来源的 Agent 绑定")
+                        }
+                        ResolvedLocale::ZhTw => {
+                            format!("已保留 {kept_sole_count} 個僅剩此唯一來源的 Agent 綁定")
+                        }
+                        _ => format!(
+                            "Kept {kept_sole_count} Agent(s) where this is the only model source"
+                        ),
+                    });
                 }
                 cx.notify();
                 this.refresh(cx);
@@ -1612,6 +1672,19 @@ impl ManagementCenter {
             .filter(|a| self.resolved_agent_default_source(a.as_str()).is_some())
             .map(|a| a.as_str().to_string())
             .collect();
+        let sole_source_agents: BTreeSet<String> = if !bound {
+            agents
+                .iter()
+                .filter(|a| {
+                    currently_bound.contains(a.as_str())
+                        && self.count_agent_model_sources(a.as_str()) <= 1
+                })
+                .map(|a| a.as_str().to_string())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let kept_sole_count = sole_source_agents.len();
 
         self.mutation = Some(ManagementMutation::Gateway);
         self.error = None;
@@ -1633,7 +1706,8 @@ impl ManagementCenter {
                                 },
                             ))
                             .await;
-                    } else if !bound && is_bound {
+                    } else if !bound && is_bound && !sole_source_agents.contains(agent_id.as_str())
+                    {
                         let _ = backend
                             .management()
                             .unbind_agent_model_route(MutationRequest::new(
@@ -1652,6 +1726,18 @@ impl ManagementCenter {
                 this.mutation = None;
                 if let Err(err) = outcome {
                     this.error = Some(format!("{}: {}", err.code, err.message));
+                } else if kept_sole_count > 0 {
+                    this.notice = Some(match locale::current_locale() {
+                        ResolvedLocale::ZhCn => {
+                            format!("已保留 {kept_sole_count} 个仅剩此唯一来源的 Agent 绑定")
+                        }
+                        ResolvedLocale::ZhTw => {
+                            format!("已保留 {kept_sole_count} 個僅剩此唯一來源的 Agent 綁定")
+                        }
+                        _ => format!(
+                            "Kept {kept_sole_count} Agent(s) where this is the only model source"
+                        ),
+                    });
                 }
                 cx.notify();
                 this.refresh(cx);
@@ -1985,23 +2071,56 @@ impl ManagementCenter {
                 value: wire_api.wire_protocol_id().to_string(),
             });
         }
-        model.capabilities.reasoning = Some(submit.reasoning);
-        model.capabilities.reasoning_efforts =
-            if !submit.reasoning || submit.reasoning_efforts.is_empty() {
-                None
-            } else {
-                let mut map = BTreeMap::new();
-                for lvl in submit.reasoning_efforts {
-                    map.insert(lvl, None);
+        model.capabilities.reasoning = submit.reasoning;
+        model.capabilities.reasoning_efforts = if submit.reasoning == Some(false) {
+            None
+        } else if !submit.reasoning_efforts_text.trim().is_empty() {
+            match ProviderModelReasoningEfforts::parse(&submit.reasoning_efforts_text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.error = Some(err);
+                    cx.notify();
+                    return;
                 }
-                Some(ProviderModelReasoningEfforts(map))
-            };
+            }
+        } else if submit.reasoning_efforts.is_empty() {
+            None
+        } else {
+            let joined = submit
+                .reasoning_efforts
+                .iter()
+                .map(|lvl| lvl.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            match ProviderModelReasoningEfforts::parse(&joined) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         model.capabilities.image_input = submit.supports_image;
         model.capabilities.pdf_input = submit.supports_pdf;
         model.capabilities.temperature = submit.supports_temperature;
         model.capabilities.context_tokens =
             submit.context_tokens.and_then(|v| u32::try_from(v).ok());
         model.capabilities.output_tokens = submit.output_tokens.and_then(|v| u32::try_from(v).ok());
+        // Manual edits mark fields as user-declared provenance.
+        for field in [
+            "reasoning",
+            "reasoningEfforts",
+            "imageInput",
+            "pdfInput",
+            "temperature",
+            "contextTokens",
+            "outputTokens",
+        ] {
+            model
+                .capabilities
+                .set_source(field, vibex_core::ModelCapabilitySource::Declared);
+        }
 
         self.update_shared_provider(
             profile,
@@ -2099,50 +2218,71 @@ impl ManagementCenter {
             if field_key.is_none() && field.field == "reasoningEfforts" {
                 continue;
             }
-            match field.field.as_str() {
+            let adopted = match field.field.as_str() {
                 "contextTokens" => {
                     if let Ok(v) = field.value.parse::<u32>() {
                         model.capabilities.context_tokens = Some(v);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
                 "outputTokens" => {
                     if let Ok(v) = field.value.parse::<u32>() {
                         model.capabilities.output_tokens = Some(v);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
                 "imageInput" => {
                     if let Ok(v) = field.value.parse::<bool>() {
                         model.capabilities.image_input = Some(v);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
                 "pdfInput" => {
                     if let Ok(v) = field.value.parse::<bool>() {
                         model.capabilities.pdf_input = Some(v);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
                 "temperature" => {
                     if let Ok(v) = field.value.parse::<bool>() {
                         model.capabilities.temperature = Some(v);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
                 "reasoning" => {
                     if let Ok(v) = field.value.parse::<bool>() {
                         model.capabilities.reasoning = Some(v);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
                 "reasoningEfforts" => {
                     if let Ok(Some(efforts)) = ProviderModelReasoningEfforts::parse(&field.value) {
                         model.capabilities.reasoning_efforts = Some(efforts);
-                        applied = true;
+                        true
+                    } else {
+                        false
                     }
                 }
-                _ => {}
+                _ => false,
+            };
+            if adopted {
+                model.capabilities.set_source(
+                    field.field.clone(),
+                    vibex_core::ModelCapabilitySource::Catalog,
+                );
+                applied = true;
             }
         }
         if applied {

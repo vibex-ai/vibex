@@ -88,6 +88,11 @@ pub(super) struct ManagementNshState {
     pub model_import_catalog: BTreeMap<String, vibex_core::ModelProviderCatalogEntry>,
     pub native_import_modal_open: bool,
     pub market_icon_data_uris: BTreeMap<String, String>,
+    /// Inline feedback persisted after `present_feedback` drains one-shot toasts,
+    /// so error/notice banners inside NSH views remain visible until cleared.
+    pub inline_error: Option<String>,
+    pub inline_agent_auth_error: Option<String>,
+    pub inline_notice: Option<String>,
     cached_nav: Option<Arc<NavSummarySlice>>,
     cached_agents: Option<Arc<Vec<AgentTargetInfo>>>,
     cached_agents_section: Option<Arc<AgentsSlice>>,
@@ -100,6 +105,12 @@ pub(super) struct ManagementNshState {
 }
 
 impl ManagementNshState {
+    pub fn clear_inline_feedback(&mut self) {
+        self.inline_error = None;
+        self.inline_agent_auth_error = None;
+        self.inline_notice = None;
+    }
+
     pub fn bump_custom_agent_editor(&mut self) {
         self.custom_agent_editor_nonce = self.custom_agent_editor_nonce.wrapping_add(1);
     }
@@ -646,8 +657,7 @@ impl ManagementCenter {
         } else {
             (
                 Vec::new(),
-                self.error
-                    .clone()
+                self.effective_error()
                     .or_else(|| self.native_import_empty_note.clone()),
             )
         };
@@ -659,6 +669,22 @@ impl ManagementCenter {
             empty_message,
             sources,
         }))
+    }
+
+    pub(super) fn effective_error(&self) -> Option<String> {
+        self.error.clone().or_else(|| self.nsh.inline_error.clone())
+    }
+
+    pub(super) fn effective_agent_auth_error(&self) -> Option<String> {
+        self.agent_auth_error
+            .clone()
+            .or_else(|| self.nsh.inline_agent_auth_error.clone())
+    }
+
+    pub(super) fn effective_notice(&self) -> Option<String> {
+        self.notice
+            .clone()
+            .or_else(|| self.nsh.inline_notice.clone())
     }
 
     fn build_agents_slice(&self, ordered_ids: &[String], locale: NshLocale) -> AgentsSlice {
@@ -730,8 +756,8 @@ impl ManagementCenter {
             selected_detail,
             custom_agent_editor_open: self.custom_agent_editor_open,
             custom_agent_editor_nonce: self.nsh.custom_agent_editor_nonce,
-            error: self.error.clone(),
-            notice: self.notice.clone(),
+            error: self.effective_error(),
+            notice: self.effective_notice(),
         }
     }
 
@@ -1224,7 +1250,7 @@ impl ManagementCenter {
             methods,
             browser_handoff,
             terminal,
-            error: self.agent_auth_error.clone(),
+            error: self.effective_agent_auth_error(),
         }
     }
 

@@ -43,9 +43,11 @@ impl ManagementCenter {
                 section,
                 discard_dirty,
             } => {
+                self.nsh.clear_inline_feedback();
                 self.select_section(section, discard_dirty, cx);
             }
             ManagementCommand::RefreshAll => {
+                self.nsh.clear_inline_feedback();
                 self.refresh(cx);
             }
             ManagementCommand::OpenExternalUrl { url } => {
@@ -69,7 +71,6 @@ impl ManagementCenter {
                 self.mcp_import_open = false;
                 self.mcp_editor_open = false;
                 self.mcp_market_install_target = None;
-                self.mcp_market_install_env.clear();
                 cx.notify();
             }
             ManagementCommand::OpenMcpEditor { server_id } => {
@@ -149,14 +150,13 @@ impl ManagementCenter {
                     .find(|entry| entry.id == entry_id)
                     .cloned()
                 {
-                    self.begin_mcp_market_install(entry, window, cx);
+                    self.begin_mcp_market_install(entry, cx);
                     self.nsh.bump_mcp_install();
                     cx.notify();
                 }
             }
             ManagementCommand::CancelMcpMarketInstall => {
                 self.mcp_market_install_target = None;
-                self.mcp_market_install_env.clear();
                 cx.notify();
             }
             ManagementCommand::ConfirmMcpMarketInstall {

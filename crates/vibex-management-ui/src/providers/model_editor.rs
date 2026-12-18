@@ -10,7 +10,7 @@ use vibex_core::{ProviderModelWireApi, ProviderReasoningEffortLevel};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, danger_btn, ghost_btn, icons, modal_dialog, muted_pill,
     primary_btn, search_bar, secondary_btn, segmented_control, status_badge, text_field,
-    toggle_switch, tonal_tile, with_alpha,
+    tonal_tile, with_alpha,
 };
 
 use crate::{
@@ -52,7 +52,8 @@ pub fn render_inline_model_editor(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let cur_wire = local.model_edit_wire_api.get();
-    let reasoning_on = local.model_edit_reasoning.get();
+    let reasoning_state = local.model_edit_reasoning.get();
+    let reasoning_enabled = reasoning_state != Some(false);
     let cur_efforts = local.model_edit_efforts.get();
 
     // Wire API chips (Inherit + ProviderModelWireApi::ALL)
@@ -73,7 +74,12 @@ pub fn render_inline_model_editor(
         ));
     }
 
-    // Reasoning toggle + efforts
+    // Reasoning tri-state selector (Auto / Yes / No) + efforts
+    let reasoning_idx = match reasoning_state {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
     let mut reasoning_col = view().w_full().flex_col().gap(px(8.0)).child(
         view()
             .w_full()
@@ -86,18 +92,34 @@ pub fn render_inline_model_editor(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg),
             )
-            .child(toggle_switch(reasoning_on, false, theme, move || {
-                let next = !local.model_edit_reasoning.get_untracked();
-                local.model_edit_reasoning.set(next);
-                if !next {
-                    // Turning off reasoning clears reasoning efforts.
-                    local.model_edit_efforts.set(Vec::new());
-                    local.model_edit_efforts_text.set(String::new());
-                }
-            })),
+            .child(segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Auto", "自动", "自動")),
+                    SegmentItem::text(locale.tr("Yes", "支持", "支援")),
+                    SegmentItem::text(locale.tr("No", "不支持", "不支援")),
+                ],
+                reasoning_idx,
+                true,
+                26.0,
+                false,
+                theme,
+                move |picked| {
+                    let next = match picked {
+                        0 => None,
+                        1 => Some(true),
+                        _ => Some(false),
+                    };
+                    local.model_edit_reasoning.set(next);
+                    if next == Some(false) {
+                        // Turning off reasoning clears fixed reasoning efforts.
+                        local.model_edit_efforts.set(Vec::new());
+                        local.model_edit_efforts_text.set(String::new());
+                    }
+                },
+            )),
     );
 
-    if reasoning_on {
+    if reasoning_enabled {
         let mut effort_chips = view().flex_row().items_center().flex_wrap().gap(px(6.0));
         for level in ProviderReasoningEffortLevel::ALL {
             let active = cur_efforts.contains(&level);
@@ -168,7 +190,7 @@ pub fn render_inline_model_editor(
             )
             .child(text_field(
                 move || local.model_edit_efforts_text.get(),
-                "low, medium, high",
+                "low, medium, high (or high=high_thinking)",
                 true,
                 false,
                 true,
@@ -384,29 +406,60 @@ pub fn render_inline_model_editor(
                     theme,
                     move || {
                         let reasoning = local.model_edit_reasoning.get_untracked();
-                        let efforts = if reasoning {
-                            let from_text =
-                                parse_efforts_csv(&local.model_edit_efforts_text.get_untracked());
+                        let efforts_text = if reasoning == Some(false) {
+                            String::new()
+                        } else {
+                            local
+                                .model_edit_efforts_text
+                                .get_untracked()
+                                .trim()
+                                .to_string()
+                        };
+                        let efforts = if reasoning == Some(false) {
+                            Vec::new()
+                        } else {
+                            let from_text = parse_efforts_csv(&efforts_text);
                             if from_text.is_empty() {
                                 local.model_edit_efforts.get_untracked()
                             } else {
                                 from_text
                             }
-                        } else {
-                            Vec::new()
                         };
-                        let ctx = local
-                            .model_edit_context
-                            .get_untracked()
-                            .trim()
-                            .parse::<u64>()
-                            .ok();
-                        let out = local
-                            .model_edit_output
-                            .get_untracked()
-                            .trim()
-                            .parse::<u64>()
-                            .ok();
+                        let ctx = match parse_optional_positive_u64(
+                            &local.model_edit_context.get_untracked(),
+                        ) {
+                            Ok(v) => v,
+                            Err(()) => {
+                                local.model_edit_error.set(Some(
+                                    locale
+                                        .tr(
+                                            "Context window must be a positive integer.",
+                                            "上下文窗口必须是正整数。",
+                                            "上下文視窗必須是正整數。",
+                                        )
+                                        .to_string(),
+                                ));
+                                return;
+                            }
+                        };
+                        let out = match parse_optional_positive_u64(
+                            &local.model_edit_output.get_untracked(),
+                        ) {
+                            Ok(v) => v,
+                            Err(()) => {
+                                local.model_edit_error.set(Some(
+                                    locale
+                                        .tr(
+                                            "Max output tokens must be a positive integer.",
+                                            "最大输出 token 必须是正整数。",
+                                            "最大輸出 token 必須是正整數。",
+                                        )
+                                        .to_string(),
+                                ));
+                                return;
+                            }
+                        };
+                        local.model_edit_error.set(None);
                         b_save.send(ManagementCommand::SaveProviderModelEdit(
                             ProviderModelEditSubmit {
                                 profile_id: pid_save.clone(),
@@ -419,6 +472,7 @@ pub fn render_inline_model_editor(
                                 wire_api: local.model_edit_wire_api.get_untracked(),
                                 reasoning,
                                 reasoning_efforts: efforts,
+                                reasoning_efforts_text: efforts_text,
                                 supports_image: local.model_edit_image.get_untracked(),
                                 supports_pdf: local.model_edit_pdf.get_untracked(),
                                 supports_temperature: local.model_edit_temperature.get_untracked(),
@@ -430,6 +484,13 @@ pub fn render_inline_model_editor(
                     },
                 )),
         );
+
+    let edit_err = local.model_edit_error.get().map(|err| {
+        text(err)
+            .text_size(px(11.5))
+            .text_color(theme.danger)
+            .into_element()
+    });
 
     tonal_tile(theme)
         .p(px(12.0))
@@ -480,6 +541,7 @@ pub fn render_inline_model_editor(
             ),
         ))
         .children(suggestions_el)
+        .children(edit_err)
         .child(footer)
         .into_element()
 }
@@ -518,6 +580,8 @@ pub fn render_model_import_modal(
         .map(|c| c.id.clone())
         .collect();
 
+    let pid_refetch = modal.profile_id.clone();
+    let b_refetch = bridge.clone();
     let left_toolbar = view()
         .w_full()
         .flex_col()
@@ -578,6 +642,19 @@ pub fn render_model_import_modal(
                     24.0,
                     theme,
                     move || local.import_modal_selected.set(BTreeSet::new()),
+                ))
+                .child(ghost_btn(
+                    locale.tr("Refetch", "重新拉取", "重新拉取"),
+                    Some(icons::refresh()),
+                    false,
+                    snap.providers_section.busy,
+                    24.0,
+                    theme,
+                    move || {
+                        b_refetch.send(ManagementCommand::FetchSharedProviderModels {
+                            profile_id: pid_refetch.clone(),
+                        });
+                    },
                 )),
         );
 
@@ -902,10 +979,22 @@ fn preset_chips_row(
     row.into_element()
 }
 
-fn parse_efforts_csv(raw: &str) -> Vec<ProviderReasoningEffortLevel> {
+pub(crate) fn parse_optional_positive_u64(raw: &str) -> Result<Option<u64>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(v) if v > 0 => Ok(Some(v)),
+        _ => Err(()),
+    }
+}
+
+pub(crate) fn parse_efforts_csv(raw: &str) -> Vec<ProviderReasoningEffortLevel> {
     let mut out = Vec::new();
     for tok in raw.split([',', ';', ' ']) {
-        let level = match tok.trim().to_lowercase().as_str() {
+        let base = tok.split('=').next().unwrap_or(tok).trim().to_lowercase();
+        let level = match base.as_str() {
             "off" | "none" => Some(ProviderReasoningEffortLevel::Off),
             "minimal" | "min" => Some(ProviderReasoningEffortLevel::Minimal),
             "low" => Some(ProviderReasoningEffortLevel::Low),

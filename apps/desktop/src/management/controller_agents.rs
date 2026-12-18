@@ -39,6 +39,7 @@ impl ManagementCenter {
             }
             ManagementCommand::SelectAgent { agent_id } => {
                 self.custom_agent_editor_open = false;
+                self.nsh.inline_agent_auth_error = None;
                 self.select_management_agent(agent_id, cx);
             }
             ManagementCommand::ToggleAgentEnabled { agent_id, enabled } => {
@@ -206,8 +207,17 @@ impl ManagementCenter {
                 }
             }
             ManagementCommand::UnbindAgentRouteGroup { route_id } => {
-                if let Ok(parsed_route_id) = vibex_core::ModelRouteId::parse(route_id) {
-                    self.unbind_route_group(parsed_route_id, cx);
+                if let (Some(agent_id), Ok(parsed_route_id)) = (
+                    self.selected_agent_id
+                        .clone()
+                        .and_then(|id| vibex_core::AgentId::parse(id).ok()),
+                    vibex_core::ModelRouteId::parse(route_id),
+                ) {
+                    self.try_unbind_model_source(
+                        agent_id,
+                        super::UnbindModelSource::Route(parsed_route_id),
+                        cx,
+                    );
                 }
             }
             ManagementCommand::ReorderAgentRouteGroups {

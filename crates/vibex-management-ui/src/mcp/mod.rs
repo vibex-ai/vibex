@@ -135,6 +135,12 @@ pub fn filter_mcp_servers<'a>(servers: &'a [McpServer], query: &str) -> Vec<&'a 
         .iter()
         .filter(|s| {
             s.display_name.to_lowercase().contains(&q)
+                || s.id.as_str().to_lowercase().contains(&q)
+                || i18n::mcp_transport_label(s.transport_kind)
+                    .to_lowercase()
+                    .contains(&q)
+                || format!("{:?}", s.scope_kind).to_lowercase().contains(&q)
+                || s.tags.iter().any(|t| t.to_lowercase().contains(&q))
                 || s.command
                     .as_deref()
                     .is_some_and(|c| c.to_lowercase().contains(&q))
@@ -339,8 +345,12 @@ fn render_mcp_import(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let discovering = snap.mcp.busy_action.as_deref() == Some("mcp:discover");
-    let busy_import = snap.mcp.busy_action.as_deref() == Some("mcp:import");
+    let discovering = snap.mcp.busy_action.as_deref() == Some("discover");
+    let busy_import = snap
+        .mcp
+        .busy_action
+        .as_deref()
+        .is_some_and(|a| a == "import" || a.starts_with("import:"));
     let rows: Vec<ImportCandidateRow> = snap
         .mcp
         .discovery
@@ -464,7 +474,7 @@ fn render_mcp_server_detail(
     let server_id = server.id.as_str().to_string();
     let busy = snap.mcp.busy_action.is_some();
     let validating =
-        snap.mcp.busy_action.as_deref() == Some(format!("mcp:validate:{server_id}").as_str());
+        snap.mcp.busy_action.as_deref() == Some(format!("validate:{server_id}").as_str());
     let status_tone = match server.status {
         McpServerStatus::Enabled => theme.success,
         McpServerStatus::Disabled => theme.fg_muted,

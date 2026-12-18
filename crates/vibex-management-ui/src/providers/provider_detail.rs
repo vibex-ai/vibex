@@ -1082,9 +1082,8 @@ fn render_credential_row(
                 24.0,
                 theme,
                 move || {
-                    local
-                        .key_scope_json
-                        .set("{\n  \"proxy_url\": null\n}".to_string());
+                    let merged = merge_scope_proxy_url(&local.key_scope_json.get_untracked(), None);
+                    local.key_scope_json.set(merged);
                     local.key_scope_error.set(None);
                 },
             ))
@@ -1096,9 +1095,11 @@ fn render_credential_row(
                 24.0,
                 theme,
                 move || {
-                    local
-                        .key_scope_json
-                        .set("{\n  \"proxy_url\": \"http://127.0.0.1:7890\"\n}".to_string());
+                    let merged = merge_scope_proxy_url(
+                        &local.key_scope_json.get_untracked(),
+                        Some("http://127.0.0.1:7890"),
+                    );
+                    local.key_scope_json.set(merged);
                     local.key_scope_error.set(None);
                 },
             ))
@@ -1110,9 +1111,11 @@ fn render_credential_row(
                 24.0,
                 theme,
                 move || {
-                    local
-                        .key_scope_json
-                        .set("{\n  \"proxy_url\": \"socks5://127.0.0.1:1080\"\n}".to_string());
+                    let merged = merge_scope_proxy_url(
+                        &local.key_scope_json.get_untracked(),
+                        Some("socks5://127.0.0.1:1080"),
+                    );
+                    local.key_scope_json.set(merged);
                     local.key_scope_error.set(None);
                 },
             ));
@@ -1127,12 +1130,15 @@ fn render_credential_row(
             .child(presets_bar)
             .child(multiline_field(
                 move || local.key_scope_json.get(),
-                "{\n  \"proxy_url\": \"http://127.0.0.1:7890\"\n}",
+                "{\n  \"proxyUrl\": \"http://127.0.0.1:7890\"\n}",
                 true,
                 72.0,
                 true,
                 theme,
-                move |v| local.key_scope_json.set(v),
+                move |v| {
+                    local.key_scope_json.set(v);
+                    local.key_scope_error.set(None);
+                },
             ));
 
         if let Some(err) = local.key_scope_error.get() {
@@ -1183,7 +1189,10 @@ fn render_credential_row(
                             true,
                             26.0,
                             theme,
-                            move || local.key_scope_target.set(None),
+                            move || {
+                                local.key_scope_error.set(None);
+                                local.key_scope_target.set(None);
+                            },
                         ))
                         .child(primary_btn(
                             locale.tr("Save", "保存", "儲存"),
@@ -1193,6 +1202,11 @@ fn render_credential_row(
                             theme,
                             move || {
                                 let json = local.key_scope_json.get_untracked();
+                                if let Err(err) = validate_scope_proxy_json(&json, locale) {
+                                    local.key_scope_error.set(Some(err));
+                                    return;
+                                }
+                                local.key_scope_error.set(None);
                                 b_sc.send(ManagementCommand::SaveProviderKeyScopeProxy {
                                     profile_id: pid_sc.clone(),
                                     credential_id: cid_sc.clone(),
@@ -1334,7 +1348,7 @@ fn render_models_tab(
             let cat_ok = match filter.as_str() {
                 "enabled" => m.enabled,
                 "disabled" => !m.enabled,
-                "reasoning" => m.reasoning,
+                "reasoning" => m.reasoning == Some(true),
                 "vision" => m.supports_image == Some(true),
                 _ => true,
             };
@@ -1458,7 +1472,7 @@ fn render_models_tab(
                 false,
                 theme,
             ));
-            if m.reasoning {
+            if m.reasoning == Some(true) {
                 badges = badges.child(status_badge(
                     locale.tr("Reasoning", "推理", "推理"),
                     theme.info,
@@ -2106,12 +2120,15 @@ fn render_settings_tab(
         .gap(px(8.0))
         .child(multiline_field(
             move || local.provider_overrides_json.get(),
-            "{\n  \"timeouts\": {},\n  \"aliases\": {}\n}",
+            "{\n  \"connectTimeoutMs\": 10000,\n  \"modelAliases\": {}\n}",
             true,
             88.0,
             true,
             theme,
-            move |v| local.provider_overrides_json.set(v),
+            move |v| {
+                local.provider_overrides_json.set(v);
+                local.provider_overrides_error.set(None);
+            },
         ))
         .children(
             local
@@ -2133,6 +2150,11 @@ fn render_settings_tab(
                     theme,
                     move || {
                         let json = local.provider_overrides_json.get_untracked();
+                        if let Err(err) = validate_overrides_json(&json, locale) {
+                            local.provider_overrides_error.set(Some(err));
+                            return;
+                        }
+                        local.provider_overrides_error.set(None);
                         b_ov.send(ManagementCommand::SaveProviderOverridesJson {
                             profile_id: pid_ov.clone(),
                             overrides_json: json,
@@ -2261,4 +2283,82 @@ fn behaviour_row(
         .child(left)
         .child(control)
         .into_element()
+}
+
+/// Merge a `"proxyUrl"` setting into an existing scope & proxy JSON string
+/// while preserving any configured `"models"` or other keys.
+pub(crate) fn merge_scope_proxy_url(existing: &str, proxy_url: Option<&str>) -> String {
+    let mut map = serde_json::from_str::<serde_json::Value>(existing.trim())
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    // Remove legacy snake_case key if present so we always emit canonical camelCase.
+    map.remove("proxy_url");
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            map.insert(
+                "proxyUrl".to_string(),
+                serde_json::Value::String(url.to_string()),
+            );
+        }
+        None => {
+            map.remove("proxyUrl");
+        }
+    }
+    if map.is_empty() {
+        "{}".to_string()
+    } else {
+        serde_json::to_string_pretty(&serde_json::Value::Object(map))
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+pub(crate) fn validate_scope_proxy_json(raw: &str, locale: NshLocale) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+        locale.tr_fmt(
+            "Invalid JSON: {err}",
+            "JSON 格式无效：{err}",
+            "JSON 格式無效：{err}",
+            &[("err", err.to_string())],
+        )
+    })?;
+    if !val.is_object() {
+        return Err(locale
+            .tr(
+                "Scope & proxy configuration must be a JSON object.",
+                "作用域与代理配置必须是 JSON 对象。",
+                "作用域與代理設定必須是 JSON 物件。",
+            )
+            .to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_overrides_json(raw: &str, locale: NshLocale) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+        locale.tr_fmt(
+            "Invalid JSON: {err}",
+            "JSON 格式无效：{err}",
+            "JSON 格式無效：{err}",
+            &[("err", err.to_string())],
+        )
+    })?;
+    if !val.is_object() {
+        return Err(locale
+            .tr(
+                "Overrides must be a JSON object.",
+                "高级覆盖必须是 JSON 对象。",
+                "進階覆寫必須是 JSON 物件。",
+            )
+            .to_string());
+    }
+    Ok(())
 }

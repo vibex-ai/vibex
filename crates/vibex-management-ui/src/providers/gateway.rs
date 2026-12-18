@@ -1049,20 +1049,22 @@ fn render_gateway_keys_tab(
                             });
                         },
                     ))
-                    .child(ghost_btn(
-                        locale.tr("Replace", "更换", "更換"),
-                        None,
-                        false,
-                        busy,
-                        24.0,
-                        theme,
-                        move || {
-                            local
-                                .gw_key_replace_target
-                                .set(Some((pid_rep.clone(), cid_rep.clone())));
-                            local.gw_key_replace_value.set(String::new());
-                        },
-                    ))
+                    .when(!is_invalid, |el| {
+                        el.child(ghost_btn(
+                            locale.tr("Replace", "更换", "更換"),
+                            None,
+                            false,
+                            busy,
+                            24.0,
+                            theme,
+                            move || {
+                                local
+                                    .gw_key_replace_target
+                                    .set(Some((pid_rep.clone(), cid_rep.clone())));
+                                local.gw_key_replace_value.set(String::new());
+                            },
+                        ))
+                    })
                     .child(ghost_btn(
                         locale.tr("Limits", "限流", "限流"),
                         None,

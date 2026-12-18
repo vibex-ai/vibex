@@ -343,6 +343,12 @@ pub fn render_compact_top_nav(
                 .min_w(px(0.0))
                 .child(tabs_row),
         )
+        .children(
+            snap.nav
+                .remote_label
+                .as_deref()
+                .map(|remote| status_pill(remote, theme.info, true, theme)),
+        )
         .child(spinning_icon_btn(
             icons::refresh(),
             28.0,

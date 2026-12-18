@@ -97,6 +97,10 @@ pub fn filter_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
         .iter()
         .filter(|s| {
             s.display_name.to_lowercase().contains(&q)
+                || s.id.as_str().to_lowercase().contains(&q)
+                || format!("{:?}", s.source_kind).to_lowercase().contains(&q)
+                || format!("{:?}", s.scope_kind).to_lowercase().contains(&q)
+                || s.tags.iter().any(|t| t.to_lowercase().contains(&q))
                 || s.description
                     .as_deref()
                     .is_some_and(|d| d.to_lowercase().contains(&q))
@@ -304,8 +308,12 @@ fn render_skills_import(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let discovering = snap.skills.busy_action.as_deref() == Some("skill:discover");
-    let busy_import = snap.skills.busy_action.as_deref() == Some("skill:import");
+    let discovering = snap.skills.busy_action.as_deref() == Some("discover");
+    let busy_import = snap
+        .skills
+        .busy_action
+        .as_deref()
+        .is_some_and(|a| a == "import" || a.starts_with("import:"));
     let rows: Vec<ImportCandidateRow> = snap
         .skills
         .discovery
@@ -419,7 +427,7 @@ fn render_skill_detail(
     let skill_id = skill.id.as_str().to_string();
     let busy = snap.skills.busy_action.is_some();
     let validating =
-        snap.skills.busy_action.as_deref() == Some(format!("skill:validate:{skill_id}").as_str());
+        snap.skills.busy_action.as_deref() == Some(format!("validate:{skill_id}").as_str());
     let status_tone = match skill.status {
         SkillStatus::Enabled => theme.success,
         SkillStatus::Disabled => theme.fg_muted,

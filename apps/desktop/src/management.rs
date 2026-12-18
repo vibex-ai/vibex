@@ -464,70 +464,6 @@ impl ManagementProfileDialog {
     }
 }
 
-/// Hosts the route-group form inside a GPUI dialog.
-///
-#[derive(Clone, Copy)]
-struct ManagementCopy {
-    search_mcp: &'static str,
-    search_skills: &'static str,
-    search_prompts: &'static str,
-}
-
-fn management_copy() -> ManagementCopy {
-    match locale::current_locale() {
-        ResolvedLocale::En => ManagementCopy {
-            search_mcp: "Search MCP",
-            search_skills: "Search Skills",
-            search_prompts: "Search Prompts",
-        },
-        ResolvedLocale::ZhCn => ManagementCopy {
-            search_mcp: "搜索 MCP",
-            search_skills: "搜索 Skill",
-            search_prompts: "搜索 Prompt",
-        },
-        ResolvedLocale::ZhTw => ManagementCopy {
-            search_mcp: "搜尋 MCP",
-            search_skills: "搜尋 Skill",
-            search_prompts: "搜尋 Prompt",
-        },
-        ResolvedLocale::Ja => ManagementCopy {
-            search_mcp: "MCPを検索",
-            search_skills: "検索スキル",
-            search_prompts: "検索プロンプト",
-        },
-        ResolvedLocale::Ko => ManagementCopy {
-            search_mcp: "MCP 검색",
-            search_skills: "검색 기술",
-            search_prompts: "검색 프롬프트",
-        },
-        ResolvedLocale::De => ManagementCopy {
-            search_mcp: "Suchen Sie nach MCP",
-            search_skills: "Suchfähigkeiten",
-            search_prompts: "Suchaufforderungen",
-        },
-        ResolvedLocale::Fr => ManagementCopy {
-            search_mcp: "Rechercher MCP",
-            search_skills: "Compétences de recherche",
-            search_prompts: "Invites de recherche",
-        },
-        ResolvedLocale::Es => ManagementCopy {
-            search_mcp: "Buscar MCP",
-            search_skills: "Habilidades de búsqueda",
-            search_prompts: "Mensajes de búsqueda",
-        },
-        ResolvedLocale::PtBr => ManagementCopy {
-            search_mcp: "Pesquisar MCP",
-            search_skills: "Habilidades de pesquisa",
-            search_prompts: "Solicitações de pesquisa",
-        },
-        ResolvedLocale::Ru => ManagementCopy {
-            search_mcp: "Поиск MCP",
-            search_skills: "Навыки поиска",
-            search_prompts: "Поисковые запросы",
-        },
-    }
-}
-
 #[derive(Clone)]
 struct ManagementSnapshot {
     center: ProviderCenterSnapshot,
@@ -1080,11 +1016,6 @@ pub struct ManagementCenter {
     /// The grid pages through this number rather than through whatever one
     /// request happened to return.
     mcp_market_total: usize,
-    /// Pictures already loaded, by entry id.
-    ///
-    /// A card is re-rendered on every scroll and every keystroke elsewhere in
-    /// the pane, so a picture fetched once must not be fetched again.
-    mcp_market_icons: BTreeMap<String, Arc<gpui::Image>>,
     /// Entries whose picture is being fetched, so one card asks once.
     mcp_market_icon_pending: BTreeSet<String>,
     /// Skills whose owner avatar is being fetched, keyed by the picture URL.
@@ -1106,7 +1037,6 @@ pub struct ManagementCenter {
     /// Entry the install form is configuring; `None` while browsing.
     mcp_market_install_target: Option<vibex_core::McpMarketEntry>,
     mcp_market_install_agents: BTreeSet<String>,
-    mcp_market_install_env: BTreeMap<String, Entity<InputState>>,
     /// Whether the Skill market view is showing in place of the Skill list.
     skill_market_open: bool,
     skill_market_query: Entity<InputState>,
@@ -1291,8 +1221,6 @@ pub struct ManagementCenter {
     /// the row they did not ask for.
     profile_opencode_session_header_offered: bool,
     profile_provider_options: vibex_core::ProviderOptions,
-    mcp_search: Entity<InputState>,
-    skill_search: Entity<InputState>,
     profile_name: Entity<InputState>,
     profile_note: Entity<InputState>,
     profile_website_url: Entity<InputState>,
@@ -1304,7 +1232,6 @@ pub struct ManagementCenter {
     prompt_name: Entity<InputState>,
     /// The Prompt body, edited with the Markdown grammar.
     prompt_body: Entity<EditorState>,
-    prompt_search: Entity<InputState>,
     /// The Prompt the editor holds, or `None` while it is creating one.
     ///
     /// The sidebar list and the form read the same value, so selecting a row,
@@ -1319,11 +1246,6 @@ impl EventEmitter<ManagementEvent> for ManagementCenter {}
 
 impl ManagementCenter {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let copy = management_copy();
-        let mcp_search = cx.new(|cx| InputState::new(window, cx).placeholder(copy.search_mcp));
-        let skill_search = cx.new(|cx| InputState::new(window, cx).placeholder(copy.search_skills));
-        let prompt_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(copy.search_prompts));
         let mcp_market_query = cx.new(|cx| {
             InputState::new(window, cx).placeholder(management_locale_text(
                 "Search the MCP market",
@@ -1477,7 +1399,6 @@ impl ManagementCenter {
                 ))
         });
         let subscriptions = vec![
-            cx.subscribe(&mcp_search, |_, _, _: &InputEvent, cx| cx.notify()),
             // Typing runs the market search after a short pause; Enter asks
             // immediately. Both fields are the same control, so the keystroke
             // cannot work in one and be missing in the other.
@@ -1509,7 +1430,6 @@ impl ManagementCenter {
             cx.subscribe(&mcp_command_draft, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&mcp_args_draft, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&mcp_url_draft, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.subscribe(&prompt_search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&mcp_description_draft, |_, _, _: &InputEvent, cx| {
                 cx.notify()
             }),
@@ -1517,7 +1437,6 @@ impl ManagementCenter {
             cx.subscribe(&skill_description_draft, |_, _, _: &InputEvent, cx| {
                 cx.notify()
             }),
-            cx.subscribe(&skill_search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&profile_name, |this, _, event: &InputEvent, cx| {
                 if !management_input_changed(event) {
                     return;
@@ -1711,7 +1630,6 @@ impl ManagementCenter {
             mcp_market_has_more: false,
             mcp_market_next_cursor: None,
             mcp_market_total: 0,
-            mcp_market_icons: BTreeMap::new(),
             mcp_market_icon_pending: BTreeSet::new(),
             skill_market_icon_pending: BTreeSet::new(),
             mcp_market_loading: false,
@@ -1721,7 +1639,6 @@ impl ManagementCenter {
             mcp_market_auto_search_generation: 0,
             mcp_market_install_target: None,
             mcp_market_install_agents: BTreeSet::new(),
-            mcp_market_install_env: BTreeMap::new(),
             skill_market_open: false,
             skill_market_query,
             skill_market_entries: Vec::new(),
@@ -1871,8 +1788,6 @@ impl ManagementCenter {
             profile_headers_error: None,
             profile_opencode_session_header_offered: false,
             profile_provider_options: vibex_core::ProviderOptions::empty(),
-            mcp_search,
-            skill_search,
             profile_name,
             profile_note,
             profile_website_url,
@@ -1883,7 +1798,6 @@ impl ManagementCenter {
             profile_api_key,
             prompt_name,
             prompt_body,
-            prompt_search,
             selected_prompt_id: None,
             nsh: nsh_bridge::ManagementNshState::default(),
             _subscriptions: subscriptions,
@@ -2000,16 +1914,6 @@ impl ManagementCenter {
     }
 
     pub fn sync_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let copy = management_copy();
-        self.mcp_search.update(cx, |input, cx| {
-            input.set_placeholder(copy.search_mcp, window, cx)
-        });
-        self.skill_search.update(cx, |input, cx| {
-            input.set_placeholder(copy.search_skills, window, cx)
-        });
-        self.prompt_search.update(cx, |input, cx| {
-            input.set_placeholder(copy.search_prompts, window, cx)
-        });
         let placeholders = [
             (&self.profile_name, ("Profile name", "配置名称", "配置名稱")),
             (&self.profile_note, ("Note", "备注", "備註")),
@@ -4210,9 +4114,9 @@ impl ManagementCenter {
             self.details_ready = false;
             self.notice = Some(
                 management_locale_text(
-                    "This runtime does not serve Config Center reads yet. Agent authentication, model providers, MCP, Skills, Prompts, Hooks, Scheduled tasks, and Automation are unavailable until it does.",
-                    "当前运行时尚未提供配置中心读取接口。在补齐之前，Agent 认证、模型提供商、MCP、Skills、提示词、Hook、定时任务与自动化均不可用。",
-                    "目前執行階段尚未提供配置中心讀取介面。在補齊之前，Agent 驗證、模型提供商、MCP、Skills、提示詞、Hook、排程任務與自動化均無法使用。",
+                    "This runtime does not serve Config Center reads yet. Agent authentication, model providers, MCP, Skills, and Prompts are unavailable until it does.",
+                    "当前运行时尚未提供配置中心读取接口。在补齐之前，Agent 认证、模型提供商、MCP、Skills 与提示词均不可用。",
+                    "目前執行階段尚未提供配置中心讀取介面。在補齊之前，Agent 驗證、模型提供商、MCP、Skills 與提示詞均無法使用。",
                 )
                 .to_string(),
             );
@@ -8708,11 +8612,23 @@ impl ManagementCenter {
     }
 
     fn present_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let error = self.error.take();
         let agent_auth_error = self.agent_auth_error.take();
         let notice = self.notice.take();
-        let notification = self
-            .error
-            .take()
+
+        if let Some(ref err) = error {
+            self.nsh.inline_error = Some(err.clone());
+            self.nsh.inline_notice = None;
+        }
+        if let Some(ref err) = agent_auth_error {
+            self.nsh.inline_agent_auth_error = Some(err.clone());
+        }
+        if let Some(ref msg) = notice {
+            self.nsh.inline_notice = Some(msg.clone());
+            self.nsh.inline_error = None;
+        }
+
+        let notification = error
             .map(|error| {
                 hint_notification(
                     NotificationType::Error,
@@ -9036,7 +8952,6 @@ impl ManagementCenter {
         self.mcp_import_open = false;
         self.mcp_editor_open = false;
         self.mcp_market_install_target = None;
-        self.mcp_market_install_env.clear();
         self.mcp_market_install_agents = self.market_default_agents();
         // Every open is a fresh question: the registry is asked again rather
         // than answered from a walk that may be hours old.
@@ -9204,7 +9119,7 @@ impl ManagementCenter {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|id| {
-                !self.mcp_market_icons.contains_key(id)
+                !self.nsh.market_icon_data_uris.contains_key(id)
                     && !self.mcp_market_icon_pending.contains(id)
             })
             .collect::<Vec<_>>();
@@ -9226,22 +9141,11 @@ impl ManagementCenter {
                     let Some(icon) = loaded else {
                         return;
                     };
-                    let Some(format) = icon
-                        .mime
-                        .as_deref()
-                        .and_then(gpui::ImageFormat::from_mime_type)
-                    else {
-                        return;
-                    };
                     if icon.bytes.is_empty() {
                         return;
                     }
                     this.nsh
-                        .store_market_icon(entry_id.clone(), icon.mime.as_deref(), &icon.bytes);
-                    this.mcp_market_icons.insert(
-                        entry_id,
-                        Arc::new(gpui::Image::from_bytes(format, icon.bytes)),
-                    );
+                        .store_market_icon(entry_id, icon.mime.as_deref(), &icon.bytes);
                     cx.notify();
                 });
             })
@@ -9257,7 +9161,7 @@ impl ManagementCenter {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|url| {
-                !self.mcp_market_icons.contains_key(url)
+                !self.nsh.market_icon_data_uris.contains_key(url)
                     && !self.skill_market_icon_pending.contains(url)
             })
             .collect::<Vec<_>>();
@@ -9276,20 +9180,11 @@ impl ManagementCenter {
                     let Some(asset) = loaded else {
                         return;
                     };
-                    let Some(format) = asset
-                        .mime
-                        .as_deref()
-                        .and_then(gpui::ImageFormat::from_mime_type)
-                    else {
-                        return;
-                    };
                     if asset.bytes.is_empty() {
                         return;
                     }
                     this.nsh
-                        .store_market_icon(url.clone(), asset.mime.as_deref(), &asset.bytes);
-                    this.mcp_market_icons
-                        .insert(url, Arc::new(gpui::Image::from_bytes(format, asset.bytes)));
+                        .store_market_icon(url, asset.mime.as_deref(), &asset.bytes);
                     cx.notify();
                 });
             })
@@ -9297,33 +9192,13 @@ impl ManagementCenter {
         }
     }
 
-    /// Open the install form for one entry, seeding an input per declared
-    /// environment variable so a credential is entered rather than guessed.
+    /// Open the install form for one entry.
     fn begin_mcp_market_install(
         &mut self,
         entry: vibex_core::McpMarketEntry,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.cancel_mcp_market_auto_search();
-        self.mcp_market_install_env.clear();
-        for requirement in &entry.env {
-            let placeholder = requirement
-                .placeholder
-                .clone()
-                .or_else(|| requirement.description.clone())
-                .unwrap_or_else(|| requirement.name.clone());
-            let default = requirement.default_value.clone();
-            let input = cx.new(|cx| {
-                let state = InputState::new(window, cx).placeholder(placeholder);
-                match default {
-                    Some(value) => state.default_value(value),
-                    None => state,
-                }
-            });
-            self.mcp_market_install_env
-                .insert(requirement.name.clone(), input);
-        }
         self.mcp_market_install_agents = self.market_default_agents();
         self.mcp_market_install_target = Some(entry);
         cx.notify();
@@ -9504,6 +9379,7 @@ impl ManagementCenter {
                         }
                         this.skill_market_next_cursor = response.next_cursor;
                         this.load_skill_market_summaries(cx);
+                        this.load_skill_market_icons(cx);
                     }
                     Ok(Err(error)) => {
                         this.skill_market_error =
@@ -9541,7 +9417,7 @@ impl ManagementCenter {
         let wanted = wanted
             .into_iter()
             .filter(|url| {
-                !self.mcp_market_icons.contains_key(url)
+                !self.nsh.market_icon_data_uris.contains_key(url)
                     && !self.skill_market_icon_pending.contains(url)
             })
             .collect::<BTreeSet<_>>();
@@ -9564,20 +9440,11 @@ impl ManagementCenter {
                     let Some(asset) = loaded else {
                         return;
                     };
-                    let Some(format) = asset
-                        .mime
-                        .as_deref()
-                        .and_then(gpui::ImageFormat::from_mime_type)
-                    else {
-                        return;
-                    };
                     if asset.bytes.is_empty() {
                         return;
                     }
                     this.nsh
-                        .store_market_icon(url.clone(), asset.mime.as_deref(), &asset.bytes);
-                    this.mcp_market_icons
-                        .insert(url, Arc::new(gpui::Image::from_bytes(format, asset.bytes)));
+                        .store_market_icon(url, asset.mime.as_deref(), &asset.bytes);
                     cx.notify();
                 });
             })
@@ -10710,6 +10577,7 @@ impl ManagementCenter {
     /// immediately in its scanning state and updates once candidates arrive.
     pub(super) fn open_native_import_modal(&mut self, cx: &mut Context<Self>) {
         self.native_import_empty_note = None;
+        self.nsh.inline_error = None;
         self.nsh.native_import_modal_open = true;
         cx.notify();
     }
@@ -10717,6 +10585,7 @@ impl ManagementCenter {
     /// Closes the NSH native provider import modal and invalidates any in-flight scan.
     pub(super) fn close_native_import_modal(&mut self, cx: &mut Context<Self>) {
         self.nsh.native_import_modal_open = false;
+        self.nsh.inline_error = None;
         self.native_import_picker = None;
         self.native_import_empty_note = None;
         self.native_import_generation = self.native_import_generation.wrapping_add(1);
@@ -16313,55 +16182,6 @@ impl ManagementCenter {
                         ));
                         this.refresh(cx);
                     }
-                    Err(error) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    /// Stops one Agent from referencing a route group.
-    ///
-    /// This is what the Agent page's "remove" does. The group itself is a
-    /// global record that other Agents may still use, so the only thing this
-    /// Agent can end is its own reference; the record is deleted on the
-    /// Providers page, where the whole of its effect is visible.
-    fn unbind_route_group(&mut self, route_id: vibex_core::ModelRouteId, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(agent_id) = self
-            .selected_agent_id
-            .clone()
-            .and_then(|agent_id| vibex_core::AgentId::parse(agent_id).ok())
-        else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.error = None;
-        self.mutation = Some(ManagementMutation::Gateway);
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .unbind_agent_model_route(vibex_backend::MutationRequest::new(
-                        vibex_core::AgentModelRouteUnbindRequest {
-                            agent_id,
-                            model_route_id: route_id,
-                        },
-                    ))
-                    .await
-            })
-            .await;
-            this.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(_) => this.refresh(cx),
                     Err(error) => {
                         this.error = Some(format!("{}: {}", error.code, error.message));
                         cx.notify();

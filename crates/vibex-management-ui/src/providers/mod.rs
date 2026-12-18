@@ -109,7 +109,7 @@ pub struct ProvidersLocalState {
     pub model_editor_target: Signal<Option<String>>,
     pub model_edit_display_name: Signal<String>,
     pub model_edit_wire_api: Signal<Option<ProviderModelWireApi>>,
-    pub model_edit_reasoning: Signal<bool>,
+    pub model_edit_reasoning: Signal<Option<bool>>,
     pub model_edit_efforts: Signal<Vec<ProviderReasoningEffortLevel>>,
     pub model_edit_efforts_text: Signal<String>,
     pub model_edit_image: Signal<Option<bool>>,
@@ -117,6 +117,7 @@ pub struct ProvidersLocalState {
     pub model_edit_temperature: Signal<Option<bool>>,
     pub model_edit_context: Signal<String>,
     pub model_edit_output: Signal<String>,
+    pub model_edit_error: Signal<Option<String>>,
 
     // Fetch-and-Choose Models Modal
     pub import_modal_synced_nonce: Signal<u64>,
@@ -172,6 +173,7 @@ pub struct ProviderFormSignals {
     pub preset_display_name: Signal<Option<String>>,
     pub region_id: Signal<Option<String>>,
     pub display_name: Signal<String>,
+    pub category: Signal<String>,
     pub note: Signal<String>,
     pub website: Signal<String>,
     pub wire_api: Signal<ProviderModelWireApi>,
@@ -199,6 +201,7 @@ impl ProviderFormSignals {
             preset_display_name: signal(None),
             region_id: signal(None),
             display_name: signal(String::new()),
+            category: signal(String::new()),
             note: signal(String::new()),
             website: signal(String::new()),
             wire_api: signal(ProviderModelWireApi::OpenaiChatCompletions),
@@ -226,6 +229,7 @@ impl ProviderFormSignals {
             .set(seed.preset_display_name.clone());
         self.region_id.set(seed.region_id.clone());
         self.display_name.set(seed.display_name.clone());
+        self.category.set(seed.category.clone());
         self.note.set(seed.note.clone());
         self.website.set(seed.website.clone());
         self.wire_api.set(seed.wire_api);
@@ -306,6 +310,7 @@ impl ProvidersLocalState {
         default_categories.insert(PresetCategoryKind::Vendor);
         default_categories.insert(PresetCategoryKind::Relay);
         default_categories.insert(PresetCategoryKind::Local);
+        default_categories.insert(PresetCategoryKind::UserDefined);
 
         Self {
             search_query: signal(String::new()),
@@ -364,7 +369,7 @@ impl ProvidersLocalState {
             model_editor_target: signal(None),
             model_edit_display_name: signal(String::new()),
             model_edit_wire_api: signal(None),
-            model_edit_reasoning: signal(false),
+            model_edit_reasoning: signal(None),
             model_edit_efforts: signal(Vec::new()),
             model_edit_efforts_text: signal(String::new()),
             model_edit_image: signal(None),
@@ -372,6 +377,7 @@ impl ProvidersLocalState {
             model_edit_temperature: signal(None),
             model_edit_context: signal(String::new()),
             model_edit_output: signal(String::new()),
+            model_edit_error: signal(None),
 
             import_modal_synced_nonce: signal(0),
             import_modal_search: signal(String::new()),
@@ -421,6 +427,32 @@ impl ProvidersLocalState {
     /// in-progress user edits and IME composition across snapshot updates.
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
         let p = &snap.providers_section;
+
+        // Prune stale batch-selection IDs for providers/routes deleted externally or via batch delete.
+        let cur_sel_providers = self.selected_provider_ids.get_untracked();
+        if !cur_sel_providers.is_empty() {
+            let live_ids: BTreeSet<&str> = p.providers.iter().map(|pr| pr.id.as_str()).collect();
+            let filtered: BTreeSet<String> = cur_sel_providers
+                .iter()
+                .filter(|id| live_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            if filtered.len() != cur_sel_providers.len() {
+                self.selected_provider_ids.set(filtered);
+            }
+        }
+        let cur_sel_routes = self.selected_route_ids.get_untracked();
+        if !cur_sel_routes.is_empty() {
+            let live_ids: BTreeSet<&str> = p.route_groups.iter().map(|rg| rg.id.as_str()).collect();
+            let filtered: BTreeSet<String> = cur_sel_routes
+                .iter()
+                .filter(|id| live_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            if filtered.len() != cur_sel_routes.len() {
+                self.selected_route_ids.set(filtered);
+            }
+        }
 
         if p.create_nonce != self.create_synced_nonce.get_untracked() {
             self.create_synced_nonce.set(p.create_nonce);
@@ -528,12 +560,16 @@ impl ProvidersLocalState {
         self.model_edit_wire_api.set(model.wire_api);
         self.model_edit_reasoning.set(model.reasoning);
         self.model_edit_efforts.set(model.reasoning_efforts.clone());
-        let efforts_str = model
-            .reasoning_efforts
-            .iter()
-            .map(|e| crate::bridge::reasoning_effort_label(*e))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let efforts_str = if !model.reasoning_efforts_text.trim().is_empty() {
+            model.reasoning_efforts_text.clone()
+        } else {
+            model
+                .reasoning_efforts
+                .iter()
+                .map(|e| crate::bridge::reasoning_effort_label(*e))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         self.model_edit_efforts_text.set(efforts_str);
         self.model_edit_image.set(model.supports_image);
         self.model_edit_pdf.set(model.supports_pdf);
@@ -550,6 +586,7 @@ impl ProvidersLocalState {
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
+        self.model_edit_error.set(None);
     }
 }
 

@@ -70,6 +70,47 @@ pub fn render_provider_form_sections(
         );
     }
 
+    let cur_category = form.category.get();
+    let mut category_chips = view().flex_row().items_center().flex_wrap().gap(px(6.0));
+    for (cat_key, label) in [
+        ("vendor", locale.tr("Vendor", "官方厂商", "官方廠商")),
+        ("relay", locale.tr("Relay", "中转服务", "中轉服務")),
+        ("local", locale.tr("Local", "本地运行", "本機執行")),
+    ] {
+        let active = cur_category.eq_ignore_ascii_case(cat_key)
+            || (cur_category.trim().is_empty() && cat_key == "vendor");
+        let bg = if active {
+            with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
+        } else {
+            theme.segmented_track(true)
+        };
+        let fg = if active {
+            theme.primary
+        } else {
+            theme.fg_secondary
+        };
+        category_chips = category_chips.child(
+            button()
+                .on_press(move || form.category.set(cat_key.to_string()))
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(7.0))
+                .bg(bg)
+                .flex_row()
+                .items_center()
+                .child(
+                    text(label)
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(fg),
+                ),
+        );
+    }
+
     let basics_body = view()
         .w_full()
         .p(px(10.0))
@@ -106,6 +147,12 @@ pub fn render_provider_form_sections(
                 ),
                 theme,
             ),
+        ))
+        .child(labeled_field(
+            locale.tr("Kind", "供应商类别", "供應商類別"),
+            None,
+            category_chips.into_element(),
+            theme,
         ))
         .child(labeled_field(
             locale.tr("Website", "官网地址", "官網網址"),
@@ -808,6 +855,7 @@ pub fn build_provider_form_submit(
         preset_id: form.preset_id.get_untracked(),
         region_id: form.region_id.get_untracked(),
         display_name,
+        category: form.category.get_untracked().trim().to_string(),
         note: form.note.get_untracked().trim().to_string(),
         website: form.website.get_untracked().trim().to_string(),
         wire_api: form.wire_api.get_untracked(),

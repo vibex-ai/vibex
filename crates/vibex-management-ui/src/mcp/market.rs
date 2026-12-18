@@ -311,7 +311,12 @@ fn render_mcp_market_card(
         meta_parts.push(format!("v{}", version.trim().trim_start_matches('v')));
     }
     if let Some(date) = entry.updated_at.as_deref().and_then(market_timestamp_date) {
-        meta_parts.push(date.to_string());
+        meta_parts.push(locale.tr_fmt(
+            "Updated {date}",
+            "更新于 {date}",
+            "更新於 {date}",
+            &[("date", date.to_string())],
+        ));
     }
     if let Some(kind) = entry
         .package_kind
@@ -324,6 +329,7 @@ fn render_mcp_market_card(
 
     let command_preview = mcp_market_command_preview(entry);
     let required_env_count = entry.env.iter().filter(|e| e.required).count();
+    let total_env_count = entry.env.len();
 
     let id_card = entry.id.clone();
     let b_card = bridge.clone();
@@ -346,12 +352,17 @@ fn render_mcp_market_card(
             theme,
         ));
 
+    if let Some((badge, tone)) = mcp_lifecycle_badge(entry.status.as_deref(), locale, theme) {
+        title_row = title_row.child(status_badge(badge, tone));
+    }
+
     if installed {
         title_row = title_row.child(status_badge(
             locale.tr("Installed", "已安装", "已安裝"),
             theme.success,
         ));
-    } else if required_env_count > 0 {
+    }
+    if required_env_count > 0 {
         title_row = title_row.child(status_badge(
             locale.tr_fmt(
                 "{n} env required",
@@ -360,6 +371,17 @@ fn render_mcp_market_card(
                 &[("n", required_env_count.to_string())],
             ),
             theme.warning,
+        ));
+    } else if total_env_count > 0 {
+        title_row = title_row.child(muted_pill(
+            locale.tr_fmt(
+                "{n} optional env",
+                "{n} 项可选参数",
+                "{n} 項可選參數",
+                &[("n", total_env_count.to_string())],
+            ),
+            false,
+            theme,
         ));
     }
 
@@ -581,6 +603,42 @@ fn render_mcp_install_review(
 
     // Identity + command preview card
     let cmd_preview = mcp_market_command_preview(&target);
+    let mut review_title_row = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(
+            text(target.name.clone())
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        )
+        .child(muted_pill(
+            i18n::mcp_transport_label(target.transport),
+            true,
+            theme,
+        ));
+    if let Some((badge, tone)) = mcp_lifecycle_badge(target.status.as_deref(), locale, theme) {
+        review_title_row = review_title_row.child(status_badge(badge, tone));
+    }
+
+    let mut review_meta = Vec::new();
+    if let Some(author) = target.author.as_deref().filter(|s| !s.trim().is_empty()) {
+        review_meta.push(author.trim().to_string());
+    }
+    if let Some(version) = target.version.as_deref().filter(|s| !s.trim().is_empty()) {
+        review_meta.push(format!("v{}", version.trim().trim_start_matches('v')));
+    }
+    if let Some(date) = target.updated_at.as_deref().and_then(market_timestamp_date) {
+        review_meta.push(locale.tr_fmt(
+            "Updated {date}",
+            "更新于 {date}",
+            "更新於 {date}",
+            &[("date", date.to_string())],
+        ));
+    }
+
     let mut intro_children: Vec<AnyElement> = vec![
         view()
             .w_full()
@@ -594,23 +652,12 @@ fn render_mcp_install_review(
                     .min_w(px(0.0))
                     .flex_col()
                     .gap(px(3.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                text(target.name.clone())
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg),
-                            )
-                            .child(muted_pill(
-                                i18n::mcp_transport_label(target.transport),
-                                true,
-                                theme,
-                            )),
-                    )
+                    .child(review_title_row)
+                    .children((!review_meta.is_empty()).then(|| {
+                        text(review_meta.join(" · "))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted)
+                    }))
                     .child(
                         text(target.description.clone().unwrap_or_default())
                             .text_size(px(12.0))
@@ -899,4 +946,16 @@ fn render_mcp_install_review(
         .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
         .child(footer)
         .into_element()
+}
+
+fn mcp_lifecycle_badge(
+    status: Option<&str>,
+    locale: NshLocale,
+    theme: NshTheme,
+) -> Option<(&'static str, Hsla)> {
+    match status.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("deprecated") => Some((locale.tr("Deprecated", "已弃用", "已棄用"), theme.warning)),
+        Some("deleted") => Some((locale.tr("Removed", "已下架", "已下架"), theme.danger)),
+        _ => None,
+    }
 }

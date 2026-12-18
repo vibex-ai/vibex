@@ -752,4 +752,121 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn provider_json_and_model_editor_helpers_enforce_contracts() {
+        use crate::providers::model_editor::{parse_efforts_csv, parse_optional_positive_u64};
+        use crate::providers::provider_detail::{
+            merge_scope_proxy_url, validate_overrides_json, validate_scope_proxy_json,
+        };
+        use vibex_core::ProviderReasoningEffortLevel;
+        use vibex_nsh_ui::NshLocale;
+
+        // Scope proxy URL merge preserves `models` and uses camelCase `proxyUrl`.
+        let merged = merge_scope_proxy_url(
+            r#"{"models":{"gpt-4o":{"proxyUrl":"http://old:8080"}}}"#,
+            Some("http://127.0.0.1:7890"),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(parsed["proxyUrl"], "http://127.0.0.1:7890");
+        assert_eq!(parsed["models"]["gpt-4o"]["proxyUrl"], "http://old:8080");
+
+        let cleared = merge_scope_proxy_url(&merged, None);
+        let cleared_val: serde_json::Value = serde_json::from_str(&cleared).expect("valid json");
+        assert!(cleared_val.get("proxyUrl").is_none());
+        assert!(cleared_val.get("models").is_some());
+
+        assert!(validate_scope_proxy_json("", NshLocale::En).is_ok());
+        assert!(validate_scope_proxy_json(&merged, NshLocale::En).is_ok());
+        assert!(validate_scope_proxy_json("not-json", NshLocale::En).is_err());
+        assert!(validate_scope_proxy_json("[]", NshLocale::En).is_err());
+
+        assert!(validate_overrides_json("", NshLocale::En).is_ok());
+        assert!(
+            validate_overrides_json(r#"{"modelAliases":{"fast":"gpt-4o-mini"}}"#, NshLocale::En)
+                .is_ok()
+        );
+        assert!(validate_overrides_json("[]", NshLocale::En).is_err());
+
+        // Positive integer validation for context window / max output.
+        assert_eq!(parse_optional_positive_u64(""), Ok(None));
+        assert_eq!(parse_optional_positive_u64(" 128000 "), Ok(Some(128000)));
+        assert_eq!(parse_optional_positive_u64("0"), Err(()));
+        assert_eq!(parse_optional_positive_u64("abc"), Err(()));
+
+        // Reasoning efforts parser handles both `level` and `level=wire` tokens.
+        assert_eq!(
+            parse_efforts_csv("low, high=high_thinking, xhigh=extra_high"),
+            vec![
+                ProviderReasoningEffortLevel::Low,
+                ProviderReasoningEffortLevel::High,
+                ProviderReasoningEffortLevel::Xhigh,
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_and_skill_filters_match_id_transport_scope_and_tags() {
+        use crate::mcp::filter_mcp_servers;
+        use crate::skills::filter_skills;
+        use vibex_core::{
+            McpServer, McpServerId, McpServerScopeKind, McpServerStatus, McpServerTransportKind,
+            Skill, SkillId, SkillScopeKind, SkillSourceKind, SkillStatus,
+        };
+
+        let mcp = McpServer {
+            id: McpServerId::parse("mcp_custom_1").expect("valid mcp id"),
+            display_name: "Filesystem".into(),
+            transport_kind: McpServerTransportKind::Http,
+            status: McpServerStatus::Enabled,
+            scope_kind: McpServerScopeKind::Workspace,
+            project_id: None,
+            workspace_id: None,
+            command: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            url: None,
+            headers: Vec::new(),
+            description: None,
+            tags: vec!["docs".into(), "market:fs".into()],
+            secret_references: Vec::new(),
+            provider_matrix: Vec::new(),
+            agent_matrix: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let mcps = vec![mcp];
+        assert_eq!(filter_mcp_servers(&mcps, "mcp_custom_1").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "http").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "workspace").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "docs").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "nonexistent").len(), 0);
+
+        let skill = Skill {
+            id: SkillId::parse("skill_git_1").expect("valid skill id"),
+            display_name: "Commit Helper".into(),
+            source_kind: SkillSourceKind::Manual,
+            status: SkillStatus::Enabled,
+            scope_kind: SkillScopeKind::Global,
+            project_id: None,
+            workspace_id: None,
+            source_uri: None,
+            description: None,
+            tags: vec!["vcs".into()],
+            content_preview: None,
+            body: None,
+            provider_matrix: Vec::new(),
+            agent_matrix: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let skills = vec![skill];
+        assert_eq!(filter_skills(&skills, "skill_git_1").len(), 1);
+        assert_eq!(filter_skills(&skills, "manual").len(), 1);
+        assert_eq!(filter_skills(&skills, "global").len(), 1);
+        assert_eq!(filter_skills(&skills, "vcs").len(), 1);
+        assert_eq!(filter_skills(&skills, "missing").len(), 0);
+    }
 }
