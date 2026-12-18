@@ -914,6 +914,10 @@ impl VibexWorkbench {
             dark_mode,
             theme_palette,
             appearance,
+            left_sidebar_visible: resolve_bot_left_sidebar_visible(
+                self.last_visibility.sidebar_docked,
+                self.ui_state.workbench.sidebar_visible,
+            ),
             inspector_width: self.ui_state.bot_sidebar.inspector_width.map(|w| w as f32),
             host_label,
             host_offline,
@@ -4283,6 +4287,12 @@ fn resolve_active_direct_bot_id(
     }
 }
 
+/// Returns `true` only when the desktop left sidebar is both eligible to dock
+/// inline in the current viewport and expanded by the user.
+fn resolve_bot_left_sidebar_visible(sidebar_docked: bool, sidebar_visible: bool) -> bool {
+    sidebar_docked && sidebar_visible
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4815,5 +4825,26 @@ mod tests {
 
         let only_system = vec![items[2].clone(), items[3].clone()];
         assert_eq!(latest_visible_bot_timeline_preview(&only_system), None);
+    }
+
+    #[test]
+    fn resolve_bot_left_sidebar_visible_requires_docked_and_visible() {
+        assert!(resolve_bot_left_sidebar_visible(true, true));
+        assert!(!resolve_bot_left_sidebar_visible(true, false));
+        assert!(!resolve_bot_left_sidebar_visible(false, true));
+        assert!(!resolve_bot_left_sidebar_visible(false, false));
+
+        let expanded = BotSpaceSnapshot {
+            left_sidebar_visible: true,
+            ..Default::default()
+        };
+        let collapsed = BotSpaceSnapshot {
+            left_sidebar_visible: false,
+            ..Default::default()
+        };
+        assert_ne!(
+            expanded, collapsed,
+            "toggling left_sidebar_visible must invalidate last_snapshot comparison"
+        );
     }
 }
