@@ -2742,6 +2742,7 @@ impl AgentManager {
     /// a task. Submission reconciliation owns dispatch ambiguity and replay.
     pub fn reconcile_agent_delegations(self: &Arc<Self>) -> VibexResult<usize> {
         let conn = self.open_migrated()?;
+        SessionOwnershipRepository::detach_bot_project_edges(&conn)?;
         let pending = vibex_db::VibexUseOperationRepository::list_pending(&conn)?;
         for task in AgentDelegationRepository::list_active(&conn)? {
             let child_exists = task
@@ -2773,9 +2774,18 @@ impl AgentManager {
             SessionOwnershipRepository::sync_from_delegation(&conn, &task)?;
         }
         let executions = VibexUseExecutionRepository::list_open(&conn)?;
-        let resumed = executions.len();
+        let mut resumed = 0usize;
         for execution in executions {
+            if self.reconcile_terminal_submission_execution(&execution.id)? {
+                continue;
+            }
             self.start_execution_observer(&execution.id)?;
+            resumed += 1;
+        }
+        for cancelling in
+            AgentDelegationRepository::list_by_phase(&conn, &[DelegationTaskPhase::Cancelling])?
+        {
+            vibex_db::VibexUseCancellationRepository::settle_task(&conn, &cancelling.id)?;
         }
         // Legacy direct-manager callers also record their full creation intent.
         // Only unfinished creation is resumed; an ambiguous prompt is never sent again.
@@ -8018,6 +8028,11 @@ impl AgentManager {
                 event.redaction_state,
                 execution_attribution,
             )?;
+            let _ = vibex_db::VibexUseBudgetRepository::renew_session_task_deadlines(
+                conn,
+                session_id,
+                item.timestamp_ms,
+            );
             let _ = self.live_events.send(TimelineLiveEvent {
                 session_id: session_id.clone(),
                 sequence: item.sequence,
@@ -8035,6 +8050,11 @@ impl AgentManager {
             event.redaction_state,
             execution_attribution,
         )?;
+        let _ = vibex_db::VibexUseBudgetRepository::renew_session_task_deadlines(
+            conn,
+            session_id,
+            item.timestamp_ms,
+        );
         self.publish_timeline_item(item)
     }
 

@@ -76,25 +76,33 @@ impl AgentManager {
             &summary,
             u64::try_from(state.selection_revision).unwrap_or_default(),
         )?;
+        let now_ms = unix_timestamp_ms();
+        let _ = vibex_db::VibexUseBudgetRepository::renew_session_task_deadlines(
+            &conn,
+            &request.session_id,
+            now_ms,
+        );
         // A follow-up round reopens a task that was awaiting review. The
         // admission already moved the phase back to `active` in the ledger, so
         // the parent's card has to say work is running again instead of
         // holding the previous round's finished state.
-        if let Some(task_id) = execution.task_ref.as_ref().and_then(VibexUseRef::task_id)
-            && let Err(error) = self.sync_agent_delegation_card(&task_id)
-        {
-            tracing::warn!(
-                target: "vibex_agent",
-                error_code = %error.code,
-                "delegation card update at dispatch failed"
+        if let Some(task_id) = execution.task_ref.as_ref().and_then(VibexUseRef::task_id) {
+            let _ = vibex_db::VibexUseBudgetRepository::renew_task_deadline_on_activity(
+                &conn, &task_id, now_ms,
             );
+            if let Err(error) = self.sync_agent_delegation_card(&task_id) {
+                tracing::warn!(
+                    target: "vibex_agent",
+                    error_code = %error.code,
+                    "delegation card update at dispatch failed"
+                );
+            }
         }
         self.observability.observe_duration_ms(
             RuntimeMetricName::DelegationQueueWait,
             None,
             RuntimeMetricResult::Success,
-            u64::try_from(unix_timestamp_ms().saturating_sub(execution.created_at_ms))
-                .unwrap_or_default(),
+            u64::try_from(now_ms.saturating_sub(execution.created_at_ms)).unwrap_or_default(),
         );
         Ok(())
     }
@@ -223,11 +231,15 @@ impl AgentManager {
                     "message submission coordinator is unavailable",
                 )
             })?;
+        let execution_session_id = execution.session_ref.session_id();
+        let execution_task_id = execution.task_ref.as_ref().and_then(VibexUseRef::task_id);
         let mut events = self.subscribe();
         let wait = coordinator.wait_for_submission(&execution.submission_id);
         tokio::pin!(wait);
         let mut attention_started: Option<std::time::Instant> = None;
+        let mut last_deadline_renewal: Option<std::time::Instant> = None;
         let items = loop {
+            let mut saw_session_activity = false;
             tokio::select! {
                 result = &mut wait => {
                     if let Some(started) = attention_started.take() {
@@ -240,7 +252,13 @@ impl AgentManager {
                     break result?;
                 },
                 _ = sleep(AGENT_DELEGATION_OBSERVE_INTERVAL) => {},
-                _ = events.recv() => {},
+                event = events.recv() => {
+                    if let Ok(event) = event
+                        && execution_session_id.as_ref() == Some(&event.session_id)
+                    {
+                        saw_session_activity = true;
+                    }
+                },
             }
             let mut conn = self.open_migrated()?;
             let record = MessageSubmissionRepository::get(&conn, &execution.submission_id)?;
@@ -252,7 +270,9 @@ impl AgentManager {
                 )
             }) {
                 let blocked = self.pending_blocked_on(&record.as_ref().unwrap().session_id);
-                if VibexUseExecutionRepository::record_attention(&mut conn, id, blocked.as_ref())? {
+                let attention_changed =
+                    VibexUseExecutionRepository::record_attention(&mut conn, id, blocked.as_ref())?;
+                if attention_changed {
                     if let Some(started) = attention_started.take() {
                         self.observability.observe_duration(
                             RuntimeMetricName::DelegationAttentionWait,
@@ -266,6 +286,23 @@ impl AgentManager {
                     }
                     self.execution_progress.notify_waiters();
                 }
+                if (saw_session_activity || attention_changed)
+                    && last_deadline_renewal
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
+                {
+                    let now_ms = unix_timestamp_ms();
+                    if let Some(session_id) = execution_session_id.as_ref() {
+                        let _ = vibex_db::VibexUseBudgetRepository::renew_session_task_deadlines(
+                            &conn, session_id, now_ms,
+                        );
+                    }
+                    if let Some(task_id) = execution_task_id.as_ref() {
+                        let _ = vibex_db::VibexUseBudgetRepository::renew_task_deadline_on_activity(
+                            &conn, task_id, now_ms,
+                        );
+                    }
+                    last_deadline_renewal = Some(std::time::Instant::now());
+                }
             }
         };
         let (outcome, summary) = classify_execution(items.iter().map(|item| &item.payload));
@@ -274,6 +311,97 @@ impl AgentManager {
         // accepts the task afterwards.
         self.settle_execution_by_id(id, outcome, Some("end_turn"), summary.as_deref())?;
         Ok(())
+    }
+
+    /// Synchronously settles an open execution when its durable
+    /// `MessageSubmission` has already reached a terminal state (or is
+    /// missing), so cancellation and startup recovery never stall waiting on a
+    /// raced or absent background observer.
+    pub(super) fn reconcile_terminal_submission_execution(
+        &self,
+        execution_id: &VibexExecutionId,
+    ) -> VibexResult<bool> {
+        let conn = self.open_migrated()?;
+        let Some(execution) = VibexUseExecutionRepository::get(&conn, execution_id)? else {
+            return Ok(false);
+        };
+        if execution.is_settled() {
+            return Ok(false);
+        }
+        let submission = MessageSubmissionRepository::get(&conn, &execution.submission_id)?;
+        let Some(submission) = submission else {
+            self.settle_execution_by_id(
+                execution_id,
+                ExecutionOutcome::Failed,
+                Some("message_submission_missing"),
+                Some("durable message submission was not found"),
+            )?;
+            return Ok(true);
+        };
+        match submission.status {
+            vibex_core::MessageSubmissionStatus::AwaitingRuntime
+            | vibex_core::MessageSubmissionStatus::ReadyToDispatch
+            | vibex_core::MessageSubmissionStatus::AboutToPrompt
+            | vibex_core::MessageSubmissionStatus::Dispatched => Ok(false),
+            vibex_core::MessageSubmissionStatus::Cancelled => {
+                let code = submission
+                    .error_code
+                    .as_deref()
+                    .unwrap_or("message_submission_cancelled");
+                self.settle_execution_by_id(
+                    execution_id,
+                    ExecutionOutcome::Cancelled,
+                    Some(code),
+                    None,
+                )?;
+                Ok(true)
+            }
+            vibex_core::MessageSubmissionStatus::Failed => {
+                let code = submission
+                    .error_code
+                    .as_deref()
+                    .unwrap_or("message_submission_failed");
+                self.settle_execution_by_id(
+                    execution_id,
+                    execution_error_outcome(code),
+                    Some(code),
+                    submission.error_detail_redacted.as_deref(),
+                )?;
+                Ok(true)
+            }
+            vibex_core::MessageSubmissionStatus::AmbiguousPromptDispatch => {
+                let code = submission
+                    .error_code
+                    .as_deref()
+                    .unwrap_or("message_submission_prompt_dispatch_ambiguous");
+                self.settle_execution_by_id(
+                    execution_id,
+                    ExecutionOutcome::Ambiguous,
+                    Some(code),
+                    None,
+                )?;
+                Ok(true)
+            }
+            vibex_core::MessageSubmissionStatus::Completed => {
+                let items = match (
+                    submission.result_first_sequence,
+                    submission.result_last_sequence,
+                ) {
+                    (Some(first), Some(last)) if last >= first => {
+                        TimelineRepository::fetch_range(&conn, &submission.session_id, first, last)?
+                    }
+                    _ => Vec::new(),
+                };
+                let (outcome, summary) = classify_execution(items.iter().map(|item| &item.payload));
+                self.settle_execution_by_id(
+                    execution_id,
+                    outcome,
+                    Some("end_turn"),
+                    summary.as_deref(),
+                )?;
+                Ok(true)
+            }
+        }
     }
 }
 

@@ -93624,7 +93624,8 @@ impl VibexWorkbench {
         );
         attachments
             .into_iter()
-            .filter_map(|inline_attachment| {
+            .enumerate()
+            .filter_map(|(index, inline_attachment)| {
                 let range = inline_attachment.range_in(&text)?;
                 let row = composer_buffer_row_for_offset(&text, range.start);
                 if !visible_rows
@@ -93673,7 +93674,9 @@ impl VibexWorkbench {
 
                 Some(
                     h_flex()
-                        .id(format!("inline-composer-attachment-{attachment_id}"))
+                        .id(format!(
+                            "inline-composer-attachment-{index}-{attachment_id}"
+                        ))
                         .absolute()
                         .left(bounds.origin.x - px(1.0))
                         .top(bounds.origin.y)
@@ -104353,42 +104356,45 @@ impl VibexWorkbench {
             .items_center()
             .justify_end()
             .gap_2()
-            .children(options.into_iter().map(|(option_id, label, response)| {
-                let resolve_id = request_id.clone();
-                let resolve_session_id = resolve_session_id.clone();
-                let keycap = match response {
-                    PermissionResponseKind::Approve => Some("Y"),
-                    PermissionResponseKind::Deny => Some("N"),
-                    PermissionResponseKind::AlwaysAllowForSession => None,
-                };
-                let display_label = match keycap {
-                    Some(key) => format!("{label} [{key}]"),
-                    None => label.clone(),
-                };
-                let button = Button::new(format!("permission-response:{request_id}:{label}"))
-                    .small()
-                    .label(display_label)
-                    .disabled(self.agent_action_pending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(session_id) = resolve_session_id.clone() else {
-                            return;
-                        };
-                        this.resolve_permission(
-                            session_id,
-                            resolve_id.clone(),
-                            response,
-                            option_id.clone(),
-                            cx,
-                        )
-                    }));
-                match response {
-                    PermissionResponseKind::Approve => button.primary().icon(IconName::Check),
-                    PermissionResponseKind::Deny => button.danger().icon(IconName::Close),
-                    PermissionResponseKind::AlwaysAllowForSession => button
-                        .with_variant(gpui_component::button::ButtonVariant::Secondary)
-                        .icon(IconName::Check),
-                }
-            }))
+            .children(options.into_iter().enumerate().map(
+                |(index, (option_id, label, response))| {
+                    let resolve_id = request_id.clone();
+                    let resolve_session_id = resolve_session_id.clone();
+                    let keycap = match response {
+                        PermissionResponseKind::Approve => Some("Y"),
+                        PermissionResponseKind::Deny => Some("N"),
+                        PermissionResponseKind::AlwaysAllowForSession => None,
+                    };
+                    let display_label = match keycap {
+                        Some(key) => format!("{label} [{key}]"),
+                        None => label.clone(),
+                    };
+                    let button =
+                        Button::new(format!("permission-response:{request_id}:{index}:{label}"))
+                            .small()
+                            .label(display_label)
+                            .disabled(self.agent_action_pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(session_id) = resolve_session_id.clone() else {
+                                    return;
+                                };
+                                this.resolve_permission(
+                                    session_id,
+                                    resolve_id.clone(),
+                                    response,
+                                    option_id.clone(),
+                                    cx,
+                                )
+                            }));
+                    match response {
+                        PermissionResponseKind::Approve => button.primary().icon(IconName::Check),
+                        PermissionResponseKind::Deny => button.danger().icon(IconName::Close),
+                        PermissionResponseKind::AlwaysAllowForSession => button
+                            .with_variant(gpui_component::button::ButtonVariant::Secondary)
+                            .icon(IconName::Check),
+                    }
+                },
+            ))
             .into_any_element()
     }
 
@@ -109333,6 +109339,23 @@ impl VibexWorkbench {
         }
     }
 
+    fn floating_sidebar_presentation(
+        &self,
+        visibility: WorkbenchVisibility,
+    ) -> Option<SidebarFloatingPresentation> {
+        let inline_visible = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
+        let drawer_visible = !visibility.sidebar_docked && self.sidebar_overlay_open;
+        let hover_preview_visible =
+            self.sidebar_hover_preview_open && !inline_visible && !drawer_visible;
+        if drawer_visible {
+            Some(SidebarFloatingPresentation::Drawer)
+        } else if hover_preview_visible {
+            Some(SidebarFloatingPresentation::HoverPreview)
+        } else {
+            None
+        }
+    }
+
     fn render_inline_sidebar(
         &mut self,
         visibility: WorkbenchVisibility,
@@ -109342,8 +109365,15 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let animate =
-            !self.ui_state.appearance.reduced_motion && self.sidebar_resize_drag.is_none();
+        // `SidebarView` (and in Bot mode, its embedded NSH `AppView` surface)
+        // is a single-instance cached view whose accessibility node IDs are
+        // bound to that view/surface. If the floating sidebar takes over while
+        // the inline slot is closing, snap the inline slot closed immediately
+        // so both hosts never mount the same view in one frame.
+        let floating_active = self.floating_sidebar_presentation(visibility).is_some();
+        let animate = !self.ui_state.appearance.reduced_motion
+            && self.sidebar_resize_drag.is_none()
+            && (visible || !floating_active);
         let animation_state =
             window.use_keyed_state("agent-inline-sidebar-animation", cx, |_, _| {
                 SidebarAnimationState::new(sidebar_width, 0.0, visible)
@@ -109376,7 +109406,7 @@ impl VibexWorkbench {
             .detach();
         }
         let animation_state = *animation_state.read(cx);
-        let panel = if animation_state.render_child {
+        let panel = if animation_state.render_child && !floating_active {
             let mut panel = div()
                 .relative()
                 .flex()
@@ -109449,18 +109479,13 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let inline_visible = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
-        let drawer_visible = !visibility.sidebar_docked && self.sidebar_overlay_open;
-        let hover_preview_visible =
-            self.sidebar_hover_preview_open && !inline_visible && !drawer_visible;
         let width = sidebar_floating_width(visibility.layout.viewport_width);
-        let presentation = if drawer_visible {
-            Some(SidebarFloatingPresentation::Drawer)
-        } else if hover_preview_visible {
-            Some(SidebarFloatingPresentation::HoverPreview)
-        } else {
-            None
-        };
-        let animate = !self.ui_state.appearance.reduced_motion;
+        let presentation = self.floating_sidebar_presentation(visibility);
+        // Mirror inline single-host exclusivity: when the docked sidebar opens,
+        // snap the floating slot closed immediately instead of double-mounting
+        // `SidebarView` during a floating exit animation.
+        let animate =
+            !self.ui_state.appearance.reduced_motion && (presentation.is_some() || !inline_visible);
         let animation_state =
             window.use_keyed_state("agent-floating-sidebar-animation", cx, |_, _| {
                 SidebarFloatingAnimationState::new(width, presentation)
@@ -109492,7 +109517,7 @@ impl VibexWorkbench {
             .detach();
         }
         let animation_state = *animation_state.read(cx);
-        if !animation_state.animation.render_child {
+        if !animation_state.animation.render_child || inline_visible {
             return None;
         }
 
@@ -110179,12 +110204,14 @@ impl VibexWorkbench {
     /// seam drags, viewport resizes — apply directly instead of tweening, while
     /// `sweep` marks the one that is: the full screen hand-off, where the panel
     /// keeps its slot and travels between its docked and its full width.
+    #[allow(clippy::too_many_arguments)]
     fn update_docked_panel_animation(
         &mut self,
         scope: &'static str,
         open: bool,
         width: f32,
         sweep: bool,
+        snap_close: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SidebarAnimationState {
@@ -110194,7 +110221,9 @@ impl VibexWorkbench {
             |_, _| SidebarAnimationState::new(width, 0.0, open),
         );
         let toggling = animation_state.read(cx).render_child != open;
-        let animate = !self.ui_state.appearance.reduced_motion && (toggling || sweep);
+        let animate = !self.ui_state.appearance.reduced_motion
+            && (toggling || sweep)
+            && (open || !snap_close);
         let hide_request = if animation_state
             .read(cx)
             .needs_update(width, 0.0, open, animate)
@@ -110615,6 +110644,7 @@ impl VibexWorkbench {
             preview_width
         };
         let preview_sweep = std::mem::take(&mut self.preview_fullscreen_sweep);
+        let preview_hosted_elsewhere = placement.overlay || (preview_fullscreen && !preview_docked);
         // Full screen never re-hosts the panel: the docked slot widens over the
         // column while the panel's right edge stays where it is, so the seam
         // travels right-to-left on the way out and left-to-right on the way back.
@@ -110623,6 +110653,7 @@ impl VibexWorkbench {
             preview_docked,
             preview_dock_width,
             preview_sweep,
+            preview_hosted_elsewhere,
             window,
             cx,
         );
@@ -110808,15 +110839,22 @@ impl VibexWorkbench {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
             // full screen editor itself.
-            Self::inset_right_panel_frame(
-                self.code_workbench
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-                RIGHT_PANEL_ACTIVITY_BAR_GAP,
-                false,
-                cx,
-            )
-            .into_any_element()
+            div()
+                .id("preview-fullscreen-column")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(Self::inset_right_panel_frame(
+                    self.code_workbench
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                    RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                    false,
+                    cx,
+                ))
+                .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
             swept_page = Some(self.render_column_page(cx));
             empty_center_content()
@@ -110851,48 +110889,49 @@ impl VibexWorkbench {
                         .child(center_content),
                 ),
         );
-        let preview_panel = preview_animation.render_child.then(|| {
-            let resize_handle = self.render_right_panel_resize_handle(
-                RightPanelKind::Preview,
-                visibility,
-                preview_width,
-                cx,
-            );
-            // When the right rail is docked beside the editor, its own left
-            // inset provides the 8px gap between the two cards.
-            let right_gap = if right_rail_docked {
-                0.0
-            } else {
-                RIGHT_PANEL_ACTIVITY_BAR_GAP
-            };
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .h_full()
-                // The chrome floats above the panel; its inset card and resize
-                // gutter start below the bar.
-                .pt(px(TITLE_BAR_HEIGHT))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(Self::inset_right_panel_frame(
-                            self.code_workbench
-                                .clone()
-                                .cached(StyleRefinement::default().size_full()),
-                            right_gap,
-                            false,
-                            cx,
-                        ))
-                        .child(resize_handle),
-                )
-                .into_any_element()
-        });
+        let preview_panel =
+            (preview_animation.render_child && !preview_hosted_elsewhere).then(|| {
+                let resize_handle = self.render_right_panel_resize_handle(
+                    RightPanelKind::Preview,
+                    visibility,
+                    preview_width,
+                    cx,
+                );
+                // When the right rail is docked beside the editor, its own left
+                // inset provides the 8px gap between the two cards.
+                let right_gap = if right_rail_docked {
+                    0.0
+                } else {
+                    RIGHT_PANEL_ACTIVITY_BAR_GAP
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    // The chrome floats above the panel; its inset card and resize
+                    // gutter start below the bar.
+                    .pt(px(TITLE_BAR_HEIGHT))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(Self::inset_right_panel_frame(
+                                self.code_workbench
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                                right_gap,
+                                false,
+                                cx,
+                            ))
+                            .child(resize_handle),
+                    )
+                    .into_any_element()
+            });
         shell = shell.child(if page_in_panel_slot {
             Self::render_fullscreen_side_panel(
                 "preview",
@@ -110903,48 +110942,54 @@ impl VibexWorkbench {
         } else {
             Self::render_docked_side_panel("preview", preview_animation, preview_panel)
         });
+        let floating_right_rail_open = agent_open
+            && !new_session_open
+            && !visibility.right_rail_docked
+            && self.right_rail_panel_open();
         let right_rail_animation = self.update_docked_panel_animation(
             "right-rail",
             right_rail_docked,
             right_rail_content_width,
             false,
+            floating_right_rail_open,
             window,
             cx,
         );
-        let right_rail_panel = right_rail_animation.render_child.then(|| {
-            let resize_handle = self.render_right_panel_resize_handle(
-                RightPanelKind::RightRail,
-                visibility,
-                right_rail_width,
-                cx,
-            );
-            let panel = self.render_right_rail_panel(cx);
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .h_full()
-                // The rail starts below the floating chrome: its inset card and
-                // resize gutter sit under the bar rather than behind it.
-                .pt(px(TITLE_BAR_HEIGHT))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(Self::inset_right_panel_frame(
-                            panel,
-                            RIGHT_PANEL_ACTIVITY_BAR_GAP,
-                            false,
-                            cx,
-                        ))
-                        .child(resize_handle),
-                )
-                .into_any_element()
-        });
+        let right_rail_panel = (right_rail_animation.render_child && !floating_right_rail_open)
+            .then(|| {
+                let resize_handle = self.render_right_panel_resize_handle(
+                    RightPanelKind::RightRail,
+                    visibility,
+                    right_rail_width,
+                    cx,
+                );
+                let panel = self.render_right_rail_panel(cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    // The rail starts below the floating chrome: its inset card and
+                    // resize gutter sit under the bar rather than behind it.
+                    .pt(px(TITLE_BAR_HEIGHT))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(Self::inset_right_panel_frame(
+                                panel,
+                                RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                                false,
+                                cx,
+                            ))
+                            .child(resize_handle),
+                    )
+                    .into_any_element()
+            });
         shell = shell.child(Self::render_docked_side_panel(
             "right-rail",
             right_rail_animation,
@@ -110953,11 +110998,7 @@ impl VibexWorkbench {
         if agent_open && !new_session_open {
             shell = shell.child(self.render_right_rail_activity_bar(cx));
         }
-        let floating_right_rail = (agent_open
-            && !new_session_open
-            && !visibility.right_rail_docked
-            && self.right_rail_panel_open())
-        .then(|| {
+        let floating_right_rail = floating_right_rail_open.then(|| {
             let resize_handle = self.render_right_panel_resize_handle(
                 RightPanelKind::RightRail,
                 visibility,
@@ -110966,6 +111007,7 @@ impl VibexWorkbench {
             );
             let panel = self.render_right_rail_panel(cx);
             div()
+                .id("floating-right-rail")
                 .absolute()
                 // Overlay panels start below the floating chrome too.
                 .top(px(TITLE_BAR_HEIGHT))
@@ -110987,6 +111029,7 @@ impl VibexWorkbench {
             .when(placement.overlay, |this| {
                 this.child(
                     div()
+                        .id("preview-overlay-panel")
                         .absolute()
                         .top(px(TITLE_BAR_HEIGHT))
                         .bottom_0()

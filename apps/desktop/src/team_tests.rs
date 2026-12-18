@@ -6035,3 +6035,339 @@ fn title_bar_group_merge_button_stops_mouse_down_propagation() {
         "title-session-group-merge wrapper must call cx.stop_propagation()"
     );
 }
+
+/// Transitioning the sidebar, right rail, or preview panel between docked and
+/// floating/overlay hosts while exit animations are active must never mount
+/// the same view twice in one frame (which panics in debug builds with
+/// `Duplicate a11y node id` when accessibility is active).
+#[gpui::test]
+fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        gpui_tokio::init(cx);
+        crate::hint_layer::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let (sender, _receiver) = sync_mpsc::channel();
+    let agent = Arc::new(TeamAgent {
+        sessions: (0..2)
+            .map(|index| {
+                let session = session(index);
+                (session.id.to_string(), session)
+            })
+            .collect(),
+        observed: sender,
+        received: Mutex::new(Vec::new()),
+    });
+    let offline = Arc::new(DisconnectedBackend);
+    let facade = BackendFacade::new(
+        BackendCapabilitySnapshot::disconnected_v1(),
+        agent,
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline,
+    );
+    let mut workbench = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = VibexWorkbench::with_initial_state(
+                None,
+                DesktopUiStateV1::default(),
+                None,
+                window,
+                cx,
+            );
+            view.backend = Some(facade);
+            view.startup_loading = false;
+            view.onboarding.open = false;
+            view.runtime_status = RuntimeStatus::Ready;
+            view.sessions = vec![session(0)];
+            view.sessions_loaded = true;
+            view.selected_session_id = Some(session(0).id);
+            view.workspaces = vec![(
+                ProjectRecord {
+                    id: session(0).project_id,
+                    name: "Team project".into(),
+                    root_path: "/team-test".into(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                WorkspaceRecord {
+                    id: session(0).workspace_id,
+                    project_id: session(0).project_id,
+                    root_path: "/team-test".into(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            )];
+            view.delegated_sessions
+                .insert(session(1).id.to_string(), session(1));
+            view.borrow_session_view(&session(0).id);
+            view.runtime_selection = Some(selection_state("root-model"));
+            view
+        });
+        workbench = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workbench = workbench.unwrap();
+    let window_handle = cx.update(|window, _| window.window_handle());
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    };
+
+    // Let `with_initial_state`'s deferred `begin_runtime_start` settle before
+    // pinning the test workbench to `RuntimeStatus::Ready` so `render_shell`
+    // (not `render_runtime_failure`) actually renders.
+    cx.run_until_parked();
+    cx.simulate_window_resize(window_handle, gpui::size(px(1_440.0), px(900.0)));
+
+    // 1. Initial full workbench draw with motion enabled.
+    workbench.update(cx, |workbench, cx| {
+        workbench.startup_loading = false;
+        workbench.onboarding.open = false;
+        workbench.runtime_status = RuntimeStatus::Ready;
+        workbench.ui_state.appearance.reduced_motion = false;
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.ui_state.workbench.preview_visible = true;
+        workbench.ui_state.workbench.right_rail_visible = true;
+        workbench.right_rail_mode = RightRailMode::Files;
+        cx.notify();
+    });
+    draw(cx);
+    if std::env::var("GPUI_A11Y_ACTIVE").is_ok_and(|v| v == "1") {
+        cx.update(|window, _| {
+            assert!(
+                window.is_a11y_active(),
+                "expected GPUI_A11Y_ACTIVE=1 to activate window a11y"
+            );
+        });
+    }
+
+    // 2. Collapse inline sidebar AND immediately open hover preview before the
+    //    inline exit animation finishes.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = false;
+        workbench.sidebar_hover_preview_open = true;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 3. Re-dock inline sidebar immediately while floating hover preview is
+    //    still open/closing.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.sidebar_hover_preview_open = false;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 4. Narrow the window so docked right rail and docked preview transition
+    //    to floating/overlay while their docked exit animations are active.
+    cx.simulate_window_resize(window_handle, gpui::size(px(860.0), px(760.0)));
+    workbench.update(cx, |workbench, cx| {
+        workbench.preview_overlay_open = true;
+        workbench.right_rail_overlay_open = true;
+        workbench.sidebar_overlay_open = true;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 5. Widen back so floating/overlay panels re-dock cleanly.
+    cx.simulate_window_resize(window_handle, gpui::size(px(1_440.0), px(900.0)));
+    workbench.update(cx, |workbench, cx| {
+        workbench.preview_overlay_open = false;
+        workbench.right_rail_overlay_open = false;
+        workbench.sidebar_overlay_open = false;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 6. Render an ad-hoc two-pane split with both sessions mounted.
+    workbench.update(cx, |workbench, cx| {
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let mut layout = PaneLayout::single_pane(main, &[session(0).id.to_string()]);
+        layout.split_with_new_session(
+            main,
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            "pane-right",
+            "split-root",
+        );
+        workbench.ad_hoc_pane_layout = Some(layout);
+        cx.notify();
+    });
+    draw(cx);
+
+    // 7. Enter Bot mode (mounts nsh-platform-gpui BotSidebarRoot & BotMainRoot)
+    //    and transition the sidebar between inline and floating hover preview
+    //    while exit animations are still active.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ad_hoc_pane_layout = None;
+        workbench.ui_state.developer.vibex_bot_beta = true;
+        workbench.enter_bot_mode(cx);
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.sidebar_hover_preview_open = false;
+        cx.notify();
+    });
+    for _ in 0..4 {
+        draw(cx);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let baseline_nsh_surfaces = cx.update(|window, cx| {
+        assert!(
+            workbench.read(cx).bot_shell.nsh_host.is_some(),
+            "Bot mode should initialize the NSH sidebar/main host"
+        );
+        window
+            .debug_a11y_tree_json()
+            .map(|tree| str::matches(tree.as_str(), "nsh-surface").count())
+    });
+
+    // Collapse inline sidebar AND immediately open hover preview in the very
+    // next frame (before any exit animation timer can fire). Single-host
+    // exclusivity must keep BotSidebarRoot mounted once.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = false;
+        workbench.sidebar_hover_preview_open = true;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    if let Some(expected) = baseline_nsh_surfaces {
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap_or_default();
+            assert_eq!(
+                str::matches(tree.as_str(), "nsh-surface").count(),
+                expected,
+                "inline-to-floating sidebar handoff must not double-mount NSH surfaces"
+            );
+        });
+    }
+
+    // Re-dock inline sidebar immediately in the very next frame while hover
+    // preview was open.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.sidebar_hover_preview_open = false;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    if let Some(expected) = baseline_nsh_surfaces {
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap_or_default();
+            assert_eq!(
+                str::matches(tree.as_str(), "nsh-surface").count(),
+                expected,
+                "floating-to-inline sidebar handoff must not double-mount NSH surfaces"
+            );
+        });
+    }
+    draw(cx);
+
+    // 8. Exercise pending permission actions with duplicate option labels,
+    //    plus NewSession (with folder menu open), Management, Usage, and Forge tabs.
+    workbench.update(cx, |workbench, cx| {
+        workbench.bot_shell.bot_mode = false;
+        workbench.ui_state.workbench.active_tab = "agent".to_string();
+        workbench.new_session_open = false;
+        let sid = session(0).id;
+        workbench.timeline.session_id = Some(sid.clone());
+        let permission_payload =
+            TimelinePayload::PermissionRequest(vibex_core::PermissionRequest {
+                id: vibex_core::RequestId::new(),
+                session_id: sid.clone(),
+                project_id: Some(session(0).project_id),
+                workspace_id: Some(session(0).workspace_id),
+                provider_request_id: None,
+                risk_category: vibex_core::PermissionRiskCategory::Command,
+                title: "Run check".into(),
+                details: Vec::new(),
+                allowed_responses: vec![
+                    vibex_core::PermissionResponseKind::Approve,
+                    vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                    vibex_core::PermissionResponseKind::Deny,
+                ],
+                response_options: vec![
+                    vibex_core::PermissionResponseOption {
+                        option_id: "allow-once".into(),
+                        label: "Allow".into(),
+                        response: vibex_core::PermissionResponseKind::Approve,
+                    },
+                    vibex_core::PermissionResponseOption {
+                        option_id: "allow-session".into(),
+                        label: "Allow".into(),
+                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                    },
+                    vibex_core::PermissionResponseOption {
+                        option_id: "deny".into(),
+                        label: "Deny".into(),
+                        response: vibex_core::PermissionResponseKind::Deny,
+                    },
+                ],
+                status: vibex_core::PermissionRequestStatus::Pending,
+                requested_at_ms: 1,
+                expires_at_ms: None,
+            });
+        let event = TimelineLiveEvent {
+            session_id: sid.clone(),
+            sequence: 1,
+            item: TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: sid.clone(),
+                sequence: 1,
+                timestamp_ms: 1,
+                source: TimelineSource::Agent,
+                kind: permission_payload.kind(),
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: permission_payload,
+            },
+        };
+        if workbench.borrow_session_view_unweighed(&sid) {
+            let _ = workbench.apply_timeline_events_to_borrowed_view(&sid, vec![event], cx);
+            workbench.release_session_view_unweighed();
+        }
+        cx.notify();
+    });
+    draw(cx);
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.new_session_open = true;
+        workbench.new_session_folder_menu_open = true;
+        cx.notify();
+    });
+    draw(cx);
+
+    for tab in ["management", "usage", "forge"] {
+        workbench.update(cx, |workbench, cx| {
+            workbench.new_session_open = false;
+            workbench.ui_state.developer.repo_hub_beta = true;
+            workbench.ui_state.workbench.active_tab = tab.to_string();
+            cx.notify();
+        });
+        draw(cx);
+    }
+}

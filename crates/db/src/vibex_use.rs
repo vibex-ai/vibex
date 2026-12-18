@@ -2011,6 +2011,12 @@ impl SessionOwnershipRepository {
     ///
     /// It exists for recovery: a crash between persisting the child session and
     /// writing the edge leaves a task that can still be repaired.
+    ///
+    /// A Bot delegating into a user project workspace intentionally keeps the
+    /// worker detached as a root project session (custody lives in
+    /// `bot_managed_sessions`). Writing an edge back to the Bot's home session
+    /// would orphan the worker from the project sidebar after restart because
+    /// the Bot home session lives in Bot space.
     pub fn sync_from_delegation(
         conn: &Connection,
         delegation: &AgentDelegation,
@@ -2021,12 +2027,77 @@ impl SessionOwnershipRepository {
         if delegation.ownership_kind != DelegationOwnershipKind::OwnedChild {
             return Ok(());
         }
+        if crate::BotSessionRepository::is_bot_session(conn, &delegation.parent_session_id)?
+            && !crate::BotSessionRepository::is_bot_session(conn, child)?
+        {
+            conn.execute(
+                "DELETE FROM session_ownership_edges
+                 WHERE child_session_id = ?1 AND parent_session_id = ?2",
+                params![child.as_str(), delegation.parent_session_id.as_str()],
+            )
+            .map_err(storage_err(
+                "vibex_use_ownership_write_failed",
+                "failed to detach a Bot-delegated project session",
+            ))?;
+            return Ok(());
+        }
         Self::upsert(
             conn,
             child,
             &delegation.parent_session_id,
             Some(&delegation.id),
         )
+    }
+
+    /// Removes stale `session_ownership_edges` where a Bot session is recorded
+    /// as the navigation parent of an ordinary user project session.
+    ///
+    /// Bot custody over project sessions is tracked in `bot_managed_sessions`
+    /// so those sessions remain visible root rows in the project sidebar.
+    pub fn detach_bot_project_edges(conn: &Connection) -> VibexResult<usize> {
+        let mut statement = conn
+            .prepare("SELECT child_session_id, parent_session_id FROM session_ownership_edges")
+            .map_err(storage_err(
+                "vibex_use_ownership_read_failed",
+                "failed to scan session ownership edges",
+            ))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_err(
+                "vibex_use_ownership_read_failed",
+                "failed to scan session ownership edges",
+            ))?;
+        let edges = collect_rows(
+            rows,
+            "vibex_use_ownership_read_failed",
+            "failed to decode session ownership edges",
+        )?;
+        let mut detached = 0usize;
+        for (child_raw, parent_raw) in edges {
+            let Ok(child) = VibexSessionId::parse(child_raw) else {
+                continue;
+            };
+            let Ok(parent) = VibexSessionId::parse(parent_raw) else {
+                continue;
+            };
+            if crate::BotSessionRepository::is_bot_session(conn, &parent)?
+                && !crate::BotSessionRepository::is_bot_session(conn, &child)?
+            {
+                detached += conn
+                    .execute(
+                        "DELETE FROM session_ownership_edges
+                         WHERE child_session_id = ?1 AND parent_session_id = ?2",
+                        params![child.as_str(), parent.as_str()],
+                    )
+                    .map_err(storage_err(
+                        "vibex_use_ownership_write_failed",
+                        "failed to detach stale Bot project ownership edge",
+                    ))?;
+            }
+        }
+        Ok(detached)
     }
 }
 
@@ -4923,6 +4994,173 @@ mod tests {
             GroupPresentationRepository::update(&conn, "group_one", Some(1), None, None, None)
                 .unwrap()
                 .is_none()
+        );
+
+        crate::tests_support::cleanup(path);
+    }
+
+    #[test]
+    fn sync_from_delegation_and_startup_detach_preserve_bot_project_root_visibility() {
+        let (mut conn, path) = open_test_db("bot-project-ownership");
+        let bot_home = seed_session(&conn, "Bot Home");
+        let bot_secondary = seed_session(&conn, "Bot Scheduled");
+        let bot_project_worker = seed_session(&conn, "Bot Project Worker");
+        let project_parent = seed_session(&conn, "Project Parent");
+        let project_child = seed_session(&conn, "Project Child");
+
+        let now = unix_timestamp_ms();
+        let bot = vibex_core::BotRecord {
+            id: vibex_core::BotId::new(),
+            slug: "ownership-bot".to_string(),
+            name: "Ownership Bot".to_string(),
+            description: "Tests Bot-to-project ownership detachment".to_string(),
+            template_id: Some(vibex_core::BotTemplateId::EngineeringPartner),
+            avatar: vibex_core::BotAvatar {
+                kind: vibex_core::BotAvatarKind::default(),
+                tile_color: vibex_core::BotAvatarColor::Indigo,
+                outfit: Some(vibex_core::BotOutfitId::Headphones),
+                revision: 1,
+            },
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: "# Soul\nStay accurate.".to_string(),
+            soul_sha256: "abc123".to_string(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime: None,
+            autonomy_preset: vibex_core::BotAutonomyPreset::Cautious,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: vec![bot_project_worker.project_id.clone()],
+            skill_project_ids: Vec::new(),
+            home_workspace_id: bot_home.workspace_id.clone(),
+            home_session_id: Some(bot_home.id.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: vibex_core::BotMemoryConfig::default(),
+            look_around: vibex_core::BotLookAroundConfig::default(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+        };
+        crate::BotRepository::insert(&conn, &bot).unwrap();
+        crate::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: bot_home.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        crate::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: bot_secondary.id.clone(),
+                kind: vibex_core::BotSessionKind::RoutineRun,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        let make_delegation =
+            |conn: &mut DbConnection, parent: &AgentSession, child: &AgentSession, key: &str| {
+                let mut task = AgentDelegation::single_turn_legacy(
+                    parent.id.clone(),
+                    key,
+                    "Delegated Task",
+                    "Run work",
+                    Some(parent.agent_id.clone()),
+                    AgentDelegationStatus::Running,
+                    now,
+                );
+                task.child_session_id = Some(child.id.clone());
+                task.root_session_id = Some(parent.id.clone());
+                match crate::AgentDelegationRepository::reserve_or_get(conn, &task, 8).unwrap() {
+                    crate::AgentDelegationReservation::Claimed(task)
+                    | crate::AgentDelegationReservation::Existing(task) => task,
+                }
+            };
+
+        let bot_to_project = make_delegation(&mut conn, &bot_home, &bot_project_worker, "bot-proj");
+        let bot_to_bot = make_delegation(&mut conn, &bot_home, &bot_secondary, "bot-bot");
+        let proj_to_proj = make_delegation(&mut conn, &project_parent, &project_child, "proj-proj");
+
+        // 1. sync_from_delegation must NOT attach a Bot-delegated project worker
+        //    under the Bot home session, while preserving project->project and Bot->Bot edges.
+        SessionOwnershipRepository::sync_from_delegation(&conn, &bot_to_project).unwrap();
+        SessionOwnershipRepository::sync_from_delegation(&conn, &bot_to_bot).unwrap();
+        SessionOwnershipRepository::sync_from_delegation(&conn, &proj_to_proj).unwrap();
+
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &bot_project_worker.id).unwrap(),
+            None,
+            "Bot-delegated project worker must stay detached as a root project session"
+        );
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &project_child.id).unwrap(),
+            Some(project_parent.id.clone()),
+            "project-to-project child session must remain nested under its parent"
+        );
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &bot_secondary.id).unwrap(),
+            Some(bot_home.id.clone()),
+            "Bot-to-Bot child session may remain nested under its Bot parent"
+        );
+        let root_ids: std::collections::BTreeSet<_> =
+            SessionRepository::list_root_sessions(&conn, false)
+                .unwrap()
+                .into_iter()
+                .map(|session| session.id)
+                .collect();
+        assert!(root_ids.contains(&bot_project_worker.id));
+        assert!(root_ids.contains(&project_parent.id));
+        assert!(!root_ids.contains(&project_child.id));
+
+        // 2. Injecting a stale Bot->project ownership edge is healed both by
+        //    sync_from_delegation and by startup detach_bot_project_edges.
+        SessionOwnershipRepository::upsert(
+            &conn,
+            &bot_project_worker.id,
+            &bot_home.id,
+            Some(&bot_to_project.id),
+        )
+        .unwrap();
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &bot_project_worker.id).unwrap(),
+            Some(bot_home.id.clone())
+        );
+        SessionOwnershipRepository::sync_from_delegation(&conn, &bot_to_project).unwrap();
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &bot_project_worker.id).unwrap(),
+            None
+        );
+
+        SessionOwnershipRepository::upsert(
+            &conn,
+            &bot_project_worker.id,
+            &bot_home.id,
+            Some(&bot_to_project.id),
+        )
+        .unwrap();
+        let detached = SessionOwnershipRepository::detach_bot_project_edges(&conn).unwrap();
+        assert_eq!(detached, 1);
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &bot_project_worker.id).unwrap(),
+            None
+        );
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &project_child.id).unwrap(),
+            Some(project_parent.id)
+        );
+        assert_eq!(
+            SessionOwnershipRepository::parent_of(&conn, &bot_secondary.id).unwrap(),
+            Some(bot_home.id)
         );
 
         crate::tests_support::cleanup(path);

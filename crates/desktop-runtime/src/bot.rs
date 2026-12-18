@@ -11651,6 +11651,94 @@ mod tests {
                 .expect("managed session record for delegated project session");
             assert_eq!(managed_rec.origin, BotManagedSessionOrigin::Created);
             assert_eq!(managed_rec.state, BotManagedSessionState::Controlled);
+            assert!(
+                SessionRepository::list_root_sessions(&conn, false)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.id == delegated_sid),
+                "Bot-delegated project session must appear in project sidebar root sessions before restart"
+            );
+        }
+
+        // 9b. Simulate app restart (reconcile_agent_delegations) and verify live vs post-restart
+        //     vibex_get_session metadata and project sidebar visibility stay 100% consistent.
+        let delegated_ref = VibexUseRef::session(&delegated_sid).as_uri();
+        let before_restart = vibex_use
+            .call(
+                actor_a.clone(),
+                VibexUseTool::GetSession,
+                serde_json::json!({ "sessionRef": delegated_ref }),
+            )
+            .await
+            .expect("vibex_get_session before restart");
+        assert!(before_restart["parentSessionRef"].is_null());
+        assert_eq!(before_restart["createdByDelegation"], false);
+
+        runtime
+            .agent()
+            .manager
+            .reconcile_agent_delegations()
+            .expect("reconcile delegations on restart");
+
+        let after_restart = vibex_use
+            .call(
+                actor_a.clone(),
+                VibexUseTool::GetSession,
+                serde_json::json!({ "sessionRef": delegated_ref }),
+            )
+            .await
+            .expect("vibex_get_session after restart");
+        assert_eq!(
+            after_restart["parentSessionRef"], before_restart["parentSessionRef"],
+            "parentSessionRef must not flip to Bot home session after restart"
+        );
+        assert_eq!(
+            after_restart["createdByDelegation"], before_restart["createdByDelegation"],
+            "createdByDelegation must remain consistent after restart"
+        );
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                SessionOwnershipRepository::parent_of(&conn, &delegated_sid)
+                    .unwrap()
+                    .is_none(),
+                "reconcile_agent_delegations must not re-attach Bot-delegated project session"
+            );
+            assert!(
+                SessionRepository::list_root_sessions(&conn, false)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.id == delegated_sid),
+                "Bot-delegated project session must remain visible in project sidebar after restart"
+            );
+            // Also verify pre-existing stale Bot->project ownership edges are healed on startup.
+            SessionOwnershipRepository::upsert(&conn, &delegated_sid, &bot_a_home_sid, None)
+                .unwrap();
+        }
+        runtime
+            .agent()
+            .manager
+            .reconcile_agent_delegations()
+            .expect("heal stale Bot->project ownership edge on restart");
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                SessionOwnershipRepository::parent_of(&conn, &delegated_sid)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                SessionRepository::list_root_sessions(&conn, false)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.id == delegated_sid)
+            );
+            assert!(
+                BotManagedSessionRepository::get(&conn, &bot_a.id, &delegated_sid)
+                    .unwrap()
+                    .is_some(),
+                "Bot custody metadata must remain intact after healing ownership edge"
+            );
         }
 
         // 10. Status snapshot & list_managed_sessions project managed sessions, and
