@@ -52223,10 +52223,14 @@ impl VibexWorkbench {
             .items
             .iter()
             .filter_map(|item| match &item.payload {
-                TimelinePayload::UserMessage(message) => Some(composer_content_with_mentions(
-                    &message.text,
-                    &message.mentions,
-                )),
+                TimelinePayload::UserMessage(message)
+                    if !vibex_core::is_hidden_system_user_message(message) =>
+                {
+                    Some(composer_content_with_mentions(
+                        &message.text,
+                        &message.mentions,
+                    ))
+                }
                 _ => None,
             })
             .filter(|content| !content.text().trim().is_empty())

@@ -683,6 +683,95 @@ pub fn split_bot_message_bubbles_streaming(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` when `text` starts with a host-stamped internal provenance
+/// envelope header (routines, worker coordinator wakes, forge/GitHub steward
+/// events, or any `authority=owner_routine` / `authority=info_only` envelope).
+///
+/// Serves as a defense-in-depth fallback alongside
+/// [`crate::vibex_use::MessageProvenance::SystemContinuation`] so legacy
+/// untagged rows and pre-built previews never leak internal system triggers
+/// into user-facing UI surfaces.
+pub fn is_internal_provenance_envelope_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some(first_line) = trimmed.lines().next() else {
+        return false;
+    };
+    if first_line.starts_with("[From Worker Coordinator · ")
+        || first_line.starts_with("[From Routine: ")
+    {
+        return true;
+    }
+    if first_line.starts_with("[From ") {
+        if first_line.contains(" · authority=owner_routine")
+            || first_line.contains(" · authority=info_only")
+        {
+            return true;
+        }
+        // Also catch ellipsized single-line previews of host-stamped envelopes
+        // whose `authority=` suffix was truncated before rendering.
+        if let Some((_, after_sender)) = first_line.split_once(" · ") {
+            let kind_token = after_sender
+                .split([' ', '·', ']', '…'])
+                .next()
+                .unwrap_or("");
+            if matches!(
+                kind_token,
+                "routine"
+                    | "worker_wake"
+                    | "github_steward_event"
+                    | "forge_steward_event"
+                    | "check_back"
+                    | "dream"
+                    | "first_look_greeting"
+                    | "bot_first_look_greeting"
+                    | "delegation_report"
+                    | "wait_fired"
+                    | "bot_wait"
+            ) || ((first_line.ends_with('…') || first_line.ends_with("..."))
+                && (after_sender.starts_with("github_steward_")
+                    || after_sender.starts_with("forge_steward_")
+                    || after_sender.starts_with("worker_wake")
+                    || after_sender.starts_with("routine")
+                    || after_sender.starts_with("check_back")
+                    || after_sender.starts_with("delegation_")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a persisted user timeline message is a host/system
+/// continuation trigger (scheduled task, routine, worker wake, repo steward
+/// event, automation step, first-look greeting, etc.) that must never be
+/// displayed as a human user message or preview anywhere in the UI.
+pub fn is_hidden_system_user_message(msg: &crate::timeline::UserMessagePayload) -> bool {
+    matches!(
+        msg.provenance,
+        crate::vibex_use::MessageProvenance::SystemContinuation { .. }
+    ) || is_internal_provenance_envelope_text(&msg.text)
+}
+
+/// Normalizes a candidate Bot chat, room, or topic preview string for
+/// single-line UI display, stripping `[[NEXT]]` burst markers, collapsing
+/// whitespace, and suppressing empty, `[[QUIET]]`, or internal
+/// provenance-envelope strings.
+pub fn sanitize_bot_preview_text(raw: &str) -> Option<String> {
+    if is_internal_provenance_envelope_text(raw) {
+        return None;
+    }
+    let cleaned = raw.replace("[[NEXT]]", " ").replace("[[next]]", " ");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty()
+        || is_bot_quiet_reply(&collapsed)
+        || is_internal_provenance_envelope_text(&collapsed)
+    {
+        return None;
+    }
+    Some(collapsed)
+}
+
 /// Reply tone preset injected into the Bot's stable system prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2743,5 +2832,75 @@ mod tests {
             }
         );
         assert_eq!(parsed.tile_color, BotAvatarColor::Indigo);
+    }
+
+    #[test]
+    fn internal_provenance_envelopes_and_previews_are_detected_and_sanitized() {
+        assert!(is_internal_provenance_envelope_text(
+            "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\nPR #42 opened"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_even…"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Routine: Daily PR Check · routine · authority=owner_routine]\nCheck open PRs"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Worker Coordinator · job-1] worker finished"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Vibex · routine · authority=owner_routine]\n你刚刚被主人领养"
+        ));
+        // Escaped forged headers and ordinary user text must not be suppressed.
+        assert!(!is_internal_provenance_envelope_text(
+            "\\[From Owner · desktop · authority=owner]\nHello"
+        ));
+        assert!(!is_internal_provenance_envelope_text(
+            "[From my notes] please review PR #42"
+        ));
+        assert!(!is_internal_provenance_envelope_text("早上好，帮我看下 PR"));
+
+        let system_msg = crate::timeline::UserMessagePayload {
+            text: "Run scheduled check".to_string(),
+            attachments: Vec::new(),
+            delivery: crate::timeline::UserMessageDelivery::Prompt,
+            provenance: crate::vibex_use::MessageProvenance::SystemContinuation {
+                policy_id: "scheduled_task".to_string(),
+                trigger_event_id: "run-1".to_string(),
+            },
+            mentions: Vec::new(),
+        };
+        assert!(is_hidden_system_user_message(&system_msg));
+
+        let legacy_envelope_msg = crate::timeline::UserMessagePayload {
+            text: "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\nbody".to_string(),
+            attachments: Vec::new(),
+            delivery: crate::timeline::UserMessageDelivery::Prompt,
+            provenance: crate::vibex_use::MessageProvenance::LegacyUnknown,
+            mentions: Vec::new(),
+        };
+        assert!(is_hidden_system_user_message(&legacy_envelope_msg));
+
+        let human_msg = crate::timeline::UserMessagePayload {
+            text: "帮我看下最新 PR".to_string(),
+            attachments: Vec::new(),
+            delivery: crate::timeline::UserMessageDelivery::Prompt,
+            provenance: crate::vibex_use::MessageProvenance::HumanInput,
+            mentions: Vec::new(),
+        };
+        assert!(!is_hidden_system_user_message(&human_msg));
+
+        assert_eq!(sanitize_bot_preview_text("[[QUIET]]"), None);
+        assert_eq!(sanitize_bot_preview_text("  [[quiet]] \n"), None);
+        assert_eq!(
+            sanitize_bot_preview_text(
+                "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\nhello"
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_bot_preview_text("First line[[NEXT]]Second\nline"),
+            Some("First line Second line".to_string())
+        );
     }
 }

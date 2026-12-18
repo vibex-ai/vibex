@@ -5423,13 +5423,19 @@ impl AgentManager {
             // The title is the message the reader composed, pictures included:
             // a session whose first message is only a pasted screenshot has no
             // text to name it, and the label the client drew in the composer is
-            // what every other client can put back.
-            if let Ok(Some(updated)) = SessionRepository::seed_auto_title(
-                &conn,
-                &session.id,
-                &vibex_core::user_message_display_text(&request.text, &request.attachments),
-                &default_title,
-            ) {
+            // what every other client can put back. System continuations and
+            // scheduled/routine envelopes are never user-authored titles.
+            if !matches!(
+                request.provenance,
+                vibex_core::MessageProvenance::SystemContinuation { .. }
+            ) && !vibex_core::is_internal_provenance_envelope_text(&request.text)
+                && let Ok(Some(updated)) = SessionRepository::seed_auto_title(
+                    &conn,
+                    &session.id,
+                    &vibex_core::user_message_display_text(&request.text, &request.attachments),
+                    &default_title,
+                )
+            {
                 self.publish_root_session_update(&conn, updated);
             }
             Some(appended_user)

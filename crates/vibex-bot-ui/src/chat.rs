@@ -16,10 +16,10 @@ use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
     BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
     BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
-    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
-    PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem,
-    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, PlanStepPayload,
+    PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
+    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
+    VibexSessionId, is_bot_quiet_reply, is_hidden_system_user_message,
     is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
     unix_timestamp_ms,
 };
@@ -890,11 +890,7 @@ fn render_quick_action_row(
 }
 
 fn is_hidden_internal_bot_trigger(msg: &UserMessagePayload) -> bool {
-    matches!(msg.provenance, MessageProvenance::SystemContinuation { .. })
-        || msg
-            .text
-            .trim_start()
-            .starts_with("[From Worker Coordinator · ")
+    is_hidden_system_user_message(msg)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2573,7 +2569,9 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
             {
                 user_count += 1;
             }
-            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+            TimelinePayload::AgentMessage(msg)
+                if !msg.text.trim().is_empty() && !is_bot_quiet_reply(&msg.text) =>
+            {
                 reply_count += 1;
             }
             TimelinePayload::Error(_) => {
@@ -2782,7 +2780,9 @@ fn derive_direct_avatar_behavior_with_session_state(
     let mut pending_elicitation_depth = 0isize;
     for item in &timeline[turn_start..] {
         match &item.payload {
-            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+            TimelinePayload::AgentMessage(msg)
+                if !msg.text.trim().is_empty() && !is_bot_quiet_reply(&msg.text) =>
+            {
                 turn_has_final_answer = true;
             }
             TimelinePayload::ToolCall(_)
