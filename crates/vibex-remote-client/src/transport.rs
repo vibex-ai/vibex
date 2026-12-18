@@ -1594,6 +1594,15 @@ pub fn set_extra_client_capability(capability: &str, enabled: bool) {
     }
 }
 
+/// A Direct hello's capabilities: the shared set plus `frame_deflate_v1`,
+/// which only a Direct socket carries (the Relay compresses inside its
+/// encryption).
+fn direct_hello_capabilities(config: &RemoteClientConfig) -> Vec<String> {
+    let mut capabilities = config.hello_capabilities();
+    capabilities.push(vibex_core::REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string());
+    capabilities
+}
+
 pub fn extra_client_capabilities() -> Vec<String> {
     EXTRA_CLIENT_CAPABILITIES
         .get()
@@ -1725,7 +1734,12 @@ type SocketWriter = NativeSocketWriter;
 type SocketWriter = BrowserSocketWriter;
 
 enum TransportSocketWriter {
-    Direct(SocketWriter),
+    Direct {
+        writer: SocketWriter,
+        /// The gateway advertised `frame_deflate_v1`, so frames that carry
+        /// no credential may go deflated.
+        deflate: bool,
+    },
     Relay {
         writer: SocketWriter,
         room_id: RelayRoomId,
@@ -2378,7 +2392,7 @@ impl DirectWebSocketTransport {
             relay_auth: None,
             transport_endpoint: None,
             permission_context_hash: None,
-            capabilities: self.config.hello_capabilities(),
+            capabilities: direct_hello_capabilities(&self.config),
             enabled_features: gateway.enabled_features.clone(),
             last_session_epoch,
             cursors,
@@ -2476,7 +2490,16 @@ impl DirectWebSocketTransport {
             sync.reset_for_session_epoch();
         }
 
-        install_socket(&self.inner, TransportSocketWriter::Direct(writer), reader).await;
+        let deflate = server_info
+            .capabilities
+            .iter()
+            .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_FRAME_DEFLATE_V1);
+        install_socket(
+            &self.inner,
+            TransportSocketWriter::Direct { writer, deflate },
+            reader,
+        )
+        .await;
         if let Ok(mut stored) = self.inner.server_info.lock() {
             *stored = Some(server_info.clone());
         }
@@ -3081,6 +3104,9 @@ impl RelayE2eeTransport {
             "remote_binary".to_string(),
             RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1.to_string(),
             RELAY_CAPABILITY_WS_PING_V1.to_string(),
+            // This device opens binary plaintexts, so the desktop may send
+            // terminal output and file chunks without base64.
+            vibex_relay::RELAY_CAPABILITY_BINARY_V1.to_string(),
             // This device acknowledges what it reads, so the desktop may
             // window its sends instead of pacing them at half rate.
             vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string(),
@@ -3347,6 +3373,13 @@ impl RelayE2eeTransport {
             sync.reset_for_session_epoch();
         }
         let flow = relay_reader.flow.clone();
+        // Uploads go as raw bytes only to a desktop that opens them.
+        relay_reader.session.lock().await.set_binary_outbound(
+            server_info
+                .capabilities
+                .iter()
+                .any(|capability| capability == vibex_relay::RELAY_CAPABILITY_BINARY_V1),
+        );
         install_socket(&self.inner, writer, relay_reader).await;
         // After the writer is installed, so the first acknowledgement has a
         // socket to go out on.
@@ -4924,7 +4957,7 @@ impl RelayFlowAck {
         };
         let same_session = match &*writer {
             TransportSocketWriter::Relay { session, .. } => Shared::ptr_eq(session, &self.session),
-            TransportSocketWriter::Direct(_) => false,
+            TransportSocketWriter::Direct { .. } => false,
         };
         if !same_session {
             return;
@@ -4975,13 +5008,17 @@ where
                         }
                         match peer.message {
                             RelayControlMessage::Encrypted(frame) => {
-                                let plaintext = self
+                                let opened = self
                                     .session
                                     .lock()
                                     .await
-                                    .open_json(&frame)
+                                    .open_frame(&frame)
                                     .map_err(BackendError::from)?;
                                 self.flow.on_frame(frame.counter, text.len());
+                                if let Some(bytes) = opened.binary {
+                                    return Ok(Some(WireMessage::Binary(bytes)));
+                                }
+                                let plaintext = opened.envelope;
                                 if let Some(bytes) =
                                     decode_relay_binary(&plaintext.business_payload_json)?
                                 {
@@ -5488,9 +5525,8 @@ async fn send_transport_pong(
     payload: Vec<u8>,
 ) -> BackendResult<()> {
     match writer {
-        TransportSocketWriter::Direct(writer) | TransportSocketWriter::Relay { writer, .. } => {
-            send_socket_pong(writer, payload).await
-        }
+        TransportSocketWriter::Direct { writer, .. }
+        | TransportSocketWriter::Relay { writer, .. } => send_socket_pong(writer, payload).await,
     }
 }
 
@@ -5499,14 +5535,17 @@ async fn send_transport_json(
     message: &RemoteJsonMessageV2,
 ) -> BackendResult<()> {
     match writer {
-        TransportSocketWriter::Direct(writer) => {
+        TransportSocketWriter::Direct { writer, deflate } => {
             let text = serde_json::to_string(message).map_err(|_| {
                 BackendError::failed(
                     "remote_frame_encode_failed",
                     "remote JSON frame could not be encoded",
                 )
             })?;
-            send_socket_text(writer, &text).await
+            match direct_deflated_frame(message, &text, *deflate) {
+                Some(frame) => send_writer_binary(writer, frame).await,
+                None => send_socket_text(writer, &text).await,
+            }
         }
         TransportSocketWriter::Relay {
             writer,
@@ -5544,12 +5583,36 @@ async fn send_transport_json(
     }
 }
 
+/// The `frame_deflate_v1` frame for `message` on a Direct socket, or `None`
+/// to send `text` as it is.
+///
+/// Only device answers and device events are compressed: every RPC request
+/// still carries the device's auth proof in its payload, and a frame must
+/// never deflate a credential together with text an attacker can influence.
+/// The large client-to-server frames (a phone's screen tree, a worker's
+/// command output) are device answers.
+fn direct_deflated_frame(
+    message: &RemoteJsonMessageV2,
+    text: &str,
+    deflate: bool,
+) -> Option<Vec<u8>> {
+    if !deflate
+        || !matches!(
+            message,
+            RemoteJsonMessageV2::DeviceRpcResponse(_) | RemoteJsonMessageV2::DeviceEvent(_)
+        )
+    {
+        return None;
+    }
+    vibex_relay::deflate_frame(text.as_bytes(), vibex_core::REMOTE_FRAME_DEFLATE_MIN_BYTES)
+}
+
 async fn send_transport_binary(
     writer: &mut TransportSocketWriter,
     bytes: Vec<u8>,
 ) -> BackendResult<()> {
     match writer {
-        TransportSocketWriter::Direct(writer) => send_writer_binary(writer, bytes).await,
+        TransportSocketWriter::Direct { writer, .. } => send_writer_binary(writer, bytes).await,
         TransportSocketWriter::Relay {
             writer,
             room_id,
@@ -5557,14 +5620,12 @@ async fn send_transport_binary(
             remote_peer_id,
             session,
         } => {
-            let payload = serde_json::json!({
-                "encoding": "remote_binary_base64url",
-                "bytes": URL_SAFE_NO_PAD.encode(bytes),
-            });
+            // Raw bytes once the desktop advertised `relay_binary_v1`; the
+            // base64url envelope otherwise.
             let encrypted = session
                 .lock()
                 .await
-                .seal_json(RelayFrameKind::Event, None, payload)
+                .seal_binary(RelayFrameKind::Event, None, &bytes)
                 .map_err(BackendError::from)?;
             let peer = RelayPeerMessage {
                 room_id: room_id.clone(),
@@ -5738,7 +5799,8 @@ async fn close_writer(writer: &mut SocketWriter) {
 
 async fn close_transport_writer(writer: &mut TransportSocketWriter) {
     match writer {
-        TransportSocketWriter::Direct(writer) | TransportSocketWriter::Relay { writer, .. } => {
+        TransportSocketWriter::Direct { writer, .. }
+        | TransportSocketWriter::Relay { writer, .. } => {
             close_writer(writer).await;
         }
     }
@@ -5795,6 +5857,27 @@ where
                 Ok(Some(WireMessage::Text(text))) => {
                     if dispatch_text(&inner, &text) {
                         break;
+                    }
+                }
+                // `frame_deflate_v1`: one JSON frame, compressed. A frame
+                // that is corrupt or inflates past the message limit ends
+                // the connection.
+                Ok(Some(WireMessage::Binary(bytes))) if vibex_relay::is_deflate_frame(&bytes) => {
+                    match inflate_direct_frame(&bytes) {
+                        Some(text) => {
+                            if dispatch_text(&inner, &text) {
+                                break;
+                            }
+                        }
+                        None => {
+                            if let Ok(mut state) = inner.state.lock() {
+                                state.record_error(&BackendError::failed(
+                                    "remote_frame_invalid",
+                                    "remote server sent a compressed frame that could not be inflated",
+                                ));
+                            }
+                            break;
+                        }
                     }
                 }
                 Ok(Some(WireMessage::Binary(bytes))) => dispatch_binary(&inner, &bytes),
@@ -5960,6 +6043,15 @@ fn projection_invalidation_channel(event: &RemoteTransportEvent) -> Option<&str>
     };
     is_projection_invalidation_channel(&inbound.event.channel)
         .then_some(inbound.event.channel.as_str())
+}
+
+/// The JSON text of a `frame_deflate_v1` frame, or `None` when it is corrupt,
+/// inflates past the message limit, or is not UTF-8.
+fn inflate_direct_frame(bytes: &[u8]) -> Option<String> {
+    let inflated =
+        vibex_relay::inflate_frame(bytes, vibex_core::REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES)
+            .ok()?;
+    String::from_utf8(inflated).ok()
 }
 
 fn dispatch_binary(inner: &Shared<TransportInner>, bytes: &[u8]) {
@@ -8828,7 +8920,10 @@ mod tests {
         let (writer, reader) = open_socket(&ws_url, "", 32, None).await.unwrap();
         install_socket(
             &transport.inner,
-            TransportSocketWriter::Direct(writer),
+            TransportSocketWriter::Direct {
+                writer,
+                deflate: false,
+            },
             reader,
         )
         .await;
@@ -8859,6 +8954,234 @@ mod tests {
 
         transport.disconnect().await.unwrap();
         server.abort();
+    }
+
+    /// `frame_deflate_v1` on a Direct socket: the client inflates deflated
+    /// frames from the gateway, deflates only device answers and events
+    /// itself (an RPC request carries the auth proof), and drops a socket
+    /// whose frame inflates past the limit.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn direct_socket_inflates_and_deflates_only_credential_free_frames() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // The subscription, answered deflated.
+            let subscribe = ws.next().await.unwrap().unwrap();
+            let accepted = serde_json::to_vec(&RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Subscribed(RemoteSubscriptionAcceptedV2 {
+                    subscription_id: "deflated".to_string(),
+                    topics: vec!["agent_session".to_string(); 64],
+                    resync_required: Vec::new(),
+                }),
+            ))
+            .unwrap();
+            let frame = vibex_relay::deflate_frame(&accepted, 1024).unwrap();
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+            seen_tx.send(subscribe).unwrap();
+            // A device answer and an RPC request, as the client sent them.
+            for _ in 0..2 {
+                seen_tx.send(ws.next().await.unwrap().unwrap()).unwrap();
+            }
+            // Then a decompression bomb.
+            let bomb = vibex_relay::deflate_frame(
+                &vec![b' '; vibex_core::REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES + 1],
+                0,
+            )
+            .unwrap();
+            let _ = ws.send(Message::Binary(bomb.into())).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut config = test_config(&format!("http://{addr}"));
+        config.allow_insecure_local_dev = true;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        let ws_url = Url::parse(&format!("ws://{addr}")).unwrap();
+        let (writer, reader) = open_socket(&ws_url, "", 32, None).await.unwrap();
+        install_socket(
+            &transport.inner,
+            TransportSocketWriter::Direct {
+                writer,
+                deflate: true,
+            },
+            reader,
+        )
+        .await;
+        set_state(&transport.inner.state, RemoteConnectionState::Syncing, None);
+
+        // The deflated answer resolves the waiter like a text one would.
+        let accepted = transport
+            .send_and_wait_control_with_timeout(
+                ControlWaitKind::Subscribe("deflated".to_string()),
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(
+                    RemoteSubscribeRequestV2 {
+                        subscription_id: "deflated".to_string(),
+                        topics: vec!["agent_session".to_string()],
+                        session_ids: None,
+                        cursors: Vec::new(),
+                        replay: None,
+                    },
+                )),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            accepted,
+            RemoteControlMessageV2::Subscribed(RemoteSubscriptionAcceptedV2 { topics, .. })
+                if topics.len() == 64
+        ));
+        assert!(matches!(seen_rx.recv().await, Some(Message::Text(_))));
+
+        let large = serde_json::json!({ "text": "the same screen text again ".repeat(100) });
+        let answer = RemoteJsonMessageV2::DeviceRpcResponse(RemoteDeviceRpcResponseV2 {
+            request_id: RequestId::new(),
+            ok: true,
+            result: Some(large.clone()),
+            error: None,
+            frame_attached: false,
+            completed_at_ms: 1,
+        });
+        let request = RemoteJsonMessageV2::RpcRequest(RemoteRpcRequestV2::new(
+            vibex_core::RemoteOperationKind::AgentSession,
+            Some(large),
+        ));
+        {
+            let mut writer = transport.inner.writer.lock().await;
+            let writer = writer.as_mut().unwrap();
+            send_transport_json(writer, &answer).await.unwrap();
+            send_transport_json(writer, &request).await.unwrap();
+        }
+        let Some(Message::Binary(deflated)) = seen_rx.recv().await else {
+            panic!("a large device answer goes deflated");
+        };
+        let text = inflate_direct_frame(&deflated).unwrap();
+        assert!(deflated.len() * 4 < text.len());
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&text).unwrap(),
+            answer
+        );
+        assert!(
+            matches!(seen_rx.recv().await, Some(Message::Text(_))),
+            "an RPC request carries the auth proof and is never deflated"
+        );
+
+        // The bomb ends the connection instead of being inflated.
+        for _ in 0..100 {
+            if transport.state().last_error_code.as_deref() == Some("remote_frame_invalid") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            transport.state().last_error_code.as_deref(),
+            Some("remote_frame_invalid")
+        );
+        transport.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    /// `relay_binary_v1` on the device side: uploads go base64url-encoded
+    /// until the desktop's `ServerInfo` advertises it, raw afterwards.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn relay_uploads_go_raw_only_to_a_desktop_that_opens_them() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let _ = seen_tx.send(text.to_string());
+                }
+            }
+        });
+        let (writer, _reader) =
+            open_socket(&Url::parse(&format!("ws://{addr}")).unwrap(), "", 8, None)
+                .await
+                .unwrap();
+        let device_key = RelayKeypair::generate();
+        let desktop_key = RelayKeypair::generate();
+        let room_id = RelayRoomId::new();
+        let session_id = vibex_core::RelaySessionId::new();
+        let (device_peer, desktop_peer) = (RelayPeerId::new(), RelayPeerId::new());
+        let device = RelaySession::establish(
+            &device_key,
+            &desktop_key.public_key_base64(),
+            RelaySessionConfig {
+                room_id: room_id.clone(),
+                session_id: session_id.clone(),
+                local_peer_id: device_peer.clone(),
+                remote_peer_id: desktop_peer.clone(),
+            },
+        )
+        .unwrap();
+        let mut desktop = RelaySession::establish(
+            &desktop_key,
+            &device_key.public_key_base64(),
+            RelaySessionConfig {
+                room_id: room_id.clone(),
+                session_id,
+                local_peer_id: desktop_peer.clone(),
+                remote_peer_id: device_peer.clone(),
+            },
+        )
+        .unwrap();
+        let session = Shared::new(AsyncMutex::new(device));
+        let mut writer = TransportSocketWriter::Relay {
+            writer,
+            room_id,
+            local_peer_id: device_peer,
+            remote_peer_id: desktop_peer,
+            session: session.clone(),
+        };
+        let bytes = b"VBX2 upload chunk".repeat(64);
+        let mut opened = Vec::new();
+        for raw in [false, true] {
+            session.lock().await.set_binary_outbound(raw);
+            send_transport_binary(&mut writer, bytes.clone())
+                .await
+                .unwrap();
+            let text = seen_rx.recv().await.unwrap();
+            let peer: RelayPeerMessage = serde_json::from_str(&text).unwrap();
+            let RelayControlMessage::Encrypted(frame) = peer.message else {
+                panic!("an encrypted frame");
+            };
+            opened.push(desktop.open_frame(&frame).unwrap());
+        }
+        assert_eq!(opened[0].binary, None);
+        assert_eq!(
+            decode_relay_binary(&opened[0].envelope.business_payload_json).unwrap(),
+            Some(bytes.clone())
+        );
+        assert_eq!(opened[1].binary.as_deref(), Some(bytes.as_slice()));
+        server.abort();
+    }
+
+    #[test]
+    fn frame_deflate_is_advertised_only_in_the_direct_hello() {
+        let config = test_config("https://desktop.example");
+        let frame_deflate = vibex_core::REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string();
+        assert!(direct_hello_capabilities(&config).contains(&frame_deflate));
+        assert!(!config.hello_capabilities().contains(&frame_deflate));
+        // No `frame_deflate_v1` from the server: nothing is deflated.
+        let answer = RemoteJsonMessageV2::DeviceEvent(vibex_core::RemoteDeviceEventV2::new(
+            "screen",
+            Some(serde_json::json!("y".repeat(4096))),
+        ));
+        let text = serde_json::to_string(&answer).unwrap();
+        assert!(direct_deflated_frame(&answer, &text, false).is_none());
+        assert!(direct_deflated_frame(&answer, &text, true).is_some());
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -8962,7 +9285,10 @@ mod tests {
         set_state(&transport.inner.state, RemoteConnectionState::Online, None);
         install_socket(
             &transport.inner,
-            TransportSocketWriter::Direct(writer),
+            TransportSocketWriter::Direct {
+                writer,
+                deflate: false,
+            },
             reader,
         )
         .await;
@@ -9137,7 +9463,10 @@ mod tests {
         let (writer, reader) = open_socket(&ws_url, "", 32, None).await.unwrap();
         install_socket(
             &transport.inner,
-            TransportSocketWriter::Direct(writer),
+            TransportSocketWriter::Direct {
+                writer,
+                deflate: false,
+            },
             reader,
         )
         .await;
