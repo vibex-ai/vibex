@@ -674,7 +674,7 @@ async fn download_part(
     part: &SnapshotPartRef,
     control: &PortControl,
     progress: &Mutex<PortProgress>,
-    bytes_before: u64,
+    done_in_other_parts: u64,
 ) -> Result<(), PortStop> {
     let mut chunk_retries = 0;
     let mut part_retries = 0;
@@ -703,7 +703,7 @@ async fn download_part(
                 Ok(()) => {
                     let done = staging.part_progress(part)?.bytes_done;
                     if let Ok(mut progress) = progress.lock() {
-                        progress.bytes_done = bytes_before + done;
+                        progress.bytes_done = done_in_other_parts + done;
                     }
                 }
                 Err(stop)
@@ -780,9 +780,11 @@ pub(crate) async fn run(
             progress.bytes_total = total;
             progress.bytes_done = done;
         }
-        let mut before = 0;
         for part in &manifest.parts {
             control.check()?;
+            // Parts are not complete in order: a refreshed manifest can keep
+            // a later part and need an earlier one again.
+            let done_in_other_parts = done.saturating_sub(staging.part_progress(part)?.bytes_done);
             download_part(
                 source,
                 &staging,
@@ -790,10 +792,10 @@ pub(crate) async fn run(
                 part,
                 control,
                 progress,
-                before,
+                done_in_other_parts,
             )
             .await?;
-            before += part.size;
+            done = done_in_other_parts + part.size;
         }
         journal.phase = PortPhase::Restoring;
         save_journal(&staging, &mut journal)?;
