@@ -17,12 +17,12 @@ use vibex_core::{
     BotExpressionState, BotId, BotInboxMarkState, BotManagedSessionState, BotNeedsYouEntry,
     BotOfferCard, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution,
     BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary,
-    CommandStatus, ElicitationRequest, ElicitationResolution, FileOperationKind, PlanStepPayload,
-    PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
-    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
-    VibexSessionId, is_bot_quiet_reply, is_hidden_system_user_message,
-    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
-    unix_timestamp_ms,
+    CommandStatus, ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
+    PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem,
+    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -42,8 +42,9 @@ use crate::{
         BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, OverlayDismissScope,
     },
     composer_extras::{
-        BotMentionCandidate, BotSlashCommandKind, ComposerHistoryState, ComposerPopoverMode,
-        apply_mention_insertion, detect_composer_popover, filter_mention_candidates,
+        BotComposerInlineAttachmentState, BotMentionCandidate, BotSlashCommandKind,
+        ComposerHistoryState, ComposerPopoverMode, apply_mention_insertion,
+        composer_attachment_key, detect_composer_popover, filter_mention_candidates,
         filter_slash_commands, render_composer_action_buttons, render_composer_queue_tray,
         render_mention_popover_card, render_slash_popover_card, render_staged_attachments_strip,
     },
@@ -59,7 +60,9 @@ use crate::{
     icons,
     inline_token::{
         BotTokenVisual, build_bot_token_visuals, build_known_inline_entities,
-        render_bot_markdown_with_tokens, render_user_message_with_tokens,
+        extract_room_user_message_attachments, render_bot_markdown_with_tokens,
+        render_user_message_thumbnail_strip, render_user_message_with_tokens_and_attachments,
+        shift_inline_attachment_offsets, trim_message_preserving_inline_offsets,
     },
     runtime_picker::{
         BotRuntimePickerSignals, BotRuntimeSummary, render_brand_icon, render_runtime_popover_card,
@@ -765,17 +768,35 @@ fn make_quote_excerpt(raw: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn compose_with_quote(body: &str, quote: Option<(String, String)>) -> String {
-    let trimmed = body.trim();
+    let mut empty = [];
+    compose_with_quote_and_attachments(body, quote, &mut empty)
+}
+
+fn compose_with_quote_and_attachments(
+    body: &str,
+    quote: Option<(String, String)>,
+    attachments: &mut [MessageAttachment],
+) -> String {
+    let trimmed = trim_message_preserving_inline_offsets(body, attachments);
     match quote {
         Some((sender, excerpt)) if !excerpt.trim().is_empty() => {
-            if sender.trim().is_empty() {
-                format!("> {}\n\n{}", excerpt.trim(), trimmed)
+            let prefix = if sender.trim().is_empty() {
+                format!("> {}\n\n", excerpt.trim())
             } else {
-                format!("> {}: {}\n\n{}", sender.trim(), excerpt.trim(), trimmed)
-            }
+                format!("> {}: {}\n\n", sender.trim(), excerpt.trim())
+            };
+            let prefix_utf16 = prefix.encode_utf16().count();
+            let composed = format!("{prefix}{trimmed}");
+            shift_inline_attachment_offsets(
+                attachments,
+                prefix_utf16,
+                composed.encode_utf16().count(),
+            );
+            composed
         }
-        _ => trimmed.to_string(),
+        _ => trimmed,
     }
 }
 
@@ -2491,13 +2512,21 @@ fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
     ChatAutoScroll { state, send_rev }
 }
 
+/// Optimistic outgoing user message payload rendered immediately on Send before
+/// the runtime persists it into `direct_timeline` or `room_messages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OptimisticUserMessage {
+    text: String,
+    attachments: Vec<MessageAttachment>,
+}
+
 /// Optimistic outgoing user messages and immediate generating-indicator state
 /// for a mounted Direct or Room chat stage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PendingOutgoingState {
     /// Queued user messages not yet reflected in the persisted snapshot, each
     /// paired with the expected persisted user-message count once committed.
-    pending_messages: Vec<(String, usize)>,
+    pending_messages: Vec<(OptimisticUserMessage, usize)>,
     /// True from the moment the user submits a message until a streaming reply,
     /// finalized bot reply, error, or backend turn completion resolves it.
     awaiting_reply: bool,
@@ -2509,7 +2538,7 @@ struct PendingOutgoingState {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EffectivePendingView {
-    optimistic_messages: Vec<String>,
+    optimistic_messages: Vec<OptimisticUserMessage>,
     awaiting_reply: bool,
 }
 
@@ -2517,12 +2546,16 @@ impl PendingOutgoingState {
     fn record_send(
         &mut self,
         text: String,
+        attachments: Vec<MessageAttachment>,
         persisted_user_count: usize,
         persisted_reply_count: usize,
         action_error: Option<&str>,
     ) {
         let expected_user_count = persisted_user_count + self.pending_messages.len() + 1;
-        self.pending_messages.push((text, expected_user_count));
+        self.pending_messages.push((
+            OptimisticUserMessage { text, attachments },
+            expected_user_count,
+        ));
         self.awaiting_reply = true;
         self.baseline_reply_count = persisted_reply_count;
         self.saw_backend_activity = false;
@@ -2559,7 +2592,7 @@ impl PendingOutgoingState {
             optimistic_messages: next
                 .pending_messages
                 .into_iter()
-                .map(|(txt, _)| txt)
+                .map(|(msg, _)| msg)
                 .collect(),
             awaiting_reply: next.awaiting_reply,
         }
@@ -2624,7 +2657,7 @@ impl PendingOutgoingState {
             optimistic_messages: next
                 .pending_messages
                 .into_iter()
-                .map(|(txt, _)| txt)
+                .map(|(msg, _)| msg)
                 .collect(),
             awaiting_reply: next.awaiting_reply,
         }
@@ -2790,9 +2823,16 @@ fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> 
 }
 
 /// Renders an optimistic outgoing user bubble matching the persisted user
-/// message styling so replacement is visually seamless.
+/// message styling (including right-aligned image thumbnail strip and inline
+/// attachment chips) so replacement is visually seamless.
+#[allow(clippy::too_many_arguments)]
 fn render_optimistic_user_row(
-    text_msg: &str,
+    msg: &OptimisticUserMessage,
+    known_entities: &[vibex_ui::inline_token::KnownInlineEntity],
+    bot_visuals: &[BotTokenVisual],
+    locale: BotSpaceLocale,
+    appearance: &BotSpaceAppearance,
+    bridge: Arc<BotSpaceBridge>,
     top_gap: Points,
     same_as_prev: bool,
     same_as_next: bool,
@@ -2806,15 +2846,19 @@ fn render_optimistic_user_row(
         .px(px(14.0))
         .py(px(9.5))
         .rounded(px(19.0))
-        .bg(theme.user_bubble_bg)
-        .child(
-            text(text_msg.to_string())
-                .min_w(px(0.0))
-                .max_w(relative(1.0))
-                .text_size(px(13.5))
-                .line_height(px(20.5))
-                .text_color(theme.user_bubble_fg),
-        );
+        .bg(theme.user_bubble_bg);
+    if !msg.text.trim().is_empty() || !msg.attachments.is_empty() {
+        bubble = bubble.child(render_user_message_with_tokens_and_attachments(
+            &msg.text,
+            &msg.attachments,
+            known_entities,
+            bot_visuals,
+            locale,
+            theme,
+            appearance,
+            bridge.clone(),
+        ));
+    }
     if same_as_prev {
         bubble = bubble.rounded_tr(px(7.0));
     }
@@ -2831,15 +2875,29 @@ fn render_optimistic_user_row(
         .max_w(user_max_w)
         .child(bubble);
 
-    view()
+    let mut col = view()
         .w_full()
         .min_w(px(0.0))
         .pt(top_gap)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(6.0))
-        .child(bubble_wrap)
+        .flex_col()
+        .items_end();
+
+    if let Some(strip) =
+        render_user_message_thumbnail_strip(&msg.text, &msg.attachments, theme, bridge)
+    {
+        col = col.child(view().max_w(user_max_w).child(strip));
+    }
+
+    col.child(
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(6.0))
+            .child(bubble_wrap),
+    )
 }
 
 /// Derives the Direct Bot header avatar's animated behavioral state, mood, and
@@ -3126,7 +3184,7 @@ enum DirectStreamEntry {
     UserMessage {
         item_id: String,
         text: String,
-        attachment_labels: Vec<String>,
+        attachments: Vec<MessageAttachment>,
         reaction: Option<String>,
         ts_ms: i64,
     },
@@ -3222,7 +3280,7 @@ struct DirectStreamMemo {
     has_soul_drift: bool,
     active_worker_links: Vec<(VibexSessionId, String)>,
     entries: Vec<DirectStreamEntry>,
-    optimistic_messages: Vec<String>,
+    optimistic_messages: Vec<OptimisticUserMessage>,
     needs_you: Vec<DirectNeedsYouCardMemo>,
     btw: Option<BotBtwResponse>,
     show_pending_reset_divider: bool,
@@ -3346,11 +3404,7 @@ fn direct_stream_memo(
                         entries.push(DirectStreamEntry::UserMessage {
                             item_id,
                             text: msg.text.clone(),
-                            attachment_labels: msg
-                                .attachments
-                                .iter()
-                                .map(|att| att.label.clone())
-                                .collect(),
+                            attachments: msg.attachments.clone(),
                             reaction,
                             ts_ms,
                         });
@@ -3692,7 +3746,7 @@ fn direct_runtime_chip_memo(
 #[derive(Clone, PartialEq)]
 struct RoomStreamMemo {
     messages: Vec<BotRoomMessage>,
-    optimistic_messages: Vec<String>,
+    optimistic_messages: Vec<OptimisticUserMessage>,
     streaming: Vec<BotRoomStreamingReply>,
     bot_visuals_by_id: HashMap<BotId, BotVisualRef>,
     known_entities: Vec<KnownInlineEntity>,
@@ -3975,6 +4029,9 @@ pub fn render_direct_chat_stage(
     let dismissed_plan_key = signal(Option::<String>::None);
     let expanded_approval_tech = signal(HashSet::<String>::new());
     let composer_history = stored(ComposerHistoryState::default());
+    let inline_attachments = stored(BotComposerInlineAttachmentState::default());
+    let composer_caret_utf16 = stored(std::cell::Cell::new(0u32));
+    let composer_input_ref = element_ref();
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
     let renaming_topic_draft = signal(String::new());
@@ -4113,6 +4170,8 @@ pub fn render_direct_chat_stage(
                     composer_text.set("/btw ".to_string());
                 }
                 BotSlashCommandKind::NewChat => {
+                    inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                    composer_caret_utf16.with(|c| c.set(0));
                     composer_text.set(String::new());
                     bridge.send(BotSpaceCommand::CreateDirectTopic {
                         bot_id: bot_id.clone(),
@@ -4120,6 +4179,8 @@ pub fn render_direct_chat_stage(
                     });
                 }
                 BotSlashCommandKind::Reset => {
+                    inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                    composer_caret_utf16.with(|c| c.set(0));
                     composer_text.set(String::new());
                     let (active_session_id, is_busy, locale) = snapshot.with_untracked(|snap| {
                         let sid = snap.active_session_id_for(&bot_id);
@@ -4148,10 +4209,14 @@ pub fn render_direct_chat_stage(
                     }
                 }
                 BotSlashCommandKind::Soul => {
+                    inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                    composer_caret_utf16.with(|c| c.set(0));
                     composer_text.set(String::new());
                     bridge.send(BotSpaceCommand::OpenSoulDoc(bot_id.clone()));
                 }
                 BotSlashCommandKind::Memory => {
+                    inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                    composer_caret_utf16.with(|c| c.set(0));
                     composer_text.set(String::new());
                     bridge.send(BotSpaceCommand::OpenGlobalMemory(bot_id.clone()));
                 }
@@ -4162,6 +4227,8 @@ pub fn render_direct_chat_stage(
                             .find(|s| s.bot.id == bot_id)
                             .is_some_and(|s| s.bot.paused)
                     });
+                    inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                    composer_caret_utf16.with(|c| c.set(0));
                     composer_text.set(String::new());
                     bridge.send(BotSpaceCommand::SetBotPaused {
                         bot_id: bot_id.clone(),
@@ -4169,6 +4236,8 @@ pub fn render_direct_chat_stage(
                     });
                 }
                 BotSlashCommandKind::Stop => {
+                    inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                    composer_caret_utf16.with(|c| c.set(0));
                     composer_text.set(String::new());
                     stop_fn();
                 }
@@ -4183,9 +4252,9 @@ pub fn render_direct_chat_stage(
         let auto_scroll = auto_scroll.clone();
         let exec_slash = execute_direct_slash.clone();
         Rc::new(move |raw_text: &str, use_quote: bool| {
-            let trimmed = raw_text.trim();
-            let (scope_key, active_session_id, attachments, active_topic_archived) = snapshot
-                .with_untracked(|snap| {
+            let raw_trimmed = raw_text.trim();
+            let (scope_key, active_session_id, staged_attachments, active_topic_archived) =
+                snapshot.with_untracked(|snap| {
                     let sk = snap.direct_scope_key_for(&bot_id);
                     let sid = snap.active_session_id_for(&bot_id);
                     let atts = snap.staged_attachments_for(&sk).to_vec();
@@ -4197,17 +4266,17 @@ pub fn render_direct_chat_stage(
                     });
                     (sk, sid, atts, archived)
                 });
-            if trimmed.is_empty() && attachments.is_empty() {
+            if raw_trimmed.is_empty() && staged_attachments.is_empty() {
                 return;
             }
-            if attachments.is_empty() {
-                if trimmed.eq_ignore_ascii_case("/reset") {
+            if staged_attachments.is_empty() {
+                if raw_trimmed.eq_ignore_ascii_case("/reset") {
                     if !active_topic_archived {
                         exec_slash(BotSlashCommandKind::Reset);
                     }
                     return;
                 }
-                match trimmed {
+                match raw_trimmed {
                     "/new" => {
                         exec_slash(BotSlashCommandKind::NewChat);
                         return;
@@ -4234,17 +4303,20 @@ pub fn render_direct_chat_stage(
             if active_topic_archived {
                 return;
             }
-            let active_quote = if use_quote && !trimmed.is_empty() {
+            let (clean_text, mut attachments) = inline_attachments
+                .with(|state| state.resolve_submission(raw_text, &staged_attachments));
+            let trimmed = clean_text.trim();
+            if trimmed.is_empty() && attachments.is_empty() {
+                return;
+            }
+            let active_quote = if use_quote && (!trimmed.is_empty() || !attachments.is_empty()) {
                 reply_quote.get_untracked()
             } else {
                 None
             };
             let is_btw = is_btw_command(trimmed) && active_quote.is_none();
-            let full_text = if active_quote.is_some() {
-                compose_with_quote(trimmed, active_quote)
-            } else {
-                trimmed.to_string()
-            };
+            let full_text =
+                compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
             let (
                 persisted_user_count,
                 persisted_reply_count,
@@ -4270,6 +4342,7 @@ pub fn render_direct_chat_stage(
             if !trimmed.is_empty() {
                 composer_history.with(|h| h.record(trimmed));
             }
+            composer_caret_utf16.with(|c| c.set(0));
             composer_text.set(String::new());
             reply_quote.set(None);
             quick_menu_open.set(false);
@@ -4286,7 +4359,7 @@ pub fn render_direct_chat_stage(
                 return;
             }
 
-            if !full_text.trim().is_empty() && !is_btw {
+            if (!full_text.trim().is_empty() || !attachments.is_empty()) && !is_btw {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
@@ -4295,6 +4368,7 @@ pub fn render_direct_chat_stage(
                 pending_outgoing.update(|state| {
                     state.record_send(
                         full_text.clone(),
+                        attachments.clone(),
                         persisted_user_count,
                         persisted_reply_count,
                         action_error.as_deref(),
@@ -5774,12 +5848,19 @@ pub fn render_direct_chat_stage(
                     DirectStreamEntry::UserMessage {
                         item_id,
                         text: msg_text,
-                        attachment_labels,
+                        attachments,
                         reaction,
                         ..
                     } => {
                         let msg_key = format!("direct:user:{item_id}");
-                        let excerpt = make_quote_excerpt(msg_text);
+                        let excerpt = if !msg_text.trim().is_empty() {
+                            make_quote_excerpt(msg_text)
+                        } else {
+                            attachments
+                                .first()
+                                .map(|a| format!("[{}]", a.label))
+                                .unwrap_or_default()
+                        };
                         let you_label = locale.tr("You", "你", "你").to_string();
                         let mut bubble = view()
                             .min_w(px(0.0))
@@ -5799,42 +5880,17 @@ pub fn render_direct_chat_stage(
                             bubble = bubble.rounded_br(px(5.0));
                         }
 
-                        if !msg_text.trim().is_empty() {
-                            bubble = bubble.child(render_user_message_with_tokens(
+                        if !msg_text.trim().is_empty() || !attachments.is_empty() {
+                            bubble = bubble.child(render_user_message_with_tokens_and_attachments(
                                 msg_text,
+                                attachments,
                                 known_entities,
                                 bot_visuals,
+                                locale,
                                 theme,
                                 &memo.appearance,
                                 bridge.clone(),
                             ));
-                        }
-
-                        if !attachment_labels.is_empty() {
-                            let mut atts = view().flex_row().flex_wrap().gap(px(5.0));
-                            for label in attachment_labels {
-                                atts = atts.child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(with_alpha(theme.user_bubble_fg, 0.14))
-                                        .child(
-                                            svg(icons::file_text())
-                                                .size(px(11.0))
-                                                .text_color(with_alpha(theme.user_bubble_fg, 0.88)),
-                                        )
-                                        .child(
-                                            text(label.clone())
-                                                .text_size(px(11.0))
-                                                .text_color(with_alpha(theme.user_bubble_fg, 0.88)),
-                                        ),
-                                );
-                            }
-                            bubble = bubble.child(atts);
                         }
 
                         bubble = attach_bubble_context_menu(
@@ -5880,8 +5936,6 @@ pub fn render_direct_chat_stage(
                         let mut row = view()
                             .w_full()
                             .min_w(px(0.0))
-                            .pt(top_gap)
-                            .pb(if has_reaction { px(12.0) } else { px(0.0) })
                             .flex_row()
                             .items_center()
                             .justify_end()
@@ -5939,7 +5993,22 @@ pub fn render_direct_chat_stage(
                             );
                         }
 
-                        stream = stream.child(row.child(bubble_wrap));
+                        let mut block = view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .pt(top_gap)
+                            .pb(if has_reaction { px(12.0) } else { px(0.0) })
+                            .flex_col()
+                            .items_end();
+                        if let Some(strip) = render_user_message_thumbnail_strip(
+                            msg_text,
+                            attachments,
+                            theme,
+                            bridge.clone(),
+                        ) {
+                            block = block.child(view().max_w(user_max_w).child(strip));
+                        }
+                        stream = stream.child(block.child(row.child(bubble_wrap)));
                     }
                     DirectStreamEntry::AgentMessage {
                         item_id,
@@ -6191,7 +6260,7 @@ pub fn render_direct_chat_stage(
             }
             let last_persisted_is_user = !memo.show_pending_reset_divider
                 && memo.entries.last().map(DirectStreamEntry::kind) == Some(DirectEntryKind::User);
-            for (opt_idx, opt_text) in memo.optimistic_messages.iter().enumerate() {
+            for (opt_idx, opt_msg) in memo.optimistic_messages.iter().enumerate() {
                 let same_as_prev = if opt_idx == 0 {
                     last_persisted_is_user
                 } else {
@@ -6206,7 +6275,12 @@ pub fn render_direct_chat_stage(
                     px(13.0)
                 };
                 stream = stream.child(render_optimistic_user_row(
-                    opt_text,
+                    opt_msg,
+                    known_entities,
+                    bot_visuals,
+                    locale,
+                    &memo.appearance,
+                    bridge.clone(),
                     top_gap,
                     same_as_prev,
                     same_as_next,
@@ -7125,6 +7199,8 @@ pub fn render_direct_chat_stage(
             let Some(tray) = composer_queue_tray_memo.get() else {
                 return view().into_element();
             };
+            let sk_edit = tray.scope_key.clone();
+            let b_edit = bridge.clone();
             view()
                 .w_full()
                 .items_center()
@@ -7137,7 +7213,30 @@ pub fn render_direct_chat_stage(
                     tray.locale,
                     tray.theme,
                     bridge.clone(),
-                    composer_text,
+                    move |item: BotComposerQueueItem| {
+                        let restored_text = inline_attachments.with(|state| {
+                            state.rehydrate_from_queued_message(
+                                &sk_edit,
+                                &item.text,
+                                &item.attachments,
+                            )
+                        });
+                        let caret_end =
+                            u32::try_from(restored_text.encode_utf16().count()).unwrap_or(u32::MAX);
+                        composer_caret_utf16.with(|c| c.set(caret_end));
+                        composer_text.set(restored_text);
+                        composer_input_ref.set_selection(caret_end, caret_end);
+                        if !item.attachments.is_empty() {
+                            b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
+                                scope_key: sk_edit.clone(),
+                                attachments: item.attachments,
+                            });
+                        }
+                        b_edit.send(BotSpaceCommand::RemoveQueuedMessage {
+                            scope_key: sk_edit.clone(),
+                            queue_id: item.id,
+                        });
+                    },
                 ))
                 .into_element()
         })
@@ -7224,6 +7323,19 @@ pub fn render_direct_chat_stage(
     let staged_attachments_memo = computed(move || {
         let scope_key = direct_scope_key_memo.get();
         snapshot.with(|snap| snap.staged_attachments_for(&scope_key).to_vec())
+    });
+    effect(move || {
+        let scope_key = direct_scope_key_memo.get();
+        let atts = staged_attachments_memo.get();
+        let cur_text = composer_text.get_untracked();
+        let caret = composer_caret_utf16.with(|c| c.get());
+        let sync = inline_attachments
+            .with(|state| state.sync_from_host_attachments(&scope_key, &cur_text, caret, &atts));
+        if let Some(res) = sync {
+            composer_caret_utf16.with(|c| c.set(res.next_caret_utf16));
+            composer_text.set(res.next_text);
+            composer_input_ref.set_selection(res.next_caret_utf16, res.next_caret_utf16);
+        }
     });
     let has_draft_memo = computed(move || {
         !composer_text.with(|t| t.trim().is_empty())
@@ -7669,6 +7781,9 @@ pub fn render_direct_chat_stage(
             }
             let scope_key = direct_scope_key_memo.get();
             let theme = theme_memo.get();
+            let sk_rm = scope_key.clone();
+            let atts_rm = atts.clone();
+            let b_rm = bridge.clone();
             view()
                 .w_full()
                 .pb(px(8.0))
@@ -7677,6 +7792,18 @@ pub fn render_direct_chat_stage(
                     &atts,
                     theme,
                     bridge.clone(),
+                    move |idx| {
+                        let cur = composer_text.get_untracked();
+                        if let Some(next_text) = inline_attachments
+                            .with(|state| state.remove_attachment_by_index(&cur, &atts_rm, idx))
+                        {
+                            composer_text.set(next_text);
+                        }
+                        b_rm.send(BotSpaceCommand::RemoveComposerAttachment {
+                            scope_key: sk_rm.clone(),
+                            index: idx,
+                        });
+                    },
                 ))
                 .into_element()
         })
@@ -7954,6 +8081,7 @@ pub fn render_direct_chat_stage(
     };
 
     let b_key_dismiss = bridge.clone();
+    let b_inline_edit = bridge.clone();
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
@@ -8034,6 +8162,7 @@ pub fn render_direct_chat_stage(
                 // [1, 1]: Permanently mounted `input()` across Slim <-> Full transitions.
                 .child(
                     input()
+                        .element_ref(&composer_input_ref)
                         .flex_1()
                         .min_w(px(0.0))
                         .min_h(move || {
@@ -8136,6 +8265,9 @@ pub fn render_direct_chat_stage(
                                 composer_composing_text.set(String::new());
                             }
                         })
+                        .on_selection_change(move |sel: &Selection| {
+                            composer_caret_utf16.with(|c| c.set(sel.end));
+                        })
                         .on_composition_change(move |ev: &Composition| {
                             let next = if ev.composing { ev.text.as_str() } else { "" };
                             if composer_composing_text.with_untracked(|cur| cur.as_str() != next) {
@@ -8146,7 +8278,33 @@ pub fn render_direct_chat_stage(
                             composer_history.with(|h| h.reset_cursor());
                             popover_selected_idx.set(0);
                             popover_dismissed_text.set(None);
-                            composer_text.set(v.to_string());
+                            let prev = composer_text.get_untracked();
+                            let edit_sync =
+                                inline_attachments.with(|state| state.on_user_text_edit(&prev, v));
+                            if !edit_sync.removed_attachment_keys.is_empty() {
+                                let scope_key = direct_scope_key_memo.get_untracked();
+                                let mut indices: Vec<usize> = snapshot.with_untracked(|snap| {
+                                    snap.staged_attachments_for(&scope_key)
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, att)| {
+                                            let key = composer_attachment_key(att);
+                                            edit_sync
+                                                .removed_attachment_keys
+                                                .contains(&key)
+                                                .then_some(idx)
+                                        })
+                                        .collect()
+                                });
+                                indices.sort_unstable_by(|a, b| b.cmp(a));
+                                for idx in indices {
+                                    b_inline_edit.send(BotSpaceCommand::RemoveComposerAttachment {
+                                        scope_key: scope_key.clone(),
+                                        index: idx,
+                                    });
+                                }
+                            }
+                            composer_text.set(edit_sync.next_text);
                         })
                         .on_key_press(move |key: &str| match key {
                             "Backspace" => {
@@ -8886,6 +9044,9 @@ pub fn render_room_chat_stage(
     let composer_slim_line_height = stored(std::cell::Cell::new(Option::<(f32, f32)>::None));
     let composer_composing_text = signal(String::new());
     let composer_history = stored(ComposerHistoryState::default());
+    let inline_attachments = stored(BotComposerInlineAttachmentState::default());
+    let composer_caret_utf16 = stored(std::cell::Cell::new(0u32));
+    let composer_input_ref = element_ref();
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
     let room_scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
@@ -8962,22 +9123,26 @@ pub fn render_room_chat_stage(
         let auto_scroll = auto_scroll.clone();
         let stop_fn = stop_room.clone();
         Rc::new(move |raw_text: &str| {
-            let trimmed = raw_text.trim();
-            let attachments =
+            let raw_trimmed = raw_text.trim();
+            let staged_attachments =
                 snapshot.with_untracked(|snap| snap.staged_attachments_for(&scope_key).to_vec());
-            if trimmed.is_empty() && attachments.is_empty() {
+            if raw_trimmed.is_empty() && staged_attachments.is_empty() {
                 return;
             }
-            if attachments.is_empty() && trimmed == "/stop" {
+            if staged_attachments.is_empty() && raw_trimmed == "/stop" {
+                inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                composer_caret_utf16.with(|c| c.set(0));
                 composer_text.set(String::new());
                 popover_dismissed_text.set(None);
                 popover_selected_idx.set(0);
                 stop_fn();
                 return;
             }
-            if attachments.is_empty() && trimmed.eq_ignore_ascii_case("/reset") {
+            if staged_attachments.is_empty() && raw_trimmed.eq_ignore_ascii_case("/reset") {
                 let locale = snapshot.with_untracked(|snap| snap.locale);
                 let message = room_reset_unsupported_error_message(locale).to_string();
+                inline_attachments.with(BotComposerInlineAttachmentState::clear);
+                composer_caret_utf16.with(|c| c.set(0));
                 composer_text.set(String::new());
                 popover_dismissed_text.set(None);
                 popover_selected_idx.set(0);
@@ -8987,11 +9152,19 @@ pub fn render_room_chat_stage(
                 bridge.send(BotSpaceCommand::ShowActionError { message });
                 return;
             }
-            let full_text = if trimmed.is_empty() {
-                String::new()
+            let (clean_text, mut attachments) = inline_attachments
+                .with(|state| state.resolve_submission(raw_text, &staged_attachments));
+            let trimmed = clean_text.trim();
+            if trimmed.is_empty() && attachments.is_empty() {
+                return;
+            }
+            let active_quote = if !trimmed.is_empty() || !attachments.is_empty() {
+                reply_quote.get_untracked()
             } else {
-                compose_with_quote(trimmed, reply_quote.get_untracked())
+                None
             };
+            let full_text =
+                compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
             let (persisted_user_count, persisted_reply_count, action_error, is_generating) =
                 snapshot.with_untracked(|snap| {
                     let (u, r, _) = room_message_counts(&snap.room_messages);
@@ -9002,6 +9175,7 @@ pub fn render_room_chat_stage(
             if !trimmed.is_empty() {
                 composer_history.with(|h| h.record(trimmed));
             }
+            composer_caret_utf16.with(|c| c.set(0));
             composer_text.set(String::new());
             reply_quote.set(None);
             popover_dismissed_text.set(None);
@@ -9016,10 +9190,11 @@ pub fn render_room_chat_stage(
                 return;
             }
 
-            if !full_text.trim().is_empty() {
+            if !full_text.trim().is_empty() || !attachments.is_empty() {
                 pending_outgoing.update(|state| {
                     state.record_send(
                         full_text.clone(),
+                        attachments.clone(),
                         persisted_user_count,
                         persisted_reply_count,
                         action_error.as_deref(),
@@ -9288,7 +9463,7 @@ pub fn render_room_chat_stage(
                 .messages
                 .last()
                 .is_some_and(|m| m.sender_kind == BotRoomSenderKind::User);
-            for (opt_idx, opt_text) in memo.optimistic_messages.iter().enumerate() {
+            for (opt_idx, opt_msg) in memo.optimistic_messages.iter().enumerate() {
                 let same_as_prev = if opt_idx == 0 {
                     last_persisted_is_user
                 } else {
@@ -9303,7 +9478,12 @@ pub fn render_room_chat_stage(
                     px(13.0)
                 };
                 stream = stream.child(render_optimistic_user_row(
-                    opt_text,
+                    opt_msg,
+                    &memo.known_entities,
+                    &memo.bot_visuals,
+                    locale,
+                    &memo.appearance,
+                    bridge.clone(),
                     top_gap,
                     same_as_prev,
                     same_as_next,
@@ -9621,6 +9801,8 @@ pub fn render_room_chat_stage(
             let Some(tray) = composer_queue_tray_memo.get() else {
                 return view().into_element();
             };
+            let sk_edit = tray.scope_key.clone();
+            let b_edit = bridge.clone();
             view()
                 .w_full()
                 .items_center()
@@ -9633,7 +9815,30 @@ pub fn render_room_chat_stage(
                     tray.locale,
                     tray.theme,
                     bridge.clone(),
-                    composer_text,
+                    move |item: BotComposerQueueItem| {
+                        let restored_text = inline_attachments.with(|state| {
+                            state.rehydrate_from_queued_message(
+                                &sk_edit,
+                                &item.text,
+                                &item.attachments,
+                            )
+                        });
+                        let caret_end =
+                            u32::try_from(restored_text.encode_utf16().count()).unwrap_or(u32::MAX);
+                        composer_caret_utf16.with(|c| c.set(caret_end));
+                        composer_text.set(restored_text);
+                        composer_input_ref.set_selection(caret_end, caret_end);
+                        if !item.attachments.is_empty() {
+                            b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
+                                scope_key: sk_edit.clone(),
+                                attachments: item.attachments,
+                            });
+                        }
+                        b_edit.send(BotSpaceCommand::RemoveQueuedMessage {
+                            scope_key: sk_edit.clone(),
+                            queue_id: item.id,
+                        });
+                    },
                 ))
                 .into_element()
         })
@@ -9690,6 +9895,22 @@ pub fn render_room_chat_stage(
         let scope_key = room_scope_key.clone();
         computed(move || snapshot.with(|snap| snap.staged_attachments_for(&scope_key).to_vec()))
     };
+    {
+        let scope_key = room_scope_key.clone();
+        effect(move || {
+            let atts = staged_attachments_memo.get();
+            let cur_text = composer_text.get_untracked();
+            let caret = composer_caret_utf16.with(|c| c.get());
+            let sync = inline_attachments.with(|state| {
+                state.sync_from_host_attachments(&scope_key, &cur_text, caret, &atts)
+            });
+            if let Some(res) = sync {
+                composer_caret_utf16.with(|c| c.set(res.next_caret_utf16));
+                composer_text.set(res.next_text);
+                composer_input_ref.set_selection(res.next_caret_utf16, res.next_caret_utf16);
+            }
+        });
+    }
     let has_draft_memo = computed(move || {
         !composer_text.with(|t| t.trim().is_empty())
             || !staged_attachments_memo.with(|a| a.is_empty())
@@ -9903,6 +10124,9 @@ pub fn render_room_chat_stage(
                 return view().into_element();
             }
             let theme = theme_memo.get();
+            let sk_rm = scope_key.clone();
+            let atts_rm = atts.clone();
+            let b_rm = bridge.clone();
             view()
                 .w_full()
                 .pb(px(8.0))
@@ -9911,6 +10135,18 @@ pub fn render_room_chat_stage(
                     &atts,
                     theme,
                     bridge.clone(),
+                    move |idx| {
+                        let cur = composer_text.get_untracked();
+                        if let Some(next_text) = inline_attachments
+                            .with(|state| state.remove_attachment_by_index(&cur, &atts_rm, idx))
+                        {
+                            composer_text.set(next_text);
+                        }
+                        b_rm.send(BotSpaceCommand::RemoveComposerAttachment {
+                            scope_key: sk_rm.clone(),
+                            index: idx,
+                        });
+                    },
                 ))
                 .into_element()
         })
@@ -10031,6 +10267,8 @@ pub fn render_room_chat_stage(
         })
     };
 
+    let b_inline_edit = bridge.clone();
+    let sk_inline_edit = room_scope_key.clone();
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
@@ -10109,6 +10347,7 @@ pub fn render_room_chat_stage(
                 .child(top_leading_slot)
                 .child(
                     input()
+                        .element_ref(&composer_input_ref)
                         .flex_1()
                         .min_w(px(0.0))
                         .min_h(move || {
@@ -10209,6 +10448,9 @@ pub fn render_room_chat_stage(
                                 composer_composing_text.set(String::new());
                             }
                         })
+                        .on_selection_change(move |sel: &Selection| {
+                            composer_caret_utf16.with(|c| c.set(sel.end));
+                        })
                         .on_composition_change(move |ev: &Composition| {
                             let next = if ev.composing { ev.text.as_str() } else { "" };
                             if composer_composing_text.with_untracked(|cur| cur.as_str() != next) {
@@ -10219,7 +10461,32 @@ pub fn render_room_chat_stage(
                             composer_history.with(|h| h.reset_cursor());
                             popover_selected_idx.set(0);
                             popover_dismissed_text.set(None);
-                            composer_text.set(v.to_string());
+                            let prev = composer_text.get_untracked();
+                            let edit_sync =
+                                inline_attachments.with(|state| state.on_user_text_edit(&prev, v));
+                            if !edit_sync.removed_attachment_keys.is_empty() {
+                                let mut indices: Vec<usize> = snapshot.with_untracked(|snap| {
+                                    snap.staged_attachments_for(&sk_inline_edit)
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, att)| {
+                                            let key = composer_attachment_key(att);
+                                            edit_sync
+                                                .removed_attachment_keys
+                                                .contains(&key)
+                                                .then_some(idx)
+                                        })
+                                        .collect()
+                                });
+                                indices.sort_unstable_by(|a, b| b.cmp(a));
+                                for idx in indices {
+                                    b_inline_edit.send(BotSpaceCommand::RemoveComposerAttachment {
+                                        scope_key: sk_inline_edit.clone(),
+                                        index: idx,
+                                    });
+                                }
+                            }
+                            composer_text.set(edit_sync.next_text);
                         })
                         .on_key_press(move |key: &str| {
                             if key == "Escape" {
@@ -10551,7 +10818,16 @@ fn render_room_message_row(
     match msg.sender_kind {
         BotRoomSenderKind::User => {
             let msg_key = format!("room:user:{}", msg.id);
-            let excerpt = make_quote_excerpt(&msg.text);
+            let (clean_text, extracted_attachments) =
+                extract_room_user_message_attachments(&msg.text);
+            let excerpt = if !clean_text.trim().is_empty() {
+                make_quote_excerpt(&clean_text)
+            } else {
+                extracted_attachments
+                    .first()
+                    .map(|a| format!("[{}]", a.label))
+                    .unwrap_or_default()
+            };
             let you_label = locale.tr("You", "你", "你").to_string();
             let mut bubble = view()
                 .flex_shrink(1.0)
@@ -10561,15 +10837,19 @@ fn render_room_message_row(
                 .px(px(14.0))
                 .py(px(9.5))
                 .rounded(px(19.0))
-                .bg(theme.user_bubble_bg)
-                .child(render_user_message_with_tokens(
-                    &msg.text,
+                .bg(theme.user_bubble_bg);
+            if !clean_text.trim().is_empty() || !extracted_attachments.is_empty() {
+                bubble = bubble.child(render_user_message_with_tokens_and_attachments(
+                    &clean_text,
+                    &extracted_attachments,
                     known_entities,
                     bot_visuals,
+                    locale,
                     theme,
                     appearance,
                     bridge.clone(),
                 ));
+            }
             if same_as_prev {
                 bubble = bubble.rounded_tr(px(7.0));
             }
@@ -10583,10 +10863,10 @@ fn render_room_message_row(
                 msg_key.clone(),
                 you_label.clone(),
                 excerpt.clone(),
-                msg.text.clone(),
+                clean_text.clone(),
                 bubble_selections,
                 bubble_context_menu,
-                bridge,
+                bridge.clone(),
             );
 
             let key_enter = msg_key.clone();
@@ -10641,7 +10921,16 @@ fn render_room_message_row(
                         )),
                 );
             }
-            row.child(bubble)
+            let mut block = view().w_full().min_w(px(0.0)).flex_col().items_end();
+            if let Some(strip) = render_user_message_thumbnail_strip(
+                &clean_text,
+                &extracted_attachments,
+                theme,
+                bridge,
+            ) {
+                block = block.child(view().max_w(user_max_w).child(strip));
+            }
+            block.child(row.child(bubble))
         }
         BotRoomSenderKind::System => view()
             .w_full()
@@ -12796,18 +13085,21 @@ mod tests {
 
     #[test]
     fn pending_outgoing_direct_optimistic_and_typing_lifecycle() {
-        use super::{EffectivePendingView, PendingOutgoingState};
+        use super::{EffectivePendingView, OptimisticUserMessage, PendingOutgoingState};
 
         let mut pending = PendingOutgoingState::default();
 
         // User sends message when snapshot has 1 user msg & 1 bot reply.
-        pending.record_send("hi there".into(), 1, 1, None);
+        pending.record_send("hi there".into(), Vec::new(), 1, 1, None);
 
         // 0ms after send (before backend even marks busy): optimistic bubble + typing dots both show.
         assert_eq!(
             pending.effective_direct(1, 1, false, false, None),
             EffectivePendingView {
-                optimistic_messages: vec!["hi there".into()],
+                optimistic_messages: vec![OptimisticUserMessage {
+                    text: "hi there".into(),
+                    attachments: Vec::new(),
+                }],
                 awaiting_reply: true,
             }
         );
@@ -12834,7 +13126,7 @@ mod tests {
         );
 
         // Second send where backend fails with a new action error -> clears both optimistic bubble & dots.
-        pending.record_send("retry".into(), 2, 2, None);
+        pending.record_send("retry".into(), Vec::new(), 2, 2, None);
         assert!(pending.reconcile_direct(2, 2, false, false, Some("network timeout")));
         assert_eq!(
             pending.effective_direct(2, 2, false, false, Some("network timeout")),
@@ -12846,17 +13138,79 @@ mod tests {
     }
 
     #[test]
+    fn pending_outgoing_preserves_image_attachments_for_image_only_and_inline_sends() {
+        use super::{EffectivePendingView, OptimisticUserMessage, PendingOutgoingState};
+        use vibex_core::MessageAttachment;
+
+        let mut pending = PendingOutgoingState::default();
+        let img = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            uri: Some("file:///tmp/pasted.png".into()),
+            mime_type: Some("image/png".into()),
+            inline_text_offset: Some(0),
+        };
+
+        // Image-only send (empty text) still produces an optimistic bubble with thumbnail & chip.
+        pending.record_send(String::new(), vec![img.clone()], 0, 0, None);
+        assert_eq!(
+            pending.effective_direct(0, 0, false, false, None),
+            EffectivePendingView {
+                optimistic_messages: vec![OptimisticUserMessage {
+                    text: String::new(),
+                    attachments: vec![img],
+                }],
+                awaiting_reply: true,
+            }
+        );
+        // Persisted user message deduplicates seamlessly once saved.
+        assert!(pending.reconcile_direct(1, 0, false, true, None));
+        assert!(
+            pending
+                .effective_direct(1, 0, false, true, None)
+                .optimistic_messages
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn compose_with_quote_and_attachments_shifts_utf16_inline_offsets() {
+        use super::compose_with_quote_and_attachments;
+        use vibex_core::MessageAttachment;
+
+        let mut atts = vec![MessageAttachment {
+            label: "shot.png".into(),
+            uri: Some("file:///tmp/shot.png".into()),
+            mime_type: Some("image/png".into()),
+            inline_text_offset: Some(5), // after "  看图 " -> after trimming 2 leading spaces -> 3
+        }];
+        let composed = compose_with_quote_and_attachments(
+            "  看图 这里 ",
+            Some(("小猫".into(), "原话".into())),
+            &mut atts,
+        );
+        let expected_prefix = "> 小猫: 原话\n\n";
+        assert_eq!(composed, format!("{expected_prefix}看图 这里"));
+        assert_eq!(
+            atts[0].inline_text_offset,
+            Some((expected_prefix.encode_utf16().count() + 3) as u32)
+        );
+    }
+
+    #[test]
     fn pending_outgoing_room_optimistic_and_typing_lifecycle() {
-        use super::{EffectivePendingView, PendingOutgoingState};
+        use super::{EffectivePendingView, OptimisticUserMessage, PendingOutgoingState};
 
         let mut pending = PendingOutgoingState::default();
 
         // Send a routed message in a group room.
-        pending.record_send("@alpha check status".into(), 2, 3, None);
+        pending.record_send("@alpha check status".into(), Vec::new(), 2, 3, None);
         assert_eq!(
             pending.effective_room(2, 3, false, false, 0, false, None),
             EffectivePendingView {
-                optimistic_messages: vec!["@alpha check status".into()],
+                optimistic_messages: vec![OptimisticUserMessage {
+                    text: "@alpha check status".into(),
+                    attachments: Vec::new(),
+                }],
                 awaiting_reply: true,
             }
         );
@@ -12876,7 +13230,7 @@ mod tests {
         assert!(!pending.awaiting_reply);
 
         // Send an unrouted message (no @mention and no default responder) -> clears once persisted.
-        pending.record_send("just a note".into(), 3, 4, None);
+        pending.record_send("just a note".into(), Vec::new(), 3, 4, None);
         assert!(pending.reconcile_room(4, 4, true, false, 0, false, None));
         assert_eq!(
             pending.effective_room(4, 4, true, false, 0, false, None),

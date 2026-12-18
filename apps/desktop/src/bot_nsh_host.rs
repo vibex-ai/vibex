@@ -37,7 +37,7 @@ use vibex_core::{
 };
 
 use super::bot_wiring::BotSpaceTarget;
-use super::{VibexWorkbench, unix_timestamp_ms};
+use super::{VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms};
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
@@ -556,6 +556,16 @@ impl VibexWorkbench {
             .overflow_hidden()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
+                if this.attachment_image_preview.is_some()
+                    && !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && event.keystroke.key.eq_ignore_ascii_case("escape")
+                {
+                    this.close_attachment_preview(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 let primary_mod = mods.platform || mods.control;
                 if primary_mod
                     && !mods.alt
@@ -1462,6 +1472,9 @@ impl VibexWorkbench {
                     cx.notify();
                 }
             }
+            BotSpaceCommand::PreviewAttachment(attachment) => {
+                self.preview_bot_attachment(attachment, cx);
+            }
             BotSpaceCommand::PreviewComposerAttachment { scope_key, index } => {
                 self.preview_bot_composer_attachment(&scope_key, index, cx);
             }
@@ -1912,13 +1925,16 @@ impl VibexWorkbench {
         bot_id: BotId,
         session_id: Option<VibexSessionId>,
         text_msg: String,
-        attachments: Vec<MessageAttachment>,
+        mut attachments: Vec<MessageAttachment>,
         desired_runtime: Option<SessionRuntimeSelection>,
         clear_composer_state: bool,
         clear_queue_pause: bool,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text_msg.trim().to_string();
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            &text_msg,
+            &mut attachments,
+        );
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
@@ -2089,12 +2105,15 @@ impl VibexWorkbench {
         &mut self,
         room_id: String,
         text_msg: String,
-        attachments: Vec<MessageAttachment>,
+        mut attachments: Vec<MessageAttachment>,
         clear_composer_state: bool,
         clear_queue_pause: bool,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text_msg.trim().to_string();
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            &text_msg,
+            &mut attachments,
+        );
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
@@ -2290,6 +2309,31 @@ impl VibexWorkbench {
         }));
     }
 
+    fn preview_bot_attachment(&mut self, att: MessageAttachment, cx: &mut Context<Self>) {
+        if vibex_ui::inline_token::attachment_is_image(&att) {
+            self.open_message_attachment_preview_without_window(att, cx);
+            return;
+        }
+        let Some(uri) = att.uri.as_deref() else {
+            return;
+        };
+        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+        if let Some(bot_id) = self.active_direct_bot_id()
+            && let Some(home_dir) = self
+                .bot_shell
+                .selected_memory
+                .as_ref()
+                .filter(|m| m.bot_id == bot_id)
+                .map(|m| m.home_dir.clone())
+            && let Some(confined) = confine_path_to_home(&home_dir, path_str)
+            && confined.is_file()
+        {
+            self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
+            return;
+        }
+        self.open_bot_path_external(path_str, cx);
+    }
+
     fn preview_bot_composer_attachment(
         &mut self,
         scope_key: &str,
@@ -2305,11 +2349,7 @@ impl VibexWorkbench {
         else {
             return;
         };
-        let Some(uri) = att.uri.as_deref() else {
-            return;
-        };
-        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
-        self.open_bot_path_external(path_str, cx);
+        self.preview_bot_attachment(att, cx);
     }
 
     fn stop_direct_bot_nsh_generation(
@@ -2434,10 +2474,13 @@ impl VibexWorkbench {
         &mut self,
         scope_key: String,
         text_msg: String,
-        attachments: Vec<MessageAttachment>,
+        mut attachments: Vec<MessageAttachment>,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text_msg.trim().to_string();
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            &text_msg,
+            &mut attachments,
+        );
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
@@ -3258,6 +3301,24 @@ impl VibexWorkbench {
             let Some(resolved) = resolve_bot_local_path(raw_input, &search_roots) else {
                 return;
             };
+            if kind == "image" || attachment_preview_image_format(&resolved, None).is_some() {
+                let label = resolved
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Image")
+                    .to_string();
+                let mime_type = attachment_preview_image_format(&resolved, None)
+                    .map(|format| format.mime_type().to_string());
+                let attachment = MessageAttachment {
+                    label,
+                    mime_type,
+                    uri: Some(format!("file://{}", resolved.to_string_lossy())),
+                    inline_text_offset: None,
+                };
+                self.open_message_attachment_preview_without_window(attachment, cx);
+                return;
+            }
             if kind == "file"
                 && let Some(bot_id) = active_bot_id
                 && let Some(home_dir) = self
@@ -5015,27 +5076,7 @@ fn format_room_message_with_attachments(
     trimmed: &str,
     attachments: &[MessageAttachment],
 ) -> String {
-    if attachments.is_empty() {
-        return trimmed.to_string();
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if !trimmed.is_empty() {
-        parts.push(trimmed.to_string());
-    }
-    let mut refs = Vec::new();
-    for att in attachments {
-        let label = att.label.replace(['[', ']'], "");
-        if let Some(uri) = att.uri.as_deref() {
-            let encoded = uri.replace(' ', "%20");
-            refs.push(format!("[{label}]({encoded})"));
-        } else {
-            refs.push(label);
-        }
-    }
-    if !refs.is_empty() {
-        parts.push(refs.join(" "));
-    }
-    parts.join("\n")
+    vibex_bot_ui::inline_token::format_room_message_with_attachments(trimmed, attachments)
 }
 
 /// Returns the active direct Bot target, or `None` when the workspace is
@@ -6066,5 +6107,113 @@ mod tests {
             expanded, collapsed,
             "toggling left_sidebar_visible must invalidate last_snapshot comparison"
         );
+    }
+
+    #[test]
+    fn format_room_message_with_attachments_round_trips_inline_image_offsets() {
+        let att = MessageAttachment {
+            label: "粘贴的图片 #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///tmp/my folder/shot #1.png".to_string()),
+            inline_text_offset: Some("请看".encode_utf16().count() as u32),
+        };
+        let encoded =
+            format_room_message_with_attachments("请看 这张截图", std::slice::from_ref(&att));
+        let (decoded_text, extracted) =
+            vibex_bot_ui::inline_token::extract_room_user_message_attachments(&encoded);
+        assert_eq!(decoded_text, "请看 这张截图");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].label, "粘贴的图片 #1.png");
+        assert_eq!(
+            extracted[0].uri.as_deref(),
+            Some("file:///tmp/my folder/shot #1.png")
+        );
+        assert_eq!(extracted[0].inline_text_offset, att.inline_text_offset);
+        assert!(vibex_ui::inline_token::attachment_is_image(&extracted[0]));
+        let segments =
+            vibex_bot_ui::inline_token::user_message_inline_segments(&decoded_text, &extracted);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            segments[0],
+            vibex_bot_ui::inline_token::UserMessageInlineSegment::Text("请看".to_string())
+        );
+        assert!(matches!(
+            segments[1],
+            vibex_bot_ui::inline_token::UserMessageInlineSegment::Attachment(_)
+        ));
+        assert_eq!(
+            segments[2],
+            vibex_bot_ui::inline_token::UserMessageInlineSegment::Text("这张截图".to_string())
+        );
+    }
+
+    #[test]
+    fn bot_queued_message_preserves_inline_image_attachment_metadata_and_offsets() {
+        let mut attachments = vec![MessageAttachment {
+            label: "screen.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///tmp/screen.png".to_string()),
+            inline_text_offset: Some("   看图 ".encode_utf16().count() as u32),
+        }];
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            "   看图 反馈   ",
+            &mut attachments,
+        );
+        assert_eq!(trimmed, "看图 反馈");
+        assert_eq!(
+            attachments[0].inline_text_offset,
+            Some("看图 ".encode_utf16().count() as u32)
+        );
+
+        let scope = "bot:test-bot".to_string();
+        let mut state = crate::app::bot_wiring::BotShellState::default();
+        state.composer_queue.insert(
+            scope.clone(),
+            vec![BotComposerQueueItem {
+                id: 1,
+                text: trimmed,
+                attachments: attachments.clone(),
+                created_at_ms: 1,
+            }],
+        );
+        let drained = state
+            .next_drainable_queued_message(&scope, false)
+            .expect("queued image message should drain when idle");
+        assert_eq!(drained.text, "看图 反馈");
+        assert_eq!(drained.attachments, attachments);
+    }
+
+    #[test]
+    fn bot_preview_attachment_command_and_image_conversion_preserve_local_path() {
+        let attachment = MessageAttachment {
+            label: "diagram.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///Users/demo/my%20shots/diagram.png".to_string()),
+            inline_text_offset: Some(4),
+        };
+        let command = BotSpaceCommand::PreviewAttachment(attachment.clone());
+        match command {
+            BotSpaceCommand::PreviewAttachment(received) => {
+                assert_eq!(received, attachment);
+                assert!(vibex_ui::inline_token::attachment_is_image(&received));
+                let composer_att = super::super::composer_attachment_from_message(
+                    &received,
+                    "bot-preview".to_string(),
+                );
+                assert!(composer_att.is_image());
+                assert_eq!(
+                    composer_att.path.as_deref(),
+                    Some("/Users/demo/my shots/diagram.png")
+                );
+                assert_eq!(
+                    attachment_preview_image_format(
+                        Path::new(composer_att.path.as_deref().unwrap()),
+                        composer_att.mime_type.as_deref(),
+                    ),
+                    Some(gpui::ImageFormat::Png)
+                );
+            }
+            _ => panic!("expected BotSpaceCommand::PreviewAttachment"),
+        }
     }
 }

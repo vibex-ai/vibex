@@ -56417,7 +56417,15 @@ impl VibexWorkbench {
     fn open_message_attachment_preview(
         &mut self,
         attachment: MessageAttachment,
-        window: &mut Window,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_message_attachment_preview_without_window(attachment, cx);
+    }
+
+    pub(super) fn open_message_attachment_preview_without_window(
+        &mut self,
+        attachment: MessageAttachment,
         cx: &mut Context<Self>,
     ) {
         let mut composer_attachment = composer_attachment_from_message(
@@ -56441,7 +56449,7 @@ impl VibexWorkbench {
                 }
             }
         }
-        self.open_attachment_preview(composer_attachment, false, window, cx);
+        self.open_attachment_preview_without_window(composer_attachment, false, cx);
     }
 
     fn open_attachment_preview(
@@ -56449,6 +56457,15 @@ impl VibexWorkbench {
         attachment: ComposerAttachment,
         editable: bool,
         _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_attachment_preview_without_window(attachment, editable, cx);
+    }
+
+    pub(super) fn open_attachment_preview_without_window(
+        &mut self,
+        attachment: ComposerAttachment,
+        editable: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(path) = attachment.path.clone().filter(|_| attachment.is_image()) else {
