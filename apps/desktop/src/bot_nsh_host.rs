@@ -1171,6 +1171,9 @@ impl VibexWorkbench {
             suppressed_permission_request_ids: self
                 .bot_shell
                 .active_suppressed_permission_request_ids(),
+            peer_instances: self.bot_shell.peer_instances.clone(),
+            remote_grants: self.bot_shell.selected_remote_grants.clone(),
+            remote_delegations: self.bot_shell.selected_remote_delegations.clone(),
         }
     }
 
@@ -1773,6 +1776,27 @@ impl VibexWorkbench {
                 grant,
             } => {
                 self.set_bot_project_access_from_nsh(bot_id, project_id, grant, cx);
+            }
+            BotSpaceCommand::ToggleRemoteInstanceGrant {
+                bot_id,
+                instance_id,
+                grant_id,
+                grant,
+            } => {
+                self.toggle_bot_remote_instance_grant_from_nsh(
+                    bot_id,
+                    instance_id,
+                    grant_id,
+                    grant,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ResolveRemoteApproval {
+                bot_id,
+                local_approval_id,
+                response,
+            } => {
+                self.resolve_bot_remote_approval_from_ui(bot_id, local_approval_id, response, cx);
             }
             BotSpaceCommand::HandOverWorkspace {
                 bot_id,
@@ -4275,6 +4299,49 @@ impl VibexWorkbench {
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().update_bot(bot_id, request).await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
+            });
+        }));
+    }
+
+    fn toggle_bot_remote_instance_grant_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        instance_id: String,
+        grant_id: Option<String>,
+        grant: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if grant {
+                backend
+                    .bot()
+                    .set_remote_grant(vibex_core::SetBotRemoteGrantRequest {
+                        bot_id,
+                        instance_id,
+                        grant_kind: vibex_core::BotRemoteGrantKind::WorkspaceProject,
+                        target_id: None,
+                        allow_code_mutation: true,
+                    })
+                    .await
+                    .map(|_| ())
+            } else if let Some(id) = grant_id {
+                backend.bot().remove_remote_grant(id).await.map(|_| ())
+            } else {
+                Ok(())
+            }
         });
         self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
             let result = runner.await;

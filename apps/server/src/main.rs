@@ -25,6 +25,7 @@ use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
 mod im_cli;
 mod operator_cli;
+mod peer_pool;
 mod webhook;
 mod worker;
 
@@ -668,6 +669,13 @@ async fn serve(
     config_check(&config)?;
     let webhook_config = webhook::WebhookServerConfig::from_env_and_args(webhook_bind)?;
     let runtime = DesktopRuntime::start(config.clone()).await?;
+    let peer_pool = peer_pool::ServerPeerPool::new(
+        config.home_dir.clone(),
+        config.database_path.clone(),
+        tokio::runtime::Handle::current(),
+        runtime.peer_pool(),
+    );
+    runtime.attach_peer_pool(peer_pool);
     runtime.start_headless_sidebar_organization_bridge();
     let status = runtime.remote().gateway().status();
     if config.remote_gateway.service.enabled && (!status.running || status.bound_addr.is_none()) {

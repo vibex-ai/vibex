@@ -32,6 +32,7 @@ pub mod onboarding;
 pub mod pdf_surface;
 #[allow(dead_code)]
 mod pdf_worker;
+pub mod peer_pool_adapter;
 pub mod performance_log;
 pub mod phone_surface;
 pub mod platform;

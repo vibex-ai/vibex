@@ -153,8 +153,96 @@ impl BotHandle {
         }
     }
 
+    pub fn attach_peer_pool(&self, peer_pool: crate::PeerPoolHandle) {
+        let events = self.service.events.clone();
+        let service = Arc::clone(&self.service);
+        peer_pool.attach_callbacks(crate::PeerPumpCallbacks {
+            emit_bot_event: Arc::new(move |event| {
+                let _ = events.send(event);
+            }),
+            wake_parent_on_terminal: Arc::new(move |delegation| {
+                let service = Arc::clone(&service);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        service.handle_remote_delegation_terminal(delegation).await;
+                    });
+                }
+            }),
+        });
+        if let Ok(mut guard) = self.service.peer_pool.lock() {
+            *guard = Some(peer_pool);
+        }
+    }
+
+    pub fn list_peer_instances(&self) -> VibexResult<Vec<vibex_core::PeerInstanceSummary>> {
+        self.service.list_peer_instances()
+    }
+
+    pub fn upsert_peer_instance(
+        &self,
+        request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        self.service.upsert_peer_instance(request)
+    }
+
+    pub fn remove_peer_instance(&self, instance_id: &str) -> VibexResult<bool> {
+        self.service.remove_peer_instance(instance_id)
+    }
+
+    pub fn list_remote_grants(&self, bot_id: &BotId) -> VibexResult<Vec<vibex_core::BotRemoteGrant>> {
+        self.service.list_remote_grants(bot_id)
+    }
+
+    pub fn set_remote_grant(
+        &self,
+        request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> VibexResult<vibex_core::BotRemoteGrant> {
+        self.service.set_remote_grant(request)
+    }
+
+    pub fn remove_remote_grant(&self, grant_id: &str) -> VibexResult<bool> {
+        self.service.remove_remote_grant(grant_id)
+    }
+
+    pub fn list_remote_delegations(
+        &self,
+        bot_id: Option<&BotId>,
+        include_terminal: bool,
+    ) -> VibexResult<Vec<vibex_core::BotRemoteDelegationRecord>> {
+        self.service.list_remote_delegations(bot_id, include_terminal)
+    }
+
+    pub async fn resolve_remote_approval(
+        &self,
+        local_approval_id: &str,
+        response: vibex_core::PermissionResponseKind,
+        note: Option<String>,
+    ) -> VibexResult<vibex_core::BotRemoteApprovalRecord> {
+        self.service
+            .resolve_remote_approval(local_approval_id, response, note)
+            .await
+    }
+
+    pub async fn read_remote_delegation_timeline(
+        &self,
+        delegation_id: &str,
+        after_sequence: Option<i64>,
+        limit: Option<u32>,
+    ) -> VibexResult<vibex_core::TimelinePage> {
+        self.service
+            .read_remote_delegation_timeline(delegation_id, after_sequence, limit)
+            .await
+    }
+
+    pub async fn reconcile_remote_delegations(&self, instance_id: &str) -> VibexResult<usize> {
+        self.service.reconcile_remote_delegations(instance_id).await
+    }
+
     pub(crate) fn start_background_tasks(&self) -> Vec<JoinHandle<()>> {
         self.service.recover_interrupted_state();
+        if let Some(pool) = self.service.peer_pool() {
+            pool.ensure_pumps_for_active_delegations();
+        }
         let wake_task = self.service.spawn_wake_coordinator();
         let wait_task = self.service.spawn_wait_timer();
         vec![wake_task, wait_task]
@@ -1332,6 +1420,46 @@ impl BotHandle {
             } => encode(serde_json::to_value(
                 self.run_dream_distillation(&bot_id, apply_immediately)?,
             )),
+            RemoteBotAction::ListPeerInstances => {
+                encode(serde_json::to_value(self.list_peer_instances()?))
+            }
+            RemoteBotAction::UpsertPeerInstance(request) => {
+                encode(serde_json::to_value(self.upsert_peer_instance(request)?))
+            }
+            RemoteBotAction::RemovePeerInstance { instance_id } => {
+                encode(serde_json::to_value(self.remove_peer_instance(&instance_id)?))
+            }
+            RemoteBotAction::ListRemoteGrants { bot_id } => {
+                encode(serde_json::to_value(self.list_remote_grants(&bot_id)?))
+            }
+            RemoteBotAction::SetRemoteGrant(request) => {
+                encode(serde_json::to_value(self.set_remote_grant(request)?))
+            }
+            RemoteBotAction::RemoveRemoteGrant { grant_id } => {
+                encode(serde_json::to_value(self.remove_remote_grant(&grant_id)?))
+            }
+            RemoteBotAction::ListRemoteDelegations {
+                bot_id,
+                include_terminal,
+            } => encode(serde_json::to_value(
+                self.list_remote_delegations(bot_id.as_ref(), include_terminal)?,
+            )),
+            RemoteBotAction::ResolveRemoteApproval {
+                local_approval_id,
+                response,
+                note,
+            } => encode(serde_json::to_value(
+                self.resolve_remote_approval(&local_approval_id, response, note)
+                    .await?,
+            )),
+            RemoteBotAction::ReadRemoteDelegationTimeline {
+                delegation_id,
+                after_sequence,
+                limit,
+            } => encode(serde_json::to_value(
+                self.read_remote_delegation_timeline(&delegation_id, after_sequence, limit)
+                    .await?,
+            )),
         }
     }
 }
@@ -1615,6 +1743,7 @@ struct BotService {
     session_dispatch_gates: Mutex<HashMap<(BotId, VibexSessionId), Arc<Semaphore>>>,
     recent_peer_dispatches: Mutex<HashMap<PeerDispatchDedupKey, RecentPeerDispatch>>,
     forge: Mutex<Option<crate::ForgeHandle>>,
+    peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
 }
 
 impl BotService {
@@ -1656,11 +1785,321 @@ impl BotService {
             session_dispatch_gates: Mutex::new(HashMap::new()),
             recent_peer_dispatches: Mutex::new(HashMap::new()),
             forge: Mutex::new(None),
+            peer_pool: Mutex::new(None),
         }
     }
 
     fn forge_handle(&self) -> Option<crate::ForgeHandle> {
         self.forge.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn peer_pool(&self) -> Option<crate::PeerPoolHandle> {
+        self.peer_pool.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn list_peer_instances(&self) -> VibexResult<Vec<vibex_core::PeerInstanceSummary>> {
+        if let Some(pool) = self.peer_pool() {
+            return Ok(pool.list_peers());
+        }
+        let conn = self.open()?;
+        let records = vibex_db::PeerInstanceRepository::list(&conn, false)?;
+        Ok(records
+            .into_iter()
+            .map(|r| vibex_core::PeerInstanceSummary {
+                instance_id: r.instance_id,
+                server_id: r.server_id,
+                display_name: r.display_name,
+                transport_kind: r.transport_kind,
+                trust_tier: r.trust_tier,
+                online: false,
+                capabilities: Vec::new(),
+                last_seen_at_ms: Some(r.updated_at_ms),
+            })
+            .collect())
+    }
+
+    fn upsert_peer_instance(
+        &self,
+        request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        let conn = self.open()?;
+        let record = vibex_db::PeerInstanceRepository::upsert(&conn, &request)?;
+        if let Some(pool) = self.peer_pool() {
+            pool.refresh_from_registry();
+        }
+        Ok(record)
+    }
+
+    fn remove_peer_instance(&self, instance_id: &str) -> VibexResult<bool> {
+        let conn = self.open()?;
+        let removed = vibex_db::PeerInstanceRepository::remove(&conn, instance_id)?;
+        if removed && let Some(pool) = self.peer_pool() {
+            pool.refresh_from_registry();
+        }
+        Ok(removed)
+    }
+
+    fn list_remote_grants(&self, bot_id: &BotId) -> VibexResult<Vec<vibex_core::BotRemoteGrant>> {
+        let conn = self.open()?;
+        vibex_db::BotRemoteGrantRepository::list_for_bot(&conn, bot_id)
+    }
+
+    fn set_remote_grant(
+        &self,
+        request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> VibexResult<vibex_core::BotRemoteGrant> {
+        let conn = self.open()?;
+        let grant = vibex_db::BotRemoteGrantRepository::upsert(&conn, &request)?;
+        if let Ok(bot) = self.get_bot(&request.bot_id) {
+            let _ = self.events.send(BotEvent::BotUpdated { bot });
+        }
+        Ok(grant)
+    }
+
+    fn remove_remote_grant(&self, grant_id: &str) -> VibexResult<bool> {
+        let conn = self.open()?;
+        vibex_db::BotRemoteGrantRepository::remove(&conn, grant_id)
+    }
+
+    fn list_remote_delegations(
+        &self,
+        bot_id: Option<&BotId>,
+        include_terminal: bool,
+    ) -> VibexResult<Vec<vibex_core::BotRemoteDelegationRecord>> {
+        let conn = self.open()?;
+        vibex_db::BotRemoteDelegationRepository::list(&conn, bot_id, include_terminal)
+    }
+
+    async fn resolve_remote_approval(
+        &self,
+        local_approval_id: &str,
+        response: vibex_core::PermissionResponseKind,
+        note: Option<String>,
+    ) -> VibexResult<vibex_core::BotRemoteApprovalRecord> {
+        let approval = {
+            let conn = self.open()?;
+            vibex_db::BotRemoteApprovalRepository::get(&conn, local_approval_id)?.ok_or_else(
+                || {
+                    VibexError::validation(
+                        "remote_approval_not_found",
+                        format!("remote approval '{local_approval_id}' was not found"),
+                    )
+                },
+            )?
+        };
+
+        let pool = self.peer_pool().ok_or_else(|| {
+            VibexError::capability(
+                "peer_pool_unavailable",
+                "remote peer pool is not attached to this runtime",
+            )
+        })?;
+        let client = pool.get_peer(&approval.instance_id).ok_or_else(|| {
+            VibexError::process(
+                "peer_instance_offline",
+                format!(
+                    "remote instance '{}' is offline or unavailable",
+                    approval.instance_id
+                ),
+            )
+        })?;
+        if !client.is_online() {
+            return Err(VibexError::process(
+                "peer_instance_offline",
+                format!("remote instance '{}' is offline", approval.instance_id),
+            ));
+        }
+
+        let remote_request_id = vibex_core::RequestId::parse(&approval.remote_request_id)?;
+        let resolution = vibex_core::PermissionResolution {
+            request_id: remote_request_id.clone(),
+            session_id: approval.remote_session_id.clone(),
+            response,
+            responder_device_id: None,
+            provider_resolution_id: None,
+            note,
+            resolved_at_ms: unix_timestamp_ms(),
+            responder: Some(vibex_core::ApprovalResponder::Human),
+        };
+        client
+            .resolve_permission(vibex_core::ResolvePermissionRequest {
+                session_id: approval.remote_session_id.clone(),
+                request_id: remote_request_id,
+                resolution,
+            })
+            .await?;
+
+        let updated = {
+            let conn = self.open()?;
+            let _ = vibex_db::BotRemoteApprovalRepository::mark_status(
+                &conn,
+                local_approval_id,
+                vibex_core::BotRemoteApprovalStatus::Resolved,
+            )?;
+            let updated = vibex_db::BotRemoteApprovalRepository::get(&conn, local_approval_id)?
+                .unwrap_or_else(|| vibex_core::BotRemoteApprovalRecord {
+                    status: vibex_core::BotRemoteApprovalStatus::Resolved,
+                    updated_at_ms: unix_timestamp_ms(),
+                    ..approval.clone()
+                });
+            let remaining = vibex_db::BotRemoteApprovalRepository::list_pending(
+                &conn,
+                Some(&approval.bot_id),
+            )?
+            .into_iter()
+            .filter(|row| row.delegation_id == approval.delegation_id)
+            .count();
+            if remaining == 0
+                && let Some(delegation) =
+                    vibex_db::BotRemoteDelegationRepository::get(&conn, &approval.delegation_id)?
+                && delegation.status == vibex_core::BotRemoteDelegationStatus::BlockedApproval
+            {
+                let _ = vibex_db::BotRemoteDelegationRepository::update_state(
+                    &conn,
+                    &delegation.id,
+                    vibex_core::BotRemoteDelegationStatus::Running,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            let pending_count = self
+                .list_needs_you(Some(&approval.bot_id))
+                .map(|entries| entries.len())
+                .unwrap_or(0);
+            let _ = self.events.send(BotEvent::NeedsYouUpdated {
+                bot_id: approval.bot_id.clone(),
+                pending_count,
+            });
+            updated
+        };
+        pool.notify_progress();
+        Ok(updated)
+    }
+
+    async fn read_remote_delegation_timeline(
+        &self,
+        delegation_id: &str,
+        after_sequence: Option<i64>,
+        limit: Option<u32>,
+    ) -> VibexResult<vibex_core::TimelinePage> {
+        let delegation = {
+            let conn = self.open()?;
+            vibex_db::BotRemoteDelegationRepository::get(&conn, delegation_id)?.ok_or_else(
+                || {
+                    VibexError::validation(
+                        "remote_delegation_not_found",
+                        format!("remote delegation '{delegation_id}' was not found"),
+                    )
+                },
+            )?
+        };
+        let remote_session_id = delegation.remote_session_id.ok_or_else(|| {
+            VibexError::validation(
+                "remote_session_not_ready",
+                "remote delegation has not created a remote worker session yet",
+            )
+        })?;
+        let pool = self.peer_pool().ok_or_else(|| {
+            VibexError::capability(
+                "peer_pool_unavailable",
+                "remote peer pool is not attached to this runtime",
+            )
+        })?;
+        let client = pool.get_peer(&delegation.instance_id).ok_or_else(|| {
+            VibexError::process(
+                "peer_instance_offline",
+                format!(
+                    "remote instance '{}' is offline or unavailable",
+                    delegation.instance_id
+                ),
+            )
+        })?;
+        client
+            .fetch_timeline(vibex_core::FetchTimelineRequest {
+                session_id: remote_session_id,
+                after_sequence,
+                before_sequence: None,
+                limit: limit.unwrap_or(50).clamp(1, 200),
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+    }
+
+    async fn reconcile_remote_delegations(&self, instance_id: &str) -> VibexResult<usize> {
+        let Some(pool) = self.peer_pool() else {
+            return Ok(0);
+        };
+        pool.reconcile_instance(instance_id).await
+    }
+
+    async fn handle_remote_delegation_terminal(
+        &self,
+        delegation: vibex_core::BotRemoteDelegationRecord,
+    ) {
+        let Ok(bot) = self.get_bot(&delegation.bot_id) else {
+            return;
+        };
+        if bot.archived_at_ms.is_some() || bot.paused {
+            return;
+        }
+        let target_session =
+            self.resolve_live_topic_session_for_wake(&bot, &delegation.parent_session_id);
+        if let Some(ref sid) = target_session
+            && self.is_bot_session_busy(sid)
+        {
+            return;
+        }
+        let instance_label = self
+            .peer_pool()
+            .map(|pool| pool.peer_display_name(&delegation.instance_id))
+            .unwrap_or_else(|| delegation.instance_id.clone());
+        let remote_ref = delegation
+            .remote_session_id
+            .as_ref()
+            .map(|sid| {
+                format!(
+                    "vibex://@{}/session/{}",
+                    delegation.instance_id,
+                    sid.as_str()
+                )
+            })
+            .unwrap_or_else(|| format!("@{}", delegation.instance_id));
+        let summary_line = delegation
+            .summary
+            .as_deref()
+            .or(delegation.last_error.as_deref())
+            .unwrap_or("No summary available; call vibex_read_session to inspect.");
+        let worker_title = delegation.title.as_deref().unwrap_or("Remote worker");
+        let report = format!(
+            "[Remote Worker Update] Worker '{}' on {} ({}) reached status `{}`.\nSummary: {}",
+            worker_title,
+            instance_label,
+            remote_ref,
+            delegation.status.as_str(),
+            summary_line
+        );
+        if let Err(err) = self
+            .send_bot_message(
+                &delegation.bot_id,
+                target_session,
+                report,
+                Vec::new(),
+                "Remote Worker Coordinator",
+                "remote_worker_wake",
+                BotInputAuthority::InfoOnly,
+            )
+            .await
+        {
+            tracing::warn!(
+                target: "vibex_bot",
+                bot_id = %delegation.bot_id.as_str(),
+                delegation_id = %delegation.id,
+                error_code = %err.code,
+                "failed to wake bot on remote worker completion"
+            );
+        }
     }
 }
 
@@ -4476,6 +4915,8 @@ impl BotService {
                     .question
                     .as_ref()
                     .and_then(|q| q.approval_request_id.clone()),
+                source_instance_id: None,
+                source_instance_label: None,
                 unread: mark == BotInboxMarkState::Unread,
                 created_at_ms: item.updated_at_ms,
             });
@@ -4514,10 +4955,65 @@ impl BotService {
                     title: req.title.clone(),
                     detail: format!("Approval required ({:?})", req.risk_category),
                     approval_request_id: Some(req.id.as_str().to_string()),
+                    source_instance_id: None,
+                    source_instance_label: None,
                     unread: mark == BotInboxMarkState::Unread,
                     created_at_ms: req.requested_at_ms,
                 });
             }
+        }
+
+        // 3. Pending remote approval cards bubbled from cross-instance workers.
+        let remote_pending =
+            vibex_db::BotRemoteApprovalRepository::list_pending(conn, Some(&bot.id))?;
+        for approval in remote_pending {
+            let card_id = format!("rperm:{}", approval.local_approval_id);
+            let mark = marks
+                .get(&card_id)
+                .copied()
+                .unwrap_or(BotInboxMarkState::Unread);
+            if mark == BotInboxMarkState::Cleared {
+                continue;
+            }
+            let parent_sid =
+                vibex_db::BotRemoteDelegationRepository::get(conn, &approval.delegation_id)?
+                    .map(|d| d.parent_session_id)
+                    .or_else(|| bot.home_session_id.clone())
+                    .unwrap_or_else(VibexSessionId::new);
+            let instance_label = self
+                .peer_pool()
+                .map(|pool| pool.peer_display_name(&approval.instance_id))
+                .unwrap_or_else(|| approval.instance_id.clone());
+            let title = approval
+                .payload_json
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Remote approval required")
+                .to_string();
+            let detail = approval
+                .payload_json
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Approval required ({:?})", approval.approval_kind));
+            entries.push(BotNeedsYouEntry {
+                id: card_id,
+                bot_id: bot.id.clone(),
+                bot_name: bot.name.clone(),
+                item_id: None,
+                item_number: None,
+                session_id: parent_sid,
+                worker_session_id: Some(approval.remote_session_id.clone()),
+                title,
+                detail,
+                approval_request_id: Some(approval.local_approval_id.clone()),
+                source_instance_id: Some(approval.instance_id.clone()),
+                source_instance_label: Some(instance_label),
+                unread: mark == BotInboxMarkState::Unread,
+                created_at_ms: approval.created_at_ms,
+            });
         }
 
         entries.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));

@@ -36,6 +36,7 @@ pub mod model_route;
 pub mod operator;
 pub mod pairing_code_link;
 pub mod path_rewrite;
+pub mod peer;
 pub mod permission;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
@@ -650,6 +651,7 @@ pub use remote::{
     RemoteWorkbenchTemporarySessionRootResponse, RemoteWorkspaceDirectoryEntry,
     RemoteWorkspaceDirectoryListing, RemoteWorktreeLifecycle, redact_agent_snapshot_for_remote,
 };
+pub use peer::*;
 pub use remote_v2::*;
 pub use runtime::{
     AGENT_ACCOUNT_LABEL, AcpAdapterId, ActiveWorkKind, AgentRuntimeRouteKey,

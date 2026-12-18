@@ -32,14 +32,15 @@ use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_CAPABILITY_CATALOG_DELTA_V1, REMOTE_CAPABILITY_EVENT_REPLAY_V1,
-    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
-    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
-    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
-    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
-    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
-    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
-    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_CATALOG_DELTA_V1,
+    REMOTE_CAPABILITY_EVENT_REPLAY_V1, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
+    REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
+    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
+    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
+    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
+    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
+    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
@@ -905,6 +906,24 @@ impl RemoteGateway {
         })?;
         self.inner.domain_events.publish_with_payload(
             "agent_quota_notice",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+            Some(payload),
+        )
+    }
+
+    /// Publishes a live [`vibex_core::BotEvent`] to connected remote clients
+    /// that negotiated [`REMOTE_CAPABILITY_BOT_EVENTS_V1`] and subscribed to
+    /// the `"bot"` topic.
+    pub fn publish_bot_event(&self, event: &vibex_core::BotEvent) -> VibexResult<()> {
+        let payload = serde_json::to_value(event).map_err(|error| {
+            VibexError::process(
+                "remote_bot_event_encode_failed",
+                format!("failed to encode BotEvent for remote delivery: {error}"),
+            )
+        })?;
+        self.inner.domain_events.publish_with_payload(
+            "bot",
             self.inner.session_epoch.load(Ordering::Acquire),
             None,
             Some(payload),
@@ -5459,6 +5478,9 @@ pub struct GatewaySubscriptions {
     /// The client's hello advertised `sidebar_event_payload_v1`. Every other
     /// connection gets `sidebar` events without a payload, as it always did.
     sidebar_event_payload: bool,
+    /// The client's hello advertised `bot_events.v1`. Only clients that opt in
+    /// receive `"bot"` domain events carrying serialized `BotEvent` payloads.
+    bot_events: bool,
     /// Hands replayed timeline items to this connection's timeline pump, so
     /// they are numbered in the same `agent_session` sequence as live events.
     /// `None` while no pump runs (no agent sessions, or no read grant).
@@ -5510,6 +5532,9 @@ impl GatewaySubscriptions {
         self.sidebar_event_payload = capabilities
             .iter()
             .any(|capability| capability == REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1);
+        self.bot_events = capabilities
+            .iter()
+            .any(|capability| capability == REMOTE_CAPABILITY_BOT_EVENTS_V1);
     }
 
     /// The event as this connection receives it.
@@ -5518,6 +5543,13 @@ impl GatewaySubscriptions {
             event.payload = None;
         }
         event
+    }
+
+    fn wants_domain_event(&self, channel: &str) -> bool {
+        if channel == "bot" && !self.bot_events {
+            return false;
+        }
+        self.contains(channel)
     }
 
     fn contains(&self, topic: &str) -> bool {
@@ -6066,7 +6098,7 @@ fn spawn_domain_events(
                 Ok(event) => {
                     let event = subscriptions.lock().ok().and_then(|subscriptions| {
                         subscriptions
-                            .contains(&event.channel)
+                            .wants_domain_event(&event.channel)
                             .then(|| subscriptions.shape_event(event))
                     });
                     if let Some(event) = event
@@ -6082,10 +6114,10 @@ fn spawn_domain_events(
                     let active = subscriptions
                         .lock()
                         .map(|subscriptions| {
-                            ["file", "git", "sidebar", "provider", "device"]
+                            ["file", "git", "sidebar", "provider", "device", "bot"]
                                 .into_iter()
                                 .filter(|topic| {
-                                    subscriptions.contains(topic)
+                                    subscriptions.wants_domain_event(topic)
                                         && domain_event_permitted(permission_level, topic)
                                 })
                                 .collect::<Vec<_>>()
@@ -6128,7 +6160,7 @@ fn subscription_topic_permitted(
     topic: &str,
 ) -> bool {
     let action = match topic {
-        "agent_session" | "agent_notification" | "runtime" | "sidebar" => {
+        "agent_session" | "agent_notification" | "runtime" | "sidebar" | "bot" => {
             RemoteActionClass::ReadAgentSession
         }
         "terminal" | "file" | "git" => RemoteActionClass::ReadProject,
@@ -6142,7 +6174,7 @@ fn subscription_topic_permitted(
 fn domain_event_permitted(permission_level: RemoteDevicePermissionLevel, channel: &str) -> bool {
     let action = match channel {
         "file" | "git" => RemoteActionClass::ReadProject,
-        "sidebar" => RemoteActionClass::ReadAgentSession,
+        "sidebar" | "bot" => RemoteActionClass::ReadAgentSession,
         "provider" | "scheduled" | "automation" => RemoteActionClass::ReadProviderSettings,
         "device" => RemoteActionClass::ReadDeviceManagement,
         _ => return false,
@@ -8215,6 +8247,7 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_CATALOG_DELTA_V1,
         REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
         REMOTE_CAPABILITY_EVENT_REPLAY_V1,
+        REMOTE_CAPABILITY_BOT_EVENTS_V1,
     ]
     .into_iter()
     .map(str::to_string)
@@ -8334,7 +8367,7 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
     features
 }
 
-fn gateway_topics() -> [&'static str; 11] {
+fn gateway_topics() -> [&'static str; 12] {
     [
         "agent_session",
         "agent_notification",
@@ -8347,6 +8380,7 @@ fn gateway_topics() -> [&'static str; 11] {
         "runtime",
         "scheduled",
         "automation",
+        "bot",
     ]
 }
 
@@ -15043,5 +15077,85 @@ mod tests {
             )) if accepted.resync_required.is_empty()
         ));
         assert!(fixture.replayed().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_events_channel_delivers_only_when_bot_events_v1_capability_negotiated() {
+        let mut fixture = ReplayFixture::new(0, 0).await;
+
+        // Subscribe to the "bot" topic without advertising bot_events.v1 in hello.
+        let answer = fixture
+            .gateway
+            .relay_process_json(
+                &fixture.ctx,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(
+                    RemoteSubscribeRequestV2 {
+                        subscription_id: "bot-sub".to_string(),
+                        topics: vec!["bot".to_string()],
+                        session_ids: None,
+                        cursors: Vec::new(),
+                        replay: None,
+                    },
+                )),
+                &fixture.subs,
+                Some(&fixture.client),
+                Some(&fixture.outbound),
+                &mut RelayAttachmentTasks::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            answer.as_slice(),
+            [RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Subscribed(accepted)
+            )] if accepted.topics.iter().any(|t| t == "bot")
+        ));
+
+        let sample_event = vibex_core::BotEvent::NeedsYouUpdated {
+            bot_id: vibex_core::BotId::parse("bot_test_1").unwrap(),
+            pending_count: 2,
+        };
+        fixture.gateway.publish_bot_event(&sample_event).unwrap();
+
+        // Without bot_events.v1 capability, no "bot" channel frame should arrive.
+        let unexpected = tokio::time::timeout(Duration::from_millis(120), fixture.frames.recv())
+            .await;
+        assert!(
+            unexpected.is_err(),
+            "connection without bot_events.v1 must not receive bot events"
+        );
+
+        // Now advertise bot_events.v1 and publish again -> event must arrive and decode cleanly.
+        fixture
+            .subs
+            .lock()
+            .unwrap()
+            .apply_hello_capabilities(&[REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string()]);
+        fixture.gateway.publish_bot_event(&sample_event).unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = fixture.frames.recv().await.expect("outbound open");
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = frame
+                    && event.channel == "bot"
+                {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("bot event should be delivered once bot_events.v1 is negotiated");
+
+        let decoded: vibex_core::BotEvent = serde_json::from_value(
+            delivered
+                .payload
+                .expect("bot event must carry serialized BotEvent payload"),
+        )
+        .expect("decode BotEvent");
+        assert!(matches!(
+            decoded,
+            vibex_core::BotEvent::NeedsYouUpdated { ref bot_id, pending_count: 2 }
+                if bot_id.as_str() == "bot_test_1"
+        ));
     }
 }

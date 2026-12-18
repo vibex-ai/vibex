@@ -37,6 +37,7 @@ pub mod mcp_app_bridge;
 mod native_config_watch;
 pub mod network_proxy;
 mod operator;
+pub mod peer_pool;
 mod phone;
 mod rc_import;
 mod relay;
@@ -114,6 +115,10 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
+pub use peer_pool::{
+    NoopPeerRuntimePool, PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerPoolHandle,
+    PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
+};
 pub use forge_watcher::{
     RepoWatcherTickReport, StewardIngestReport, ingest_steward_events, poll_steward_repos_once,
 };
@@ -3246,6 +3251,7 @@ pub struct DesktopRuntime {
     agent: AgentHandle,
     bots: BotHandle,
     forge: ForgeHandle,
+    peer_pool: PeerPoolHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
     /// The helper owns the OS grants, so this runtime is the only thing that
     /// may start it.
@@ -3618,10 +3624,13 @@ impl DesktopRuntime {
             config.mode == DesktopRuntimeMode::Headless,
         );
         let forge = ForgeHandle::new(db_path.clone());
+        let peer_pool = PeerPoolHandle::new(db_path.clone());
         bots.attach_forge(forge.clone());
+        bots.attach_peer_pool(peer_pool.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
         vibex_use.attach_forge(forge.clone());
+        vibex_use.attach_peer_pool(peer_pool.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let remote_dispatcher = remote_dispatcher
@@ -3881,6 +3890,7 @@ impl DesktopRuntime {
             agent,
             bots,
             forge,
+            peer_pool,
             providers,
             workspace: workspace_handle,
             files,
@@ -3931,7 +3941,20 @@ impl DesktopRuntime {
             .agent_quota
             .attach_event_publishers(runtime.events.clone(), runtime.remote.gateway.clone());
         {
-            let bot_tasks = runtime.bots.start_background_tasks();
+            let mut bot_tasks = runtime.bots.start_background_tasks();
+            let mut bot_events_rx = runtime.bots.subscribe_events();
+            let remote_gateway = runtime.remote.gateway.clone();
+            bot_tasks.push(tokio::spawn(async move {
+                loop {
+                    match bot_events_rx.recv().await {
+                        Ok(event) => {
+                            let _ = remote_gateway.publish_bot_event(&event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
             if let Ok(mut guard) = runtime.tasks.lock() {
                 guard.extend(bot_tasks);
             }
@@ -5808,6 +5831,19 @@ impl DesktopRuntime {
         self.forge.clone()
     }
 
+    /// Runtime-level handle to connected remote Vibex peer instances used by
+    /// Bot cross-instance worker orchestration.
+    pub fn peer_pool(&self) -> PeerPoolHandle {
+        self.peer_pool.clone()
+    }
+
+    /// Attaches a host-provided [`PeerRuntimePool`] (such as the desktop
+    /// shell's `RuntimePool` adapter or a headless server's peer manager) and
+    /// immediately resumes background event pumps for active remote delegations.
+    pub fn attach_peer_pool(&self, pool: Arc<dyn PeerRuntimePool>) {
+        self.peer_pool.attach_pool(pool);
+    }
+
     /// Verifies and ingests one real-time inbound Forge webhook (GitHub, GitLab,
     /// or Forgejo/Gitea) directly into this runtime's Repo Steward pipeline.
     pub async fn ingest_forge_webhook(
@@ -6652,6 +6688,7 @@ impl DesktopRuntime {
             return Ok(());
         }
         let mut first_error = None;
+        self.peer_pool.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
         if let Err(error) = self.relay.stop().await {

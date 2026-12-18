@@ -318,6 +318,8 @@ pub fn collect_needs_you_entries_from_statuses(
                 title: offer.title.clone(),
                 detail,
                 approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
                 unread: true,
                 created_at_ms: status.bot.updated_at_ms,
             });
@@ -377,8 +379,14 @@ pub fn render_tui_needs_you_overlay_for_locale(
             } else {
                 Style::default()
             };
+            let instance_suffix = entry
+                .source_instance_label
+                .as_deref()
+                .or(entry.source_instance_id.as_deref())
+                .map(|label| format!(" @{label}"))
+                .unwrap_or_default();
             lines.push(Line::from(Span::styled(
-                format!("{prefix}[{}] {}", entry.bot_name, entry.title),
+                format!("{prefix}[{}{instance_suffix}] {}", entry.bot_name, entry.title),
                 style,
             )));
             if !entry.detail.trim().is_empty() {
@@ -564,6 +572,8 @@ mod tests {
             title: title.to_string(),
             detail: "Waiting on owner decision.".to_string(),
             approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
             unread: true,
             created_at_ms: 100,
         }

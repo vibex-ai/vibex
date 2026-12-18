@@ -99,6 +99,8 @@ mod forge;
 pub use forge::*;
 mod forge_steward;
 pub use forge_steward::*;
+mod peer;
+pub use peer::*;
 
 pub type DbConnection = Connection;
 
@@ -13436,6 +13438,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_forge_repo_steward(conn, &mut applied)?;
     apply_zero_config_bootstrap_and_auth_metadata(conn, &mut applied)?;
     apply_forge_steward_workflows_and_review_cache(conn, &mut applied)?;
+    apply_bot_cross_instance_orchestration(conn, &mut applied)?;
     Ok(applied)
 }
 

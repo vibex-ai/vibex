@@ -5451,6 +5451,17 @@ pub fn render_direct_chat_stage(
                                         },
                                     ));
                                 }
+                                if let Some(ref instance_label) = entry
+                                    .source_instance_label
+                                    .as_ref()
+                                    .or(entry.source_instance_id.as_ref())
+                                {
+                                    right = right.child(badge_pill(
+                                        &format!("@{instance_label}"),
+                                        theme.surface_subtle,
+                                        theme.fg_secondary,
+                                    ));
+                                }
                                 right.child(badge_pill(
                                     locale.tr("Quick check", "请你确认", "請你確認"),
                                     pal.soft_tint,
@@ -5523,6 +5534,8 @@ pub fn render_direct_chat_stage(
                 }
 
                 if let Some(req_id) = approval_request_id {
+                    let is_remote = entry.source_instance_id.is_some();
+
                     let b_deny = bridge.clone();
                     let bid_deny = bot.id.clone();
                     let sid_deny = approval_session_id.clone();
@@ -5555,12 +5568,20 @@ pub fn render_direct_chat_stage(
                                 theme.fg_secondary,
                                 None,
                                 move || {
-                                    b_deny.send(BotSpaceCommand::ResolvePermission {
-                                        bot_id: bid_deny.clone(),
-                                        session_id: sid_deny.clone(),
-                                        request_id: rid_deny.clone(),
-                                        response: vibex_core::PermissionResponseKind::Deny,
-                                    })
+                                    if is_remote {
+                                        b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
+                                            bot_id: bid_deny.clone(),
+                                            local_approval_id: rid_deny.clone(),
+                                            response: vibex_core::PermissionResponseKind::Deny,
+                                        });
+                                    } else {
+                                        b_deny.send(BotSpaceCommand::ResolvePermission {
+                                            bot_id: bid_deny.clone(),
+                                            session_id: sid_deny.clone(),
+                                            request_id: rid_deny.clone(),
+                                            response: vibex_core::PermissionResponseKind::Deny,
+                                        });
+                                    }
                                 },
                             ))
                             .child(pill_button(
@@ -5571,12 +5592,20 @@ pub fn render_direct_chat_stage(
                                 theme.fg_secondary,
                                 None,
                                 move || {
-                                    b_always.send(BotSpaceCommand::ResolvePermission {
-                                        bot_id: bid_always.clone(),
-                                        session_id: sid_always.clone(),
-                                        request_id: rid_always.clone(),
-                                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
-                                    })
+                                    if is_remote {
+                                        b_always.send(BotSpaceCommand::ResolveRemoteApproval {
+                                            bot_id: bid_always.clone(),
+                                            local_approval_id: rid_always.clone(),
+                                            response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                        });
+                                    } else {
+                                        b_always.send(BotSpaceCommand::ResolvePermission {
+                                            bot_id: bid_always.clone(),
+                                            session_id: sid_always.clone(),
+                                            request_id: rid_always.clone(),
+                                            response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                        });
+                                    }
                                 },
                             ))
                             .child(gradient_button(
@@ -5587,12 +5616,20 @@ pub fn render_direct_chat_stage(
                                 pal.bubble_fg,
                                 false,
                                 move || {
-                                    b_allow.send(BotSpaceCommand::ResolvePermission {
-                                        bot_id: bid_allow.clone(),
-                                        session_id: sid_allow.clone(),
-                                        request_id: rid_allow.clone(),
-                                        response: vibex_core::PermissionResponseKind::Approve,
-                                    })
+                                    if is_remote {
+                                        b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
+                                            bot_id: bid_allow.clone(),
+                                            local_approval_id: rid_allow.clone(),
+                                            response: vibex_core::PermissionResponseKind::Approve,
+                                        });
+                                    } else {
+                                        b_allow.send(BotSpaceCommand::ResolvePermission {
+                                            bot_id: bid_allow.clone(),
+                                            session_id: sid_allow.clone(),
+                                            request_id: rid_allow.clone(),
+                                            response: vibex_core::PermissionResponseKind::Approve,
+                                        });
+                                    }
                                 },
                             )),
                     );

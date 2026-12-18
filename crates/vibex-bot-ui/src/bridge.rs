@@ -14,14 +14,14 @@ use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAutonomyPreset, BotAvatar,
     BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotHomeSessionSummary,
     BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot,
-    BotOfferCard, BotPeerMessageKind, BotReplyStyle, BotRoomMessage, BotRoomRecord,
-    BotRoomReplyMode, BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot,
-    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest,
-    MessageAttachment, PermissionResponseKind, ProjectId, ResolveElicitationRequest,
-    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
-    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
-    VibexSessionId, WorkspaceId,
+    BotOfferCard, BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant, BotReplyStyle,
+    BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotSoulDriftResolution,
+    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
+    DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PermissionResponseKind,
+    ProjectId, ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask,
+    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
+    SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -602,6 +602,12 @@ pub struct BotSpaceSnapshot {
     /// awaiting the backend timeline resolution item so the chat avatar leaves
     /// `Blocked` immediately on click.
     pub suppressed_permission_request_ids: Vec<String>,
+    /// Peer Vibex instances visible for cross-instance worker orchestration.
+    pub peer_instances: Vec<PeerInstanceSummary>,
+    /// Explicit cross-instance grants configured for the active Bot.
+    pub remote_grants: Vec<BotRemoteGrant>,
+    /// Active cross-instance remote worker delegations for the active Bot.
+    pub remote_delegations: Vec<BotRemoteDelegationRecord>,
 }
 
 impl BotSpaceSnapshot {
@@ -1128,6 +1134,17 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         project_id: ProjectId,
         grant: bool,
+    },
+    ToggleRemoteInstanceGrant {
+        bot_id: BotId,
+        instance_id: String,
+        grant_id: Option<String>,
+        grant: bool,
+    },
+    ResolveRemoteApproval {
+        bot_id: BotId,
+        local_approval_id: String,
+        response: PermissionResponseKind,
     },
     HandOverWorkspace {
         bot_id: BotId,

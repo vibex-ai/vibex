@@ -321,6 +321,9 @@ pub(super) struct BotShellState {
     pub selected_routines: Vec<ScheduledTask>,
     pub selected_suggestions: Vec<BotUpNextSuggestion>,
     pub selected_today_digest: Option<BotTodayDigest>,
+    pub peer_instances: Vec<vibex_core::PeerInstanceSummary>,
+    pub selected_remote_grants: Vec<vibex_core::BotRemoteGrant>,
+    pub selected_remote_delegations: Vec<vibex_core::BotRemoteDelegationRecord>,
     /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
     /// the direct topic's `VibexSessionId`.
     pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,
@@ -2074,13 +2077,26 @@ impl VibexWorkbench {
         let requested_id = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let bot_api = backend.bot();
-            let (memory, sessions, home_sessions, routines, suggestions, today_digest) = tokio::join!(
+            let (
+                memory,
+                sessions,
+                home_sessions,
+                routines,
+                suggestions,
+                today_digest,
+                peer_instances,
+                remote_grants,
+                remote_delegations,
+            ) = tokio::join!(
                 bot_api.memory_snapshot(bot_id.clone()),
                 bot_api.list_bot_sessions(bot_id.clone()),
                 bot_api.list_home_sessions(bot_id.clone()),
                 bot_api.list_bot_routines(bot_id.clone()),
                 bot_api.list_suggestions(bot_id.clone()),
-                bot_api.get_today_digest(Some(bot_id), Some(24)),
+                bot_api.get_today_digest(Some(bot_id.clone()), Some(24)),
+                bot_api.list_peer_instances(),
+                bot_api.list_remote_grants(bot_id.clone()),
+                bot_api.list_remote_delegations(Some(bot_id), false),
             );
             (
                 memory.ok(),
@@ -2089,11 +2105,23 @@ impl VibexWorkbench {
                 routines.unwrap_or_default(),
                 suggestions.unwrap_or_default(),
                 today_digest.ok(),
+                peer_instances.unwrap_or_default(),
+                remote_grants.unwrap_or_default(),
+                remote_delegations.unwrap_or_default(),
             )
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
-            let Ok((memory, sessions, home_sessions, routines, suggestions, today_digest)) =
-                runner.await
+            let Ok((
+                memory,
+                sessions,
+                home_sessions,
+                routines,
+                suggestions,
+                today_digest,
+                peer_instances,
+                remote_grants,
+                remote_delegations,
+            )) = runner.await
             else {
                 return;
             };
@@ -2112,6 +2140,7 @@ impl VibexWorkbench {
                     .home_sessions_by_bot
                     .insert(requested_id.clone(), home_sessions.clone());
                 this.bot_shell.recompute_unread_bot_count(&requested_id);
+                this.bot_shell.peer_instances = peer_instances;
                 if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
                     this.bot_shell.selected_memory = memory;
                     this.bot_shell.linked_sessions = sessions;
@@ -2119,6 +2148,8 @@ impl VibexWorkbench {
                     this.bot_shell.selected_routines = routines;
                     this.bot_shell.selected_suggestions = suggestions;
                     this.bot_shell.selected_today_digest = today_digest;
+                    this.bot_shell.selected_remote_grants = remote_grants;
+                    this.bot_shell.selected_remote_delegations = remote_delegations;
                     cx.notify();
                 }
             });
@@ -3108,6 +3139,64 @@ impl VibexWorkbench {
                     // Stale permission rows from before a restart are already resolved in SQLite
                     // even if the previous ACP process is gone; refresh silently to clear the card.
                     Ok(Err(err)) if err.code == "acp_permission_process_missing" => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bot_id, cx);
+                cx.notify();
+            });
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
+    }
+
+    pub(super) fn resolve_bot_remote_approval_from_ui(
+        &mut self,
+        bot_id: BotId,
+        local_approval_id: String,
+        response: vibex_core::PermissionResponseKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let suppression_key =
+            BotCardSuppressionKey::PermissionRequest(local_approval_id.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
+        self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
+        cx.notify();
+
+        let approval_id_for_rpc = local_approval_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .resolve_remote_approval(approval_id_for_rpc, response, None)
+                .await
+        });
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
                         this.bot_shell
                             .finish_optimistic_card_action_success(&key_for_task);
                     }
@@ -5668,6 +5757,8 @@ mod tests {
             title: "Run cargo test".to_string(),
             detail: "Approval required".to_string(),
             approval_request_id: Some(request_id.to_string()),
+            source_instance_id: None,
+            source_instance_label: None,
             unread: true,
             created_at_ms,
         }
@@ -5689,6 +5780,8 @@ mod tests {
             title: "#7 Confirm deployment target".to_string(),
             detail: "Needs your decision".to_string(),
             approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
             unread: true,
             created_at_ms,
         }

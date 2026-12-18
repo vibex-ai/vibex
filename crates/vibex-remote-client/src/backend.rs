@@ -9705,12 +9705,45 @@ impl WebRemoteBackend {
     }
 }
 
+struct RemoteBotEventSubscription {
+    transport: Arc<dyn RemoteTransport>,
+}
+
+impl vibex_backend::BotEventSubscription for RemoteBotEventSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::BotEvent>> {
+        let transport = Arc::clone(&self.transport);
+        Box::pin(async move {
+            loop {
+                match transport.next_bot_event().await? {
+                    None | Some(RemoteTransportEvent::Closed) => return Ok(None),
+                    Some(RemoteTransportEvent::Control(
+                        vibex_core::RemoteControlMessageV2::Close(_),
+                    )) => {
+                        return Ok(None);
+                    }
+                    Some(RemoteTransportEvent::Event(inbound))
+                        if inbound.event.channel == "bot" =>
+                    {
+                        let Some(payload) = inbound.event.payload else {
+                            continue;
+                        };
+                        match serde_json::from_value::<vibex_core::BotEvent>(payload) {
+                            Ok(bot_event) => return Ok(Some(bot_event)),
+                            Err(_) => continue,
+                        }
+                    }
+                    Some(_) => continue,
+                }
+            }
+        })
+    }
+}
+
 impl vibex_backend::BotBackend for WebRemoteBackend {
     fn subscribe_bot_events(&self) -> BackendResult<Box<dyn vibex_backend::BotEventSubscription>> {
-        Err(BackendError::unsupported(
-            "bot_event_stream_unsupported_remote",
-            "remote clients refresh bot state through authoritative status queries",
-        ))
+        Ok(Box::new(RemoteBotEventSubscription {
+            transport: Arc::clone(&self.transport),
+        }))
     }
 
     fn list_bots(&self, include_archived: bool) -> BackendFuture<'_, Vec<vibex_core::BotRecord>> {
@@ -10189,6 +10222,76 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::RunDreamDistillation {
             bot_id,
             apply_immediately,
+        })
+    }
+
+    fn list_peer_instances(&self) -> BackendFuture<'_, Vec<vibex_core::PeerInstanceSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerInstances)
+    }
+
+    fn upsert_peer_instance(
+        &self,
+        request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerInstanceRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpsertPeerInstance(request))
+    }
+
+    fn remove_peer_instance(&self, instance_id: String) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RemovePeerInstance { instance_id })
+    }
+
+    fn list_remote_grants(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteGrant>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListRemoteGrants { bot_id })
+    }
+
+    fn set_remote_grant(
+        &self,
+        request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteGrant> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SetRemoteGrant(request))
+    }
+
+    fn remove_remote_grant(&self, grant_id: String) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RemoveRemoteGrant { grant_id })
+    }
+
+    fn list_remote_delegations(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteDelegationRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListRemoteDelegations {
+            bot_id,
+            include_terminal,
+        })
+    }
+
+    fn resolve_remote_approval(
+        &self,
+        local_approval_id: String,
+        response: vibex_core::PermissionResponseKind,
+        note: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteApprovalRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResolveRemoteApproval {
+            local_approval_id,
+            response,
+            note,
+        })
+    }
+
+    fn read_remote_delegation_timeline(
+        &self,
+        delegation_id: String,
+        after_sequence: Option<i64>,
+        limit: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::TimelinePage> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ReadRemoteDelegationTimeline {
+            delegation_id,
+            after_sequence,
+            limit,
         })
     }
 }

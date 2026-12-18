@@ -508,6 +508,8 @@ mod tests {
                 title: format!("Question {idx}"),
                 detail: "Need input".to_string(),
                 approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
                 unread: true,
                 created_at_ms: idx as i64,
             })

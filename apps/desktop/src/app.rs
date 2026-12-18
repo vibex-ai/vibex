@@ -28192,6 +28192,17 @@ impl VibexWorkbench {
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
         self.runtime = Some(runtime.clone());
+        {
+            let peer_pool = self.runtime_pool.peer_pool();
+            let rt_weak = Arc::downgrade(&runtime);
+            peer_pool.set_on_peer_online(Arc::new(move |instance_id| {
+                if let Some(rt) = rt_weak.upgrade() {
+                    rt.peer_pool().ensure_pump(instance_id);
+                    rt.peer_pool().notify_progress();
+                }
+            }));
+            runtime.attach_peer_pool(peer_pool);
+        }
         runtime
             .agent()
             .manager()

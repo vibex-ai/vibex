@@ -288,4 +288,45 @@ pub trait BotBackend: BackendBound {
         bot_id: BotId,
         apply_immediately: bool,
     ) -> BackendFuture<'_, BotDreamReport>;
+
+    fn list_peer_instances(&self) -> BackendFuture<'_, Vec<vibex_core::PeerInstanceSummary>>;
+
+    fn upsert_peer_instance(
+        &self,
+        request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerInstanceRecord>;
+
+    fn remove_peer_instance(&self, instance_id: String) -> BackendFuture<'_, bool>;
+
+    fn list_remote_grants(
+        &self,
+        bot_id: BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteGrant>>;
+
+    fn set_remote_grant(
+        &self,
+        request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteGrant>;
+
+    fn remove_remote_grant(&self, grant_id: String) -> BackendFuture<'_, bool>;
+
+    fn list_remote_delegations(
+        &self,
+        bot_id: Option<BotId>,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteDelegationRecord>>;
+
+    fn resolve_remote_approval(
+        &self,
+        local_approval_id: String,
+        response: vibex_core::PermissionResponseKind,
+        note: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteApprovalRecord>;
+
+    fn read_remote_delegation_timeline(
+        &self,
+        delegation_id: String,
+        after_sequence: Option<i64>,
+        limit: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::TimelinePage>;
 }

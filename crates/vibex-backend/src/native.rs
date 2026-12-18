@@ -7231,6 +7231,124 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn list_peer_instances(&self) -> BackendFuture<'_, Vec<vibex_core::PeerInstanceSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().list_peer_instances().map_err(Into::into)
+        })
+    }
+
+    fn upsert_peer_instance(
+        &self,
+        request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerInstanceRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .upsert_peer_instance(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn remove_peer_instance(&self, instance_id: String) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .remove_peer_instance(&instance_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_remote_grants(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteGrant>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_remote_grants(&bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_remote_grant(
+        &self,
+        request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteGrant> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().set_remote_grant(request).map_err(Into::into)
+        })
+    }
+
+    fn remove_remote_grant(&self, grant_id: String) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .remove_remote_grant(&grant_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_remote_delegations(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteDelegationRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_remote_delegations(bot_id.as_ref(), include_terminal)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_remote_approval(
+        &self,
+        local_approval_id: String,
+        response: vibex_core::PermissionResponseKind,
+        note: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteApprovalRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .resolve_remote_approval(&local_approval_id, response, note)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn read_remote_delegation_timeline(
+        &self,
+        delegation_id: String,
+        after_sequence: Option<i64>,
+        limit: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::TimelinePage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .read_remote_delegation_timeline(&delegation_id, after_sequence, limit)
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 impl crate::ForgeBackend for NativeBackend {

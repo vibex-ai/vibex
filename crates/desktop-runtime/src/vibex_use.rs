@@ -71,6 +71,7 @@ pub(crate) use budget::load_budget_policy;
 #[cfg(test)]
 mod integration_tests;
 mod read;
+mod remote;
 mod selection;
 mod team;
 
@@ -111,6 +112,7 @@ pub struct VibexUseService {
     bots: std::sync::OnceLock<crate::BotHandle>,
     git: std::sync::OnceLock<crate::GitHandle>,
     forge: std::sync::OnceLock<crate::ForgeHandle>,
+    peer_pool: std::sync::OnceLock<crate::PeerPoolHandle>,
 }
 
 impl VibexUseService {
@@ -137,6 +139,7 @@ impl VibexUseService {
             bots: std::sync::OnceLock::new(),
             git: std::sync::OnceLock::new(),
             forge: std::sync::OnceLock::new(),
+            peer_pool: std::sync::OnceLock::new(),
         })
     }
 
@@ -150,6 +153,10 @@ impl VibexUseService {
 
     pub fn attach_forge(&self, forge: crate::ForgeHandle) {
         let _ = self.forge.set(forge);
+    }
+
+    pub fn attach_peer_pool(&self, peer_pool: crate::PeerPoolHandle) {
+        let _ = self.peer_pool.set(peer_pool);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -663,11 +670,13 @@ impl VibexUseService {
                 self.group_summaries(&conn, actor)?,
             )
         };
+        let remote_instances = self.remote_discover_instances(actor, arguments).await?;
         serde_json::to_value(DiscoverResponse {
             capability,
             runtime_options,
             workspaces,
             groups,
+            remote_instances,
             guidance: vec![
                 "Use one idempotency key per task. Reuse a key to retry the same request; never to start different work.".to_string(),
                 "A settled phase is not the result: read it with vibex_get_tasks and vibex_read_session, then accept it with vibex_finish_task.".to_string(),
@@ -842,13 +851,16 @@ impl VibexUseService {
         .map_err(internal_encode_error)
     }
 
-    fn get_session(
+    async fn get_session(
         &self,
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
-        let conn = self.open()?;
         let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        if let Some(instance_id) = session_ref.instance_id.clone() {
+            return self.remote_get_session(actor, session_ref, instance_id).await;
+        }
+        let conn = self.open()?;
         let session_id = session_reference(&session_ref)?;
         let scope = self.require_readable(&conn, actor, &session_id)?;
         let session = SessionRepository::get(&conn, &session_id)?.ok_or_else(|| {
@@ -896,13 +908,18 @@ impl VibexUseService {
         Ok(value)
     }
 
-    fn read_session(
+    async fn read_session(
         &self,
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
-        let conn = self.open()?;
         let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        if let Some(instance_id) = session_ref.instance_id.clone() {
+            return self
+                .remote_read_session(actor, session_ref, instance_id, arguments)
+                .await;
+        }
+        let conn = self.open()?;
         let session_id = session_reference(&session_ref)?;
         self.require_readable(&conn, actor, &session_id)?;
         let cursor = parse_read_cursor(&conn, arguments, &session_ref)?;
@@ -1258,7 +1275,13 @@ impl VibexUseService {
     ) -> VibexResult<serde_json::Value> {
         let conn = self.open()?;
         let include_finished = optional_bool(arguments, "includeFinished", false);
+        let include_team = optional_bool(arguments, "includeTeam", false);
         let mut tasks: Vec<AgentDelegation> = Vec::new();
+        let mut explicit_remote_refs: Vec<VibexUseRef> = Vec::new();
+        let has_explicit_refs = arguments
+            .get("taskRefs")
+            .and_then(serde_json::Value::as_array)
+            .is_some();
         if let Some(list) = arguments
             .get("taskRefs")
             .and_then(serde_json::Value::as_array)
@@ -1279,6 +1302,16 @@ impl VibexUseService {
                 let reference = VibexUseRef::parse(raw).ok_or_else(|| {
                     VibexError::validation(use_codes::REQUEST_INVALID, "taskRefs entry is invalid")
                 })?;
+                if reference.is_remote() {
+                    if reference.kind != VibexUseResourceKind::Task {
+                        return Err(VibexError::validation(
+                            use_codes::REQUEST_INVALID,
+                            "taskRefs entry is not a task",
+                        ));
+                    }
+                    explicit_remote_refs.push(reference);
+                    continue;
+                }
                 let task_id = reference.task_id().ok_or_else(|| {
                     VibexError::validation(
                         use_codes::REQUEST_INVALID,
@@ -1304,7 +1337,7 @@ impl VibexUseService {
         // `includeTeam` widens an explicit list into the whole team instead of
         // replacing it, so a caller can ask about two tasks and still see what
         // else its own team is running.
-        if optional_bool(arguments, "includeTeam", false) && arguments.get("taskRefs").is_some() {
+        if include_team && has_explicit_refs {
             let root = self.actor_root(&conn, actor)?;
             for task in vibex_db::list_delegations_for_root(&conn, &root, include_finished)? {
                 if !tasks.iter().any(|known| known.id == task.id) {
@@ -1330,6 +1363,14 @@ impl VibexUseService {
                 continue;
             }
             views.push(self.task_view(&conn, task)?);
+        }
+        if !has_explicit_refs || include_team || !explicit_remote_refs.is_empty() {
+            let filter_refs: &[VibexUseRef] = if has_explicit_refs && !include_team {
+                &explicit_remote_refs
+            } else {
+                &[]
+            };
+            views.extend(self.remote_task_views(&conn, actor, filter_refs, include_finished)?);
         }
         // A long-lived root can accumulate far more tasks than one page. The
         // order is stable, so an offset cursor continues exactly where the
@@ -1361,6 +1402,11 @@ impl VibexUseService {
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
+        if let Some(instance_id) = remote::extract_remote_instance_for_create_session(arguments)? {
+            return self
+                .remote_create_session(actor, arguments, instance_id)
+                .await;
+        }
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
         // `selectionRef` is read by `resolve_selection` straight off the
@@ -1793,6 +1839,9 @@ impl VibexUseService {
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
+        if let Some(instance_id) = remote::extract_remote_instance_for_delegate(arguments)? {
+            return self.remote_delegate(actor, arguments, instance_id).await;
+        }
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
         let task_object = arguments.get("task").cloned().unwrap_or_default();
@@ -4385,7 +4434,7 @@ impl VibexUseService {
     // send_message
     // -----------------------------------------------------------------------
 
-    fn send_message(
+    async fn send_message(
         &self,
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
@@ -4393,6 +4442,11 @@ impl VibexUseService {
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
         let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        if let Some(instance_id) = session_ref.instance_id.clone() {
+            return self
+                .remote_send_message(actor, session_ref, instance_id, arguments)
+                .await;
+        }
         let session_id = session_reference(&session_ref)?;
         let text = required_string(arguments, "text", 64 * 1024)?;
         let fingerprint = arguments_fingerprint(arguments);
@@ -4742,6 +4796,10 @@ impl VibexUseService {
         let task_refs = parse_ref_list(arguments, "taskRefs", VibexUseResourceKind::Task)?;
         let session_refs = parse_ref_list(arguments, "sessionRefs", VibexUseResourceKind::Session)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let peer_progress = self
+            .peer_pool
+            .get()
+            .map(crate::PeerPoolHandle::progress_notify);
         loop {
             // Registering before reading is what makes this correct: a result
             // that settles between the snapshot and the await still wakes the
@@ -4749,6 +4807,14 @@ impl VibexUseService {
             let notified = self.progress.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+
+            let peer_notified = async {
+                match peer_progress.as_ref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(peer_notified);
 
             let response =
                 self.wait_snapshot(actor, &actor.key(), after_cursor, &task_refs, &session_refs)?;
@@ -4764,6 +4830,7 @@ impl VibexUseService {
                 .min(WAIT_FALLBACK_POLL);
             tokio::select! {
                 _ = &mut notified => {}
+                _ = &mut peer_notified => {}
                 _ = tokio::time::sleep(remaining) => {}
             }
         }
@@ -4783,6 +4850,9 @@ impl VibexUseService {
         let mut executions = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for reference in session_refs {
+            if reference.is_remote() {
+                continue;
+            }
             let Some(session_id) = reference.session_id() else {
                 continue;
             };
@@ -4807,6 +4877,9 @@ impl VibexUseService {
         }
         if !task_refs.is_empty() {
             for reference in task_refs.iter().take(VIBEX_USE_MAX_BATCH_REFS) {
+                if reference.is_remote() {
+                    continue;
+                }
                 let Some(task_id) = reference.task_id() else {
                     continue;
                 };
@@ -4842,9 +4915,20 @@ impl VibexUseService {
             }
         }
 
+        let (remote_tasks, remote_settled, remote_attention) =
+            self.remote_wait_views(&conn, actor, task_refs, session_refs)?;
+        let remote_failed = remote_tasks.iter().any(|task| {
+            matches!(
+                task.phase,
+                DelegationTaskPhase::Failed | DelegationTaskPhase::Cancelled
+            )
+        });
+        tasks.extend(remote_tasks);
+
         let task_ids: Vec<String> = seen.into_iter().collect();
         let mut session_ids: Vec<String> = session_refs
             .iter()
+            .filter(|reference| !reference.is_remote())
             .filter_map(VibexUseRef::session_id)
             .map(|id| id.to_string())
             .collect();
@@ -4912,6 +4996,7 @@ impl VibexUseService {
                     .is_some_and(execution_failed)
         });
         let outcome = if attention
+            || remote_attention
             || (initial_snapshot
                 && (tasks.iter().any(|task| task.blocked_on.is_some())
                     || executions
@@ -4920,6 +5005,7 @@ impl VibexUseService {
         {
             WaitOutcome::Attention
         } else if failed
+            || remote_failed
             || (initial_snapshot
                 && (tasks.iter().any(|task| {
                     matches!(
@@ -4932,6 +5018,7 @@ impl VibexUseService {
         {
             WaitOutcome::Failed
         } else if signals.iter().any(|event| event.kind.settles_a_wait())
+            || remote_settled
             || (initial_snapshot
                 && tasks.iter().any(|task| {
                     task.phase.is_terminal() || task.phase == DelegationTaskPhase::AwaitingReview
@@ -5045,6 +5132,9 @@ impl VibexUseService {
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
         let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        if let Some(instance_id) = session_ref.instance_id.clone() {
+            return self.remote_interrupt(actor, session_ref, instance_id).await;
+        }
         let session_id = session_reference(&session_ref)?;
         let expected_execution = optional_string(arguments, "expectedExecutionRef", 512);
         let fingerprint = arguments_fingerprint(arguments);
@@ -5245,6 +5335,9 @@ impl VibexUseService {
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
         let task_ref = parse_ref(arguments, "taskRef", VibexUseResourceKind::Task)?;
+        if let Some(instance_id) = task_ref.instance_id.clone() {
+            return self.remote_cancel_task(actor, task_ref, instance_id).await;
+        }
         let cascade = optional_bool(arguments, "cascade", false);
         let fingerprint = arguments_fingerprint(arguments);
         let mut conn = self.open()?;
@@ -5383,6 +5476,7 @@ impl VibexUseService {
     ) -> VibexResult<serde_json::Value> {
         let conn = self.open()?;
         let mut task_ids = Vec::new();
+        let mut explicit_remote_task_ids: Option<std::collections::HashSet<String>> = None;
         if let Some(list) = arguments
             .get("taskRefs")
             .and_then(serde_json::Value::as_array)
@@ -5393,6 +5487,7 @@ impl VibexUseService {
                     format!("at most {VIBEX_USE_MAX_BATCH_REFS} task references are accepted"),
                 ));
             }
+            let mut remote_filter = std::collections::HashSet::new();
             for entry in list {
                 let raw = entry.as_str().ok_or_else(|| {
                     VibexError::validation(
@@ -5403,13 +5498,24 @@ impl VibexUseService {
                 let reference = VibexUseRef::parse(raw).ok_or_else(|| {
                     VibexError::validation(use_codes::REQUEST_INVALID, "taskRefs entry is invalid")
                 })?;
-                task_ids.push(reference.task_id().ok_or_else(|| {
-                    VibexError::validation(
-                        use_codes::REQUEST_INVALID,
-                        "taskRefs entry is not a task",
-                    )
-                })?);
+                if reference.is_remote() {
+                    if reference.kind != VibexUseResourceKind::Task {
+                        return Err(VibexError::validation(
+                            use_codes::REQUEST_INVALID,
+                            "taskRefs entry is not a task",
+                        ));
+                    }
+                    remote_filter.insert(reference.id);
+                } else {
+                    task_ids.push(reference.task_id().ok_or_else(|| {
+                        VibexError::validation(
+                            use_codes::REQUEST_INVALID,
+                            "taskRefs entry is not a task",
+                        )
+                    })?);
+                }
             }
+            explicit_remote_task_ids = Some(remote_filter);
         } else {
             // No explicit list: every task this caller delegated that is parked
             // on an approval right now. That is what a parent actually wants —
@@ -5487,6 +5593,13 @@ impl VibexUseService {
                 expires_at_ms: request.expires_at_ms,
             });
         }
+        let remote_cards = self.remote_approval_cards(
+            &conn,
+            actor,
+            explicit_remote_task_ids.as_ref(),
+            max_items.saturating_sub(cards.len()),
+        )?;
+        cards.extend(remote_cards);
         serde_json::to_value(vibex_core::ApprovalListPage {
             notice: VIBEX_USE_APPROVAL_UNTRUSTED_NOTICE.to_string(),
             cards,
@@ -5513,6 +5626,11 @@ impl VibexUseService {
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
         let task_ref = parse_ref(arguments, "taskRef", VibexUseResourceKind::Task)?;
+        if let Some(instance_id) = task_ref.instance_id.clone() {
+            return self
+                .remote_decide_approval(actor, task_ref, instance_id, arguments)
+                .await;
+        }
         let request_id = required_string(arguments, "requestId", 256)?;
         let decision = required_string(arguments, "decision", 32)?;
         let reason = optional_string(arguments, "reason", 2_000);
@@ -6065,14 +6183,14 @@ impl VibexUseToolHost for VibexUseService {
             let result = match tool {
                 VibexUseTool::Discover => self.discover(&actor, &arguments).await,
                 VibexUseTool::ListSessions => self.list_sessions(&actor, &arguments),
-                VibexUseTool::GetSession => self.get_session(&actor, &arguments),
-                VibexUseTool::ReadSession => self.read_session(&actor, &arguments),
+                VibexUseTool::GetSession => self.get_session(&actor, &arguments).await,
+                VibexUseTool::ReadSession => self.read_session(&actor, &arguments).await,
                 VibexUseTool::SearchSession => self.search_session(&actor, &arguments),
                 VibexUseTool::CreateSession => self.create_session(&actor, &arguments).await,
                 VibexUseTool::ArchiveSession => self.archive_session(&actor, &arguments).await,
                 VibexUseTool::UnarchiveSession => self.unarchive_session(&actor, &arguments).await,
                 VibexUseTool::Delegate => self.delegate(&actor, &arguments).await,
-                VibexUseTool::SendMessage => self.send_message(&actor, &arguments),
+                VibexUseTool::SendMessage => self.send_message(&actor, &arguments).await,
                 VibexUseTool::GetOperation => self.get_operation(&actor, &arguments),
                 VibexUseTool::GetTasks => self.get_tasks(&actor, &arguments),
                 VibexUseTool::Wait => self.wait(&actor, &arguments).await,

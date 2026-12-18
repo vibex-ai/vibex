@@ -1,0 +1,488 @@
+//! Headless [`PeerRuntimePool`] implementation for `vibex-server`.
+//!
+//! Reads enabled `peer_instances` records from `vibex.db`, maintains live
+//! [`WebRemoteBackend`] connections for peers that carry valid Direct/Relay
+//! connection metadata, and exposes them to [`DesktopRuntime`] so headless Bots
+//! can orchestrate workers across peer Vibex instances without a Desktop host.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::Deserialize;
+use vibex_backend::{
+    AgentBackend, BackendError, BackendErrorKind, BackendEvent, BackendEventSubscription,
+    MutationRequest, WorkspaceBackend,
+};
+use vibex_core::{
+    AgentSession, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
+    PeerInstanceRecord, PeerInstanceSummary, PeerWorkspaceSummary, RelayPeerId, RelayRoomId,
+    RemoteAuthProof, RemoteClientType, ResolvePermissionRequest, SendAgentMessageRequest,
+    SessionRuntimeOptionCatalog, TimelineItem, TimelinePage, VibexError, VibexSessionId,
+    normalize_peer_instance_id, unix_timestamp_ms,
+};
+use vibex_db::{PeerInstanceRepository, open_database};
+use vibex_desktop_runtime::{
+    PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerPoolHandle, PeerRuntimeClient,
+    PeerRuntimePool,
+};
+use vibex_remote_client::{
+    AutoRemoteTransport, AutoRemoteTransportConfig, ClientDeviceIdentity, DirectCandidate,
+    RelayClientConfig, RemoteClientConfig, RemoteConnectionState, WebRemoteBackend,
+};
+
+fn backend_error_to_vibex(error: BackendError) -> VibexError {
+    let category = match error.kind {
+        BackendErrorKind::Unsupported => ErrorCategory::Capability,
+        BackendErrorKind::Permission => ErrorCategory::Permission,
+        BackendErrorKind::Conflict => ErrorCategory::Conflict,
+        BackendErrorKind::Offline | BackendErrorKind::Loading => ErrorCategory::Remote,
+        BackendErrorKind::Failed => ErrorCategory::Process,
+    };
+    let mut mapped = VibexError::new(category, error.code, error.message);
+    if let Some(hint) = error.recovery_hint {
+        mapped.recovery_hint = Some(hint);
+    }
+    mapped.correlation_id = error.correlation_id;
+    mapped.diagnostics = error.diagnostics;
+    mapped
+}
+
+/// Optional JSON schema stored inside `peer_instances.endpoint_json` (or in a
+/// referenced credential file under `<home_dir>/peers/<credential_ref>.json`)
+/// allowing a headless `vibex-server` to dial a peer over Remote v2.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadlessPeerEndpointConfig {
+    url: String,
+    auth: RemoteAuthProof,
+    #[serde(default)]
+    identity_private_key: Option<String>,
+    #[serde(default)]
+    expected_server_id: Option<String>,
+    #[serde(default)]
+    expected_server_identity_public_key: Option<String>,
+    #[serde(default)]
+    pinned_tls_certificate_der: Option<String>,
+    #[serde(default)]
+    allow_insecure_local_dev: bool,
+    #[serde(default)]
+    relay: Option<HeadlessPeerRelayConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadlessPeerRelayConfig {
+    url: String,
+    room_id: RelayRoomId,
+    local_peer_id: RelayPeerId,
+    pc_peer_id: RelayPeerId,
+    pc_public_key: String,
+}
+
+impl HeadlessPeerEndpointConfig {
+    fn from_record(home_dir: &Path, record: &PeerInstanceRecord) -> Option<Self> {
+        if let Ok(cfg) = serde_json::from_value::<Self>(record.endpoint_json.clone())
+            && !cfg.url.trim().is_empty()
+            && !cfg.auth.auth_token.trim().is_empty()
+        {
+            return Some(cfg);
+        }
+        let cred_ref = record.credential_ref.trim();
+        if cred_ref.is_empty()
+            || cred_ref.contains('/')
+            || cred_ref.contains('\\')
+            || cred_ref.contains("..")
+        {
+            return None;
+        }
+        let path = home_dir.join("peers").join(format!("{cred_ref}.json"));
+        let raw = std::fs::read_to_string(path).ok()?;
+        let cfg = serde_json::from_str::<Self>(&raw).ok()?;
+        if cfg.url.trim().is_empty() || cfg.auth.auth_token.trim().is_empty() {
+            return None;
+        }
+        Some(cfg)
+    }
+
+    fn build_backend(&self, record: &PeerInstanceRecord) -> Option<Arc<WebRemoteBackend>> {
+        let mut config = RemoteClientConfig::new(self.url.clone(), self.auth.clone());
+        config.client_id = "vibex-server-peer".to_string();
+        config.client_type = RemoteClientType::DesktopWeb;
+        config.expected_server_id = self
+            .expected_server_id
+            .clone()
+            .or_else(|| (!record.server_id.trim().is_empty()).then(|| record.server_id.clone()));
+        config.expected_server_identity_public_key =
+            self.expected_server_identity_public_key.clone();
+        config.pinned_tls_certificate_der = self.pinned_tls_certificate_der.clone();
+        config.allow_insecure_local_dev =
+            self.allow_insecure_local_dev && cfg!(debug_assertions);
+        if let Some(private_key) = self
+            .identity_private_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            && let Ok(identity) = ClientDeviceIdentity::from_private_key_base64(
+                self.auth.device_id.clone(),
+                private_key,
+            )
+        {
+            config.device_identity = Some(identity);
+        }
+        config.validate().ok()?;
+
+        let direct_candidates = vec![DirectCandidate {
+            url: self.url.clone(),
+            label: format!("peer-{}", record.instance_id),
+            priority: 0,
+            tls_certificate_der: self.pinned_tls_certificate_der.clone(),
+        }];
+        let relay = self.relay.as_ref().and_then(|r| {
+            if r.pc_public_key.trim().is_empty() {
+                return None;
+            }
+            Some(RelayClientConfig {
+                relay_url: r.url.clone(),
+                room_id: r.room_id.clone(),
+                local_peer_id: r.local_peer_id.clone(),
+                pc_peer_id: r.pc_peer_id.clone(),
+                pc_public_key: Some(r.pc_public_key.clone()),
+                remote: config.clone(),
+            })
+        });
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote: config,
+            direct_candidates,
+            relay,
+        })
+        .ok()?;
+        Some(Arc::new(WebRemoteBackend::from_auto(transport)))
+    }
+}
+
+struct ServerPeerClient {
+    instance_id: String,
+    display_name: String,
+    backend: Arc<WebRemoteBackend>,
+}
+
+struct ServerPeerEventSubscription {
+    inner: Box<dyn BackendEventSubscription>,
+}
+
+impl PeerEventSubscription for ServerPeerEventSubscription {
+    fn next(&mut self) -> PeerFuture<'_, Option<PeerLiveEvent>> {
+        Box::pin(async move {
+            loop {
+                match self.inner.next().await.map_err(backend_error_to_vibex)? {
+                    None => return Ok(None),
+                    Some(BackendEvent::Disconnected) => {
+                        return Ok(Some(PeerLiveEvent::Disconnected { reason: None }));
+                    }
+                    Some(BackendEvent::SessionUpdated(session)) => {
+                        return Ok(Some(PeerLiveEvent::SessionStateChanged {
+                            session_id: session.id,
+                            state: session.state,
+                        }));
+                    }
+                    Some(BackendEvent::Timeline(live)) => {
+                        return Ok(Some(PeerLiveEvent::TimelineItem {
+                            session_id: live.session_id,
+                            sequence: live.sequence,
+                            item: Box::new(live.item),
+                        }));
+                    }
+                    Some(_) => continue,
+                }
+            }
+        })
+    }
+}
+
+impl PeerRuntimeClient for ServerPeerClient {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn display_name(&self) -> String {
+        self.display_name.clone()
+    }
+
+    fn is_online(&self) -> bool {
+        matches!(
+            self.backend.connection_state().state,
+            RemoteConnectionState::Online
+                | RemoteConnectionState::Degraded
+                | RemoteConnectionState::Syncing
+        )
+    }
+
+    fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            let workspaces = WorkspaceBackend::list_workspaces(backend.as_ref())
+                .await
+                .map_err(backend_error_to_vibex)?;
+            Ok(workspaces
+                .into_iter()
+                .map(|ws| {
+                    let workspace_name = Path::new(&ws.workspace.root_path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&ws.project.name)
+                        .to_string();
+                    PeerWorkspaceSummary {
+                        project_id: ws.project.id,
+                        project_name: ws.project.name,
+                        workspace_id: ws.workspace.id,
+                        workspace_name,
+                        root_path: ws.workspace.root_path,
+                        branch: ws.git_branch,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::list_runtime_options(backend.as_ref())
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn list_sessions(&self, include_archived: bool) -> PeerFuture<'_, Vec<AgentSession>> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::list_sessions(backend.as_ref(), include_archived)
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn create_session(
+        &self,
+        request: CreateAgentSessionRequest,
+    ) -> PeerFuture<'_, AgentSession> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::create_session(backend.as_ref(), MutationRequest::new(request))
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn open_session(&self, session_id: VibexSessionId) -> PeerFuture<'_, AgentSession> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::open_session(backend.as_ref(), session_id)
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn send_message(
+        &self,
+        request: SendAgentMessageRequest,
+        idempotency_key: Option<String>,
+    ) -> PeerFuture<'_, Vec<TimelineItem>> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            let mut mutation = MutationRequest::new(request);
+            if let Some(key) = idempotency_key {
+                mutation = mutation.with_idempotency_key(key);
+            }
+            AgentBackend::send_message(backend.as_ref(), mutation)
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::fetch_timeline(backend.as_ref(), request)
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn interrupt(&self, session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::interrupt(backend.as_ref(), MutationRequest::new(session_id))
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn resolve_permission(
+        &self,
+        request: ResolvePermissionRequest,
+    ) -> PeerFuture<'_, TimelineItem> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::resolve_permission(backend.as_ref(), MutationRequest::new(request))
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            let inner = AgentBackend::subscribe(backend.as_ref())
+                .map_err(backend_error_to_vibex)?;
+            Ok(Box::new(ServerPeerEventSubscription { inner }) as Box<dyn PeerEventSubscription>)
+        })
+    }
+}
+
+struct ServerPeerSlot {
+    record: PeerInstanceRecord,
+    _backend: Option<Arc<WebRemoteBackend>>,
+    client: Option<Arc<dyn PeerRuntimeClient>>,
+    last_seen_at_ms: Option<i64>,
+}
+
+pub struct ServerPeerPool {
+    home_dir: PathBuf,
+    db_path: PathBuf,
+    tokio_handle: tokio::runtime::Handle,
+    peer_pool_handle: PeerPoolHandle,
+    slots: Arc<RwLock<BTreeMap<String, ServerPeerSlot>>>,
+}
+
+impl ServerPeerPool {
+    pub fn new(
+        home_dir: PathBuf,
+        db_path: PathBuf,
+        tokio_handle: tokio::runtime::Handle,
+        peer_pool_handle: PeerPoolHandle,
+    ) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            home_dir,
+            db_path,
+            tokio_handle,
+            peer_pool_handle,
+            slots: Arc::new(RwLock::new(BTreeMap::new())),
+        });
+        pool.refresh_from_registry();
+        pool
+    }
+
+    fn normalize_key(instance_id: &str) -> String {
+        normalize_peer_instance_id(instance_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| instance_id.trim().to_ascii_lowercase())
+    }
+}
+
+impl PeerRuntimePool for ServerPeerPool {
+    fn list_peers(&self) -> Vec<PeerInstanceSummary> {
+        let Ok(guard) = self.slots.read() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .map(|slot| {
+                let online = slot
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| client.is_online());
+                PeerInstanceSummary {
+                    instance_id: slot.record.instance_id.clone(),
+                    server_id: slot.record.server_id.clone(),
+                    display_name: slot.record.display_name.clone(),
+                    transport_kind: slot.record.transport_kind,
+                    trust_tier: slot.record.trust_tier,
+                    online,
+                    capabilities: Vec::new(),
+                    last_seen_at_ms: slot.last_seen_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
+        let key = Self::normalize_key(instance_id);
+        let guard = self.slots.read().ok()?;
+        guard.get(&key).and_then(|slot| slot.client.clone())
+    }
+
+    fn refresh_from_registry(&self) {
+        let Ok(conn) = open_database(&self.db_path) else {
+            return;
+        };
+        let Ok(records) = PeerInstanceRepository::list(&conn, true) else {
+            return;
+        };
+
+        let mut to_connect: Vec<(String, Arc<WebRemoteBackend>)> = Vec::new();
+        let mut active_ids = std::collections::HashSet::new();
+
+        if let Ok(mut guard) = self.slots.write() {
+            for record in records {
+                let key = Self::normalize_key(&record.instance_id);
+                active_ids.insert(key.clone());
+                let needs_rebuild = match guard.get(&key) {
+                    Some(existing) => {
+                        existing.record.endpoint_json != record.endpoint_json
+                            || existing.record.credential_ref != record.credential_ref
+                            || existing.record.server_id != record.server_id
+                    }
+                    None => true,
+                };
+                if !needs_rebuild {
+                    if let Some(existing) = guard.get_mut(&key) {
+                        existing.record = record;
+                    }
+                    continue;
+                }
+                let backend = HeadlessPeerEndpointConfig::from_record(&self.home_dir, &record)
+                    .and_then(|cfg| cfg.build_backend(&record));
+                let client: Option<Arc<dyn PeerRuntimeClient>> = backend.as_ref().map(|b| {
+                    Arc::new(ServerPeerClient {
+                        instance_id: key.clone(),
+                        display_name: record.display_name.clone(),
+                        backend: Arc::clone(b),
+                    }) as Arc<dyn PeerRuntimeClient>
+                });
+                if let Some(ref b) = backend {
+                    to_connect.push((key.clone(), Arc::clone(b)));
+                }
+                guard.insert(
+                    key,
+                    ServerPeerSlot {
+                        last_seen_at_ms: None,
+                        record,
+                        _backend: backend,
+                        client,
+                    },
+                );
+            }
+            guard.retain(|k, _| active_ids.contains(k));
+        }
+
+        for (instance_id, backend) in to_connect {
+            let slots = Arc::clone(&self.slots);
+            let handle = self.peer_pool_handle.clone();
+            self.tokio_handle.spawn(async move {
+                if backend.connect().await.is_ok() {
+                    let now = unix_timestamp_ms();
+                    if let Ok(mut guard) = slots.write()
+                        && let Some(slot) = guard.get_mut(&instance_id)
+                    {
+                        slot.last_seen_at_ms = Some(now);
+                    }
+                    handle.ensure_pump(&instance_id);
+                    handle.notify_progress();
+                }
+            });
+        }
+    }
+}

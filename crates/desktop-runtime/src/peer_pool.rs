@@ -1,0 +1,1596 @@
+//! Runtime-level remote peer pool abstraction and background event pump for
+//! cross-instance Bot worker orchestration.
+//!
+//! `vibex-desktop-runtime` cannot depend on `vibex-backend` or
+//! `vibex-remote-client` without introducing a workspace cycle (since
+//! `vibex-backend`'s `native` feature depends on `vibex-desktop-runtime`).
+//! Instead, this module defines minimal `vibex-core`-only traits
+//! ([`PeerRuntimeClient`], [`PeerRuntimePool`], [`PeerEventSubscription`])
+//! injected at host startup by `apps/desktop` (wrapping `RuntimePool`) and
+//! `apps/server` (wrapping headless `WebRemoteBackend` connections).
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use vibex_core::{
+    AgentSession, AgentSessionState, BotEvent, BotRemoteApprovalKind, BotRemoteApprovalStatus,
+    BotRemoteDelegationRecord, BotRemoteDelegationStatus, CreateAgentSessionRequest,
+    FetchTimelineRequest, PeerInstanceSummary, PeerWorkspaceSummary, PermissionRequest,
+    PermissionRequestStatus, RequestId, ResolvePermissionRequest, SendAgentMessageRequest,
+    SessionRuntimeOptionCatalog, TimelineItem, TimelinePayload, TimelinePage, VibexError,
+    VibexResult, VibexSessionId, normalize_peer_instance_id,
+};
+use vibex_db::{
+    BotRemoteApprovalRepository, BotRemoteDelegationRepository, PeerInstanceRepository,
+    open_database,
+};
+
+pub type PeerFuture<'a, T> = Pin<Box<dyn Future<Output = VibexResult<T>> + Send + 'a>>;
+
+/// Live event emitted by a remote peer instance's event subscription.
+#[derive(Debug, Clone)]
+pub enum PeerLiveEvent {
+    SessionStateChanged {
+        session_id: VibexSessionId,
+        state: AgentSessionState,
+    },
+    TimelineItem {
+        session_id: VibexSessionId,
+        sequence: i64,
+        item: Box<TimelineItem>,
+    },
+    PermissionRequested {
+        session_id: VibexSessionId,
+        request: Box<PermissionRequest>,
+    },
+    PermissionResolved {
+        session_id: VibexSessionId,
+        request_id: RequestId,
+    },
+    Disconnected {
+        reason: Option<String>,
+    },
+    Reconnected,
+}
+
+/// Async stream of [`PeerLiveEvent`]s from one remote Vibex instance.
+pub trait PeerEventSubscription: Send + Sync {
+    fn next(&mut self) -> PeerFuture<'_, Option<PeerLiveEvent>>;
+}
+
+/// Minimal remote Vibex runtime client used by `VibexUseService` and
+/// `BotService` to discover workspaces, dispatch workers, read timelines,
+/// interrupt/cancel runs, and resolve remote approval cards.
+pub trait PeerRuntimeClient: Send + Sync {
+    fn instance_id(&self) -> &str;
+    fn display_name(&self) -> String;
+    fn is_online(&self) -> bool;
+
+    fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>>;
+    fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog>;
+    fn list_sessions(&self, include_archived: bool) -> PeerFuture<'_, Vec<AgentSession>>;
+    fn create_session(
+        &self,
+        request: CreateAgentSessionRequest,
+    ) -> PeerFuture<'_, AgentSession>;
+    fn open_session(&self, session_id: VibexSessionId) -> PeerFuture<'_, AgentSession>;
+    fn send_message(
+        &self,
+        request: SendAgentMessageRequest,
+        idempotency_key: Option<String>,
+    ) -> PeerFuture<'_, Vec<TimelineItem>>;
+    fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage>;
+    fn interrupt(&self, session_id: VibexSessionId) -> PeerFuture<'_, bool>;
+    fn resolve_permission(
+        &self,
+        request: ResolvePermissionRequest,
+    ) -> PeerFuture<'_, TimelineItem>;
+    fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>>;
+}
+
+/// Pool of connected remote Vibex peer instances injected by the host process
+/// (`apps/desktop` or `apps/server`).
+pub trait PeerRuntimePool: Send + Sync {
+    fn list_peers(&self) -> Vec<PeerInstanceSummary>;
+    fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>>;
+    fn is_peer_online(&self, instance_id: &str) -> bool {
+        self.get_peer(instance_id)
+            .is_some_and(|client| client.is_online())
+    }
+    fn refresh_from_registry(&self) {}
+}
+
+/// Default no-op pool installed before a host attaches a real remote pool.
+#[derive(Debug, Default)]
+pub struct NoopPeerRuntimePool;
+
+impl PeerRuntimePool for NoopPeerRuntimePool {
+    fn list_peers(&self) -> Vec<PeerInstanceSummary> {
+        Vec::new()
+    }
+
+    fn get_peer(&self, _instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
+        None
+    }
+}
+
+/// Callbacks wired by `BotHandle` so the background peer event pump can emit
+/// authoritative `BotEvent`s and wake parent Bots when remote workers finish.
+#[derive(Clone)]
+pub struct PeerPumpCallbacks {
+    pub emit_bot_event: Arc<dyn Fn(BotEvent) + Send + Sync>,
+    pub wake_parent_on_terminal: Arc<dyn Fn(BotRemoteDelegationRecord) + Send + Sync>,
+}
+
+/// Shared handle owned by `DesktopRuntime`, `BotHandle`, and `VibexUseService`.
+#[derive(Clone)]
+pub struct PeerPoolHandle {
+    db_path: PathBuf,
+    pool: Arc<RwLock<Arc<dyn PeerRuntimePool>>>,
+    callbacks: Arc<RwLock<Option<PeerPumpCallbacks>>>,
+    pumps: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    progress_notify: Arc<Notify>,
+}
+
+impl PeerPoolHandle {
+    pub fn new(db_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            pool: Arc::new(RwLock::new(Arc::new(NoopPeerRuntimePool))),
+            callbacks: Arc::new(RwLock::new(None)),
+            pumps: Arc::new(Mutex::new(HashMap::new())),
+            progress_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Replaces the underlying host peer pool (for example when `apps/desktop`
+    /// connects its `RuntimePool` or `apps/server` boots its headless peer
+    /// manager) and immediately resumes pumps for any active remote delegations.
+    pub fn attach_pool(&self, pool: Arc<dyn PeerRuntimePool>) {
+        if let Ok(mut guard) = self.pool.write() {
+            *guard = pool;
+        }
+        self.ensure_pumps_for_active_delegations();
+    }
+
+    pub fn attach_callbacks(&self, callbacks: PeerPumpCallbacks) {
+        if let Ok(mut guard) = self.callbacks.write() {
+            *guard = Some(callbacks);
+        }
+    }
+
+    fn current_pool(&self) -> Arc<dyn PeerRuntimePool> {
+        self.pool
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|_| Arc::new(NoopPeerRuntimePool))
+    }
+
+    fn current_callbacks(&self) -> Option<PeerPumpCallbacks> {
+        self.callbacks.read().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn progress_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.progress_notify)
+    }
+
+    pub fn notify_progress(&self) {
+        self.progress_notify.notify_waiters();
+    }
+
+    pub fn refresh_from_registry(&self) {
+        self.current_pool().refresh_from_registry();
+    }
+
+    pub fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
+        let normalized = normalize_peer_instance_id(instance_id).ok().flatten()?;
+        self.current_pool().get_peer(&normalized)
+    }
+
+    pub fn is_peer_online(&self, instance_id: &str) -> bool {
+        let Some(normalized) = normalize_peer_instance_id(instance_id).ok().flatten() else {
+            return false;
+        };
+        self.current_pool().is_peer_online(&normalized)
+    }
+
+    /// Lists all known peer instances by merging persisted `peer_instances`
+    /// rows with live peers exposed by the attached host pool.
+    pub fn list_peers(&self) -> Vec<PeerInstanceSummary> {
+        let pool = self.current_pool();
+        let mut by_id: HashMap<String, PeerInstanceSummary> = HashMap::new();
+
+        if let Ok(conn) = open_database(&self.db_path)
+            && let Ok(records) = PeerInstanceRepository::list(&conn, false)
+        {
+            for record in records {
+                let online = pool.is_peer_online(&record.instance_id);
+                by_id.insert(
+                    record.instance_id.clone(),
+                    PeerInstanceSummary {
+                        instance_id: record.instance_id,
+                        server_id: record.server_id,
+                        display_name: record.display_name,
+                        transport_kind: record.transport_kind,
+                        trust_tier: record.trust_tier,
+                        online,
+                        capabilities: Vec::new(),
+                        last_seen_at_ms: Some(record.updated_at_ms),
+                    },
+                );
+            }
+        }
+
+        for live in pool.list_peers() {
+            by_id
+                .entry(live.instance_id.clone())
+                .and_modify(|existing| {
+                    existing.online = live.online;
+                    if existing.display_name.trim().is_empty() {
+                        existing.display_name = live.display_name.clone();
+                    }
+                    if existing.server_id.trim().is_empty() {
+                        existing.server_id = live.server_id.clone();
+                    }
+                    if live.last_seen_at_ms.is_some() {
+                        existing.last_seen_at_ms = live.last_seen_at_ms;
+                    }
+                })
+                .or_insert(live);
+        }
+
+        let mut list: Vec<PeerInstanceSummary> = by_id.into_values().collect();
+        list.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| a.instance_id.cmp(&b.instance_id))
+        });
+        list
+    }
+
+    /// Resolves a human-friendly label for `instance_id`, falling back to the
+    /// normalized instance id when the peer is not registered.
+    pub fn peer_display_name(&self, instance_id: &str) -> String {
+        if let Some(client) = self.get_peer(instance_id) {
+            let name = client.display_name();
+            if !name.trim().is_empty() {
+                return name;
+            }
+        }
+        if let Ok(conn) = open_database(&self.db_path)
+            && let Ok(Some(record)) = PeerInstanceRepository::get(&conn, instance_id)
+            && !record.display_name.trim().is_empty()
+        {
+            return record.display_name;
+        }
+        instance_id.to_string()
+    }
+
+    /// Ensures a background [`PeerEventPump`] is running for `instance_id` if a
+    /// Tokio runtime is currently active.
+    pub fn ensure_pump(&self, instance_id: &str) {
+        let Ok(Some(normalized)) = normalize_peer_instance_id(instance_id) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(mut pumps) = self.pumps.lock() else {
+            return;
+        };
+        if let Some(existing) = pumps.get(&normalized)
+            && !existing.is_finished()
+        {
+            return;
+        }
+        let this = self.clone();
+        let target_id = normalized.clone();
+        let task = handle.spawn(async move {
+            this.run_peer_event_pump(target_id).await;
+        });
+        pumps.insert(normalized, task);
+    }
+
+    /// Scans `bot_remote_delegations` for any non-terminal delegations and
+    /// ensures a pump is running for each referenced peer instance.
+    pub fn ensure_pumps_for_active_delegations(&self) {
+        let Ok(conn) = open_database(&self.db_path) else {
+            return;
+        };
+        let Ok(records) = BotRemoteDelegationRepository::list(&conn, None, false) else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        for record in records {
+            if seen.insert(record.instance_id.clone()) {
+                self.ensure_pump(&record.instance_id);
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut pumps) = self.pumps.lock() {
+            for (_, task) in pumps.drain() {
+                task.abort();
+            }
+        }
+    }
+
+    /// Reconciles all non-terminal remote delegations targeting `instance_id`
+    /// against the remote peer's authoritative session state, timeline, and
+    /// pending permissions.
+    pub async fn reconcile_instance(&self, instance_id: &str) -> VibexResult<usize> {
+        let normalized = normalize_peer_instance_id(instance_id)
+            .map_err(|msg| VibexError::validation("invalid_peer_instance_id", msg))?
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "invalid_peer_instance_id",
+                    format!("'{instance_id}' is not a remote peer instance id"),
+                )
+            })?;
+        let Some(client) = self.get_peer(&normalized) else {
+            return Ok(0);
+        };
+        if !client.is_online() {
+            return Ok(0);
+        }
+        reconcile_peer_delegations(
+            &self.db_path,
+            &normalized,
+            client.as_ref(),
+            self.current_callbacks().as_ref(),
+            &self.progress_notify,
+        )
+        .await
+    }
+
+    async fn run_peer_event_pump(self, instance_id: String) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            // Stop the pump cleanly if no active delegations remain for this peer.
+            let has_active = open_database(&self.db_path)
+                .ok()
+                .and_then(|conn| {
+                    BotRemoteDelegationRepository::list_active_for_instance(&conn, &instance_id)
+                        .ok()
+                })
+                .is_some_and(|rows| !rows.is_empty());
+            if !has_active {
+                break;
+            }
+
+            let Some(client) = self.get_peer(&instance_id) else {
+                mark_instance_disconnected(&self.db_path, &instance_id, &self.progress_notify);
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+                continue;
+            };
+
+            if !client.is_online() {
+                mark_instance_disconnected(&self.db_path, &instance_id, &self.progress_notify);
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+                continue;
+            }
+
+            // Reconcile immediately on (re)connect before subscribing so any
+            // state changes or approval cards missed while offline are caught up.
+            let _ = reconcile_peer_delegations(
+                &self.db_path,
+                &instance_id,
+                client.as_ref(),
+                self.current_callbacks().as_ref(),
+                &self.progress_notify,
+            )
+            .await;
+
+            let mut subscription = match client.subscribe_events().await {
+                Ok(sub) => {
+                    backoff = Duration::from_secs(1);
+                    sub
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "vibex_bot_peer",
+                        instance_id = %instance_id,
+                        error = %error,
+                        "peer event subscription failed; retrying"
+                    );
+                    mark_instance_disconnected(&self.db_path, &instance_id, &self.progress_notify);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+            };
+
+            loop {
+                match subscription.next().await {
+                    Ok(Some(event)) => {
+                        let reconnect = matches!(event, PeerLiveEvent::Reconnected);
+                        handle_peer_live_event(
+                            &self.db_path,
+                            &instance_id,
+                            client.as_ref(),
+                            event,
+                            self.current_callbacks().as_ref(),
+                            &self.progress_notify,
+                        )
+                        .await;
+                        if reconnect {
+                            let _ = reconcile_peer_delegations(
+                                &self.db_path,
+                                &instance_id,
+                                client.as_ref(),
+                                self.current_callbacks().as_ref(),
+                                &self.progress_notify,
+                            )
+                            .await;
+                        }
+                        // Exit early once all delegations on this peer settle.
+                        let still_active = open_database(&self.db_path)
+                            .ok()
+                            .and_then(|conn| {
+                                BotRemoteDelegationRepository::list_active_for_instance(
+                                    &conn,
+                                    &instance_id,
+                                )
+                                .ok()
+                            })
+                            .is_some_and(|rows| !rows.is_empty());
+                        if !still_active {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        mark_instance_disconnected(
+                            &self.db_path,
+                            &instance_id,
+                            &self.progress_notify,
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "vibex_bot_peer",
+                            instance_id = %instance_id,
+                            error = %error,
+                            "peer event stream error"
+                        );
+                        mark_instance_disconnected(
+                            &self.db_path,
+                            &instance_id,
+                            &self.progress_notify,
+                        );
+                        break;
+                    }
+                }
+            }
+
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(10));
+        }
+    }
+}
+
+fn mark_instance_disconnected(db_path: &Path, instance_id: &str, progress_notify: &Notify) {
+    if let Ok(conn) = open_database(db_path)
+        && let Ok(updated) =
+            BotRemoteDelegationRepository::mark_disconnected_for_instance(&conn, instance_id)
+        && updated > 0
+    {
+        progress_notify.notify_waiters();
+    }
+}
+
+/// Extracts unresolved [`PermissionRequest`] entries from a timeline slice.
+pub fn extract_pending_permissions_from_timeline(items: &[TimelineItem]) -> Vec<PermissionRequest> {
+    let mut resolved_ids: HashSet<String> = HashSet::new();
+    for item in items {
+        if let TimelinePayload::PermissionResolution(res) = &item.payload {
+            resolved_ids.insert(res.request_id.as_str().to_string());
+        }
+    }
+    let mut pending = Vec::new();
+    for item in items {
+        if let TimelinePayload::PermissionRequest(req) = &item.payload
+            && req.status == PermissionRequestStatus::Pending
+            && !resolved_ids.contains(req.id.as_str())
+        {
+            pending.push(req.clone());
+        }
+    }
+    pending
+}
+
+/// Extracts a concise preview of the newest final (or latest) assistant reply.
+pub fn extract_latest_assistant_summary(items: &[TimelineItem]) -> Option<String> {
+    for item in items.iter().rev() {
+        if let TimelinePayload::AgentMessage(msg) = &item.payload {
+            let trimmed = msg.text.trim();
+            if !trimmed.is_empty() {
+                let mut preview: String = trimmed.chars().take(400).collect();
+                if trimmed.chars().count() > 400 {
+                    preview.push('…');
+                }
+                return Some(preview);
+            }
+        }
+    }
+    None
+}
+
+async fn handle_peer_live_event(
+    db_path: &Path,
+    instance_id: &str,
+    client: &dyn PeerRuntimeClient,
+    event: PeerLiveEvent,
+    callbacks: Option<&PeerPumpCallbacks>,
+    progress_notify: &Notify,
+) {
+    match event {
+        PeerLiveEvent::Disconnected { .. } => {
+            mark_instance_disconnected(db_path, instance_id, progress_notify);
+        }
+        PeerLiveEvent::Reconnected => {
+            progress_notify.notify_waiters();
+        }
+        PeerLiveEvent::PermissionRequested {
+            session_id,
+            request,
+        } => {
+            record_remote_permission_request(
+                db_path,
+                instance_id,
+                &session_id,
+                &request,
+                callbacks,
+                progress_notify,
+            );
+        }
+        PeerLiveEvent::PermissionResolved {
+            session_id,
+            request_id,
+        } => {
+            record_remote_permission_resolved(
+                db_path,
+                instance_id,
+                &session_id,
+                request_id.as_str(),
+                callbacks,
+                progress_notify,
+            );
+        }
+        PeerLiveEvent::TimelineItem {
+            session_id,
+            sequence,
+            item,
+        } => {
+            match &item.payload {
+                TimelinePayload::PermissionRequest(req)
+                    if req.status == PermissionRequestStatus::Pending =>
+                {
+                    record_remote_permission_request(
+                        db_path,
+                        instance_id,
+                        &session_id,
+                        req,
+                        callbacks,
+                        progress_notify,
+                    );
+                }
+                TimelinePayload::PermissionResolution(res) => {
+                    record_remote_permission_resolved(
+                        db_path,
+                        instance_id,
+                        &session_id,
+                        res.request_id.as_str(),
+                        callbacks,
+                        progress_notify,
+                    );
+                }
+                _ => {}
+            }
+            if let Ok(conn) = open_database(db_path)
+                && let Ok(Some(delegation)) = BotRemoteDelegationRepository::get_by_remote_session(
+                    &conn,
+                    instance_id,
+                    &session_id,
+                )
+            {
+                let summary = match &item.payload {
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                        let trimmed = msg.text.trim();
+                        let mut preview: String = trimmed.chars().take(400).collect();
+                        if trimmed.chars().count() > 400 {
+                            preview.push('…');
+                        }
+                        Some(preview)
+                    }
+                    _ => None,
+                };
+                let next_seq = delegation.remote_last_sequence.max(sequence);
+                let _ = BotRemoteDelegationRepository::update_state(
+                    &conn,
+                    &delegation.id,
+                    delegation.status,
+                    Some(next_seq),
+                    summary.as_deref(),
+                    delegation.last_error.as_deref(),
+                );
+                progress_notify.notify_waiters();
+            }
+        }
+        PeerLiveEvent::SessionStateChanged { session_id, state } => {
+            apply_remote_session_state(
+                db_path,
+                instance_id,
+                &session_id,
+                state,
+                client,
+                callbacks,
+                progress_notify,
+            )
+            .await;
+        }
+    }
+}
+
+fn record_remote_permission_request(
+    db_path: &Path,
+    instance_id: &str,
+    session_id: &VibexSessionId,
+    request: &PermissionRequest,
+    callbacks: Option<&PeerPumpCallbacks>,
+    progress_notify: &Notify,
+) {
+    let Ok(conn) = open_database(db_path) else {
+        return;
+    };
+    let Ok(Some(delegation)) =
+        BotRemoteDelegationRepository::get_by_remote_session(&conn, instance_id, session_id)
+    else {
+        return;
+    };
+    let detail = format!("Approval required ({:?})", request.risk_category);
+    let payload_json = serde_json::json!({
+        "title": request.title,
+        "detail": detail,
+        "riskCategory": format!("{:?}", request.risk_category),
+    });
+    if BotRemoteApprovalRepository::upsert_pending(
+        &conn,
+        &vibex_db::UpsertBotRemoteApprovalInput {
+            delegation_id: &delegation.id,
+            bot_id: &delegation.bot_id,
+            instance_id,
+            remote_session_id: session_id,
+            remote_request_id: request.id.as_str(),
+            approval_kind: BotRemoteApprovalKind::Permission,
+            payload_json: &payload_json,
+        },
+    )
+    .is_ok()
+    {
+        if !delegation.status.is_terminal() {
+            let _ = BotRemoteDelegationRepository::update_state(
+                &conn,
+                &delegation.id,
+                BotRemoteDelegationStatus::BlockedApproval,
+                None,
+                None,
+                None,
+            );
+        }
+        if let Some(cb) = callbacks {
+            let pending_count =
+                BotRemoteApprovalRepository::list_pending(&conn, Some(&delegation.bot_id))
+                    .map(|rows| rows.len())
+                    .unwrap_or(1);
+            (cb.emit_bot_event)(BotEvent::NeedsYouUpdated {
+                bot_id: delegation.bot_id.clone(),
+                pending_count,
+            });
+        }
+        progress_notify.notify_waiters();
+    }
+}
+
+fn record_remote_permission_resolved(
+    db_path: &Path,
+    instance_id: &str,
+    session_id: &VibexSessionId,
+    remote_request_id: &str,
+    callbacks: Option<&PeerPumpCallbacks>,
+    progress_notify: &Notify,
+) {
+    let Ok(conn) = open_database(db_path) else {
+        return;
+    };
+    let Ok(Some(delegation)) =
+        BotRemoteDelegationRepository::get_by_remote_session(&conn, instance_id, session_id)
+    else {
+        return;
+    };
+    let _ = BotRemoteApprovalRepository::mark_status_by_remote_request(
+        &conn,
+        instance_id,
+        remote_request_id,
+        BotRemoteApprovalStatus::Resolved,
+    );
+    let remaining_pending =
+        BotRemoteApprovalRepository::list_pending(&conn, Some(&delegation.bot_id))
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|row| row.delegation_id == delegation.id)
+                    .count()
+            })
+            .unwrap_or(0);
+    if remaining_pending == 0 && delegation.status == BotRemoteDelegationStatus::BlockedApproval {
+        let _ = BotRemoteDelegationRepository::update_state(
+            &conn,
+            &delegation.id,
+            BotRemoteDelegationStatus::Running,
+            None,
+            None,
+            None,
+        );
+    }
+    if let Some(cb) = callbacks {
+        let pending_count =
+            BotRemoteApprovalRepository::list_pending(&conn, Some(&delegation.bot_id))
+                .map(|rows| rows.len())
+                .unwrap_or(0);
+        (cb.emit_bot_event)(BotEvent::NeedsYouUpdated {
+            bot_id: delegation.bot_id.clone(),
+            pending_count,
+        });
+    }
+    progress_notify.notify_waiters();
+}
+
+async fn apply_remote_session_state(
+    db_path: &Path,
+    instance_id: &str,
+    session_id: &VibexSessionId,
+    state: AgentSessionState,
+    client: &dyn PeerRuntimeClient,
+    callbacks: Option<&PeerPumpCallbacks>,
+    progress_notify: &Notify,
+) {
+    let delegation = match open_database(db_path).and_then(|conn| {
+        BotRemoteDelegationRepository::get_by_remote_session(&conn, instance_id, session_id)
+    }) {
+        Ok(Some(row)) => row,
+        _ => return,
+    };
+    if delegation.status.is_terminal() {
+        return;
+    }
+
+    let next_status = match state {
+        AgentSessionState::Initializing | AgentSessionState::Running => {
+            BotRemoteDelegationStatus::Running
+        }
+        AgentSessionState::NeedsInput => BotRemoteDelegationStatus::BlockedApproval,
+        AgentSessionState::Idle => {
+            // Only treat Idle as Completed once the delegation actually started
+            // running (avoiding premature completion during session creation).
+            if matches!(
+                delegation.status,
+                BotRemoteDelegationStatus::Running
+                    | BotRemoteDelegationStatus::BlockedApproval
+                    | BotRemoteDelegationStatus::Disconnected
+            ) {
+                BotRemoteDelegationStatus::Completed
+            } else {
+                return;
+            }
+        }
+        AgentSessionState::Error => BotRemoteDelegationStatus::Failed,
+        AgentSessionState::Closed | AgentSessionState::Archived => {
+            BotRemoteDelegationStatus::Canceled
+        }
+    };
+
+    // If transitioning to NeedsInput or terminal, pull recent timeline items so
+    // pending permission cards or final assistant summaries are captured.
+    let mut latest_seq = delegation.remote_last_sequence;
+    let mut latest_summary = delegation.summary.clone();
+    let mut pending_perms = Vec::new();
+    if matches!(
+        next_status,
+        BotRemoteDelegationStatus::BlockedApproval
+            | BotRemoteDelegationStatus::Completed
+            | BotRemoteDelegationStatus::Failed
+    ) && let Ok(page) = client
+        .fetch_timeline(FetchTimelineRequest {
+            session_id: session_id.clone(),
+            after_sequence: (delegation.remote_last_sequence > 0)
+                .then_some(delegation.remote_last_sequence),
+            before_sequence: None,
+            limit: 50,
+            max_turns: None,
+            max_bytes: None,
+        })
+        .await
+    {
+        if let Some(last) = page.items.last() {
+            latest_seq = latest_seq.max(last.sequence);
+        }
+        if let Some(summary) = extract_latest_assistant_summary(&page.items) {
+            latest_summary = Some(summary);
+        }
+        if next_status == BotRemoteDelegationStatus::BlockedApproval {
+            pending_perms = extract_pending_permissions_from_timeline(&page.items);
+        }
+    }
+
+    for req in &pending_perms {
+        record_remote_permission_request(
+            db_path,
+            instance_id,
+            session_id,
+            req,
+            callbacks,
+            progress_notify,
+        );
+    }
+
+    let last_error = if next_status == BotRemoteDelegationStatus::Failed {
+        Some("remote worker session entered error state".to_string())
+    } else {
+        None
+    };
+
+    let updated = match open_database(db_path).and_then(|conn| {
+        BotRemoteDelegationRepository::update_state(
+            &conn,
+            &delegation.id,
+            next_status,
+            Some(latest_seq),
+            latest_summary.as_deref(),
+            last_error.as_deref(),
+        )
+    }) {
+        Ok(row) => row,
+        Err(_) => return,
+    };
+
+    if updated.status.is_terminal()
+        && let Some(cb) = callbacks
+    {
+        (cb.wake_parent_on_terminal)(updated);
+    }
+    progress_notify.notify_waiters();
+}
+
+async fn reconcile_peer_delegations(
+    db_path: &Path,
+    instance_id: &str,
+    client: &dyn PeerRuntimeClient,
+    callbacks: Option<&PeerPumpCallbacks>,
+    progress_notify: &Notify,
+) -> VibexResult<usize> {
+    let delegations = {
+        let conn = open_database(db_path)?;
+        BotRemoteDelegationRepository::list_active_for_instance(&conn, instance_id)?
+    };
+    let mut reconciled = 0usize;
+    for delegation in delegations {
+        let Some(remote_sid) = delegation.remote_session_id.clone() else {
+            continue;
+        };
+        let Ok(session) = client.open_session(remote_sid.clone()).await else {
+            continue;
+        };
+        if let Ok(page) = client
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: remote_sid.clone(),
+                after_sequence: (delegation.remote_last_sequence > 0)
+                    .then_some(delegation.remote_last_sequence),
+                before_sequence: None,
+                limit: 100,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+        {
+            let mut latest_seq = delegation.remote_last_sequence;
+            if let Some(last) = page.items.last() {
+                latest_seq = latest_seq.max(last.sequence);
+            }
+            let summary = extract_latest_assistant_summary(&page.items);
+            if let Ok(conn) = open_database(db_path) {
+                let _ = BotRemoteDelegationRepository::update_state(
+                    &conn,
+                    &delegation.id,
+                    delegation.status,
+                    Some(latest_seq),
+                    summary.as_deref(),
+                    delegation.last_error.as_deref(),
+                );
+            }
+            for req in extract_pending_permissions_from_timeline(&page.items) {
+                record_remote_permission_request(
+                    db_path,
+                    instance_id,
+                    &remote_sid,
+                    &req,
+                    callbacks,
+                    progress_notify,
+                );
+            }
+        }
+
+        apply_remote_session_state(
+            db_path,
+            instance_id,
+            &remote_sid,
+            session.state,
+            client,
+            callbacks,
+            progress_notify,
+        )
+        .await;
+        reconciled += 1;
+    }
+    if reconciled > 0 {
+        progress_notify.notify_waiters();
+    }
+    Ok(reconciled)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tokio::sync::mpsc;
+    use vibex_core::{
+        AgentId, AgentMessagePayload, AgentSessionSafety, BotExecutionPolicy, BotRemoteGrantKind,
+        BotTemplateId, CreateBotRequest, PeerTransportKind, PeerTrustTier, PermissionActionDetail,
+        PermissionResponseKind, PermissionRiskCategory, ProjectId, ProviderProfileId,
+        RuntimeOptionAvailability, SessionRuntimeOption, SessionRuntimeSelection,
+        SessionToolSettings, SessionTransport, SetBotRemoteGrantRequest, TimelineItemId,
+        TimelineItemKind, TimelinePayloadDepth, TimelineRedactionState, TimelineSource,
+        UpsertPeerInstanceRequest, VibexUseActor, VibexUseTool, VibexUseToolHost, WorkspaceId,
+    };
+
+    use super::*;
+    use crate::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
+
+    fn mock_agent_item(
+        session_id: VibexSessionId,
+        sequence: i64,
+        text: String,
+        is_final: bool,
+        timestamp_ms: i64,
+    ) -> TimelineItem {
+        TimelineItem {
+            id: TimelineItemId::new(),
+            session_id,
+            sequence,
+            timestamp_ms,
+            source: TimelineSource::Agent,
+            kind: TimelineItemKind::AgentMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::AgentMessage(AgentMessagePayload { text, is_final }),
+        }
+    }
+
+    struct MockPeerState {
+        online: AtomicBool,
+        create_calls: AtomicUsize,
+        sessions: Mutex<HashMap<VibexSessionId, AgentSession>>,
+        timelines: Mutex<HashMap<VibexSessionId, Vec<TimelineItem>>>,
+        resolved_permissions: Mutex<Vec<ResolvePermissionRequest>>,
+        event_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerLiveEvent>>>,
+    }
+
+    struct MockEventSub {
+        rx: mpsc::UnboundedReceiver<PeerLiveEvent>,
+    }
+
+    impl PeerEventSubscription for MockEventSub {
+        fn next(&mut self) -> PeerFuture<'_, Option<PeerLiveEvent>> {
+            Box::pin(async move { Ok(self.rx.recv().await) })
+        }
+    }
+
+    struct MockPeerClient {
+        instance_id: String,
+        display_name: String,
+        workspace: PeerWorkspaceSummary,
+        state: Arc<MockPeerState>,
+    }
+
+    impl PeerRuntimeClient for MockPeerClient {
+        fn instance_id(&self) -> &str {
+            &self.instance_id
+        }
+
+        fn display_name(&self) -> String {
+            self.display_name.clone()
+        }
+
+        fn is_online(&self) -> bool {
+            self.state.online.load(Ordering::Acquire)
+        }
+
+        fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>> {
+            let ws = self.workspace.clone();
+            Box::pin(async move { Ok(vec![ws]) })
+        }
+
+        fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog> {
+            Box::pin(async move {
+                let selection = SessionRuntimeSelection::provider(
+                    AgentId::parse("codex").unwrap(),
+                    ProviderProfileId::parse("provider_mock").unwrap(),
+                    "gpt-5-codex".to_string(),
+                );
+                Ok(SessionRuntimeOptionCatalog {
+                    revision: 1,
+                    agents: Vec::new(),
+                    auth_sources: Vec::new(),
+                    options: vec![SessionRuntimeOption {
+                        selection,
+                        agent_label: "Codex".to_string(),
+                        auth_source_label: "Mock".to_string(),
+                        model_label: "gpt-5-codex".to_string(),
+                        availability: RuntimeOptionAvailability::Available,
+                        ..SessionRuntimeOption::default()
+                    }],
+                })
+            })
+        }
+
+        fn list_sessions(&self, _include_archived: bool) -> PeerFuture<'_, Vec<AgentSession>> {
+            let sessions = self
+                .state
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(sessions) })
+        }
+
+        fn create_session(
+            &self,
+            request: CreateAgentSessionRequest,
+        ) -> PeerFuture<'_, AgentSession> {
+            let count = self.state.create_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            let session_id = VibexSessionId::parse(format!("session_rem_{count}")).unwrap();
+            let now = 1_700_000_000_000i64;
+            let session = AgentSession {
+                id: session_id.clone(),
+                title: request
+                    .title
+                    .unwrap_or_else(|| "Remote Worker".to_string()),
+                project_id: self.workspace.project_id.clone(),
+                workspace_id: self.workspace.workspace_id.clone(),
+                workspace_root: request.workspace_root,
+                workspace_mode: request.workspace_mode,
+                agent_id: request.runtime.agent_id,
+                state: AgentSessionState::Running,
+                safety: request
+                    .safety
+                    .unwrap_or_else(AgentSessionSafety::workspace_write_ask_on_risk),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: SessionToolSettings::default(),
+                transport: SessionTransport::default(),
+                terminal: None,
+            };
+            self.state
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.clone(), session.clone());
+            self.state
+                .timelines
+                .lock()
+                .unwrap()
+                .entry(session_id)
+                .or_default();
+            Box::pin(async move { Ok(session) })
+        }
+
+        fn open_session(&self, session_id: VibexSessionId) -> PeerFuture<'_, AgentSession> {
+            let found = self
+                .state
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .cloned();
+            Box::pin(async move {
+                found.ok_or_else(|| {
+                    VibexError::storage("session_not_found", "mock remote session not found")
+                })
+            })
+        }
+
+        fn send_message(
+            &self,
+            request: SendAgentMessageRequest,
+            _idempotency_key: Option<String>,
+        ) -> PeerFuture<'_, Vec<TimelineItem>> {
+            let mut timelines = self.state.timelines.lock().unwrap();
+            let items = timelines.entry(request.session_id.clone()).or_default();
+            let seq = (items.len() as i64) + 1;
+            let item = mock_agent_item(
+                request.session_id,
+                seq,
+                format!("Started remote work for: {}", request.text),
+                false,
+                1_700_000_000_100 + seq,
+            );
+            items.push(item.clone());
+            Box::pin(async move { Ok(vec![item]) })
+        }
+
+        fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage> {
+            let items: Vec<TimelineItem> = self
+                .state
+                .timelines
+                .lock()
+                .unwrap()
+                .get(&request.session_id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|item| {
+                    request
+                        .after_sequence
+                        .is_none_or(|after| item.sequence > after)
+                })
+                .collect();
+            let start_sequence = items.first().map(|item| item.sequence);
+            let end_sequence = items.last().map(|item| item.sequence);
+            Box::pin(async move {
+                Ok(TimelinePage {
+                    session_id: request.session_id,
+                    items,
+                    start_sequence,
+                    end_sequence,
+                    has_older: false,
+                    has_newer: false,
+                    starts_at_turn_start: true,
+                    leading_turn_start: None,
+                    omitted: None,
+                })
+            })
+        }
+
+        fn interrupt(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+            Box::pin(async move { Ok(true) })
+        }
+
+        fn resolve_permission(
+            &self,
+            request: ResolvePermissionRequest,
+        ) -> PeerFuture<'_, TimelineItem> {
+            self.state
+                .resolved_permissions
+                .lock()
+                .unwrap()
+                .push(request.clone());
+            if let Some(session) = self
+                .state
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&request.session_id)
+            {
+                session.state = AgentSessionState::Running;
+            }
+            let item = mock_agent_item(
+                request.session_id,
+                99,
+                "permission resolved".to_string(),
+                false,
+                1_700_000_000_500,
+            );
+            Box::pin(async move { Ok(item) })
+        }
+
+        fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>> {
+            let rx = self.state.event_rx.lock().unwrap().take();
+            Box::pin(async move {
+                match rx {
+                    Some(rx) => Ok(Box::new(MockEventSub { rx }) as Box<dyn PeerEventSubscription>),
+                    None => {
+                        let (_tx, rx) = mpsc::unbounded_channel();
+                        Ok(Box::new(MockEventSub { rx }) as Box<dyn PeerEventSubscription>)
+                    }
+                }
+            })
+        }
+    }
+
+    struct MockPeerPool {
+        peers: Vec<Arc<MockPeerClient>>,
+    }
+
+    impl PeerRuntimePool for MockPeerPool {
+        fn list_peers(&self) -> Vec<PeerInstanceSummary> {
+            self.peers
+                .iter()
+                .map(|peer| PeerInstanceSummary {
+                    instance_id: peer.instance_id.clone(),
+                    server_id: format!("srv_{}", peer.instance_id),
+                    display_name: peer.display_name.clone(),
+                    transport_kind: PeerTransportKind::Direct,
+                    trust_tier: PeerTrustTier::SameOwner,
+                    online: peer.is_online(),
+                    capabilities: Vec::new(),
+                    last_seen_at_ms: Some(1_700_000_000_000),
+                })
+                .collect()
+        }
+
+        fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
+            self.peers
+                .iter()
+                .find(|peer| peer.instance_id == instance_id)
+                .map(|peer| Arc::clone(peer) as Arc<dyn PeerRuntimeClient>)
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_instance_orchestration_discover_delegate_approval_bubble_and_reconcile() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let use_svc = runtime.vibex_use();
+
+        // 1. Create an EngineeringPartner Bot (DelegateCodeWork policy)
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Orchestrator".to_string(),
+                description: Some("Cross-instance orchestrator".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+        let home_session_id = bot
+            .home_session_id
+            .clone()
+            .expect("bot has home session");
+
+        // 2. Register and attach mock peer `gpu-box`
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mock_state = Arc::new(MockPeerState {
+            online: AtomicBool::new(true),
+            create_calls: AtomicUsize::new(0),
+            sessions: Mutex::new(HashMap::new()),
+            timelines: Mutex::new(HashMap::new()),
+            resolved_permissions: Mutex::new(Vec::new()),
+            event_rx: Mutex::new(Some(event_rx)),
+        });
+        let gpu_workspace = PeerWorkspaceSummary {
+            project_id: ProjectId::parse("project_gpu_ml").unwrap(),
+            project_name: "gpu-ml".to_string(),
+            workspace_id: WorkspaceId::parse("workspace_gpu_1").unwrap(),
+            workspace_name: "gpu-ml".to_string(),
+            root_path: "/srv/gpu-ml".to_string(),
+            branch: Some("main".to_string()),
+        };
+        let gpu_client = Arc::new(MockPeerClient {
+            instance_id: "gpu-box".to_string(),
+            display_name: "GPU Box".to_string(),
+            workspace: gpu_workspace.clone(),
+            state: Arc::clone(&mock_state),
+        });
+        bots.upsert_peer_instance(UpsertPeerInstanceRequest {
+            instance_id: "gpu-box".to_string(),
+            server_id: "srv_gpu-box".to_string(),
+            display_name: "GPU Box".to_string(),
+            transport_kind: PeerTransportKind::Direct,
+            endpoint_json: serde_json::json!({ "url": "https://gpu-box.local:7777" }),
+            credential_ref: "test-cred".to_string(),
+            trust_tier: PeerTrustTier::SameOwner,
+            enabled: true,
+        })
+        .expect("register peer instance");
+        runtime.attach_peer_pool(Arc::new(MockPeerPool {
+            peers: vec![Arc::clone(&gpu_client)],
+        }));
+
+        let actor = VibexUseActor::new(
+            use_svc.authority(),
+            home_session_id.clone(),
+            use_svc.activation_revision(),
+        );
+
+        // 3. Before grant: vibex_discover omits ungranted remote instances, and vibex_delegate fails.
+        let before_discover = use_svc
+            .call(actor.clone(), VibexUseTool::Discover, serde_json::json!({}))
+            .await
+            .expect("discover before grant");
+        assert!(
+            before_discover["remoteInstances"]
+                .as_array()
+                .is_none_or(|arr| arr.is_empty()),
+            "ungranted peer must not appear in vibex_discover"
+        );
+
+        let denied = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::Delegate,
+                serde_json::json!({
+                    "idempotencyKey": "gpu-run-denied",
+                    "session": { "workspaceRef": "vibex://@gpu-box/workspace/workspace_gpu_1" },
+                    "task": { "title": "Train model", "prompt": "Run eval" }
+                }),
+            )
+            .await;
+        assert!(denied.is_err(), "remote delegation without grant must fail");
+
+        // 4. Grant Bot access to gpu-box -> discover exposes it, delegate succeeds & replays idempotently.
+        bots.set_remote_grant(SetBotRemoteGrantRequest {
+            bot_id: bot.id.clone(),
+            instance_id: "gpu-box".to_string(),
+            grant_kind: BotRemoteGrantKind::WorkspaceProject,
+            target_id: None,
+            allow_code_mutation: true,
+        })
+        .expect("grant gpu-box");
+
+        let after_discover = use_svc
+            .call(actor.clone(), VibexUseTool::Discover, serde_json::json!({}))
+            .await
+            .expect("discover after grant");
+        let remote_instances = after_discover["remoteInstances"]
+            .as_array()
+            .expect("remoteInstances array");
+        assert_eq!(remote_instances.len(), 1);
+        assert_eq!(remote_instances[0]["instanceId"], "gpu-box");
+        assert_eq!(
+            remote_instances[0]["workspaces"][0]["reference"],
+            "vibex://@gpu-box/workspace/workspace_gpu_1"
+        );
+
+        let delegate_args = serde_json::json!({
+            "idempotencyKey": "gpu-run-1",
+            "session": { "workspaceRef": "vibex://@gpu-box/workspace/workspace_gpu_1" },
+            "task": { "title": "Run GPU benchmark", "prompt": "Benchmark kernel v2" }
+        });
+
+        // Without an Owner turn, remote code mutation fails closed with bot_authority_denied.
+        let info_only_err = use_svc
+            .call(actor.clone(), VibexUseTool::Delegate, delegate_args.clone())
+            .await
+            .expect_err("info-only Bot turn must not dispatch remote code work");
+        assert_eq!(info_only_err.code, "bot_authority_denied");
+
+        // Record an Owner HumanInput turn on the Bot's home session.
+        {
+            let mut conn = open_database(&runtime.peer_pool().db_path).expect("open runtime db");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &home_session_id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Please run the GPU benchmark on gpu-box".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                    delivery: vibex_core::UserMessageDelivery::default(),
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .expect("append owner user message");
+        }
+
+        let delegated = use_svc
+            .call(actor.clone(), VibexUseTool::Delegate, delegate_args.clone())
+            .await
+            .expect("remote delegate");
+        assert_eq!(delegated["instanceId"], "gpu-box");
+        let task_ref = delegated["taskRef"].as_str().unwrap().to_string();
+        let session_ref = delegated["sessionRef"].as_str().unwrap().to_string();
+        assert!(task_ref.starts_with("vibex://@gpu-box/task/"));
+        assert_eq!(session_ref, "vibex://@gpu-box/session/session_rem_1");
+        assert_eq!(mock_state.create_calls.load(Ordering::Acquire), 1);
+
+        // Idempotent retry replays without creating a second remote session.
+        let replayed = use_svc
+            .call(actor.clone(), VibexUseTool::Delegate, delegate_args)
+            .await
+            .expect("idempotent replay");
+        assert_eq!(replayed["taskRef"], task_ref);
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(mock_state.create_calls.load(Ordering::Acquire), 1);
+
+        // 5. vibex_get_tasks and vibex_read_session transparently surface remote worker state.
+        let tasks = use_svc
+            .call(actor.clone(), VibexUseTool::GetTasks, serde_json::json!({}))
+            .await
+            .expect("get tasks");
+        assert!(
+            tasks["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["taskRef"] == task_ref),
+            "vibex_get_tasks should include remote delegation"
+        );
+
+        let read = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::ReadSession,
+                serde_json::json!({ "sessionRef": session_ref }),
+            )
+            .await
+            .expect("read remote session");
+        assert!(
+            !read["items"].as_array().unwrap().is_empty(),
+            "vibex_read_session should return remote timeline items"
+        );
+
+        // 6. Remote PermissionRequested live event bubbles into Bot `Needs you` queue.
+        let remote_sid = VibexSessionId::parse("session_rem_1").unwrap();
+        let remote_perm_id = RequestId::parse("request_gpu_perm_1").unwrap();
+        event_tx
+            .send(PeerLiveEvent::PermissionRequested {
+                session_id: remote_sid.clone(),
+                request: Box::new(PermissionRequest {
+                    id: remote_perm_id.clone(),
+                    session_id: remote_sid.clone(),
+                    project_id: Some(gpu_workspace.project_id.clone()),
+                    workspace_id: Some(gpu_workspace.workspace_id.clone()),
+                    provider_request_id: None,
+                    risk_category: PermissionRiskCategory::Command,
+                    title: "Run nvidia-smi benchmark script".to_string(),
+                    details: vec![PermissionActionDetail {
+                        label: "Command".to_string(),
+                        value: "python bench.py --fp8".to_string(),
+                    }],
+                    allowed_responses: vec![
+                        PermissionResponseKind::Approve,
+                        PermissionResponseKind::Deny,
+                    ],
+                    response_options: Vec::new(),
+                    status: PermissionRequestStatus::Pending,
+                    requested_at_ms: 1_700_000_000_200,
+                    expires_at_ms: None,
+                }),
+            })
+            .expect("send permission event");
+
+        // Wait briefly for the background PeerEventPump to ingest the event.
+        let mut bubbled = None;
+        for _ in 0..40 {
+            let entries = bots.list_needs_you(Some(&bot.id)).expect("list needs you");
+            if let Some(entry) = entries
+                .into_iter()
+                .find(|entry| entry.source_instance_id.as_deref() == Some("gpu-box"))
+            {
+                bubbled = Some(entry);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let bubbled = bubbled.expect("remote permission should bubble into Bot NeedsYou");
+        assert_eq!(bubbled.source_instance_label.as_deref(), Some("GPU Box"));
+        assert!(bubbled.title.contains("nvidia-smi"));
+        let local_approval_id = bubbled
+            .approval_request_id
+            .expect("bubbled entry carries local_approval_id");
+
+        let blocked_list = bots
+            .list_remote_delegations(Some(&bot.id), true)
+            .expect("list remote delegations");
+        assert_eq!(
+            blocked_list[0].status,
+            BotRemoteDelegationStatus::BlockedApproval
+        );
+
+        // 7. Resolving approval on orchestrator forwards decision to remote peer & clears BlockedApproval.
+        let resolved_row = bots
+            .resolve_remote_approval(&local_approval_id, PermissionResponseKind::Approve, None)
+            .await
+            .expect("resolve remote approval");
+        assert_eq!(resolved_row.status, BotRemoteApprovalStatus::Resolved);
+        {
+            let forwarded = mock_state.resolved_permissions.lock().unwrap();
+            assert_eq!(forwarded.len(), 1);
+            assert_eq!(forwarded[0].request_id, remote_perm_id);
+            assert_eq!(forwarded[0].resolution.response, PermissionResponseKind::Approve);
+        }
+        let resumed = bots
+            .list_remote_delegations(Some(&bot.id), true)
+            .expect("list remote delegations after approval");
+        assert_eq!(resumed[0].status, BotRemoteDelegationStatus::Running);
+
+        // 8. Peer disconnect marks delegation Disconnected while preserving remote_session_id.
+        mock_state.online.store(false, Ordering::Release);
+        event_tx
+            .send(PeerLiveEvent::Disconnected {
+                reason: Some("network drop".to_string()),
+            })
+            .expect("send disconnect");
+        let mut saw_disconnected = false;
+        for _ in 0..40 {
+            let rows = bots
+                .list_remote_delegations(Some(&bot.id), true)
+                .expect("list delegations");
+            if rows[0].status == BotRemoteDelegationStatus::Disconnected {
+                assert_eq!(rows[0].remote_session_id, Some(remote_sid.clone()));
+                saw_disconnected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saw_disconnected, "disconnect should mark delegation Disconnected");
+
+        // 9. Remote finishes while offline; on reconnect, reconcile catches up to Completed + summary.
+        {
+            let mut sessions = mock_state.sessions.lock().unwrap();
+            sessions.get_mut(&remote_sid).unwrap().state = AgentSessionState::Idle;
+        }
+        {
+            let mut timelines = mock_state.timelines.lock().unwrap();
+            let items = timelines.entry(remote_sid.clone()).or_default();
+            items.push(mock_agent_item(
+                remote_sid.clone(),
+                10,
+                "Benchmark complete: 1420 tok/s on FP8".to_string(),
+                true,
+                1_700_000_001_000,
+            ));
+        }
+        mock_state.online.store(true, Ordering::Release);
+        let reconciled = bots
+            .reconcile_remote_delegations("gpu-box")
+            .await
+            .expect("reconcile remote delegations");
+        assert_eq!(reconciled, 1);
+
+        let final_rows = bots
+            .list_remote_delegations(Some(&bot.id), true)
+            .expect("list final delegations");
+        assert_eq!(final_rows[0].status, BotRemoteDelegationStatus::Completed);
+        assert!(
+            final_rows[0]
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("1420 tok/s"))
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+}

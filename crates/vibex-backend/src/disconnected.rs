@@ -2335,6 +2335,65 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, vibex_core::BotDreamReport> {
         disconnected_future!()
     }
+
+    fn list_peer_instances(&self) -> BackendFuture<'_, Vec<vibex_core::PeerInstanceSummary>> {
+        disconnected_future!()
+    }
+
+    fn upsert_peer_instance(
+        &self,
+        _request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerInstanceRecord> {
+        disconnected_future!()
+    }
+
+    fn remove_peer_instance(&self, _instance_id: String) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn list_remote_grants(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteGrant>> {
+        disconnected_future!()
+    }
+
+    fn set_remote_grant(
+        &self,
+        _request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteGrant> {
+        disconnected_future!()
+    }
+
+    fn remove_remote_grant(&self, _grant_id: String) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn list_remote_delegations(
+        &self,
+        _bot_id: Option<vibex_core::BotId>,
+        _include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteDelegationRecord>> {
+        disconnected_future!()
+    }
+
+    fn resolve_remote_approval(
+        &self,
+        _local_approval_id: String,
+        _response: vibex_core::PermissionResponseKind,
+        _note: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteApprovalRecord> {
+        disconnected_future!()
+    }
+
+    fn read_remote_delegation_timeline(
+        &self,
+        _delegation_id: String,
+        _after_sequence: Option<i64>,
+        _limit: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::TimelinePage> {
+        disconnected_future!()
+    }
 }
 
 impl crate::ForgeBackend for DisconnectedBackend {

@@ -9985,6 +9985,7 @@ pub enum Effect {
         entry_id: String,
         item_id: Option<vibex_core::BotItemId>,
         approval_request_id: Option<String>,
+        source_instance_id: Option<String>,
         session_id: VibexSessionId,
     },
     /// Dismiss/deny a pending Bot `Needs you` entry or offer card (`d`).
@@ -9993,6 +9994,7 @@ pub enum Effect {
         entry_id: String,
         item_id: Option<vibex_core::BotItemId>,
         approval_request_id: Option<String>,
+        source_instance_id: Option<String>,
         session_id: VibexSessionId,
     },
     /// Read one page of the session ownership tree.

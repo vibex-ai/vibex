@@ -296,6 +296,8 @@ mod tests {
             title: "Approve migration".to_string(),
             detail: "Needs confirmation".to_string(),
             approval_request_id: Some("apr_1".to_string()),
+            source_instance_id: None,
+            source_instance_label: None,
             unread: true,
             created_at_ms: now - 600 * 1000,
         };

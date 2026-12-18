@@ -172,11 +172,16 @@ impl ManagedRemoteRuntime {
 pub struct RuntimeConnectionPool {
     remotes: BTreeMap<String, ManagedRemoteRuntime>,
     allocated_loopback_ports: BTreeMap<u16, String>,
+    peer_pool: Arc<crate::peer_pool_adapter::DesktopPeerPool>,
 }
 
 impl RuntimeConnectionPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn peer_pool(&self) -> Arc<crate::peer_pool_adapter::DesktopPeerPool> {
+        Arc::clone(&self.peer_pool)
     }
 
     pub fn slot(&self, runtime_id: &str) -> Option<&ManagedRemoteRuntime> {
@@ -454,6 +459,8 @@ impl RuntimeConnectionPool {
         client: DesktopRemoteClient,
         now_ms: i64,
     ) {
+        self.peer_pool
+            .mark_online(runtime_id, kind, route, &client, now_ms);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.client = Some(client);
         slot.state = RuntimeConnectionState::Online { route };
@@ -484,6 +491,7 @@ impl RuntimeConnectionPool {
         kind: RemoteRuntimeKind,
         last_error: Option<String>,
     ) {
+        self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
@@ -499,6 +507,7 @@ impl RuntimeConnectionPool {
         now_ms: i64,
         last_error: Option<String>,
     ) -> (u32, Duration) {
+        self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
@@ -516,6 +525,7 @@ impl RuntimeConnectionPool {
     }
 
     pub fn mark_paused(&mut self, runtime_id: &str, kind: RemoteRuntimeKind) {
+        self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.state = RuntimeConnectionState::Paused;
     }
@@ -526,6 +536,7 @@ impl RuntimeConnectionPool {
     pub fn pause_runtime(&mut self, runtime_id: &str) -> Option<DesktopRemoteClient> {
         self.release_loopback_port(runtime_id);
         let slot = self.remotes.get_mut(runtime_id)?;
+        let kind = slot.kind;
         slot.generation = slot.generation.wrapping_add(1);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
@@ -535,7 +546,9 @@ impl RuntimeConnectionPool {
         slot.wsl_watchdog_task = None;
         slot.reconnect_attempt = 0;
         slot.state = RuntimeConnectionState::Paused;
-        slot.client.take()
+        let client = slot.client.take();
+        self.peer_pool.mark_offline(runtime_id, kind);
+        client
     }
 
     /// Removes a runtime from the pool completely, tearing down its tunnel,
@@ -543,6 +556,7 @@ impl RuntimeConnectionPool {
     /// WebSocket disconnect.
     pub fn remove_runtime(&mut self, runtime_id: &str) -> Option<DesktopRemoteClient> {
         self.release_loopback_port(runtime_id);
+        self.peer_pool.remove(runtime_id);
         self.remotes
             .remove(runtime_id)
             .and_then(|mut slot| slot.client.take())
@@ -551,6 +565,7 @@ impl RuntimeConnectionPool {
     /// Tears down every pooled connection, tunnel, keepalive, and task.
     pub fn shutdown_all(&mut self) -> Vec<DesktopRemoteClient> {
         self.allocated_loopback_ports.clear();
+        self.peer_pool.clear();
         let slots = std::mem::take(&mut self.remotes);
         slots
             .into_values()

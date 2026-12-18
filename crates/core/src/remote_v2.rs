@@ -838,6 +838,11 @@ pub const REMOTE_REPLAY_MAX_SESSIONS: usize = 16;
 /// The `ResyncRequired` reason for a replay the server cannot answer.
 pub const REMOTE_REPLAY_OUT_OF_RANGE: &str = "replay_out_of_range";
 
+/// The connection wants live `BotEvent` payloads over the `bot` domain event
+/// channel. Advertised by both client and gateway in hello capabilities so
+/// older builds never receive unexpected `bot` channel events.
+pub const REMOTE_CAPABILITY_BOT_EVENTS_V1: &str = "bot_events.v1";
+
 /// Most session ids one `sidebar` event names in each of its lists. A
 /// coalescing window that saw more sets `overflow` instead.
 pub const REMOTE_SIDEBAR_EVENT_MAX_IDS: usize = 32;

@@ -186,6 +186,9 @@ impl VibexUseResourceKind {
 /// service re-resolves and re-authorizes every reference on every call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VibexUseRef {
+    /// `None` targets the local authority (`vibex://<kind>/<id>`). `Some(id)`
+    /// targets a paired peer instance (`vibex://@<instance_id>/<kind>/<id>`).
+    pub instance_id: Option<String>,
     pub kind: VibexUseResourceKind,
     pub id: String,
 }
@@ -193,9 +196,47 @@ pub struct VibexUseRef {
 impl VibexUseRef {
     pub fn new(kind: VibexUseResourceKind, id: impl Into<String>) -> Self {
         Self {
+            instance_id: None,
             kind,
             id: id.into(),
         }
+    }
+
+    pub fn new_remote(
+        instance_id: impl Into<String>,
+        kind: VibexUseResourceKind,
+        id: impl Into<String>,
+    ) -> Self {
+        let raw = instance_id.into();
+        let normalized = crate::normalize_peer_instance_id(&raw).ok().flatten();
+        Self {
+            instance_id: normalized,
+            kind,
+            id: id.into(),
+        }
+    }
+
+    pub fn with_instance(mut self, instance_id: Option<String>) -> Self {
+        self.instance_id = instance_id
+            .as_deref()
+            .and_then(|raw| crate::normalize_peer_instance_id(raw).ok().flatten());
+        self
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.instance_id.is_some()
+    }
+
+    pub fn remote_session(instance_id: impl Into<String>, id: &VibexSessionId) -> Self {
+        Self::new_remote(instance_id, VibexUseResourceKind::Session, id.as_str())
+    }
+
+    pub fn remote_workspace(instance_id: impl Into<String>, id: &str) -> Self {
+        Self::new_remote(instance_id, VibexUseResourceKind::Workspace, id)
+    }
+
+    pub fn remote_runtime_option(instance_id: impl Into<String>, id: &str) -> Self {
+        Self::new_remote(instance_id, VibexUseResourceKind::RuntimeOption, id)
     }
 
     pub fn session(id: &VibexSessionId) -> Self {
@@ -250,30 +291,47 @@ impl VibexUseRef {
         Self::new(VibexUseResourceKind::Catalog, revision.to_string())
     }
 
-    /// Parses `vibex://<kind>/<id>` and the compact `<kind>:<id>` spelling.
+    /// Parses `vibex://<kind>/<id>`, `vibex://@<instance_id>/<kind>/<id>`, and
+    /// the compact `vibex:<kind>/<id>` spelling.
     pub fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
         let rest = value
             .strip_prefix("vibex://")
             .or_else(|| value.strip_prefix("vibex:"))?;
-        let (kind, id) = rest.split_once('/')?;
+        let (instance_id, kind_and_id) = if let Some(after_at) = rest.strip_prefix('@') {
+            let (raw_instance, tail) = after_at.split_once('/')?;
+            let normalized = crate::normalize_peer_instance_id(raw_instance).ok()?;
+            (normalized, tail)
+        } else {
+            (None, rest)
+        };
+        let (kind, id) = kind_and_id.split_once('/')?;
         let kind = VibexUseResourceKind::parse(kind)?;
         let id = id.trim();
         if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
             return None;
         }
         Some(Self {
+            instance_id,
             kind,
             id: id.to_string(),
         })
     }
 
     pub fn as_uri(&self) -> String {
-        format!(
-            "{VIBEX_USE_REF_SCHEME}://{}/{}",
-            self.kind.as_str(),
-            self.id
-        )
+        if let Some(instance_id) = self.instance_id.as_deref() {
+            format!(
+                "{VIBEX_USE_REF_SCHEME}://@{instance_id}/{}/{}",
+                self.kind.as_str(),
+                self.id
+            )
+        } else {
+            format!(
+                "{VIBEX_USE_REF_SCHEME}://{}/{}",
+                self.kind.as_str(),
+                self.id
+            )
+        }
     }
 
     pub fn execution_id(&self) -> Option<VibexExecutionId> {
@@ -1730,6 +1788,11 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "type": "boolean",
                     "description": "Also report targets that cannot start right now, with reasons."
                 },
+                "includeRemote": {
+                    "type": "boolean",
+                    "description": "Include authorized remote peer Vibex instances (defaults to true for Bots holding remote grants)."
+                },
+                "instanceId": string("Optional peer instance id to filter remote discovery to a single instance."),
                 "cursor": string("Paging cursor returned by a previous call."),
                 "maxItems": { "type": "integer", "minimum": 1, "maximum": 200 }
             }
@@ -1794,9 +1857,10 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             "type": "object",
             "properties": {
                 "idempotencyKey": string("Stable key; retrying the same request reuses it."),
-                "selectionRef": string("vibex://runtime-option/... from vibex_discover."),
+                "instanceId": string("Optional peer instance id when creating a session on an authorized remote Vibex instance."),
+                "selectionRef": string("vibex://runtime-option/... or vibex://@<instance_id>/runtime-option/... from vibex_discover."),
                 "catalogRevision": { "type": "integer" },
-                "workspaceRef": string("vibex://workspace/... from vibex_discover."),
+                "workspaceRef": string("vibex://workspace/... or vibex://@<instance_id>/workspace/... from vibex_discover."),
                 "workspaceMode": {
                     "type": "string",
                     "enum": ["auto", "worktree", "checkout"],
@@ -1843,7 +1907,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "target": {
                     "type": "object",
                     "properties": {
-                        "selectionRef": string("vibex://runtime-option/... from vibex_discover."),
+                        "selectionRef": string("vibex://runtime-option/... or vibex://@<instance_id>/runtime-option/... from vibex_discover."),
                         "catalogRevision": { "type": "integer" },
                         "agentId": string("Only when no selectionRef is given."),
                         "providerProfileId": { "type": "string" },
@@ -1859,13 +1923,14 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "type": "object",
                     "properties": {
                         "kind": { "type": "string", "enum": ["new", "existing"] },
-                        "workspaceRef": string("vibex://workspace/... for a new session."),
+                        "instanceId": string("Optional peer instance id when delegating onto an authorized remote Vibex instance."),
+                        "workspaceRef": string("vibex://workspace/... or vibex://@<instance_id>/workspace/... for a new session."),
                         "workspaceMode": {
                             "type": "string",
                             "enum": ["auto", "worktree", "checkout"],
                             "description": "For Bot-created project sessions: auto (default) isolates Git repositories in a fresh worktree; worktree requires a Git worktree; checkout opens directly on the target checkout."
                         },
-                        "sessionRef": string("vibex://session/... for an existing session."),
+                        "sessionRef": string("vibex://session/... or vibex://@<instance_id>/session/... for an existing session."),
                         "title": { "type": "string" }
                     },
                     "required": ["kind"]
@@ -3702,6 +3767,8 @@ pub struct DiscoverResponse {
     pub workspaces: Vec<VibexUseWorkspaceOption>,
     #[serde(default)]
     pub groups: Vec<VibexUseGroupSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_instances: Vec<crate::VibexUseRemoteInstanceSummary>,
     /// Stable guidance for the model. It is documentation, not a policy engine.
     #[serde(default)]
     pub guidance: Vec<String>,
@@ -4592,5 +4659,29 @@ mod tests {
         assert!(ExecutionOutcome::Completed.is_settled());
         assert!(!ExecutionOutcome::Running.is_settled());
         assert_ne!(ExecutionOutcome::ActionsOnly, ExecutionOutcome::Completed);
+    }
+
+    #[test]
+    fn remote_reference_round_trips_and_normalizes_local() {
+        let local = VibexUseRef::parse("vibex://session/sess_1").expect("parse local");
+        assert_eq!(local.instance_id, None);
+        assert!(!local.is_remote());
+        assert_eq!(local.as_uri(), "vibex://session/sess_1");
+
+        let explicit_local =
+            VibexUseRef::parse("vibex://@local/session/sess_1").expect("parse @local");
+        assert_eq!(explicit_local.instance_id, None);
+        assert_eq!(explicit_local.as_uri(), "vibex://session/sess_1");
+
+        let remote =
+            VibexUseRef::parse("vibex://@gpu-box-01/workspace/ws_42").expect("parse remote");
+        assert_eq!(remote.instance_id.as_deref(), Some("gpu-box-01"));
+        assert!(remote.is_remote());
+        assert_eq!(remote.kind, VibexUseResourceKind::Workspace);
+        assert_eq!(remote.id, "ws_42");
+        assert_eq!(remote.as_uri(), "vibex://@gpu-box-01/workspace/ws_42");
+
+        assert!(VibexUseRef::parse("vibex://@/workspace/ws_42").is_none());
+        assert!(VibexUseRef::parse("vibex://@bad host/workspace/ws_42").is_none());
     }
 }

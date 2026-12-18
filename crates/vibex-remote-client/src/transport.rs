@@ -376,6 +376,8 @@ impl RemoteClientConfig {
             // `sidebar` events name the catalogue revision behind them, so a
             // client already holding it skips the read (see `catalog.rs`).
             vibex_core::REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string(),
+            // Opt in to live `BotEvent` push frames on the `"bot"` channel.
+            vibex_core::REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
         ];
         for cap in extra_client_capabilities()
             .into_iter()
@@ -1507,6 +1509,12 @@ pub trait RemoteTransport: BackendBound {
     ) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
         self.next_binary_event()
     }
+    /// Dedicated Bot event stream (`channel = "bot"`). Kept separate from
+    /// `next_domain_event` so the main shell event subscription and a Bot
+    /// event subscription never steal each other's frames.
+    fn next_bot_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+        Box::pin(async { Ok(None) })
+    }
     fn heartbeat(&self) -> BackendFuture<'_, ()>;
     /// Runs a liveness heartbeat with a caller-specified timeout (used for
     /// fast foreground resume probes without shortening periodic idle budgets).
@@ -1744,6 +1752,8 @@ struct TransportInner {
     event_waiters: Shared<Mutex<VecDeque<oneshot::Sender<Option<RemoteTransportEvent>>>>>,
     binary_events: Shared<Mutex<VecDeque<RemoteTransportEvent>>>,
     binary_event_waiters: Shared<Mutex<VecDeque<BinaryEventWaiter>>>,
+    bot_events: Shared<Mutex<VecDeque<RemoteTransportEvent>>>,
+    bot_event_waiters: Shared<Mutex<VecDeque<oneshot::Sender<Option<RemoteTransportEvent>>>>>,
     device_rpc_handler: Shared<Mutex<Option<DeviceRpcHandler>>>,
     phone_frame_ack_handler: Shared<Mutex<Option<PhoneFrameAckHandler>>>,
     state: Shared<Mutex<RemoteConnectionSnapshot>>,
@@ -1864,6 +1874,7 @@ impl TransportInner {
             "automation",
         ]);
         sync.register_ephemeral_domain("agent_notification");
+        sync.register_ephemeral_domain("bot");
         Self {
             writer: Shared::new(AsyncMutex::new(None)),
             pending: Shared::new(Mutex::new(BTreeMap::new())),
@@ -1873,6 +1884,8 @@ impl TransportInner {
             event_waiters: Shared::new(Mutex::new(VecDeque::new())),
             binary_events: Shared::new(Mutex::new(VecDeque::new())),
             binary_event_waiters: Shared::new(Mutex::new(VecDeque::new())),
+            bot_events: Shared::new(Mutex::new(VecDeque::new())),
+            bot_event_waiters: Shared::new(Mutex::new(VecDeque::new())),
             device_rpc_handler: Shared::new(Mutex::new(None)),
             phone_frame_ack_handler: Shared::new(Mutex::new(None)),
             state: Shared::new(Mutex::new(RemoteConnectionSnapshot::default())),
@@ -2494,6 +2507,7 @@ impl DirectWebSocketTransport {
         if let Ok(mut sync) = self.inner.sync.lock() {
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
+            sync.rewind_connection_channel("bot");
         }
         let replay = self.inner.replay_request(&server_info);
         let subscription = self
@@ -2511,6 +2525,7 @@ impl DirectWebSocketTransport {
                     "runtime".to_string(),
                     "scheduled".to_string(),
                     "automation".to_string(),
+                    "bot".to_string(),
                 ],
                 session_ids: None,
                 cursors,
@@ -2890,6 +2905,42 @@ impl DirectWebSocketTransport {
             BackendError::offline(
                 "remote_socket_down",
                 "remote WebSocket closed while waiting for a binary event",
+            )
+        })
+    }
+
+    async fn next_bot_event_inner(&self) -> BackendResult<Option<RemoteTransportEvent>> {
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut events = self.inner.bot_events.lock().map_err(|_| {
+                BackendError::failed(
+                    "remote_bot_queue_poisoned",
+                    "remote bot event queue is unavailable",
+                )
+            })?;
+            if let Some(event) = events.pop_front() {
+                return Ok(Some(event));
+            }
+            let mut waiters = self.inner.bot_event_waiters.lock().map_err(|_| {
+                BackendError::failed(
+                    "remote_bot_queue_poisoned",
+                    "remote bot event queue is unavailable",
+                )
+            })?;
+            if matches!(
+                self.state().state,
+                RemoteConnectionState::Offline
+                    | RemoteConnectionState::Revoked
+                    | RemoteConnectionState::Incompatible
+            ) {
+                return Ok(None);
+            }
+            waiters.push_back(sender);
+        }
+        receiver.await.map_err(|_| {
+            BackendError::offline(
+                "remote_socket_down",
+                "remote WebSocket closed while waiting for a bot event",
             )
         })
     }
@@ -3357,6 +3408,7 @@ impl RelayE2eeTransport {
         if let Ok(mut sync) = self.inner.sync.lock() {
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
+            sync.rewind_connection_channel("bot");
         }
         let replay = self.inner.replay_request(&server_info);
         let subscription = self
@@ -3374,6 +3426,7 @@ impl RelayE2eeTransport {
                     "runtime".to_string(),
                     "scheduled".to_string(),
                     "automation".to_string(),
+                    "bot".to_string(),
                 ],
                 session_ids: None,
                 cursors,
@@ -3671,6 +3724,10 @@ impl RemoteTransport for DirectWebSocketTransport {
         stream_id: Option<String>,
     ) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
         Box::pin(async move { self.next_binary_event_inner(stream_id).await })
+    }
+
+    fn next_bot_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+        Box::pin(async move { self.next_bot_event_inner().await })
     }
 
     fn heartbeat(&self) -> BackendFuture<'_, ()> {
@@ -4069,6 +4126,14 @@ impl RemoteTransport for RelayE2eeTransport {
             inner: self.inner.clone(),
         };
         Box::pin(async move { direct.next_binary_event_inner(stream_id).await })
+    }
+
+    fn next_bot_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+        let direct = DirectWebSocketTransport {
+            config: self.config.remote.clone(),
+            inner: self.inner.clone(),
+        };
+        Box::pin(async move { direct.next_bot_event_inner().await })
     }
 
     fn heartbeat(&self) -> BackendFuture<'_, ()> {
@@ -5573,6 +5638,9 @@ async fn install_socket<R>(
     if let Ok(mut events) = inner.binary_events.lock() {
         events.clear();
     }
+    if let Ok(mut events) = inner.bot_events.lock() {
+        events.clear();
+    }
     spawn_dispatcher(inner.clone(), reader, generation);
 }
 
@@ -5769,11 +5837,54 @@ fn dispatch_binary(inner: &Shared<TransportInner>, bytes: &[u8]) {
 fn push_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent) {
     match event {
         RemoteTransportEvent::Binary(_) => push_binary_event(inner, event),
+        RemoteTransportEvent::Event(ref inbound) if inbound.event.channel == "bot" => {
+            push_bot_event(inner, event);
+        }
         RemoteTransportEvent::Closed => {
             push_domain_event(inner, RemoteTransportEvent::Closed);
             push_binary_event(inner, RemoteTransportEvent::Closed);
+            push_bot_event(inner, RemoteTransportEvent::Closed);
         }
         event => push_domain_event(inner, event),
+    }
+}
+
+fn push_bot_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent) {
+    if let Ok(mut queue) = inner.bot_events.lock()
+        && let Ok(mut waiters) = inner.bot_event_waiters.lock()
+    {
+        if matches!(
+            event,
+            RemoteTransportEvent::Control(RemoteControlMessageV2::Close(_))
+                | RemoteTransportEvent::Closed
+        ) {
+            queue.clear();
+            let mut delivered = false;
+            for waiter in waiters.drain(..) {
+                if waiter.send(Some(event.clone())).is_ok() {
+                    delivered = true;
+                }
+            }
+            if !delivered {
+                queue.push_back(event);
+            }
+            return;
+        }
+        if !waiters.is_empty() {
+            let mut delivered = false;
+            for waiter in waiters.drain(..) {
+                if waiter.send(Some(event.clone())).is_ok() {
+                    delivered = true;
+                }
+            }
+            if delivered {
+                return;
+            }
+        }
+        if queue.len() >= inner.event_queue_capacity {
+            queue.pop_front();
+        }
+        queue.push_back(event);
     }
 }
 
@@ -6092,6 +6203,17 @@ fn mark_disconnected(inner: &Shared<TransportInner>) {
             let _ = waiter.sender.send(Some(RemoteTransportEvent::Closed));
         }
         if queue.len() >= inner.binary_queue_capacity {
+            queue.pop_front();
+        }
+        queue.push_back(RemoteTransportEvent::Closed);
+    }
+    if let Ok(mut queue) = inner.bot_events.lock()
+        && let Ok(mut waiters) = inner.bot_event_waiters.lock()
+    {
+        for sender in waiters.drain(..) {
+            let _ = sender.send(Some(RemoteTransportEvent::Closed));
+        }
+        if queue.len() >= inner.event_queue_capacity {
             queue.pop_front();
         }
         queue.push_back(RemoteTransportEvent::Closed);
@@ -7271,6 +7393,23 @@ impl RemoteTransport for AutoRemoteTransport {
         Box::pin(async move {
             let selected = self.selected_for_operation().await?;
             let result = selected.next_binary_event_for(stream_id).await;
+            match &result {
+                Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
+                    self.schedule_reselection(false)
+                }
+                Err(error) if error.kind == BackendErrorKind::Offline => {
+                    self.schedule_reselection(false)
+                }
+                _ => {}
+            }
+            result
+        })
+    }
+
+    fn next_bot_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+        Box::pin(async move {
+            let selected = self.selected_for_operation().await?;
+            let result = selected.next_bot_event().await;
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
                     self.schedule_reselection(false)

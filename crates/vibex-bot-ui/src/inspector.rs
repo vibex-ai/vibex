@@ -10,9 +10,9 @@ use vibex_core::{
     AgentSessionState, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
     BotExecutionPolicy, BotExpressionState, BotId, BotItemFilter, BotItemStatus,
     BotManagedSessionOrigin, BotManagedSessionState, BotMemoryScope, BotPeerMessageKind,
-    BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotStatusSnapshot,
-    BotSuggestionStatus, BotWaitKind, ScheduledTaskStatus, WorkspaceMode, default_bot_silhouette,
-    unix_timestamp_ms,
+    BotRemoteDelegationStatus, BotRemoteGrantKind, BotReplyStyle, BotRoomRecord, BotRoomReplyMode,
+    BotSilhouetteSpec, BotStatusSnapshot, BotSuggestionStatus, BotWaitKind, ScheduledTaskStatus,
+    WorkspaceMode, default_bot_silhouette, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
 
@@ -3548,7 +3548,223 @@ fn render_bot_computer_tab(
         container = container.child(workers_card);
     }
 
+    if !snap.remote_delegations.is_empty() {
+        let mut remote_workers_card = card_box(theme).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_header(
+                    locale.tr("Remote Workers", "远程 Worker", "遠端 Worker"),
+                    theme,
+                ))
+                .child(badge_pill(
+                    &snap.remote_delegations.len().to_string(),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                )),
+        );
+        for deleg in &snap.remote_delegations {
+            let instance_label = deleg
+                .instance_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&deleg.instance_id);
+            let (status_label, status_bg, status_fg, dot_color, pulse) = match deleg.status {
+                BotRemoteDelegationStatus::Dispatching => (
+                    locale.tr("Dispatching", "派发中", "派發中"),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                    theme.fg_muted,
+                    true,
+                ),
+                BotRemoteDelegationStatus::Running => (
+                    locale.tr("Running", "运行中", "執行中"),
+                    with_alpha(theme.success, 0.14),
+                    theme.success,
+                    theme.success,
+                    true,
+                ),
+                BotRemoteDelegationStatus::BlockedApproval => (
+                    locale.tr("Needs approval", "待审批", "待審批"),
+                    with_alpha(theme.warning, 0.14),
+                    theme.warning,
+                    theme.warning,
+                    true,
+                ),
+                BotRemoteDelegationStatus::Disconnected => (
+                    locale.tr("Disconnected", "已断连", "已斷線"),
+                    with_alpha(theme.warning, 0.14),
+                    theme.warning,
+                    theme.warning,
+                    false,
+                ),
+                BotRemoteDelegationStatus::Completed => (
+                    locale.tr("Completed", "已完成", "已完成"),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                    theme.success,
+                    false,
+                ),
+                BotRemoteDelegationStatus::Failed => (
+                    locale.tr("Failed", "失败", "失敗"),
+                    with_alpha(theme.danger, 0.14),
+                    theme.danger,
+                    theme.danger,
+                    false,
+                ),
+                BotRemoteDelegationStatus::Canceled => (
+                    locale.tr("Canceled", "已取消", "已取消"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                    theme.fg_muted,
+                    false,
+                ),
+            };
+            let mut dot = view().size(px(6.5)).rounded_full().bg(dot_color);
+            if pulse {
+                dot = dot.animate_pulse();
+            }
+            let title_text = deleg
+                .title
+                .clone()
+                .unwrap_or_else(|| locale.tr("Remote worker", "远程任务", "遠端任務").to_string());
+            remote_workers_card = remote_workers_card.child(
+                view()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_subtle)
+                    .gap(px(5.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(dot)
+                            .child(
+                                text(title_text)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(badge_pill(
+                                &format!("@{instance_label}"),
+                                theme.surface_card,
+                                theme.fg_secondary,
+                            ))
+                            .child(badge_pill(status_label, status_bg, status_fg)),
+                    ),
+            );
+        }
+        container = container.child(remote_workers_card);
+    }
+
     container = container.child(host_card).child(proj_card);
+
+    if !snap.peer_instances.is_empty() || !snap.remote_grants.is_empty() {
+        let mut remote_card = card_box(theme)
+            .child(section_header(
+                locale.tr("Remote Instances", "远程实例权限", "遠端實例權限"),
+                theme,
+            ))
+            .child(
+                text(locale.tr(
+                    "Allow this Bot to dispatch workers onto connected remote Vibex instances.",
+                    "允许此 Bot 向已连接的远程 Vibex 实例派发 Worker 执行任务。",
+                    "允許此 Bot 向已連線的遠端 Vibex 實例派發 Worker 執行任務。",
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            );
+        for peer in &snap.peer_instances {
+            let matching_grant = snap.remote_grants.iter().find(|g| {
+                g.bot_id == bot.id
+                    && g.instance_id == peer.instance_id
+                    && g.grant_kind == BotRemoteGrantKind::WorkspaceProject
+                    && g.target_id.is_none()
+            });
+            let granted = matching_grant.is_some();
+            let grant_id = matching_grant.map(|g| g.id.clone());
+            let b_peer = bridge.clone();
+            let bid = bot.id.clone();
+            let iid = peer.instance_id.clone();
+            let status_dot = view()
+                .size(px(6.5))
+                .rounded_full()
+                .bg(if peer.online {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                });
+            let status_label = if peer.online {
+                locale.tr("Online", "在线", "在線")
+            } else {
+                locale.tr("Offline", "离线", "離線")
+            };
+            remote_card = remote_card.child(
+                view()
+                    .w_full()
+                    .py(px(4.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(status_dot)
+                                    .child(
+                                        text(peer.display_name.clone())
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                text(format!("@{} · {}", peer.instance_id, status_label))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(toggle_switch(granted, theme.primary, theme, move || {
+                        b_peer.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
+                            bot_id: bid.clone(),
+                            instance_id: iid.clone(),
+                            grant_id: grant_id.clone(),
+                            grant: !granted,
+                        })
+                    })),
+            );
+        }
+        container = container.child(remote_card);
+    }
 
     if !snap.workspaces.is_empty() {
         let mut handover_card = card_box(theme)

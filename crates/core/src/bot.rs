@@ -1255,6 +1255,10 @@ pub struct BotNeedsYouEntry {
     pub title: String,
     pub detail: String,
     pub approval_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_instance_label: Option<String>,
     pub unread: bool,
     pub created_at_ms: i64,
 }
@@ -2351,6 +2355,37 @@ pub enum RemoteBotAction {
         #[serde(default)]
         apply_immediately: bool,
     },
+    ListPeerInstances,
+    UpsertPeerInstance(crate::UpsertPeerInstanceRequest),
+    RemovePeerInstance {
+        instance_id: String,
+    },
+    ListRemoteGrants {
+        bot_id: BotId,
+    },
+    SetRemoteGrant(crate::SetBotRemoteGrantRequest),
+    RemoveRemoteGrant {
+        grant_id: String,
+    },
+    ListRemoteDelegations {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        include_terminal: bool,
+    },
+    ResolveRemoteApproval {
+        local_approval_id: String,
+        response: crate::PermissionResponseKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    ReadRemoteDelegationTimeline {
+        delegation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_sequence: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 impl RemoteBotAction {
@@ -2375,6 +2410,10 @@ impl RemoteBotAction {
                 | Self::ListBotRooms
                 | Self::ListBotRoomMessages { .. }
                 | Self::ListBotRoutines { .. }
+                | Self::ListPeerInstances
+                | Self::ListRemoteGrants { .. }
+                | Self::ListRemoteDelegations { .. }
+                | Self::ReadRemoteDelegationTimeline { .. }
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..

@@ -13630,6 +13630,8 @@ mod tests {
             title: "Cancel stuck CI run #99".to_string(),
             detail: "[Cancel CI Run] Running for 110m".to_string(),
             approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
             unread: true,
             created_at_ms: 100,
         }];
