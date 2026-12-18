@@ -10,8 +10,9 @@ use vibex_core::{
     ToolCallStatus, VibexError, VibexResult, VibexSessionId,
 };
 use vibex_db::{
-    ContextBridgePrepareRequest, ContextBridgeRecord, ContextBridgeRepository, DbConnection,
-    RuntimeBindingRepository, TimelineRepository, apply_migrations, open_database,
+    BotSessionRepository, ContextBridgePrepareRequest, ContextBridgeRecord,
+    ContextBridgeRepository, DbConnection, RuntimeBindingRepository, TimelineRepository,
+    apply_migrations, open_database,
 };
 
 pub const CONTEXT_BRIDGE_VERSION: i64 = 1;
@@ -143,6 +144,14 @@ impl ContextBridgeService {
             self.verify_record(&conn, &existing, target_binding)?;
             return Ok(Some(existing));
         }
+        let reset_state =
+            BotSessionRepository::get_context_reset_state(&conn, &target_binding.session_id)?;
+        if matches!(reset_state, Some((Some(_), _))) {
+            // A pending Bot direct-chat context reset must start the fresh
+            // provider session cleanly without re-injecting prior conversation history.
+            return Ok(None);
+        }
+        let reset_floor = reset_state.map(|(_, floor)| floor.max(0)).unwrap_or(0);
         let prepare_sequence =
             TimelineRepository::latest_sequence(&conn, &target_binding.session_id)?;
         if prepare_sequence < target_binding.last_context_sequence {
@@ -151,7 +160,7 @@ impl ContextBridgeService {
                 "context bridge target cursor is ahead of the logical session timeline",
             ));
         }
-        if prepare_sequence == target_binding.last_context_sequence {
+        if prepare_sequence <= target_binding.last_context_sequence.max(reset_floor) {
             return Ok(None);
         }
         let built = self.build_window(
@@ -279,10 +288,13 @@ impl ContextBridgeService {
         from_summary_sequence: i64,
         prepare_sequence: i64,
     ) -> VibexResult<BuiltContextBridge> {
+        let reset_floor = BotSessionRepository::get_context_reset_state(conn, session_id)?
+            .map(|(_, floor)| floor.max(0))
+            .unwrap_or(0);
         let items = TimelineRepository::fetch_range(
             conn,
             session_id,
-            from_context_sequence.saturating_add(1),
+            from_context_sequence.max(reset_floor).saturating_add(1),
             prepare_sequence,
         )?;
         let (projection, summary_sequence) = build_projection(
@@ -1014,5 +1026,195 @@ mod tests {
             build_projection(&items, 0, 0, 1).unwrap().0
                 == build_projection(&items, 0, 0, 1).unwrap().0
         );
+    }
+
+    #[test]
+    fn pending_bot_reset_skips_bridge_and_post_reset_floor_excludes_pre_reset_history() {
+        use vibex_core::{
+            AcpAdapterId, AgentAuthContextId, AgentId, AgentSession, AgentSessionSafety,
+            AgentSessionState, BotAutonomyPreset, BotAvatar, BotExecutionPolicy, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle, BotSessionKind,
+            BotSessionLink, NativeStateHomeId, RuntimeAuthSource, SessionRuntimeConfigState,
+            SessionToolSettings, SessionTransport, TransportKind, WorkspaceMode, unix_timestamp_ms,
+        };
+        use vibex_db::{BotRepository, SessionRepository, WorkspaceRepository};
+
+        let root = std::env::temp_dir().join(format!(
+            "vibex-context-bridge-bot-reset-{}",
+            VibexSessionId::new().as_str()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("vibex.db");
+        let service = ContextBridgeService::new(&db_path).unwrap();
+        let mut conn = open_database(&db_path).unwrap();
+        let now = unix_timestamp_ms();
+
+        let (project, ws) =
+            WorkspaceRepository::ensure(&conn, &root, WorkspaceMode::CurrentCheckout).unwrap();
+
+        let session_id = VibexSessionId::new();
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "bridge-reset-bot".to_string(),
+            name: "Bridge Reset Bot".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::Concise,
+            soul: "# Soul".to_string(),
+            soul_sha256: "sha".to_string(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::Cautious,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: ws.id.clone(),
+            home_session_id: Some(session_id.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+        };
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let claude_agent_id = AgentId::parse("claude").unwrap();
+        SessionRepository::insert(
+            &conn,
+            &AgentSession {
+                id: session_id.clone(),
+                project_id: project.id.clone(),
+                workspace_id: ws.id.clone(),
+                workspace_root: ws.root_path.clone(),
+                workspace_mode: ws.mode,
+                agent_id: claude_agent_id.clone(),
+                title: "Home".to_string(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                transport: SessionTransport::Acp,
+                terminal: None,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: session_id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        // Pre-reset timeline messages.
+        let pre_user = TimelineRepository::append(
+            &mut conn,
+            &session_id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "OLD_SECRET_BEFORE_RESET".to_string(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        let pre_agent = TimelineRepository::append(
+            &mut conn,
+            &session_id,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "OLD_REPLY_BEFORE_RESET".to_string(),
+                is_final: true,
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+
+        let target_binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session_id.clone(),
+            agent_id: claude_agent_id,
+            transport_kind: TransportKind::Acp,
+            auth_source: RuntimeAuthSource::agent_account(AgentAuthContextId::new()),
+            auth_source_revision: 1,
+            adapter_id: AcpAdapterId::parse("claude-code").unwrap(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "compat".to_string(),
+            native_session_id: Some("native-fresh".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "fp".to_string(),
+            session_runtime_config_state: SessionRuntimeConfigState::default(),
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: CONTEXT_BRIDGE_VERSION,
+            activation_generation: 1,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        // 1. While pending reset is set, prepare_for_switch returns Ok(None) (no bridge).
+        BotSessionRepository::set_pending_context_reset(&conn, &bot.id, &session_id, now).unwrap();
+        let skipped = service
+            .prepare_for_switch(&RuntimeSwitchId::new(), &target_binding)
+            .unwrap();
+        assert!(skipped.is_none());
+
+        // 2. Consume reset at pre_agent.sequence; before any new message arrives, still no bridge.
+        BotSessionRepository::consume_pending_context_reset(&conn, &session_id, pre_agent.sequence)
+            .unwrap();
+        assert!(pre_user.sequence < pre_agent.sequence);
+        let empty_after_reset = service
+            .prepare_for_switch(&RuntimeSwitchId::new(), &target_binding)
+            .unwrap();
+        assert!(empty_after_reset.is_none());
+
+        // 3. After a post-reset message is appended, build_window includes ONLY post-reset text.
+        let post_user = TimelineRepository::append(
+            &mut conn,
+            &session_id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "FRESH_POST_RESET_TOPIC".to_string(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        let built = service
+            .build_window(&conn, &session_id, 0, 0, post_user.sequence)
+            .unwrap();
+        let rendered = render_prompt_prefix(&built.projection).unwrap();
+        assert!(rendered.contains("FRESH_POST_RESET_TOPIC"));
+        assert!(!rendered.contains("OLD_SECRET_BEFORE_RESET"));
+        assert!(!rendered.contains("OLD_REPLY_BEFORE_RESET"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

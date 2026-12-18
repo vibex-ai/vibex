@@ -9820,6 +9820,22 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         })
     }
 
+    fn request_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RequestDirectContextReset { bot_id, session_id })
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelDirectContextReset { bot_id, session_id })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,

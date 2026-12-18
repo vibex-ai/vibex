@@ -957,6 +957,18 @@ pub struct BotHomeSessionSummary {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_context_reset_at_ms: Option<i64>,
+}
+
+/// Persisted lazy context-reset state for a Bot direct chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDirectContextResetState {
+    pub bot_id: BotId,
+    pub session_id: VibexSessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_at_ms: Option<i64>,
 }
 
 fn default_bot_home_session_state() -> AgentSessionState {
@@ -2034,6 +2046,7 @@ pub enum BotTimelineEventKind {
     CreatedRoutine,
     RunningRoutine,
     UpdatedAvatar,
+    ContextReset,
 }
 
 /// Structured JSON payload carried by `SystemNoticePayload.message` when the
@@ -2186,6 +2199,14 @@ pub enum RemoteBotAction {
         source_session_id: VibexSessionId,
         question: String,
         answer: String,
+    },
+    RequestDirectContextReset {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    CancelDirectContextReset {
+        bot_id: BotId,
+        session_id: VibexSessionId,
     },
     ListBotSessions {
         bot_id: BotId,
@@ -2639,6 +2660,29 @@ mod tests {
             }
             .is_mutation()
         );
+        assert!(
+            RemoteBotAction::RequestDirectContextReset {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::CancelDirectContextReset {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+            }
+            .is_mutation()
+        );
+
+        let reset_state = BotDirectContextResetState {
+            bot_id: b1.clone(),
+            session_id: sid.clone(),
+            pending_at_ms: Some(1_500),
+        };
+        let decoded_reset_state: BotDirectContextResetState =
+            serde_json::from_str(&serde_json::to_string(&reset_state).unwrap()).unwrap();
+        assert_eq!(decoded_reset_state, reset_state);
 
         let summary = BotHomeSessionSummary {
             bot_id: b1.clone(),
@@ -2653,6 +2697,7 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
             archived_at_ms: None,
+            pending_context_reset_at_ms: Some(2_500),
         };
         let decoded_summary: BotHomeSessionSummary =
             serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
@@ -2673,6 +2718,7 @@ mod tests {
         assert_eq!(legacy_decoded.unread_count, 0);
         assert_eq!(legacy_decoded.pending_attention_count, 0);
         assert_eq!(legacy_decoded.archived_at_ms, None);
+        assert_eq!(legacy_decoded.pending_context_reset_at_ms, None);
     }
 
     #[test]

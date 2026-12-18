@@ -1359,6 +1359,7 @@ fn render_bot_topic_sublist(
             message_count: 0,
             preview: None,
             archived_at_ms: None,
+            pending_context_reset_at_ms: None,
         });
 
     let mut list = view()
@@ -4532,6 +4533,7 @@ mod tests {
             message_count: 0,
             preview: None,
             archived_at_ms,
+            pending_context_reset_at_ms: None,
         }
     }
 

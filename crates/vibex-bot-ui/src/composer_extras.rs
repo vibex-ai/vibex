@@ -53,6 +53,7 @@ pub enum BotMentionCandidate {
 pub enum BotSlashCommandKind {
     Btw,
     NewChat,
+    Reset,
     Soul,
     Memory,
     TogglePause,
@@ -280,6 +281,18 @@ pub fn filter_slash_commands(
                 "開啟新的並行直接話題，其餘話題保持活躍",
             ),
         });
+        if !is_generating {
+            items.push(BotSlashCommandItem {
+                kind: BotSlashCommandKind::Reset,
+                command: "/reset",
+                label: locale.tr("Reset context", "重置上下文", "重設上下文"),
+                description: locale.tr(
+                    "Start a fresh session on your next message (keeps history and memory)",
+                    "下条消息起使用全新上下文（保留聊天记录与记忆）",
+                    "下則訊息起使用全新上下文（保留聊天紀錄與記憶）",
+                ),
+            });
+        }
         items.push(BotSlashCommandItem {
             kind: BotSlashCommandKind::Soul,
             command: "/soul",
@@ -1212,5 +1225,49 @@ mod tests {
         let hits = filter_mention_candidates(&snap, None, "login");
         assert_eq!(hits.len(), 1);
         assert!(matches!(hits[0], BotMentionCandidate::Session { .. }));
+    }
+
+    #[test]
+    fn filter_slash_commands_shows_reset_only_in_idle_direct_chats() {
+        let idle_direct = filter_slash_commands(true, false, false, "", BotSpaceLocale::En);
+        assert!(
+            idle_direct
+                .iter()
+                .any(|item| item.kind == BotSlashCommandKind::Reset && item.command == "/reset"),
+            "idle direct chat should expose /reset"
+        );
+        let filtered_zh = filter_slash_commands(true, false, false, "res", BotSpaceLocale::ZhCn);
+        assert_eq!(filtered_zh.len(), 1);
+        assert_eq!(filtered_zh[0].kind, BotSlashCommandKind::Reset);
+        assert_eq!(filtered_zh[0].label, "重置上下文");
+
+        let busy_direct = filter_slash_commands(true, false, true, "", BotSpaceLocale::En);
+        assert!(
+            !busy_direct
+                .iter()
+                .any(|item| item.kind == BotSlashCommandKind::Reset),
+            "generating direct chat must hide /reset"
+        );
+        assert!(
+            busy_direct
+                .iter()
+                .any(|item| item.kind == BotSlashCommandKind::Stop),
+            "generating direct chat should still expose /stop"
+        );
+
+        let idle_room = filter_slash_commands(false, false, false, "", BotSpaceLocale::En);
+        assert!(
+            !idle_room
+                .iter()
+                .any(|item| item.kind == BotSlashCommandKind::Reset),
+            "group room must not expose /reset"
+        );
+        let busy_room = filter_slash_commands(false, false, true, "", BotSpaceLocale::En);
+        assert!(
+            !busy_room
+                .iter()
+                .any(|item| item.kind == BotSlashCommandKind::Reset),
+            "generating group room must not expose /reset"
+        );
     }
 }

@@ -491,6 +491,16 @@ impl MessageSubmissionCoordinator {
         self.wait_for_submission(&submission_id).await
     }
 
+    pub async fn submit_with_policy(
+        self: &Arc<Self>,
+        request: SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let submission_id =
+            self.prepare_submission_with_policy(request, required_runtime_policy)?;
+        self.wait_for_submission(&submission_id).await
+    }
+
     /// Submits a message and returns as soon as the turn is durably admitted
     /// (its `UserMessage` item is persisted and the provider turn has started)
     /// or the submission reaches a terminal state (such as a pre-dispatch
@@ -514,7 +524,17 @@ impl MessageSubmissionCoordinator {
         self: &Arc<Self>,
         request: SendAgentMessageRequest,
     ) -> VibexResult<MessageSubmissionId> {
-        self.prepare_submission_inner(request, None)
+        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, None)
+    }
+
+    /// Persists a message with an explicit runtime switch policy before its
+    /// worker is allowed to dispatch it.
+    pub fn prepare_submission_with_policy(
+        self: &Arc<Self>,
+        request: SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+    ) -> VibexResult<MessageSubmissionId> {
+        self.prepare_submission_inner(request, required_runtime_policy, None)
     }
 
     /// Persists explicitly selected human mentions and their read grants in
@@ -535,12 +555,13 @@ impl MessageSubmissionCoordinator {
         {
             request.provenance = vibex_core::MessageProvenance::HumanInput;
         }
-        self.prepare_submission_inner(request, Some(granted_by))
+        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, Some(granted_by))
     }
 
     fn prepare_submission_inner(
         self: &Arc<Self>,
         mut request: SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
         granted_by: Option<&str>,
     ) -> VibexResult<MessageSubmissionId> {
         request.message_idempotency_key = request.message_idempotency_key.trim().to_string();
@@ -572,9 +593,12 @@ impl MessageSubmissionCoordinator {
                     &request,
                     granted_by,
                 )?,
-                None => {
-                    MessageSubmissionRepository::enqueue(&mut conn, proposed_id.clone(), &request)?
-                }
+                None => MessageSubmissionRepository::enqueue_with_policy(
+                    &mut conn,
+                    proposed_id.clone(),
+                    &request,
+                    required_runtime_policy,
+                )?,
             };
             let is_head_pre_dispatch = record.submission_id == proposed_id
                 && Self::is_head_pre_dispatch_submission(&conn, &record)?;
@@ -1083,6 +1107,11 @@ impl MessageSubmissionCoordinator {
                     if self.handle_terminal_switch(&current, switch_id)? {
                         return Ok(());
                     }
+                } else if state.pending_switch_id.is_some() {
+                    // Wait for an existing in-flight switch (such as deferred initial
+                    // materialization) to settle before requesting a fresh session.
+                    sleep(self.config.poll_interval).await;
+                    continue;
                 } else {
                     let result = self
                         .runtime_selection

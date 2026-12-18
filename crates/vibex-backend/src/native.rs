@@ -6546,6 +6546,36 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn request_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .request_direct_context_reset(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .cancel_direct_context_reset(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,

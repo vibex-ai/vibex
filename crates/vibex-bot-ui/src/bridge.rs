@@ -742,6 +742,53 @@ impl BotSpaceSnapshot {
         matches!(status.expression, BotExpressionState::Working) && status.active_workers.is_empty()
     }
 
+    /// Returns the persisted pending lazy context-reset timestamp (if any) for
+    /// the given direct topic session (or the active direct topic for `bot_id`).
+    pub fn pending_context_reset_at_ms_for(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+    ) -> Option<i64> {
+        let target_sid = session_id
+            .cloned()
+            .or_else(|| self.active_session_id_for(bot_id))?;
+        self.topics_for_bot(bot_id)
+            .iter()
+            .find(|topic| topic.session_id == target_sid)
+            .and_then(|topic| topic.pending_context_reset_at_ms)
+    }
+
+    /// Returns true when the direct topic session has an active turn
+    /// (`Initializing`, `Running`, `NeedsInput`, or in-flight send) and must be
+    /// stopped before `/reset` can be requested.
+    pub fn is_direct_session_busy_for_reset(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+        status: &BotStatusSnapshot,
+    ) -> bool {
+        if self.is_direct_session_generating(bot_id, session_id, status) {
+            return true;
+        }
+        let target_sid = session_id
+            .cloned()
+            .or_else(|| self.active_session_id_for(bot_id));
+        if let Some(sid) = target_sid
+            && let Some(topic) = self
+                .topics_for_bot(bot_id)
+                .iter()
+                .find(|topic| topic.session_id == sid)
+        {
+            return matches!(
+                topic.state,
+                AgentSessionState::Initializing
+                    | AgentSessionState::Running
+                    | AgentSessionState::NeedsInput
+            );
+        }
+        false
+    }
+
     pub fn staged_attachments_for(&self, scope_key: &str) -> &[MessageAttachment] {
         self.composer_attachments
             .get(scope_key)
@@ -854,6 +901,17 @@ pub enum BotSpaceCommand {
     StopDirectBot {
         bot_id: BotId,
         session_id: Option<VibexSessionId>,
+    },
+    RequestDirectContextReset {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    CancelDirectContextReset {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    ShowActionError {
+        message: String,
     },
     StartFreshChat(BotId),
     SwitchHomeSession {
@@ -1454,6 +1512,7 @@ mod tests {
                     unread_count: 1,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -1468,12 +1527,21 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: Some(9_999),
                 },
             ],
         );
 
         assert_eq!(snap.active_session_id_for(&bot_id), Some(topic_sid.clone()));
         assert_eq!(snap.direct_scope_key_for(&bot_id), scoped);
+        assert_eq!(
+            snap.pending_context_reset_at_ms_for(&bot_id, Some(&topic_sid)),
+            Some(9_999)
+        );
+        assert_eq!(
+            snap.pending_context_reset_at_ms_for(&bot_id, Some(&main_sid)),
+            None
+        );
 
         let dummy_status = BotStatusSnapshot {
             bot: vibex_core::BotRecord {
@@ -1519,7 +1587,13 @@ mod tests {
         };
 
         assert!(snap.is_direct_session_generating(&bot_id, Some(&main_sid), &dummy_status));
+        assert!(snap.is_direct_session_busy_for_reset(&bot_id, Some(&main_sid), &dummy_status));
         assert!(!snap.is_direct_session_generating(&bot_id, Some(&topic_sid), &dummy_status));
+        assert!(!snap.is_direct_session_busy_for_reset(&bot_id, Some(&topic_sid), &dummy_status));
         assert!(!snap.is_direct_bot_generating(&bot_id, &dummy_status));
+
+        // NeedsInput must also block /reset even when not actively streaming.
+        snap.bot_topics.get_mut(&bot_id).unwrap()[1].state = AgentSessionState::NeedsInput;
+        assert!(snap.is_direct_session_busy_for_reset(&bot_id, Some(&topic_sid), &dummy_status));
     }
 }
