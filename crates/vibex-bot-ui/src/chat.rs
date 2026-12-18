@@ -1830,6 +1830,7 @@ fn render_bot_tool_activity_bar(
     locale: BotSpaceLocale,
     max_w: Length,
     tool_drawer_open: Signal<bool>,
+    on_open_drawer: impl Fn() + 'static,
     avatar_clock: AvatarLiveClock,
 ) -> AnyElement {
     let has_items = !activity.items.is_empty();
@@ -2063,7 +2064,13 @@ fn render_bot_tool_activity_bar(
     let pill: AnyElement = if has_items {
         button()
             .pointer_events(PointerEvents::Auto)
-            .on_press(move || tool_drawer_open.update(|v| *v = !*v))
+            .on_press(move || {
+                let next = !tool_drawer_open.get_untracked();
+                if next {
+                    on_open_drawer();
+                }
+                tool_drawer_open.set(next);
+            })
             .h(px(30.0))
             .pl(px(5.0))
             .pr(px(10.0))
@@ -7103,82 +7110,6 @@ pub fn render_direct_chat_stage(
         stack.into_element()
     });
 
-    // Independent fine-grained memo slot + non-squeezing floating overlay for the
-    // bottom-left mini-Bot activity pill and expandable drawer. Anchored directly
-    // above the measured composer bounds so toggling visibility or expanding the
-    // drawer never shrinks the `scroll()` viewport or pushes chat messages upward.
-    let direct_activity_pill_memo_sig = {
-        let bot_id = bot_id.clone();
-        computed(move || {
-            let theme = theme_memo.get();
-            snapshot.with(|snap| direct_activity_pill_memo(snap, &bot_id, theme))
-        })
-    };
-    {
-        let last_turn_key = stored(Option::<i64>::None);
-        effect(move || {
-            let next_key = direct_activity_pill_memo_sig
-                .with(|m| m.as_ref().map(|pill| pill.activity.turn_key));
-            let changed = last_turn_key.with(|slot| {
-                if *slot != next_key {
-                    *slot = next_key;
-                    true
-                } else {
-                    false
-                }
-            });
-            if changed && tool_drawer_open.get_untracked() {
-                tool_drawer_open.set(false);
-            }
-        });
-    }
-    let activity_drawer_escape_binding = when(
-        move || tool_drawer_open.get(),
-        move || {
-            on_key_with(
-                "escape",
-                KeyOptions {
-                    when: nsh_core::keymap::When::Always,
-                    over_focused: nsh_core::keymap::OverFocused::Always,
-                    ..Default::default()
-                },
-                move |_| {
-                    tool_drawer_open.set(false);
-                },
-            );
-            view()
-        },
-    );
-    let activity_pill_overlay = view()
-        .absolute()
-        .left(px(0.0))
-        .right(px(0.0))
-        .bottom(move || px(composer_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX))
-        .z_index(8)
-        .px(px(24.0))
-        .items_center()
-        .pointer_events(PointerEvents::None)
-        .child(activity_drawer_escape_binding)
-        .child(dynamic(move || {
-            let Some(memo) = direct_activity_pill_memo_sig.get() else {
-                return view().into_element();
-            };
-            let pal = bot_palette(memo.avatar.tile_color, memo.theme.dark);
-            render_bot_tool_activity_bar(
-                &memo.bot_id,
-                &memo.avatar,
-                memo.expression,
-                &memo.activity,
-                memo.is_working_indicator,
-                pal,
-                memo.theme,
-                memo.locale,
-                memo.content_max_w,
-                tool_drawer_open,
-                avatar_clock,
-            )
-        }));
-
     // Independent fine-grained memo slot for the pre-send queue tray so streaming
     // timeline/tool updates never unmount or rebuild its Send Now / Edit / Delete buttons.
     let composer_queue_tray_memo = {
@@ -7347,6 +7278,107 @@ pub fn render_direct_chat_stage(
             tool_drawer_open.set(false);
         }
     });
+
+    // Independent fine-grained memo slot + non-squeezing floating overlay for the
+    // bottom-left mini-Bot activity pill and expandable drawer. Anchored directly
+    // above the measured composer bounds so toggling visibility or expanding the
+    // drawer never shrinks the `scroll()` viewport or pushes chat messages upward.
+    let direct_activity_pill_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| direct_activity_pill_memo(snap, &bot_id, theme))
+        })
+    };
+    {
+        let last_turn_key = stored(Option::<i64>::None);
+        effect(move || {
+            let next_key = direct_activity_pill_memo_sig
+                .with(|m| m.as_ref().map(|pill| pill.activity.turn_key));
+            let changed = last_turn_key.with(|slot| {
+                if *slot != next_key {
+                    *slot = next_key;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed && tool_drawer_open.get_untracked() {
+                tool_drawer_open.set(false);
+            }
+        });
+    }
+    // Register Escape dismissal for the activity drawer ONLY when no higher-priority
+    // modal menu, composer popover, or inline edit owns Escape.
+    let activity_drawer_escape_binding = when(
+        move || {
+            tool_drawer_open.get()
+                && !runtime_menu_open.get()
+                && !quick_menu_open.get()
+                && active_popover_memo.with(|p| p.is_none())
+                && !history_menu_open.get()
+                && bubble_context_menu.with(|m| m.is_none())
+                && !renaming_topic.get()
+        },
+        move || {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !runtime_menu_open.get_untracked()
+                        && !quick_menu_open.get_untracked()
+                        && active_popover_memo.get_untracked().is_none()
+                        && !history_menu_open.get_untracked()
+                        && bubble_context_menu.with_untracked(|m| m.is_none())
+                        && !renaming_topic.get_untracked()
+                    {
+                        tool_drawer_open.set(false);
+                    }
+                },
+            );
+            view()
+        },
+    );
+    let activity_pill_overlay = view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(move || px(composer_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX))
+        .z_index(8)
+        .px(px(24.0))
+        .items_center()
+        .pointer_events(PointerEvents::None)
+        .child(activity_drawer_escape_binding)
+        .child(dynamic(move || {
+            let Some(memo) = direct_activity_pill_memo_sig.get() else {
+                return view().into_element();
+            };
+            let pal = bot_palette(memo.avatar.tile_color, memo.theme.dark);
+            render_bot_tool_activity_bar(
+                &memo.bot_id,
+                &memo.avatar,
+                memo.expression,
+                &memo.activity,
+                memo.is_working_indicator,
+                pal,
+                memo.theme,
+                memo.locale,
+                memo.content_max_w,
+                tool_drawer_open,
+                move || {
+                    runtime_menu_open.set(false);
+                    quick_menu_open.set(false);
+                    if active_popover_memo.get_untracked().is_some() {
+                        popover_dismissed_text.set(Some(composer_text.get_untracked()));
+                    }
+                },
+                avatar_clock,
+            )
+        }));
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
         let has_attachments = !staged_attachments_memo.with(|a| a.is_empty());
@@ -8131,15 +8163,17 @@ pub fn render_direct_chat_stage(
                                 {
                                     runtime_menu_open.set(false);
                                     quick_menu_open.set(false);
-                                    tool_drawer_open.set(false);
                                     return;
                                 }
                                 if active_popover_memo.get_untracked().is_some() {
                                     popover_dismissed_text.set(Some(composer_text.get_untracked()));
-                                    tool_drawer_open.set(false);
                                     return;
                                 }
-                                if tool_drawer_open.get_untracked() {
+                                if tool_drawer_open.get_untracked()
+                                    && !history_menu_open.get_untracked()
+                                    && bubble_context_menu.with_untracked(|m| m.is_none())
+                                    && !renaming_topic.get_untracked()
+                                {
                                     tool_drawer_open.set(false);
                                     return;
                                 }
@@ -8332,12 +8366,8 @@ pub fn render_direct_chat_stage(
                         if runtime_menu_open.get_untracked() || quick_menu_open.get_untracked() {
                             runtime_menu_open.set(false);
                             quick_menu_open.set(false);
-                            tool_drawer_open.set(false);
                         } else if active_popover_memo.get_untracked().is_some() {
                             popover_dismissed_text.set(Some(composer_text.get_untracked()));
-                            tool_drawer_open.set(false);
-                        } else if tool_drawer_open.get_untracked() {
-                            tool_drawer_open.set(false);
                         }
                     },
                 );
@@ -18877,12 +18907,27 @@ mod tests {
             let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
             let quick_menu_open = signal(false);
             let runtime_menu_open = signal(false);
+            let renaming_topic = signal(false);
             let avatar_clock = use_avatar_clock();
 
             view()
                 .size_full()
                 .flex_row()
                 .overflow_hidden()
+                .child(text(move || {
+                    if runtime_menu_open.get() {
+                        "__rt_menu_open__"
+                    } else {
+                        "__rt_menu_closed__"
+                    }
+                }))
+                .child(text(move || {
+                    if quick_menu_open.get() {
+                        "__quick_menu_open__"
+                    } else {
+                        "__quick_menu_closed__"
+                    }
+                }))
                 .child(
                     button()
                         .on_press(move || runtime_menu_open.set(true))
@@ -18903,6 +18948,16 @@ mod tests {
                         .on_press(move || quick_menu_open.set(false))
                         .child(text("__close_quick_menu__")),
                 )
+                .child(
+                    button()
+                        .on_press(move || renaming_topic.set(true))
+                        .child(text("__start_rename__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || renaming_topic.set(false))
+                        .child(text("__end_rename__")),
+                )
                 .child(super::render_direct_chat_stage(
                     bot_id,
                     snapshot,
@@ -18914,7 +18969,7 @@ mod tests {
                     quick_menu_open,
                     runtime_menu_open,
                     signal(false),
-                    signal(false),
+                    renaming_topic,
                     BotRuntimePickerSignals::new(),
                     signal(false),
                     signal(0usize),
@@ -19064,6 +19119,12 @@ mod tests {
         let close_quick_btn = tree
             .pressable_ancestor_of_text("__close_quick_menu__")
             .expect("close quick menu button");
+        let start_rename_btn = tree
+            .pressable_ancestor_of_text("__start_rename__")
+            .expect("start rename button");
+        let end_rename_btn = tree
+            .pressable_ancestor_of_text("__end_rename__")
+            .expect("end rename button");
 
         let open_activity_drawer = |core: &mut Core<SimpleTextEngine>, tree: &mut OverlayTree| {
             let pill_btn = tree
@@ -19077,7 +19138,7 @@ mod tests {
             );
         };
 
-        // 1. Opening `runtime_menu_open` closes the activity drawer.
+        // 1. Bidirectional exclusion with `runtime_menu_open`.
         open_activity_drawer(&mut core, &mut tree);
         core.component_event(open_rt_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
@@ -19085,23 +19146,39 @@ mod tests {
             tree.text_node("Recent activity").is_none(),
             "opening runtime menu must close Recent activity drawer"
         );
+        assert!(tree.text_node("__rt_menu_open__").is_some());
+        open_activity_drawer(&mut core, &mut tree);
+        assert!(
+            tree.text_node("__rt_menu_closed__").is_some(),
+            "opening Recent activity drawer must close runtime menu"
+        );
         core.component_event(close_rt_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
 
-        // 2. Opening `quick_menu_open` closes the activity drawer.
-        open_activity_drawer(&mut core, &mut tree);
+        // 2. Bidirectional exclusion with `quick_menu_open`.
         core.component_event(open_quick_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
         assert!(
             tree.text_node("Recent activity").is_none(),
             "opening quick menu must close Recent activity drawer"
         );
+        assert!(tree.text_node("__quick_menu_open__").is_some());
+        open_activity_drawer(&mut core, &mut tree);
+        assert!(
+            tree.text_node("__quick_menu_closed__").is_some(),
+            "opening Recent activity drawer must close quick menu"
+        );
         core.component_event(close_quick_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
 
-        // 3. Opening `/` slash or `@` mention composer popovers closes the activity drawer.
-        for (idx, trigger) in ["/", "@"].into_iter().enumerate() {
-            open_activity_drawer(&mut core, &mut tree);
+        // 3. Bidirectional exclusion with `/` slash and `@` mention composer popovers.
+        for (idx, (trigger, popover_marker)) in [("/", "Bot commands"), ("@", "HelperBot")]
+            .into_iter()
+            .enumerate()
+        {
+            if tree.text_node("Recent activity").is_none() {
+                open_activity_drawer(&mut core, &mut tree);
+            }
             core.component_event(
                 input_id,
                 EventKind::ChangeText,
@@ -19112,8 +19189,17 @@ mod tests {
             );
             tree.pump(&mut core);
             assert!(
+                tree.text_node(popover_marker).is_some(),
+                "`{trigger}` composer popover should mount"
+            );
+            assert!(
                 tree.text_node("Recent activity").is_none(),
                 "opening `{trigger}` composer popover must close Recent activity drawer"
+            );
+            open_activity_drawer(&mut core, &mut tree);
+            assert!(
+                tree.text_node(popover_marker).is_none(),
+                "opening Recent activity drawer must dismiss `{trigger}` composer popover"
             );
             core.component_event(
                 input_id,
@@ -19126,9 +19212,26 @@ mod tests {
             tree.pump(&mut core);
         }
 
-        // 4a. Pressing Escape via the active keymap binding closes the activity drawer.
-        open_activity_drawer(&mut core, &mut tree);
+        // 4a. Higher-priority overlay/inline-edit takes precedence over activity drawer Escape.
         let escape_stroke = Keystroke::parse_with("escape", false).expect("escape keystroke");
+        if tree.text_node("Recent activity").is_none() {
+            open_activity_drawer(&mut core, &mut tree);
+        }
+        core.component_event(start_rename_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert_eq!(
+            tree.keymap
+                .as_ref()
+                .expect("active keymap")
+                .find(escape_stroke, false, false),
+            KeyMatch::None,
+            "activity drawer must not register Escape binding while higher-priority inline rename is active"
+        );
+        core.component_event(end_rename_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+
+        // 4b. Pressing Escape via the active keymap binding closes the activity drawer
+        //     once no higher-priority overlay is open.
         let KeyMatch::Fire(escape_cmd_id) =
             tree.keymap
                 .as_ref()
@@ -19148,7 +19251,7 @@ mod tests {
             "global Escape binding must close Recent activity drawer"
         );
 
-        // 4b. Pressing Escape while focused in the composer input closes the drawer
+        // 4c. Pressing Escape while focused in the composer input closes the drawer
         //     without stopping the running bot turn.
         open_activity_drawer(&mut core, &mut tree);
         core.component_event(
