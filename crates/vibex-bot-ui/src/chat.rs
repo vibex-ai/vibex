@@ -36,8 +36,8 @@ use crate::{
         bot_avatar_live_passive_motion, bot_group_avatar,
     },
     bridge::{
-        BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
-        OverlayDismissScope,
+        BotComposerQueueItem, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
+        BotSpaceSnapshot, OverlayDismissScope,
     },
     composer_extras::{
         BotMentionCandidate, BotSlashCommandKind, ComposerHistoryState, ComposerPopoverMode,
@@ -2908,6 +2908,75 @@ struct DirectComposerStyleMemo {
     bot_name: String,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct ComposerQueueTrayMemo {
+    scope_key: String,
+    items: Vec<BotComposerQueueItem>,
+    paused: bool,
+    steering_queue_id: Option<u64>,
+    content_max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct ComposerReplyQuoteMemo {
+    quote: (String, String),
+    accent: Hsla,
+    tint: Hsla,
+    content_max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+fn direct_composer_queue_tray_memo(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    theme: SpaceTheme,
+) -> Option<ComposerQueueTrayMemo> {
+    if !snap.statuses.iter().any(|s| s.bot.id == *bot_id) {
+        return None;
+    }
+    let scope_key = snap.direct_scope_key_for(bot_id);
+    let items = snap.queued_messages_for(&scope_key);
+    if items.is_empty() {
+        return None;
+    }
+    Some(ComposerQueueTrayMemo {
+        paused: snap.is_queue_paused(&scope_key),
+        steering_queue_id: snap.steering_queue_item_id(&scope_key),
+        items: items.to_vec(),
+        scope_key,
+        content_max_w: content_max_w_length(&snap.appearance),
+        locale: snap.locale,
+        theme,
+    })
+}
+
+fn room_composer_queue_tray_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    room_scope_key: &str,
+    theme: SpaceTheme,
+) -> Option<ComposerQueueTrayMemo> {
+    if !snap.rooms.iter().any(|r| r.id == room_id) {
+        return None;
+    }
+    let items = snap.queued_messages_for(room_scope_key);
+    if items.is_empty() {
+        return None;
+    }
+    Some(ComposerQueueTrayMemo {
+        scope_key: room_scope_key.to_string(),
+        items: items.to_vec(),
+        paused: snap.is_queue_paused(room_scope_key),
+        steering_queue_id: snap.steering_queue_item_id(room_scope_key),
+        content_max_w: content_max_w_length(&snap.appearance),
+        locale: snap.locale,
+        theme,
+    })
 }
 
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
@@ -5963,20 +6032,17 @@ pub fn render_direct_chat_stage(
     //    them floats over the conversation stream without pushing chat messages upward.
     let composer_top = {
         let bot_id = bot_id.clone();
-        let bridge = bridge.clone();
         dynamic(move || {
             let snap = snapshot.get();
             let theme = SpaceTheme::from_snapshot(&snap);
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                 return view().into_element();
             };
-            let scope_key = snap.direct_scope_key_for(&bot_id);
             let active_session_id = snap.active_session_id_for(&bot_id);
             let locale = snap.locale;
             let content_max_w = content_max_w_length(&snap.appearance);
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
-            let active_quote = reply_quote.get();
             let is_working =
                 snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
@@ -5990,8 +6056,6 @@ pub fn render_direct_chat_stage(
             let dismissed_key = dismissed_plan_key.get();
             let activity =
                 collect_turn_tool_activities(&snap.direct_timeline, &status.active_workers, locale);
-            let queued = snap.queued_messages_for(&scope_key);
-            let queue_paused = snap.is_queue_paused(&scope_key);
 
             let mut stack = view().w_full().items_center();
 
@@ -6067,34 +6131,80 @@ pub fn render_direct_chat_stage(
                 ));
             }
 
-            if !queued.is_empty() {
-                stack = stack.child(render_composer_queue_tray(
-                    &scope_key,
-                    queued,
-                    queue_paused,
-                    content_max_w,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                    composer_text,
-                ));
-            }
-
-            if let Some(q) = active_quote {
-                stack = stack.child(render_quote_preview_bar(
-                    q,
-                    pal.accent,
-                    pal.soft_tint,
-                    content_max_w,
-                    locale,
-                    theme,
-                    move || reply_quote.set(None),
-                ));
-            }
-
             stack.into_element()
         })
     };
+
+    // Independent fine-grained memo slot for the pre-send queue tray so streaming
+    // timeline/tool updates never unmount or rebuild its Send Now / Edit / Delete buttons.
+    let composer_queue_tray_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| direct_composer_queue_tray_memo(snap, &bot_id, theme))
+        })
+    };
+    let composer_queue_tray = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(tray) = composer_queue_tray_memo.get() else {
+                return view().into_element();
+            };
+            view()
+                .w_full()
+                .items_center()
+                .child(render_composer_queue_tray(
+                    &tray.scope_key,
+                    &tray.items,
+                    tray.paused,
+                    tray.steering_queue_id,
+                    tray.content_max_w,
+                    tray.locale,
+                    tray.theme,
+                    bridge.clone(),
+                    composer_text,
+                ))
+                .into_element()
+        })
+    };
+
+    let composer_reply_quote_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let quote = reply_quote.get()?;
+            let theme = theme_memo.get();
+            snapshot.with(|snap| {
+                let status = snap.statuses.iter().find(|s| s.bot.id == bot_id)?;
+                let pal = bot_palette(status.bot.avatar.tile_color, theme.dark);
+                Some(ComposerReplyQuoteMemo {
+                    quote,
+                    accent: pal.accent,
+                    tint: pal.soft_tint,
+                    content_max_w: content_max_w_length(&snap.appearance),
+                    locale: snap.locale,
+                    theme,
+                })
+            })
+        })
+    };
+    let composer_reply_quote = dynamic(move || {
+        let Some(memo) = composer_reply_quote_memo.get() else {
+            return view().into_element();
+        };
+        view()
+            .w_full()
+            .items_center()
+            .child(render_quote_preview_bar(
+                memo.quote,
+                memo.accent,
+                memo.tint,
+                memo.content_max_w,
+                memo.locale,
+                memo.theme,
+                move || reply_quote.set(None),
+            ))
+            .into_element()
+    });
 
     // 4. Persistent unified rounded composer card (`input()` stays mounted across streaming),
     //    aligned with the desktop Project session composer (surface fill, focus ring highlight,
@@ -7104,6 +7214,8 @@ pub fn render_direct_chat_stage(
             }
         })
         .child(composer_top)
+        .child(composer_queue_tray)
+        .child(composer_reply_quote)
         .child(archived_topic_banner)
         .child(
             view()
@@ -8309,11 +8421,9 @@ pub fn render_room_chat_stage(
         })
     };
 
-    // Quick @mention pill strip + pre-send queue tray + optional reply quote bar
+    // Quick @mention pill strip (queue tray & reply quote live in independent memo slots below)
     let composer_top = {
         let room_id = room_id.clone();
-        let scope_key = room_scope_key.clone();
-        let bridge = bridge.clone();
         dynamic(move || {
             let snap = snapshot.get();
             let theme = SpaceTheme::from_snapshot(&snap);
@@ -8324,8 +8434,6 @@ pub fn render_room_chat_stage(
             let content_max_w = content_max_w_length(&snap.appearance);
             let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                 snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-            let queued = snap.queued_messages_for(&scope_key);
-            let queue_paused = snap.is_queue_paused(&scope_key);
 
             let mut mention_strip = view()
                 .w_full()
@@ -8515,33 +8623,86 @@ pub fn render_room_chat_stage(
                 ));
             }
 
-            let mut stack = view().w_full().items_center().child(mention_strip);
-            if !queued.is_empty() {
-                stack = stack.child(render_composer_queue_tray(
-                    &scope_key,
-                    queued,
-                    queue_paused,
-                    content_max_w,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                    composer_text,
-                ));
-            }
-            if let Some(q) = reply_quote.get() {
-                stack = stack.child(render_quote_preview_bar(
-                    q,
-                    theme.primary,
-                    theme.surface_subtle,
-                    content_max_w,
-                    locale,
-                    theme,
-                    move || reply_quote.set(None),
-                ));
-            }
-            stack.into_element()
+            view()
+                .w_full()
+                .items_center()
+                .child(mention_strip)
+                .into_element()
         })
     };
+
+    // Independent fine-grained memo slot for the room pre-send queue tray so live
+    // room streaming chunks never unmount or rebuild its Send Now / Edit / Delete buttons.
+    let composer_queue_tray_memo = {
+        let room_id = room_id.clone();
+        let scope_key = room_scope_key.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| room_composer_queue_tray_memo(snap, &room_id, &scope_key, theme))
+        })
+    };
+    let composer_queue_tray = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(tray) = composer_queue_tray_memo.get() else {
+                return view().into_element();
+            };
+            view()
+                .w_full()
+                .items_center()
+                .child(render_composer_queue_tray(
+                    &tray.scope_key,
+                    &tray.items,
+                    tray.paused,
+                    tray.steering_queue_id,
+                    tray.content_max_w,
+                    tray.locale,
+                    tray.theme,
+                    bridge.clone(),
+                    composer_text,
+                ))
+                .into_element()
+        })
+    };
+
+    let composer_reply_quote_memo = {
+        let room_id = room_id.clone();
+        computed(move || {
+            let quote = reply_quote.get()?;
+            let theme = theme_memo.get();
+            snapshot.with(|snap| {
+                if !snap.rooms.iter().any(|r| r.id == room_id) {
+                    return None;
+                }
+                Some(ComposerReplyQuoteMemo {
+                    quote,
+                    accent: theme.primary,
+                    tint: theme.surface_subtle,
+                    content_max_w: content_max_w_length(&snap.appearance),
+                    locale: snap.locale,
+                    theme,
+                })
+            })
+        })
+    };
+    let composer_reply_quote = dynamic(move || {
+        let Some(memo) = composer_reply_quote_memo.get() else {
+            return view().into_element();
+        };
+        view()
+            .w_full()
+            .items_center()
+            .child(render_quote_preview_bar(
+                memo.quote,
+                memo.accent,
+                memo.tint,
+                memo.content_max_w,
+                memo.locale,
+                memo.theme,
+                move || reply_quote.set(None),
+            ))
+            .into_element()
+    });
 
     let locale_memo = computed(move || snapshot.with(|s| s.locale));
     let is_generating_memo = {
@@ -9121,6 +9282,8 @@ pub fn render_room_chat_stage(
             }
         })
         .child(composer_top)
+        .child(composer_queue_tray)
+        .child(composer_reply_quote)
         .child(composer_pill);
 
     let composer_overlay = {
@@ -13838,6 +14001,212 @@ mod tests {
         assert_eq!(super::room_bot_fallback_monogram("小猫"), "小");
         assert_eq!(super::room_bot_fallback_monogram("  atlas"), "A");
         assert_eq!(super::room_bot_fallback_monogram("   "), "B");
+    }
+
+    #[test]
+    fn direct_composer_queue_tray_memo_ignores_streaming_and_tracks_queue_changes() {
+        use vibex_core::{
+            AgentMessagePayload, AgentSessionSafety, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings, TimelinePayload,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            bridge::{BotComposerQueueItem, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let scope_key = BotSpaceSnapshot::bot_session_scope_key(&bot_id, &sid);
+        let bot = BotRecord {
+            id: bot_id.clone(),
+            slug: "bot-queue-memo".into(),
+            name: "QueueBot".into(),
+            description: "Test Bot".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(sid),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Working,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.direct_session_running = Some(true);
+        snap.composer_queue.insert(
+            scope_key.clone(),
+            vec![BotComposerQueueItem {
+                id: 1,
+                text: "Steer me now".into(),
+                attachments: Vec::new(),
+                created_at_ms: 2_000,
+            }],
+        );
+
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let initial = super::direct_composer_queue_tray_memo(&snap, &bot_id, theme)
+            .expect("queued item should produce tray memo");
+
+        // High-frequency streaming chunks, tool updates, and revision bumps must NOT
+        // change the memo key so the queue tray buttons stay mounted.
+        snap.revision = 42;
+        snap.direct_timeline.push(make_item(
+            1,
+            2_100,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "Streaming chunk 1...".into(),
+                is_final: false,
+            }),
+        ));
+        snap.direct_timeline.push(make_item(
+            2,
+            2_200,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "Streaming chunk 1... chunk 2...".into(),
+                is_final: false,
+            }),
+        ));
+        snap.statuses[0].expression = BotExpressionState::Idle;
+        snap.direct_session_running = Some(false);
+        let during_stream = super::direct_composer_queue_tray_memo(&snap, &bot_id, theme)
+            .expect("queued item should remain present");
+        assert!(
+            initial == during_stream,
+            "streaming timeline updates must not invalidate the direct queue tray memo"
+        );
+
+        // Pausing the queue updates the memo.
+        snap.composer_queue_paused.push(scope_key.clone());
+        let paused = super::direct_composer_queue_tray_memo(&snap, &bot_id, theme)
+            .expect("paused queue tray memo");
+        assert!(paused != during_stream);
+
+        // Marking an item as actively steering updates the memo.
+        snap.composer_queue_steering.insert(scope_key.clone(), 1);
+        let steering = super::direct_composer_queue_tray_memo(&snap, &bot_id, theme)
+            .expect("steering queue tray memo");
+        assert!(steering != paused);
+
+        // Appending another queued item updates the memo.
+        snap.composer_queue
+            .get_mut(&scope_key)
+            .expect("queue list")
+            .push(BotComposerQueueItem {
+                id: 2,
+                text: "Follow-up".into(),
+                attachments: Vec::new(),
+                created_at_ms: 2_300,
+            });
+        let expanded = super::direct_composer_queue_tray_memo(&snap, &bot_id, theme)
+            .expect("expanded queue tray memo");
+        assert!(expanded != steering);
+
+        // Clearing the queue hides the tray.
+        snap.composer_queue.remove(&scope_key);
+        assert!(super::direct_composer_queue_tray_memo(&snap, &bot_id, theme).is_none());
+    }
+
+    #[test]
+    fn room_composer_queue_tray_memo_ignores_streaming_and_tracks_queue_changes() {
+        use vibex_core::{BotId, BotRoomRecord, BotRoomReplyMode};
+
+        use crate::{
+            bridge::{BotComposerQueueItem, BotRoomStreamingReply, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        let room_id = "room-steer-1".to_string();
+        let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
+        let lead_bot = BotId::new();
+
+        let mut snap = BotSpaceSnapshot::default();
+        snap.rooms.push(BotRoomRecord {
+            id: room_id.clone(),
+            group_id: None,
+            title: "Design Room".into(),
+            member_bot_ids: vec![lead_bot.clone()],
+            lead_bot_id: lead_bot.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        snap.composer_queue.insert(
+            scope_key.clone(),
+            vec![BotComposerQueueItem {
+                id: 7,
+                text: "Jump into the room".into(),
+                attachments: Vec::new(),
+                created_at_ms: 2_000,
+            }],
+        );
+
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let initial = super::room_composer_queue_tray_memo(&snap, &room_id, &scope_key, theme)
+            .expect("room queue tray memo");
+
+        // Live room streaming replies and snapshot revisions must not invalidate the memo.
+        snap.revision = 99;
+        snap.room_streaming_replies.push(BotRoomStreamingReply {
+            room_id: room_id.clone(),
+            bot_id: lead_bot,
+            sender_label: "Lead".into(),
+            text: "Streaming room reply...".into(),
+        });
+        let during_stream =
+            super::room_composer_queue_tray_memo(&snap, &room_id, &scope_key, theme)
+                .expect("room queue tray memo during stream");
+        assert!(
+            initial == during_stream,
+            "room streaming replies must not invalidate the room queue tray memo"
+        );
+
+        // Steering / pause / item changes must invalidate the memo.
+        snap.composer_queue_paused.push(scope_key.clone());
+        let paused = super::room_composer_queue_tray_memo(&snap, &room_id, &scope_key, theme)
+            .expect("paused room queue tray memo");
+        assert!(paused != during_stream);
+
+        snap.composer_queue_steering.insert(scope_key.clone(), 7);
+        let steering = super::room_composer_queue_tray_memo(&snap, &room_id, &scope_key, theme)
+            .expect("steering room queue tray memo");
+        assert!(steering != paused);
+
+        snap.composer_queue.remove(&scope_key);
+        assert!(super::room_composer_queue_tray_memo(&snap, &room_id, &scope_key, theme).is_none());
     }
 
     #[test]

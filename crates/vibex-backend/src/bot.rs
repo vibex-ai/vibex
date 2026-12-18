@@ -11,11 +11,12 @@ use vibex_core::{
     BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
     CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest,
     HandOverSessionResult, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
-    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
-    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
+    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest,
+    SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem, UpdateBotRequest,
+    UpdateBotRoomRequest, VibexSessionId,
 };
 
-use crate::{BackendBound, BackendFuture, BackendResult};
+use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRequest};
 
 /// Live Bot event stream subscription (expression changes, Needs You updates,
 /// First Look check updates, and Bot CRUD).
@@ -88,6 +89,21 @@ pub trait BotBackend: BackendBound {
         &self,
         request: SendBotMessageRequest,
     ) -> BackendFuture<'_, Vec<TimelineItem>>;
+
+    /// Bot-aware native steering into an active owner Bot turn. Backends
+    /// without native Bot steering return a capability error so callers fall
+    /// back to serialized interrupt + `send_bot_message`.
+    fn steer_bot_message(
+        &self,
+        _request: MutationRequest<SteerAgentMessageRequest>,
+    ) -> BackendFuture<'_, SteerAgentMessageResult> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_steering_unavailable",
+                "Native Bot steering is unavailable on this backend",
+            ))
+        })
+    }
 
     fn get_bot_status(&self, bot_id: BotId) -> BackendFuture<'_, BotStatusSnapshot>;
 
