@@ -9,11 +9,10 @@ description = "Native Shell (nsh) UI layer for the Vibex Usage Statistics dashbo
 
 [dependencies]
 chrono = "0.4.45"
-futures-channel.workspace = true
-futures-util = { workspace = true, features = ["std"] }
 nsh-base.workspace = true
 nsh-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vibex-core = { path = "../core" }
+vibex-nsh-ui = { path = "../vibex-nsh-ui" }
 vibex-ui = { path = "../vibex-ui", default-features = false }

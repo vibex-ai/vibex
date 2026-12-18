@@ -50012,6 +50012,7 @@
       "dependsOn": [
         "cargo:nsh-base@0.10.0:c19b7c6f923b580a",
         "cargo:nsh-core@0.10.0:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-brands@0.1.17:ce284250f9f249a9",
         "cargo:vibex-core@0.1.17:a1f32ad3e304847a",
         "cargo:vibex-desktop-model@0.1.17:3eccb8226f5ee757",
@@ -50180,15 +50181,13 @@
     {
       "ref": "cargo:vibex-settings-ui@0.1.17:d2e39f08f9c13975",
       "dependsOn": [
-        "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
-        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:nsh-base@0.10.0:c19b7c6f923b580a",
         "cargo:nsh-core@0.10.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
-        "cargo:vibex-brands@0.1.17:ce284250f9f249a9",
         "cargo:vibex-core@0.1.17:a1f32ad3e304847a",
         "cargo:vibex-desktop-model@0.1.17:3eccb8226f5ee757",
+        "cargo:vibex-nsh-ui@0.1.17:64ec2b2dcd3d53ef",
         "cargo:vibex-ui@0.1.17:5b03b27578a01810"
       ]
     },
@@ -50283,13 +50282,12 @@
       "ref": "cargo:vibex-usage-ui@0.1.17:34cce9d969297145",
       "dependsOn": [
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
-        "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
-        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:nsh-base@0.10.0:c19b7c6f923b580a",
         "cargo:nsh-core@0.10.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-core@0.1.17:a1f32ad3e304847a",
+        "cargo:vibex-nsh-ui@0.1.17:64ec2b2dcd3d53ef",
         "cargo:vibex-ui@0.1.17:5b03b27578a01810"
       ]
     },

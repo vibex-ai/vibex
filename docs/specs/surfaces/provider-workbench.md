@@ -1,6 +1,7 @@
 # Desktop Provider and Route Group Workbench
 
-This document defines the GPUI surface contracts for the global Providers list,
+This document defines the desktop Config Center (Native Shell `nsh`,
+`crates/vibex-management-ui`) surface contracts for the global Providers list,
 the two-step Add Provider flow, the Shared Provider workbench tabs, and the
 Route Group workbench tabs.
 
@@ -177,16 +178,12 @@ Related specifications:
 
 ### Measured Models table, endpoint probes, field controls, row keyboard
 
-- The Models tab renders through `gpui::list` with a `ListState` the page keeps,
-  so every row — including the one whose inline editor is open — is placed by
-  the height it measured. There is no fixed row or editor height to predict: the
-  panel's real height depends on the pane width, the locale and how the protocol
-  chips wrap, and any constant is wrong somewhere. Opening or closing the editor
-  re-measures the rows; a changed row set resets the list.
-- The Models card takes the height the page leaves and the rows scroll inside
-  it, which is why this tab uses the fixed detail page rather than the page's
-  own scroll. The list owns the scrollbar gutter; the bar is a sibling of the
-  list, never a child of the content it tracks.
+- The Models tab renders inside the NSH detail pane (`crates/vibex-management-ui`)
+  with intrinsic measured row layout so every row — including any inline or
+  modal model editor — sizes to its actual content without hardcoded row-height
+  assumptions across pane widths, locales, and wrapping protocol chips.
+- The Models card fills the remaining detail pane height and scrolls inside its
+  own container while keeping search, filters, and primary actions reachable.
 - Endpoint latency probes GET each saved endpoint through the first Key's proxy,
   order passing probes by latency, and `Use fastest` moves the fastest API
   endpoint to the front of the profile before a v2 update.

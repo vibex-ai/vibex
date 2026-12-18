@@ -22,7 +22,6 @@ pub mod theme;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use futures_util::StreamExt;
 use nsh_base::{button, input};
 use nsh_core::{
     RevealOptions, ScrollAlignment,
@@ -106,23 +105,7 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
 }
 
 fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<SettingsSnapshot>) {
-    let bridge: Arc<SettingsBridge> = engine_context::<Arc<SettingsBridge>>()
-        .map(|ctx| (*ctx).clone())
-        .unwrap_or_else(|| SettingsBridge::new(SettingsSnapshot::default()).0);
-
-    let snapshot = signal(bridge.latest_snapshot());
-
-    let mut rx = bridge.subscribe_snapshots();
-    spawn(async move {
-        while let Some(mut next) = rx.next().await {
-            while let Ok(newer) = rx.try_recv() {
-                next = newer;
-            }
-            snapshot.set(next);
-        }
-    });
-
-    (bridge, snapshot)
+    vibex_nsh_ui::use_bridge_snapshot()
 }
 
 fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {

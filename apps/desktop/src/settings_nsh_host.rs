@@ -67,82 +67,40 @@ pub(crate) trait SettingsHostAccess: Sized + 'static {
 pub(crate) fn settings_locale_to_nsh_locale(
     locale: SettingsLocale,
 ) -> Option<nsh_core::platform::Locale> {
-    let tag = match locale {
-        SettingsLocale::En => "en-US",
-        SettingsLocale::ZhCn => "zh-CN",
-        SettingsLocale::ZhTw => "zh-TW",
-        SettingsLocale::Ja => "ja-JP",
-        SettingsLocale::Ko => "ko-KR",
-        SettingsLocale::De => "de-DE",
-        SettingsLocale::Fr => "fr-FR",
-        SettingsLocale::Es => "es-ES",
-        SettingsLocale::PtBr => "pt-BR",
-        SettingsLocale::Ru => "ru-RU",
-    };
-    nsh_core::platform::Locale::parse(tag)
+    locale.to_nsh_locale()
 }
 
 pub(crate) fn hsla_to_theme_rgba(color: Hsla) -> ThemeRgba {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
+    crate::nsh_host::hsla_to_theme_rgba(color)
 }
 
 pub(crate) fn hsla_to_css_hex(color: Hsla) -> String {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a >= 254 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
+    crate::nsh_host::hsla_to_css_hex(color)
 }
 
 pub(crate) fn build_settings_theme_palette<T>(cx: &Context<T>) -> SettingsThemePalette {
-    let t = cx.theme();
-    let is_dark = t.is_dark();
-    let composer_surface = theme::semantic_color("composer-surface", is_dark);
-    let input_bg = if is_dark {
-        crate::motion::mix(
-            composer_surface,
-            theme::semantic_color("foreground", is_dark),
-            0.055,
-        )
-    } else {
-        composer_surface
-    };
-
+    let p = crate::nsh_host::build_nsh_theme_palette(cx);
     SettingsThemePalette {
-        dark: is_dark,
-        canvas_bg: hsla_to_theme_rgba(t.background),
-        sidebar_bg: hsla_to_theme_rgba(t.sidebar),
-        surface_card: hsla_to_theme_rgba(theme::module_surface(is_dark)),
-        surface_tile: hsla_to_theme_rgba(theme::module_tile_surface(is_dark)),
-        surface_elevated: hsla_to_theme_rgba(t.popover),
-        surface_subtle: hsla_to_theme_rgba(t.foreground.opacity(if is_dark {
-            0.06
-        } else {
-            0.055
-        })),
-        surface_hover: hsla_to_theme_rgba(theme::hover_wash(is_dark)),
-        surface_active: hsla_to_theme_rgba(theme::active_wash(is_dark)),
-        pill_track: hsla_to_theme_rgba(theme::tab_strip_plate(t)),
-        input_bg: hsla_to_theme_rgba(input_bg),
-        fg: hsla_to_theme_rgba(t.foreground),
-        fg_secondary: hsla_to_theme_rgba(t.secondary_foreground),
-        fg_muted: hsla_to_theme_rgba(t.muted_foreground),
-        primary: hsla_to_theme_rgba(t.primary),
-        primary_fg: hsla_to_theme_rgba(t.primary_foreground),
-        info: hsla_to_theme_rgba(t.info),
-        success: hsla_to_theme_rgba(t.success),
-        warning: hsla_to_theme_rgba(t.warning),
-        danger: hsla_to_theme_rgba(t.danger),
+        dark: p.dark,
+        canvas_bg: p.canvas_bg,
+        sidebar_bg: p.sidebar_bg,
+        surface_card: p.surface_card,
+        surface_tile: p.surface_tile,
+        surface_elevated: p.surface_elevated,
+        surface_subtle: p.surface_subtle,
+        surface_hover: p.surface_hover,
+        surface_active: p.surface_active,
+        pill_track: p.pill_track,
+        input_bg: p.input_bg,
+        fg: p.fg,
+        fg_secondary: p.fg_secondary,
+        fg_muted: p.fg_muted,
+        primary: p.primary,
+        primary_fg: p.primary_fg,
+        info: p.info,
+        success: p.success,
+        warning: p.warning,
+        danger: p.danger,
     }
 }
 

@@ -411,6 +411,34 @@ pub fn power() -> ImageSrc {
     make(r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>"#)
 }
 
+pub fn message_square() -> ImageSrc {
+    make(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#)
+}
+
+pub fn calendar() -> ImageSrc {
+    make(
+        r#"<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>"#,
+    )
+}
+
+pub fn calendar_grid() -> ImageSrc {
+    make(
+        r#"<rect width="7" height="7" x="3" y="3" rx="1.2"/><rect width="7" height="7" x="14" y="3" rx="1.2"/><rect width="7" height="7" x="14" y="14" rx="1.2"/><rect width="7" height="7" x="3" y="14" rx="1.2"/>"#,
+    )
+}
+
+pub fn inbox() -> ImageSrc {
+    make(
+        r#"<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>"#,
+    )
+}
+
+pub fn filter_x() -> ImageSrc {
+    make(
+        r#"<path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055"/><path d="m22 3-5 5"/><path d="m17 3 5 5"/>"#,
+    )
+}
+
 pub fn vibex_mark() -> ImageSrc {
     ImageSrc::svg_markup(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="21 24 68 66"><path fill="currentColor" d="M24.8 27.5H39.7Q41.2 27.5 42.2 29.2L63.6 67.2Q64.6 68.9 63.6 70.6L54.8 86.1Q53.8 87.8 52.8 85.8L24 29.5Q23 27.5 24.8 27.5Z"/><path fill="currentColor" d="M70.1 27.5H85.1Q86.9 27.5 86.1 29.2L77 45.9Q75 47.2 73.4 46L66.5 33.8L68.4 29.2Q68.8 27.5 70.1 27.5Z"/></svg>"#,

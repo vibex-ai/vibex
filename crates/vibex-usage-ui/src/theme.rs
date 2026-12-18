@@ -3,37 +3,9 @@
 
 use nsh_core::prelude::*;
 use vibex_core::{AgentQuotaStatus, AgentSubscriptionQuota};
+pub use vibex_nsh_ui::{mix_hsla, to_hsla, with_alpha};
 
-use crate::bridge::{ThemeRgba, UsageSnapshot, UsageThemePalette};
-
-#[inline]
-pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    Hsla {
-        a: alpha.clamp(0.0, 1.0),
-        ..color
-    }
-}
-
-/// Linearly interpolate between two `Hsla` colors in sRGB space so tonal
-/// surfaces stay opaque and consistent across all bundled light/dark themes.
-#[inline]
-pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    let ra: Rgba = a.into();
-    let rb: Rgba = b.into();
-    Rgba {
-        r: ra.r + (rb.r - ra.r) * t,
-        g: ra.g + (rb.g - ra.g) * t,
-        b: ra.b + (rb.b - ra.b) * t,
-        a: ra.a + (rb.a - ra.a) * t,
-    }
-    .into()
-}
-
-#[inline]
-fn to_hsla(c: ThemeRgba) -> Hsla {
-    rgba(c.0).into()
-}
+use crate::bridge::{UsageSnapshot, UsageThemePalette};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct UsageTheme {

@@ -6,12 +6,8 @@
 //! [`SettingsCommand`] actions executed on GPUI / Tokio by the desktop host.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
-use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy, IntelligentUiMode};
 use vibex_desktop_model::{
     AppearanceUiState, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage, BrowserUiState,
@@ -30,70 +26,7 @@ use crate::theme::{SettingsThemePalette, ThemeRgba};
 // Locale
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsLocale {
-    #[default]
-    En,
-    ZhCn,
-    ZhTw,
-    Ja,
-    Ko,
-    De,
-    Fr,
-    Es,
-    PtBr,
-    Ru,
-}
-
-impl SettingsLocale {
-    pub const fn from_shared(locale: vibex_ui::locale::Locale) -> Self {
-        match locale {
-            vibex_ui::locale::Locale::En => Self::En,
-            vibex_ui::locale::Locale::ZhCn => Self::ZhCn,
-            vibex_ui::locale::Locale::ZhTw => Self::ZhTw,
-            vibex_ui::locale::Locale::Ja => Self::Ja,
-            vibex_ui::locale::Locale::Ko => Self::Ko,
-            vibex_ui::locale::Locale::De => Self::De,
-            vibex_ui::locale::Locale::Fr => Self::Fr,
-            vibex_ui::locale::Locale::Es => Self::Es,
-            vibex_ui::locale::Locale::PtBr => Self::PtBr,
-            vibex_ui::locale::Locale::Ru => Self::Ru,
-        }
-    }
-
-    pub const fn shared(self) -> vibex_ui::locale::Locale {
-        match self {
-            Self::En => vibex_ui::locale::Locale::En,
-            Self::ZhCn => vibex_ui::locale::Locale::ZhCn,
-            Self::ZhTw => vibex_ui::locale::Locale::ZhTw,
-            Self::Ja => vibex_ui::locale::Locale::Ja,
-            Self::Ko => vibex_ui::locale::Locale::Ko,
-            Self::De => vibex_ui::locale::Locale::De,
-            Self::Fr => vibex_ui::locale::Locale::Fr,
-            Self::Es => vibex_ui::locale::Locale::Es,
-            Self::PtBr => vibex_ui::locale::Locale::PtBr,
-            Self::Ru => vibex_ui::locale::Locale::Ru,
-        }
-    }
-
-    pub fn tr(self, en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
-        self.shared().text(en, zh_cn, zh_tw)
-    }
-
-    pub fn tr_fmt(
-        self,
-        en: &'static str,
-        zh_cn: &'static str,
-        zh_tw: &'static str,
-        args: &[(&str, String)],
-    ) -> String {
-        let mut out = self.tr(en, zh_cn, zh_tw).to_string();
-        for (k, v) in args {
-            out = out.replace(&format!("{{{k}}}"), v);
-        }
-        out
-    }
-}
+pub type SettingsLocale = vibex_nsh_ui::NshLocale;
 
 // ---------------------------------------------------------------------------
 // Sections & Navigation Taxonomy
@@ -224,45 +157,7 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
 // Appearance & Theme Preview Snapshots
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SettingsUiAppearance {
-    pub interface_font_size_px: u16,
-    pub code_font_size_px: u16,
-    pub window_scale_percent: u16,
-    pub ui_font_family: Option<String>,
-    pub code_font_family: Option<String>,
-    pub reduced_motion: bool,
-}
-
-impl Default for SettingsUiAppearance {
-    fn default() -> Self {
-        Self {
-            interface_font_size_px: 14,
-            code_font_size_px: 13,
-            window_scale_percent: 100,
-            ui_font_family: None,
-            code_font_family: None,
-            reduced_motion: false,
-        }
-    }
-}
-
-impl SettingsUiAppearance {
-    pub fn ui_font_scale(&self) -> f32 {
-        (f32::from(self.interface_font_size_px) / 14.0).clamp(0.75, 1.5)
-    }
-
-    /// Proportional interface zoom factor for `nsh_platform_gpui::AppView::set_ui_scale`.
-    pub fn ui_scale(&self) -> f32 {
-        (f32::from(self.window_scale_percent.clamp(75, 200)) / 100.0).clamp(0.75, 2.0)
-    }
-
-    /// Relative typography scale for `nsh_platform_gpui::AppView::set_font_scale`
-    /// when paired with [`Self::ui_scale`].
-    pub fn font_scale(&self) -> f32 {
-        self.ui_font_scale()
-    }
-}
+pub type SettingsUiAppearance = vibex_nsh_ui::NshUiAppearance;
 
 /// Compact color swatch for rendering miniature theme previews inside NSH.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1529,66 +1424,8 @@ pub enum SettingsCommand {
 // Bridge
 // ---------------------------------------------------------------------------
 
-pub struct SettingsBridge {
-    latest: Mutex<SettingsSnapshot>,
-    subscribers: Mutex<Vec<UnboundedSender<SettingsSnapshot>>>,
-    commands: UnboundedSender<SettingsCommand>,
-    reduced_motion: AtomicBool,
-}
-
-impl SettingsBridge {
-    pub fn new(initial: SettingsSnapshot) -> (Arc<Self>, UnboundedReceiver<SettingsCommand>) {
-        let (cmd_tx, cmd_rx) = unbounded();
-        let bridge = Arc::new(Self {
-            latest: Mutex::new(initial),
-            subscribers: Mutex::new(Vec::new()),
-            commands: cmd_tx,
-            reduced_motion: AtomicBool::new(false),
-        });
-        (bridge, cmd_rx)
-    }
-
-    pub fn set_reduced_motion(&self, reduced: bool) {
-        self.reduced_motion.store(reduced, Ordering::Relaxed);
-    }
-
-    pub fn reduced_motion(&self) -> bool {
-        self.reduced_motion.load(Ordering::Relaxed)
-    }
-
-    pub fn push_snapshot(&self, snapshot: SettingsSnapshot) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
-    }
-
-    pub fn latest_snapshot(&self) -> SettingsSnapshot {
-        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<SettingsSnapshot> {
-        let (tx, rx) = unbounded();
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
-        }
-        rx
-    }
-
-    pub fn send(&self, cmd: SettingsCommand) {
-        let _ = self.commands.unbounded_send(cmd);
-    }
-
-    /// Snapshot-free helper for unit tests verifying reduced motion & state.
-    pub fn has_subscribers(&self) -> bool {
-        self.subscribers
-            .lock()
-            .map(|subs| !subs.is_empty())
-            .unwrap_or(false)
-    }
-}
+/// Typed snapshot + command bridge for the desktop Settings surface.
+pub type SettingsBridge = vibex_nsh_ui::NshBridge<SettingsSnapshot, SettingsCommand>;
 
 /// Optional map helper for operator scope lookup / formatting.
 pub type OperatorScopeMap = BTreeMap<String, Vec<String>>;

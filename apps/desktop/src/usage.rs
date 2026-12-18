@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use futures_util::{StreamExt as _, future::join_all};
 use gpui::{
-    Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Task, Window, div,
+    Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    Task, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
@@ -29,12 +29,14 @@ use vibex_core::{
     VibexSessionId, unix_timestamp_ms,
 };
 use vibex_usage_ui::{
-    ThemeRgba, UsageAppearance, UsageBridge, UsageCommand, UsageDashboardRoot, UsageFilterKind,
-    UsageLocale, UsageSnapshot, UsageThemePalette,
+    UsageAppearance, UsageBridge, UsageCommand, UsageDashboardRoot, UsageFilterKind, UsageLocale,
+    UsageSnapshot, UsageThemePalette,
 };
 
 use crate::locale;
-use crate::nsh_host::{NshHostEnv, current_nsh_appearance, mount_nsh_view};
+use crate::nsh_host::{
+    NshHostEnv, build_nsh_theme_palette, current_nsh_appearance, hsla_to_theme_rgba, mount_nsh_view,
+};
 
 /// Re-exported for the Composer's compact GPUI hover popover (`usage_hover.rs`).
 pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_double_count;
@@ -469,15 +471,7 @@ impl UsageView {
     }
 
     fn current_appearance(&self, reduced_motion: bool, cx: &Context<Self>) -> UsageAppearance {
-        let appearance = current_nsh_appearance(reduced_motion, cx);
-        UsageAppearance {
-            interface_font_size_px: appearance.interface_font_size_px,
-            code_font_size_px: appearance.code_font_size_px,
-            window_scale_percent: appearance.window_scale_percent,
-            ui_font_family: appearance.ui_font_family,
-            code_font_family: appearance.code_font_family,
-            reduced_motion: appearance.reduced_motion,
-        }
+        current_nsh_appearance(reduced_motion, cx)
     }
 
     fn build_snapshot(
@@ -612,36 +606,12 @@ fn toggle_typed<T: PartialEq>(items: &mut Vec<T>, value: T) {
     }
 }
 
-fn hsla_to_theme_rgba(color: Hsla) -> ThemeRgba {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
-}
-
 fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
     let t = cx.theme();
     let is_dark = t.is_dark();
-    let composer_surface = crate::theme::semantic_color("composer-surface", is_dark);
-    let input_bg = if is_dark {
-        crate::motion::mix(
-            composer_surface,
-            crate::theme::semantic_color("foreground", is_dark),
-            0.055,
-        )
-    } else {
-        composer_surface
-    };
+    let p = build_nsh_theme_palette(cx);
 
-    let chart_series = [
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-1", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-2", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-3", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-4", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-5", is_dark)),
-    ];
+    let chart_series = [p.chart_1, p.chart_2, p.chart_3, p.chart_4, p.chart_5];
 
     let chart_categories = [
         hsla_to_theme_rgba(crate::theme::semantic_color("chart-category-1", is_dark)),
@@ -657,32 +627,28 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
     ];
 
     UsageThemePalette {
-        dark: is_dark,
-        canvas_bg: hsla_to_theme_rgba(t.background),
-        surface_card: hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
-        surface_tile: hsla_to_theme_rgba(crate::theme::module_tile_surface(is_dark)),
-        surface_elevated: hsla_to_theme_rgba(t.popover),
-        surface_subtle: hsla_to_theme_rgba(t.foreground.opacity(if is_dark {
-            0.06
-        } else {
-            0.055
-        })),
-        surface_hover: hsla_to_theme_rgba(crate::theme::hover_wash(is_dark)),
-        surface_active: hsla_to_theme_rgba(crate::theme::active_wash(is_dark)),
-        pill_track: hsla_to_theme_rgba(crate::theme::tab_strip_plate(t)),
-        input_bg: hsla_to_theme_rgba(input_bg),
+        dark: p.dark,
+        canvas_bg: p.canvas_bg,
+        surface_card: p.surface_card,
+        surface_tile: p.surface_tile,
+        surface_elevated: p.surface_elevated,
+        surface_subtle: p.surface_subtle,
+        surface_hover: p.surface_hover,
+        surface_active: p.surface_active,
+        pill_track: p.pill_track,
+        input_bg: p.input_bg,
         border: hsla_to_theme_rgba(t.border),
         border_subtle: hsla_to_theme_rgba(t.border.opacity(0.60)),
         border_strong: hsla_to_theme_rgba(t.foreground.opacity(if is_dark { 0.24 } else { 0.22 })),
-        fg: hsla_to_theme_rgba(t.foreground),
-        fg_secondary: hsla_to_theme_rgba(t.secondary_foreground),
-        fg_muted: hsla_to_theme_rgba(t.muted_foreground),
-        primary: hsla_to_theme_rgba(t.primary),
-        primary_fg: hsla_to_theme_rgba(t.primary_foreground),
-        info: hsla_to_theme_rgba(t.info),
-        success: hsla_to_theme_rgba(t.success),
-        warning: hsla_to_theme_rgba(t.warning),
-        danger: hsla_to_theme_rgba(t.danger),
+        fg: p.fg,
+        fg_secondary: p.fg_secondary,
+        fg_muted: p.fg_muted,
+        primary: p.primary,
+        primary_fg: p.primary_fg,
+        info: p.info,
+        success: p.success,
+        warning: p.warning,
+        danger: p.danger,
         chart_grid: hsla_to_theme_rgba(t.chart_grid),
         chart_series,
         chart_categories,

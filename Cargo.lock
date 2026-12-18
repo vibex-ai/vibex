@@ -11357,15 +11357,13 @@ dependencies = [
 name = "vibex-settings-ui"
 version = "0.1.17"
 dependencies = [
- "futures-channel",
- "futures-util",
  "nsh-base",
  "nsh-core",
  "serde",
  "serde_json",
- "vibex-brands",
  "vibex-core",
  "vibex-desktop-model",
+ "vibex-nsh-ui",
  "vibex-ui",
 ]
 
@@ -11472,13 +11470,12 @@ name = "vibex-usage-ui"
 version = "0.1.17"
 dependencies = [
  "chrono",
- "futures-channel",
- "futures-util",
  "nsh-base",
  "nsh-core",
  "serde",
  "serde_json",
  "vibex-core",
+ "vibex-nsh-ui",
  "vibex-ui",
 ]
 

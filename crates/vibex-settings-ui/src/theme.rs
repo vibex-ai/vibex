@@ -6,10 +6,7 @@
 //! all 36 bundled light and dark themes with zero 1px borders or hairline rules.
 
 use nsh_core::prelude::*;
-
-/// Packed 0xRRGGBBAA color transferred from the desktop GPUI theme into NSH.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ThemeRgba(pub u32);
+pub use vibex_nsh_ui::{ThemeRgba, contrast_fg, mix_hsla, to_hsla, with_alpha};
 
 /// Full semantic palette snapshot derived from the active desktop theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,47 +31,6 @@ pub struct SettingsThemePalette {
     pub success: ThemeRgba,
     pub warning: ThemeRgba,
     pub danger: ThemeRgba,
-}
-
-#[inline]
-pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    Hsla {
-        a: alpha.clamp(0.0, 1.0),
-        ..color
-    }
-}
-
-/// Linearly interpolate between two `Hsla` colors in sRGB space so tonal
-/// surfaces stay opaque and consistent across all bundled light/dark themes.
-#[inline]
-pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    let ra: Rgba = a.into();
-    let rb: Rgba = b.into();
-    Rgba {
-        r: ra.r + (rb.r - ra.r) * t,
-        g: ra.g + (rb.g - ra.g) * t,
-        b: ra.b + (rb.b - ra.b) * t,
-        a: ra.a + (rb.a - ra.a) * t,
-    }
-    .into()
-}
-
-/// Choose a high-contrast foreground color (dark or near-white) for a solid fill.
-#[inline]
-pub fn contrast_fg(bg: Hsla) -> Hsla {
-    let r: Rgba = bg.into();
-    let luminance = 0.2126 * r.r + 0.7152 * r.g + 0.0722 * r.b;
-    if luminance > 0.56 {
-        rgb(0x0B0C0F).into()
-    } else {
-        rgb(0xFAFAFA).into()
-    }
-}
-
-#[inline]
-pub fn to_hsla(c: ThemeRgba) -> Hsla {
-    rgba(c.0).into()
 }
 
 #[derive(Clone, Copy, PartialEq)]

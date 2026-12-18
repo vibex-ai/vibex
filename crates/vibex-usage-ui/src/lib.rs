@@ -16,7 +16,6 @@ pub mod theme;
 
 use std::sync::Arc;
 
-use futures_util::StreamExt as _;
 use nsh_core::prelude::*;
 use vibex_core::AgentUsageTrendMetric;
 
@@ -38,23 +37,7 @@ use crate::{
 };
 
 fn use_bridge_snapshot() -> (Arc<UsageBridge>, Signal<UsageSnapshot>) {
-    let bridge: Arc<UsageBridge> = engine_context::<Arc<UsageBridge>>()
-        .map(|ctx| (*ctx).clone())
-        .unwrap_or_else(|| UsageBridge::new(UsageSnapshot::default()).0);
-
-    let snapshot = signal(bridge.latest_snapshot());
-
-    let mut rx = bridge.subscribe_snapshots();
-    spawn(async move {
-        while let Some(mut next) = rx.next().await {
-            while let Ok(newer) = rx.try_recv() {
-                next = newer;
-            }
-            snapshot.set(next);
-        }
-    });
-
-    (bridge, snapshot)
+    vibex_nsh_ui::use_bridge_snapshot()
 }
 
 /// Root NSH component mounted inside the desktop Usage Statistics stage (`#usage-shell`).
