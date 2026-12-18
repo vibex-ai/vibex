@@ -7,7 +7,7 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     CheckRollupState, CiFailureClassification, CiTriageOutcome, ForgeCiJob, ForgeEntityKind,
-    ForgeReleaseDetail, ForgeRepoRef,
+    ForgeReleaseDetail, ForgeRepoRef, ForgeWorkflowRun,
 };
 
 use crate::{
@@ -21,6 +21,21 @@ use crate::{
     pr_detail::render_redacted_log_card,
     theme::{ForgeTheme, with_alpha},
 };
+
+/// Matches the M6 runtime stuck-CI patrol threshold (90 minutes).
+pub(crate) const STUCK_CI_RUN_THRESHOLD_MS: i64 = 90 * 60 * 1000;
+
+/// Returns elapsed minutes if a pending/in-progress CI run has exceeded the stuck threshold.
+pub(crate) fn stuck_ci_elapsed_minutes(run: &ForgeWorkflowRun, now_ms: i64) -> Option<i64> {
+    if run.status != CheckRollupState::Pending
+        || run.created_at_ms <= 0
+        || now_ms <= run.created_at_ms
+    {
+        return None;
+    }
+    let elapsed_ms = now_ms.saturating_sub(run.created_at_ms);
+    (elapsed_ms >= STUCK_CI_RUN_THRESHOLD_MS).then_some(elapsed_ms / 60_000)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CiJobFilter {
@@ -169,7 +184,9 @@ pub fn render_ci_detail(
             ),
             theme,
         );
-        if snap.ci_workflows.is_empty() {
+        let can_dispatch_workflow =
+            snap.capabilities.ci_runs && !snap.all_projects_scope && snap.repo.is_some();
+        if !can_dispatch_workflow {
             return empty.into_element();
         }
         let b_dispatch = bridge.clone();
@@ -194,6 +211,9 @@ pub fn render_ci_detail(
     let run_id = run.run_id;
     let failed = run.status == CheckRollupState::Failing;
     let pending = run.status == CheckRollupState::Pending;
+    let stuck_mins = stuck_ci_elapsed_minutes(run, snap.now_ms);
+    let can_dispatch_workflow =
+        snap.capabilities.ci_runs && !snap.all_projects_scope && snap.repo.is_some();
     let short_sha: String = run.head_sha.chars().take(8).collect();
     let rel_time = format_relative_time(run.updated_at_ms, snap.now_ms, locale);
     let run_duration = if !pending {
@@ -293,7 +313,7 @@ pub fn render_ci_detail(
             ));
     }
 
-    if !snap.ci_workflows.is_empty() {
+    if can_dispatch_workflow {
         let b_dispatch = bridge.clone();
         actions = actions.child(secondary_btn(
             locale.tr("Run Workflow", "手动触发", "手動觸發"),
@@ -338,7 +358,22 @@ pub fn render_ci_detail(
             check_state_label(run.status, locale),
             check_state_color(run.status, theme),
             theme.dark,
-        ))
+        ));
+
+    if let Some(mins) = stuck_mins {
+        meta_row = meta_row.child(status_pill(
+            locale.tr_fmt(
+                "Stuck · {mins}m",
+                "疑似卡死 · {mins} 分钟",
+                "疑似卡死 · {mins} 分鐘",
+                &[("mins", mins.to_string())],
+            ),
+            theme.warning,
+            theme.dark,
+        ));
+    }
+
+    meta_row = meta_row
         .child(muted_chip(run.head_branch.clone(), theme))
         .child(muted_chip(short_sha, theme))
         .child(muted_chip(run.event.clone(), theme));
@@ -415,6 +450,80 @@ pub fn render_ci_detail(
         .py(px(20.0))
         .flex_col()
         .gap(px(16.0));
+
+    if let Some(mins) = stuck_mins {
+        let repo_cancel = run.repo.clone();
+        let b_cancel = bridge.clone();
+        body = body.child(
+            view()
+                .w_full()
+                .px(px(16.0))
+                .py(px(13.0))
+                .rounded(px(12.0))
+                .bg(with_alpha(theme.warning, if theme.dark { 0.14 } else { 0.08 }))
+                .border(px(1.0))
+                .border_color(with_alpha(theme.warning, if theme.dark { 0.38 } else { 0.28 }))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            svg(icons::alert_circle())
+                                .mt(px(1.5))
+                                .size(px(15.5))
+                                .flex_shrink_0()
+                                .text_color(theme.warning),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(locale.tr_fmt(
+                                        "Workflow run appears stuck ({mins} min elapsed)",
+                                        "工作流运行疑似卡死（已持续 {mins} 分钟）",
+                                        "工作流執行疑似卡死（已持續 {mins} 分鐘）",
+                                        &[("mins", mins.to_string())],
+                                    ))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                                )
+                                .child(
+                                    text(locale.tr(
+                                        "This run exceeded the 90-minute patrol threshold. Cancel it to free runner capacity or re-dispatch cleanly.",
+                                        "该运行已超过 90 分钟巡检阈值，可一键取消以释放 Runner 或重新触发。",
+                                        "該執行已超過 90 分鐘巡檢閾值，可一鍵取消以釋放 Runner 或重新觸發。",
+                                    ))
+                                    .text_size(px(12.0))
+                                    .line_height(px(17.5))
+                                    .text_color(theme.fg_secondary),
+                                ),
+                        ),
+                )
+                .child(secondary_btn(
+                    locale.tr("Cancel Run", "取消运行", "取消執行"),
+                    Some(icons::x_circle()),
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        b_cancel.send(ForgeHubCommand::CancelCiRun {
+                            run_id,
+                            repo: Some(repo_cancel.clone()),
+                        });
+                    },
+                )),
+        );
+    }
 
     // Inline CI Flake Triage Card
     if snap.ci_triage_running {
@@ -723,6 +832,79 @@ fn render_ci_triage_card(
                 .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(theme.fg_secondary),
+        );
+    }
+
+    if !triage.failure_categories.is_empty() {
+        let mut cat_row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0));
+        for cat in triage.failure_categories.iter().take(6) {
+            if !cat.trim().is_empty() {
+                cat_row = cat_row.child(muted_chip(cat.clone(), theme));
+            }
+        }
+        card = card.child(cat_row);
+    }
+
+    if triage.classification == CiFailureClassification::TransientFlake
+        && triage.flake_rerun_count >= 2
+    {
+        card = card.child(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(
+                    theme.warning,
+                    if theme.dark { 0.14 } else { 0.08 },
+                ))
+                .border(px(1.0))
+                .border_color(with_alpha(
+                    theme.warning,
+                    if theme.dark { 0.34 } else { 0.24 },
+                ))
+                .child(
+                    text(locale.tr(
+                        "Automatic flake retry cap (2/2) reached. Inspect logs or hand off to an Agent; manual rerun remains available.",
+                        "已达到自动抖动重跑上限（2/2），建议查阅日志或交由 Agent 排查；仍可手动触发重跑。",
+                        "已達到自動抖動重跑上限（2/2），建議查閱日誌或交由 Agent 排查；仍可手動觸發重跑。",
+                    ))
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(theme.fg_secondary),
+                ),
+        );
+    } else if triage.classification == CiFailureClassification::PermissionOrConfig {
+        card = card.child(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(
+                    theme.danger,
+                    if theme.dark { 0.14 } else { 0.08 },
+                ))
+                .border(px(1.0))
+                .border_color(with_alpha(
+                    theme.danger,
+                    if theme.dark { 0.34 } else { 0.24 },
+                ))
+                .child(
+                    text(locale.tr(
+                        "Runner billing, quota, secret, or token permission issue detected — owner action is required before rerunning.",
+                        "检测到 Runner 计费、配额、密钥或权限配置问题，请由仓库管理员处理后再重跑。",
+                        "偵測到 Runner 計費、配額、金鑰或權限設定問題，請由倉庫管理員處理後再重跑。",
+                    ))
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(theme.fg_secondary),
+                ),
         );
     }
 
@@ -1266,6 +1448,9 @@ pub fn render_release_detail(
         .and_then(|tag| snap.releases.iter().find(|r| r.tag_name == tag))
         .or_else(|| snap.releases.first());
 
+    let can_create_release_draft =
+        snap.capabilities.releases && !snap.all_projects_scope && snap.repo.is_some();
+
     let Some(rel) = selected else {
         if snap.loading {
             return render_generic_detail_skeleton(
@@ -1273,7 +1458,7 @@ pub fn render_release_detail(
                 theme,
             );
         }
-        return empty_state(
+        let empty = empty_state(
             icons::tag(),
             locale.tr("No Releases Yet", "暂无发布版本", "暫無發佈版本"),
             locale.tr(
@@ -1282,8 +1467,27 @@ pub fn render_release_detail(
                 "倉庫發佈版本後將在此顯示版本說明、下載資產與外連入口。",
             ),
             theme,
-        )
-        .into_element();
+        );
+        if !can_create_release_draft {
+            return empty.into_element();
+        }
+        let b_draft = bridge.clone();
+        return view()
+            .flex_1()
+            .size_full()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
+            .child(empty)
+            .child(primary_btn(
+                locale.tr("New Release Draft", "新建发布草稿", "新建發佈草稿"),
+                Some(icons::plus()),
+                snap.busy_action,
+                theme,
+                move || b_draft.send(ForgeHubCommand::OpenCreateReleaseDraftModal),
+            ))
+            .into_element();
     };
 
     let matched_detail = snap
@@ -1491,12 +1695,27 @@ pub fn render_release_detail(
                                             .text_color(theme.fg_muted),
                                         ),
                                 )
-                                .child(
-                                    view()
+                                .child({
+                                    let mut rel_actions = view()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .flex_shrink_0()
+                                        .flex_shrink_0();
+                                    if can_create_release_draft {
+                                        let b_draft = bridge.clone();
+                                        rel_actions = rel_actions.child(secondary_btn(
+                                            locale.tr("New Draft", "新建草稿", "新建草稿"),
+                                            Some(icons::plus()),
+                                            snap.busy_action,
+                                            theme,
+                                            move || {
+                                                b_draft.send(
+                                                    ForgeHubCommand::OpenCreateReleaseDraftModal,
+                                                )
+                                            },
+                                        ));
+                                    }
+                                    rel_actions
                                         .child(secondary_btn(
                                             locale.tr("Copy URL", "复制链接", "複製連結"),
                                             Some(icons::copy()),
@@ -1523,8 +1742,8 @@ pub fn render_release_detail(
                                                     url_open.clone(),
                                                 ))
                                             },
-                                        )),
-                                ),
+                                        ))
+                                }),
                         )
                         .child(meta_row),
                 ),
@@ -3050,4 +3269,65 @@ fn render_generic_detail_skeleton(status_label: &'static str, theme: ForgeTheme)
         .child(header)
         .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STUCK_CI_RUN_THRESHOLD_MS, stuck_ci_elapsed_minutes};
+    use vibex_core::{CheckRollupState, ForgeKind, ForgeRepoRef, ForgeWorkflowRun};
+
+    fn sample_run(status: CheckRollupState, created_at_ms: i64) -> ForgeWorkflowRun {
+        ForgeWorkflowRun {
+            repo: ForgeRepoRef {
+                kind: ForgeKind::GitHub,
+                host: "github.com".to_string(),
+                owner: "acme".to_string(),
+                name: "demo".to_string(),
+                remote_name: "origin".to_string(),
+            },
+            run_id: 42,
+            workflow_name: "CI".to_string(),
+            display_title: "build".to_string(),
+            head_branch: "main".to_string(),
+            head_sha: "abcdef12".to_string(),
+            status,
+            event: "push".to_string(),
+            html_url: String::new(),
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+        }
+    }
+
+    #[test]
+    fn flags_pending_run_at_or_above_threshold() {
+        let base = 1_700_000_000_000;
+        let run = sample_run(CheckRollupState::Pending, base);
+        assert_eq!(
+            stuck_ci_elapsed_minutes(&run, base + STUCK_CI_RUN_THRESHOLD_MS - 1),
+            None
+        );
+        assert_eq!(
+            stuck_ci_elapsed_minutes(&run, base + STUCK_CI_RUN_THRESHOLD_MS),
+            Some(90)
+        );
+        assert_eq!(
+            stuck_ci_elapsed_minutes(&run, base + 125 * 60_000),
+            Some(125)
+        );
+    }
+
+    #[test]
+    fn ignores_completed_or_invalid_timestamp_runs() {
+        let base = 1_700_000_000_000;
+        let failing = sample_run(CheckRollupState::Failing, base);
+        assert_eq!(
+            stuck_ci_elapsed_minutes(&failing, base + 180 * 60_000),
+            None
+        );
+        let zero_ts = sample_run(CheckRollupState::Pending, 0);
+        assert_eq!(
+            stuck_ci_elapsed_minutes(&zero_ts, base + 180 * 60_000),
+            None
+        );
+    }
 }
