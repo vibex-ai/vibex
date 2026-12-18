@@ -1844,9 +1844,14 @@ impl VibexWorkbench {
             let TimelinePayload::AgentMessage(msg) = &event.item.payload else {
                 continue;
             };
-            if !msg.is_final || msg.text.trim().is_empty() {
+            if !msg.is_final {
                 continue;
             }
+            let Some(preview_text) = vibex_core::sanitize_bot_preview_text(&msg.text) else {
+                // Silent `[[QUIET]]` or empty replies must not trigger unread
+                // badges or overwrite Bot/topic previews.
+                continue;
+            };
             // Only Bot 1:1 direct topic sessions (main + parallel sub-topics)
             // trigger direct Bot unread counts; group room threads emit
             // `BotEvent::RoomReplyCompleted` instead.
@@ -1884,7 +1889,6 @@ impl VibexWorkbench {
                     .record_topic_unread(&bot_id, &event.session_id);
                 changed = true;
             }
-            let preview_text = msg.text.trim().to_string();
             if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(&bot_id)
                 && let Some(topic) = topics.iter_mut().find(|t| t.session_id == event.session_id)
             {
@@ -3768,15 +3772,24 @@ impl VibexWorkbench {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if let Some(last) = messages.last() {
-                    let preview = if last.sender_kind == BotRoomSenderKind::Bot {
-                        format!("{}: {}", last.sender_label, last.text)
+                let last_visible = messages.iter().rev().find_map(|msg| {
+                    if msg.sender_kind == BotRoomSenderKind::System {
+                        return None;
+                    }
+                    let clean = vibex_core::sanitize_bot_preview_text(&msg.text)?;
+                    let preview = if msg.sender_kind == BotRoomSenderKind::Bot {
+                        format!("{}: {}", msg.sender_label, clean)
                     } else {
-                        last.text.clone()
+                        clean
                     };
+                    Some(preview)
+                });
+                if let Some(preview) = last_visible {
                     this.bot_shell
                         .room_previews
                         .insert(requested_id.clone(), preview);
+                } else {
+                    this.bot_shell.room_previews.remove(&requested_id);
                 }
                 if this.bot_shell.space_target.as_ref() == Some(&BotSpaceTarget::Room(requested_id))
                 {

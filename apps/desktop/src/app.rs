@@ -19709,7 +19709,33 @@ impl VibexWorkbench {
     fn sidebar_organization_view_for_runtime(&self, runtime_id: &str) -> SidebarOrganizationView {
         let authority = self.sidebar_authority_for_runtime(runtime_id);
         if self.ui_state.sidebar.active_authority() == authority {
-            return self.sidebar_organization_view();
+            let mut live = self.sidebar_organization_view();
+            if !self.sessions_loaded
+                && let Some(remote_org) = self
+                    .sidebar_mirrors
+                    .get(runtime_id)
+                    .and_then(|mirror| mirror.organization.as_ref())
+            {
+                let live_unseeded = live.organization == SidebarOrganizationState::default()
+                    && live.collapsed_project_ids.is_empty()
+                    && live.collapsed_workspace_ids.is_empty()
+                    && live.pinned_session_ids.is_empty()
+                    && live.session_order.is_empty()
+                    && live.project_order.is_empty()
+                    && live.workspace_order.is_empty()
+                    && live.project_appearances.is_empty()
+                    && live.worktree_titles.is_empty()
+                    && live.project_location_preferences.is_empty();
+                let mut mirrored = SidebarOrganizationView::from_remote(remote_org);
+                if live_unseeded {
+                    mirrored.hierarchy_mode = self.ui_state.sidebar.hierarchy_mode;
+                    return mirrored;
+                }
+                if live.unread_session_ids.is_empty() {
+                    live.unread_session_ids = mirrored.unread_session_ids;
+                }
+            }
+            return live;
         }
         let mut view = self
             .sidebar_mirrors
@@ -38534,6 +38560,10 @@ impl VibexWorkbench {
     /// walk over the sessions rather than a rebuild of the workspaces, the
     /// agent summaries and the organization tree.
     fn sidebar_filtered_groups(&mut self) -> Rc<Vec<SidebarProjectProjection>> {
+        let runtime_id = self.active_sidebar_runtime_id();
+        if !self.sessions_loaded && self.sidebar_mirrors.get(&runtime_id).is_some() {
+            return self.sidebar_filtered_groups_for_runtime(&runtime_id);
+        }
         let mut groups = self.sidebar_workspace_groups("");
         if !self.bot_shell.bot_owned_workspace_ids.is_empty() {
             let pruned = groups
@@ -38633,6 +38663,10 @@ impl VibexWorkbench {
     }
 
     fn sidebar_workspace_groups(&mut self, query: &str) -> Rc<Vec<SidebarProjectProjection>> {
+        let runtime_id = self.active_sidebar_runtime_id();
+        if !self.sessions_loaded && self.sidebar_mirrors.get(&runtime_id).is_some() {
+            return self.sidebar_workspace_groups_for_runtime(&runtime_id, query);
+        }
         let normalized_query = query.trim().to_lowercase();
         if self.ui_state.sidebar.hierarchy_mode == SidebarHierarchyMode::Detailed
             && self.reconcile_legacy_sidebar_folder_worktree_owners()
@@ -38640,7 +38674,6 @@ impl VibexWorkbench {
             self.invalidate_sidebar_projection_cache();
             self.queue_ui_state();
         }
-        let runtime_id = self.active_sidebar_runtime_id();
         if normalized_query.is_empty()
             && let Some(cached) = self.sidebar_store.cached_projection(&runtime_id)
         {
@@ -38660,7 +38693,7 @@ impl VibexWorkbench {
             self.ui_state.sidebar.session_sort,
             &normalized_query,
         ));
-        if normalized_query.is_empty() {
+        if normalized_query.is_empty() && self.sessions_loaded {
             self.sidebar_store
                 .store_projection(&runtime_id, groups.clone());
         }
@@ -39432,8 +39465,12 @@ impl VibexWorkbench {
         trigger: DelegatedPageLoad,
         message: String,
     ) -> bool {
+        let known_branch = parent
+            .as_deref()
+            .is_none_or(|parent_id| self.delegated_has_children(parent_id));
         if let Some(page) = self.delegated_pages.get_mut(parent)
-            && (trigger == DelegatedPageLoad::Interactive || page.session_ids.is_empty())
+            && (trigger == DelegatedPageLoad::Interactive
+                || (known_branch && page.session_ids.is_empty()))
             && page.error.as_deref() != Some(message.as_str())
         {
             page.error = Some(message);
@@ -39727,7 +39764,7 @@ impl VibexWorkbench {
             self.load_delegated_page(
                 Some(session_id.to_string()),
                 false,
-                DelegatedPageLoad::Interactive,
+                DelegatedPageLoad::Background,
                 cx,
             );
             return;
@@ -39752,7 +39789,7 @@ impl VibexWorkbench {
                 self.load_delegated_page(
                     Some(id.clone()),
                     false,
-                    DelegatedPageLoad::Interactive,
+                    DelegatedPageLoad::Background,
                     cx,
                 );
             }
@@ -52186,10 +52223,14 @@ impl VibexWorkbench {
             .items
             .iter()
             .filter_map(|item| match &item.payload {
-                TimelinePayload::UserMessage(message) => Some(composer_content_with_mentions(
-                    &message.text,
-                    &message.mentions,
-                )),
+                TimelinePayload::UserMessage(message)
+                    if !vibex_core::is_hidden_system_user_message(message) =>
+                {
+                    Some(composer_content_with_mentions(
+                        &message.text,
+                        &message.mentions,
+                    ))
+                }
                 _ => None,
             })
             .filter(|content| !content.text().trim().is_empty())
@@ -69134,7 +69175,7 @@ impl VibexWorkbench {
         runtime_id: &str,
         project_id: &str,
     ) -> SidebarProjectAppearance {
-        if runtime_id == self.active_sidebar_runtime_id() {
+        if self.sidebar_runtime_uses_focal_live(runtime_id) {
             return self.sidebar_project_appearance(project_id);
         }
         let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
@@ -69151,17 +69192,17 @@ impl VibexWorkbench {
             .iter()
             .find(|(project, _)| project.id.as_str() == project_id)
             .map(|(project, _)| sidebar_project_default_appearance(project))
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                let runtime_id = self.active_sidebar_runtime_id();
+                self.mirrored_default_sidebar_project_appearance(&runtime_id, project_id)
+            })
     }
 
-    fn default_sidebar_project_appearance_for_runtime(
+    fn mirrored_default_sidebar_project_appearance(
         &self,
         runtime_id: &str,
         project_id: &str,
     ) -> SidebarProjectAppearance {
-        if runtime_id == self.active_sidebar_runtime_id() {
-            return self.default_sidebar_project_appearance(project_id);
-        }
         self.sidebar_mirrors
             .get(runtime_id)
             .and_then(|mirror| mirror.projects.iter().find(|p| p.id.as_str() == project_id))
@@ -69176,6 +69217,17 @@ impl VibexWorkbench {
                 sidebar_project_default_appearance(&project)
             })
             .unwrap_or_default()
+    }
+
+    fn default_sidebar_project_appearance_for_runtime(
+        &self,
+        runtime_id: &str,
+        project_id: &str,
+    ) -> SidebarProjectAppearance {
+        if self.sidebar_runtime_uses_focal_live(runtime_id) {
+            return self.default_sidebar_project_appearance(project_id);
+        }
+        self.mirrored_default_sidebar_project_appearance(runtime_id, project_id)
     }
 
     /// The name a project row shows: the reader's language for the temporary
@@ -69289,7 +69341,7 @@ impl VibexWorkbench {
         project_id: String,
         cx: &mut Context<Self>,
     ) {
-        let logo = if runtime_id == self.active_sidebar_runtime_id() {
+        let logo = if self.sidebar_runtime_uses_focal_live(runtime_id) {
             let Some(project) = self
                 .workspaces
                 .iter()
@@ -174373,5 +174425,318 @@ mod route_picker_tests {
         assert!(helper.contains("input.set_value(prompt, window, cx);"));
         assert!(helper.contains("input.focus(window, cx);"));
         assert!(!helper.contains("submit_new_session"));
+    }
+
+    #[gpui::test]
+    fn focal_switch_preserves_mirrored_sidebar_projection_and_organization_while_loading(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let project_id = ProjectId::parse("project_remote_switch").unwrap();
+            let workspace_id = vibex_core::WorkspaceId::parse("workspace_remote_switch").unwrap();
+            let session_id = VibexSessionId::parse("session_remote_switch").unwrap();
+            let temp_project_id = ProjectId::parse("project_remote_temporary").unwrap();
+            let temp_workspace_id =
+                vibex_core::WorkspaceId::parse("workspace_remote_temporary").unwrap();
+            let temp_session_id = VibexSessionId::parse("session_remote_temporary").unwrap();
+            let temp_project_record = ProjectRecord {
+                id: temp_project_id.clone(),
+                name: "sessions".to_string(),
+                root_path: "/srv/tmp/vibex/sessions".to_string(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            assert!(temp_project_record.is_temporary());
+            let expected_temp_appearance = sidebar_project_default_appearance(&temp_project_record);
+            assert_ne!(
+                expected_temp_appearance,
+                SidebarProjectAppearance::default(),
+                "temporary session project must use a distinct default appearance (green Sparkles)"
+            );
+            let mut mirrored_project_appearances = BTreeMap::new();
+            mirrored_project_appearances.insert(
+                project_id.as_str().to_string(),
+                vibex_core::RemoteSidebarProjectAppearance {
+                    logo: "rocket".to_string(),
+                    color: "blue".to_string(),
+                    custom_logo_file: None,
+                },
+            );
+
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-b".to_string(),
+                display_name: "Remote B".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![
+                    SidebarProjectMirror {
+                        id: project_id.clone(),
+                        name: "Remote Project".to_string(),
+                        root_path: "/srv/remote-project".to_string(),
+                    },
+                    SidebarProjectMirror {
+                        id: temp_project_id.clone(),
+                        name: "sessions".to_string(),
+                        root_path: "/srv/tmp/vibex/sessions".to_string(),
+                    },
+                ],
+                workspaces: vec![
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: workspace_id.clone(),
+                        project_id: project_id.clone(),
+                        root_path: "/srv/remote-project".to_string(),
+                        branch: Some("main".to_string()),
+                        is_worktree: false,
+                    },
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: temp_workspace_id.clone(),
+                        project_id: temp_project_id.clone(),
+                        root_path: "/srv/tmp/vibex/sessions".to_string(),
+                        branch: None,
+                        is_worktree: false,
+                    },
+                ],
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: session_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        project_id: project_id.clone(),
+                        title: "Remote Session".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        last_message_at_ms: Some(200),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: temp_session_id.clone(),
+                        workspace_id: temp_workspace_id.clone(),
+                        project_id: temp_project_id.clone(),
+                        title: "Temporary Session".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 150,
+                        updated_at_ms: 250,
+                        last_message_at_ms: Some(250),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                ],
+                session_groups: Vec::new(),
+                organization: Some(vibex_core::RemoteSidebarOrganizationSnapshot {
+                    revision: 4,
+                    folders: vec![vibex_core::RemoteSidebarFolder {
+                        id: "folder_remote_b".to_string(),
+                        name: "Mirrored Folder".to_string(),
+                        project_id: Some(project_id.as_str().to_string()),
+                        workspace_id: None,
+                        auto_archive_after_days: None,
+                    }],
+                    collapsed_project_ids: vec![project_id.as_str().to_string()],
+                    project_appearances: mirrored_project_appearances,
+                    unread_session_ids: vec![session_id.as_str().to_string()],
+                    ..Default::default()
+                }),
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+            });
+
+            // Simulate clicking a session on non-focal runtime "remote-b":
+            // focal authority switches, live sessions/workspaces clear, and `sessions_loaded`
+            // stays `false` until `load_agent_overview` finishes.
+            this.runtime_registry.set_active("remote-b");
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-b", cx);
+            assert!(!this.sessions_loaded);
+            assert!(this.workspaces.is_empty());
+            assert!(this.sessions.is_empty());
+
+            // Frame 1 in `render_agent_sidebar` calls `sidebar_filtered_groups()` first.
+            // It must read from the mirror instead of caching an empty live projection that
+            // would blank the sidebar and let GPUI clamp `sidebar_scroll` back to the top.
+            let focal_groups = this.sidebar_filtered_groups();
+            assert_eq!(
+                focal_groups.len(),
+                2,
+                "focal sidebar_filtered_groups must fall back to mirror while sessions_loaded is false"
+            );
+            assert!(
+                focal_groups
+                    .iter()
+                    .flat_map(|group| &group.compact_sessions)
+                    .any(|session| session.id == session_id)
+            );
+
+            let runtime_groups = this.sidebar_filtered_groups_for_runtime("remote-b");
+            assert_eq!(
+                runtime_groups.len(),
+                2,
+                "subsequent sidebar_filtered_groups_for_runtime must not observe a poisoned empty cache"
+            );
+
+            // Project header icons must not flash while `self.workspaces` is empty:
+            // - Temporary session project keeps its green Sparkles default icon instead of
+            //   falling back to `SidebarProjectAppearance::default()` (folder icon).
+            // - Projects with mirrored custom logos keep their custom appearance on first switch.
+            assert_eq!(
+                this.sidebar_project_appearance_for_runtime("remote-b", temp_project_id.as_str()),
+                expected_temp_appearance,
+                "temporary session project icon must not flash to the generic folder icon during focal switch"
+            );
+            assert_eq!(
+                this.sidebar_project_appearance(temp_project_id.as_str()),
+                expected_temp_appearance,
+                "direct sidebar_project_appearance must also fall back to the mirrored temporary project default"
+            );
+            assert_eq!(
+                this.sidebar_project_appearance_for_runtime("remote-b", project_id.as_str())
+                    .logo,
+                SidebarProjectLogo::Rocket,
+                "mirrored custom project appearance must hold during first-time focal switch"
+            );
+
+            // First-time focal switch must also preserve the mirrored organization view
+            // (folders, collapsed projects, unread markers) while live overview is loading.
+            let org_view = this.sidebar_organization_view_for_runtime("remote-b");
+            assert!(
+                org_view
+                    .collapsed_project_ids
+                    .contains(project_id.as_str()),
+                "mirrored collapsed project state must hold until live overview arrives"
+            );
+            assert_eq!(
+                org_view
+                    .organization
+                    .folder("folder_remote_b")
+                    .map(|folder| folder.name.as_str()),
+                Some("Mirrored Folder")
+            );
+            assert!(
+                org_view.unread_session_ids.contains(session_id.as_str()),
+                "mirrored unread marker must hold while live overview is loading"
+            );
+
+            // When no mirror exists and sessions are not yet loaded, calling
+            // `sidebar_workspace_groups` must not poison `sidebar_store` with an empty entry.
+            this.runtime_registry.set_active("remote-no-mirror");
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-no-mirror", cx);
+            let empty_groups = this.sidebar_workspace_groups("");
+            assert!(empty_groups.is_empty());
+            assert!(
+                this.sidebar_store
+                    .cached_projection("remote-no-mirror")
+                    .is_none(),
+                "unloaded focal runtime without mirror must not cache an empty projection"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn selecting_session_does_not_show_sidebar_loading_row_for_delegated_probe(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let session_id = "session_plain_project_row";
+            let parent_key = Some(session_id.to_string());
+
+            // Simulate clicking a project session whose delegated tree node has not been fetched yet:
+            // probing in the background must keep `loading == false` so the sidebar never flashes
+            // a transient "Loading sessions" row underneath the clicked session.
+            this.reveal_delegated_session(session_id, cx);
+            assert_eq!(
+                this.delegated_reveal_target.as_deref(),
+                Some(session_id)
+            );
+            let page = this.delegated_pages.entry(parent_key.clone()).or_default();
+            page.in_flight = true;
+            assert!(
+                !page.loading,
+                "reveal_delegated_session must not set page.loading in the left sidebar"
+            );
+            assert!(
+                this.render_delegated_page_action(session_id, cx).is_none(),
+                "clicking a project session must not render a loading action row in the sidebar"
+            );
+
+            // A background probe failure for a session not known to have delegated children
+            // must also stay silent instead of injecting a retry row under the clicked session.
+            assert!(
+                !this.record_delegated_page_failure(
+                    &parent_key,
+                    DelegatedPageLoad::Background,
+                    "transient rpc error".to_string(),
+                ),
+                "background probe failure on a session without known children must not create a sidebar error row"
+            );
+            assert!(this.render_delegated_page_action(session_id, cx).is_none());
+
+            // Explicit interactive loads (e.g., clicking a disclosure chevron or Load more)
+            // still surface retry errors when they fail.
+            assert!(this.record_delegated_page_failure(
+                &parent_key,
+                DelegatedPageLoad::Interactive,
+                "explicit load error".to_string(),
+            ));
+            assert!(this.render_delegated_page_action(session_id, cx).is_some());
+        });
+
+        // Guard against regressing `reveal_delegated_session` back to `Interactive` loads.
+        let source = include_str!("app.rs");
+        let reveal_fn = source
+            .split_once("    fn reveal_delegated_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Toggles one ownership-tree branch"))
+            .map(|(body, _)| body)
+            .expect("reveal_delegated_session should remain inspectable");
+        assert!(!reveal_fn.contains("DelegatedPageLoad::Interactive"));
+        assert!(reveal_fn.contains("DelegatedPageLoad::Background"));
     }
 }

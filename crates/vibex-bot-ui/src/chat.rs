@@ -16,10 +16,10 @@ use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
     BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
     BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
-    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
-    PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem,
-    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, PlanStepPayload,
+    PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
+    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
+    VibexSessionId, is_bot_quiet_reply, is_hidden_system_user_message,
     is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
     unix_timestamp_ms,
 };
@@ -890,11 +890,7 @@ fn render_quick_action_row(
 }
 
 fn is_hidden_internal_bot_trigger(msg: &UserMessagePayload) -> bool {
-    matches!(msg.provenance, MessageProvenance::SystemContinuation { .. })
-        || msg
-            .text
-            .trim_start()
-            .starts_with("[From Worker Coordinator · ")
+    is_hidden_system_user_message(msg)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2573,7 +2569,9 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
             {
                 user_count += 1;
             }
-            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+            TimelinePayload::AgentMessage(msg)
+                if !msg.text.trim().is_empty() && !is_bot_quiet_reply(&msg.text) =>
+            {
                 reply_count += 1;
             }
             TimelinePayload::Error(_) => {
@@ -2782,7 +2780,9 @@ fn derive_direct_avatar_behavior_with_session_state(
     let mut pending_elicitation_depth = 0isize;
     for item in &timeline[turn_start..] {
         match &item.payload {
-            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+            TimelinePayload::AgentMessage(msg)
+                if !msg.text.trim().is_empty() && !is_bot_quiet_reply(&msg.text) =>
+            {
                 turn_has_final_answer = true;
             }
             TimelinePayload::ToolCall(_)
@@ -2896,9 +2896,10 @@ struct DirectHeaderMemo {
 }
 
 fn is_btw_command(trimmed: &str) -> bool {
-    trimmed.len() >= 5
-        && trimmed[..4].eq_ignore_ascii_case("/btw")
-        && trimmed.as_bytes()[4].is_ascii_whitespace()
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 5
+        && bytes[..4].eq_ignore_ascii_case(b"/btw")
+        && trimmed[4..].starts_with(char::is_whitespace)
 }
 
 #[derive(Clone, PartialEq)]
@@ -14186,5 +14187,227 @@ mod tests {
 
         snap.composer_queue.remove(&scope_key);
         assert!(super::room_composer_queue_tray_memo(&snap, &room_id, &scope_key, theme).is_none());
+    }
+
+    #[test]
+    fn is_btw_command_handles_multibyte_cjk_and_valid_btw_prefixes() {
+        // Multi-byte Chinese / emoji messages where byte index 4 lands inside a char must not panic.
+        assert!(!super::is_btw_command(
+            "我给你了 vibex 仓库中心的权限，你可以看下现有的 PR 与 issure 了"
+        ));
+        assert!(!super::is_btw_command("你可以帮我看下 PR 吗"));
+        assert!(!super::is_btw_command("你好"));
+        assert!(!super::is_btw_command("🚀启动任务"));
+
+        // Short / non-matching ASCII inputs.
+        assert!(!super::is_btw_command(""));
+        assert!(!super::is_btw_command("hi"));
+        assert!(!super::is_btw_command("/btw"));
+        assert!(!super::is_btw_command("/btw2 foo"));
+
+        // Valid `/btw` side-question commands (case-insensitive, ASCII & Unicode whitespace).
+        assert!(super::is_btw_command("/btw 帮我看下 PR"));
+        assert!(super::is_btw_command("/BTW status"));
+        assert!(super::is_btw_command("/btw\u{3000}看看进展"));
+        assert!(super::is_btw_command("/btw\n换一行提问"));
+    }
+
+    #[test]
+    fn direct_chat_composer_submits_chinese_message_without_panicking() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(20.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "fangfang".into(),
+            name: "方方".into(),
+            description: "Repo Steward".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        let bot_id = bot.id.clone();
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        type StageSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static STAGE_SETUP: RefCell<Option<StageSetup>> = const { RefCell::new(None) };
+        }
+        STAGE_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn DirectStageChineseSubmit() -> impl IntoElement {
+            let (bot_id, snap, bridge) = STAGE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("stage setup populated");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    signal(None),
+                    quick_menu_open,
+                    runtime_menu_open,
+                    signal(false),
+                    signal(false),
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            FixedWidthTextEngine,
+            Size {
+                width: Points(720.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<DirectStageChineseSubmit>(|| ());
+        core.mount_root(&root);
+
+        let mut input_id: Option<NodeId> = None;
+        for _ in 0..6 {
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for ev in events {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                        ..
+                    } = item
+                    {
+                        input_id = Some(id);
+                    }
+                }
+            }
+        }
+
+        let id = input_id.expect("composer input mounted");
+        let chinese_msg = "我给你了 vibex 仓库中心的权限，你可以看下现有的 PR 与 issure 了";
+        core.component_event(
+            id,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: chinese_msg.to_string(),
+                count: 1,
+            },
+        );
+
+        let mut sent_text = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::SendDirectMessage {
+                bot_id: cmd_bot_id,
+                text,
+                ..
+            } = cmd
+            {
+                assert_eq!(cmd_bot_id, bot_id);
+                sent_text = Some(text);
+            }
+        }
+        assert_eq!(sent_text.as_deref(), Some(chinese_msg));
     }
 }
