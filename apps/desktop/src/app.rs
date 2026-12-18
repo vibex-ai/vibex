@@ -29807,49 +29807,14 @@ impl VibexWorkbench {
 
     /// Top-of-sidebar instance switcher container.
     ///
-    /// When only the local device is configured, pairs the lightweight switcher
-    /// strip with a quiet `+` shortcut that hands off to Settings -> Remote
-    /// instances. Once one or more remotes are configured (or local is attached
-    /// to a background host), the switcher expands across the full sidebar
-    /// width.
+    /// Always spans the full sidebar width in both single-host and multi-host
+    /// states; users can open the switcher popover to view or add remote
+    /// instances.
     fn render_sidebar_instance_switcher(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let single_host =
-            self.runtime_registry.runtimes.is_empty() && self.local_attached.is_none();
-        if single_host {
-            return h_flex()
-                .w_full()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.render_runtime_manager_trigger(window, cx)),
-                )
-                .child(
-                    Button::new("sidebar-add-instance")
-                        .small()
-                        .ghost()
-                        .compact()
-                        .size(px(36.0))
-                        .px_0()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-                        .tooltip(locale::text("Add instance", "添加实例", "新增執行個體"))
-                        .child(
-                            Icon::new(IconName::Plus)
-                                .size(px(15.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_remote_instances_settings(window, cx);
-                        })),
-                )
-                .into_any_element();
-        }
         div()
             .w_full()
             .child(self.render_runtime_manager_trigger(window, cx))
@@ -163784,6 +163749,16 @@ Intro paragraph.
         assert!(
             switcher_pos < new_session_pos,
             "the instance switcher belongs above New Session at the top of the sidebar"
+        );
+
+        let switcher = source
+            .split_once("    fn render_sidebar_instance_switcher(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_trigger("))
+            .map(|(body, _)| body)
+            .expect("sidebar instance switcher should remain inspectable");
+        assert!(
+            !switcher.contains("sidebar-add-instance"),
+            "the sidebar instance switcher must span full width without a trailing + button"
         );
 
         let trigger = source
