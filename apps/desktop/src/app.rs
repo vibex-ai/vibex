@@ -69171,7 +69171,7 @@ impl VibexWorkbench {
         runtime_id: &str,
         project_id: &str,
     ) -> SidebarProjectAppearance {
-        if runtime_id == self.active_sidebar_runtime_id() {
+        if self.sidebar_runtime_uses_focal_live(runtime_id) {
             return self.sidebar_project_appearance(project_id);
         }
         let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
@@ -69188,17 +69188,17 @@ impl VibexWorkbench {
             .iter()
             .find(|(project, _)| project.id.as_str() == project_id)
             .map(|(project, _)| sidebar_project_default_appearance(project))
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                let runtime_id = self.active_sidebar_runtime_id();
+                self.mirrored_default_sidebar_project_appearance(&runtime_id, project_id)
+            })
     }
 
-    fn default_sidebar_project_appearance_for_runtime(
+    fn mirrored_default_sidebar_project_appearance(
         &self,
         runtime_id: &str,
         project_id: &str,
     ) -> SidebarProjectAppearance {
-        if runtime_id == self.active_sidebar_runtime_id() {
-            return self.default_sidebar_project_appearance(project_id);
-        }
         self.sidebar_mirrors
             .get(runtime_id)
             .and_then(|mirror| mirror.projects.iter().find(|p| p.id.as_str() == project_id))
@@ -69213,6 +69213,17 @@ impl VibexWorkbench {
                 sidebar_project_default_appearance(&project)
             })
             .unwrap_or_default()
+    }
+
+    fn default_sidebar_project_appearance_for_runtime(
+        &self,
+        runtime_id: &str,
+        project_id: &str,
+    ) -> SidebarProjectAppearance {
+        if self.sidebar_runtime_uses_focal_live(runtime_id) {
+            return self.default_sidebar_project_appearance(project_id);
+        }
+        self.mirrored_default_sidebar_project_appearance(runtime_id, project_id)
     }
 
     /// The name a project row shows: the reader's language for the temporary
@@ -69326,7 +69337,7 @@ impl VibexWorkbench {
         project_id: String,
         cx: &mut Context<Self>,
     ) {
-        let logo = if runtime_id == self.active_sidebar_runtime_id() {
+        let logo = if self.sidebar_runtime_uses_focal_live(runtime_id) {
             let Some(project) = self
                 .workspaces
                 .iter()
@@ -174441,39 +174452,99 @@ mod route_picker_tests {
             let project_id = ProjectId::parse("project_remote_switch").unwrap();
             let workspace_id = vibex_core::WorkspaceId::parse("workspace_remote_switch").unwrap();
             let session_id = VibexSessionId::parse("session_remote_switch").unwrap();
+            let temp_project_id = ProjectId::parse("project_remote_temporary").unwrap();
+            let temp_workspace_id =
+                vibex_core::WorkspaceId::parse("workspace_remote_temporary").unwrap();
+            let temp_session_id = VibexSessionId::parse("session_remote_temporary").unwrap();
+            let temp_project_record = ProjectRecord {
+                id: temp_project_id.clone(),
+                name: "sessions".to_string(),
+                root_path: "/srv/tmp/vibex/sessions".to_string(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            assert!(temp_project_record.is_temporary());
+            let expected_temp_appearance = sidebar_project_default_appearance(&temp_project_record);
+            assert_ne!(
+                expected_temp_appearance,
+                SidebarProjectAppearance::default(),
+                "temporary session project must use a distinct default appearance (green Sparkles)"
+            );
+            let mut mirrored_project_appearances = BTreeMap::new();
+            mirrored_project_appearances.insert(
+                project_id.as_str().to_string(),
+                vibex_core::RemoteSidebarProjectAppearance {
+                    logo: "rocket".to_string(),
+                    color: "blue".to_string(),
+                    custom_logo_file: None,
+                },
+            );
 
             this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
                 runtime_id: "remote-b".to_string(),
                 display_name: "Remote B".to_string(),
                 is_live: true,
                 synced_at_ms: Some(1_000),
-                projects: vec![SidebarProjectMirror {
-                    id: project_id.clone(),
-                    name: "Remote Project".to_string(),
-                    root_path: "/srv/remote-project".to_string(),
-                }],
-                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
-                    id: workspace_id.clone(),
-                    project_id: project_id.clone(),
-                    root_path: "/srv/remote-project".to_string(),
-                    branch: Some("main".to_string()),
-                    is_worktree: false,
-                }],
-                sessions: vec![crate::sidebar_mirror::SidebarSessionMirror {
-                    id: session_id.clone(),
-                    workspace_id: workspace_id.clone(),
-                    project_id: project_id.clone(),
-                    title: "Remote Session".to_string(),
-                    agent_id: "codex".to_string(),
-                    state: "idle".to_string(),
-                    created_at_ms: 100,
-                    updated_at_ms: 200,
-                    last_message_at_ms: Some(200),
-                    archived_at_ms: None,
-                    deleted_at_ms: None,
-                    needs_attention: false,
-                    is_running: false,
-                }],
+                projects: vec![
+                    SidebarProjectMirror {
+                        id: project_id.clone(),
+                        name: "Remote Project".to_string(),
+                        root_path: "/srv/remote-project".to_string(),
+                    },
+                    SidebarProjectMirror {
+                        id: temp_project_id.clone(),
+                        name: "sessions".to_string(),
+                        root_path: "/srv/tmp/vibex/sessions".to_string(),
+                    },
+                ],
+                workspaces: vec![
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: workspace_id.clone(),
+                        project_id: project_id.clone(),
+                        root_path: "/srv/remote-project".to_string(),
+                        branch: Some("main".to_string()),
+                        is_worktree: false,
+                    },
+                    crate::sidebar_mirror::SidebarWorkspaceMirror {
+                        id: temp_workspace_id.clone(),
+                        project_id: temp_project_id.clone(),
+                        root_path: "/srv/tmp/vibex/sessions".to_string(),
+                        branch: None,
+                        is_worktree: false,
+                    },
+                ],
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: session_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        project_id: project_id.clone(),
+                        title: "Remote Session".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        last_message_at_ms: Some(200),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                    crate::sidebar_mirror::SidebarSessionMirror {
+                        id: temp_session_id.clone(),
+                        workspace_id: temp_workspace_id.clone(),
+                        project_id: temp_project_id.clone(),
+                        title: "Temporary Session".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 150,
+                        updated_at_ms: 250,
+                        last_message_at_ms: Some(250),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                ],
                 session_groups: Vec::new(),
                 organization: Some(vibex_core::RemoteSidebarOrganizationSnapshot {
                     revision: 4,
@@ -174485,6 +174556,7 @@ mod route_picker_tests {
                         auto_archive_after_days: None,
                     }],
                     collapsed_project_ids: vec![project_id.as_str().to_string()],
+                    project_appearances: mirrored_project_appearances,
                     unread_session_ids: vec![session_id.as_str().to_string()],
                     ..Default::default()
                 }),
@@ -174508,19 +174580,43 @@ mod route_picker_tests {
             let focal_groups = this.sidebar_filtered_groups();
             assert_eq!(
                 focal_groups.len(),
-                1,
+                2,
                 "focal sidebar_filtered_groups must fall back to mirror while sessions_loaded is false"
             );
-            assert_eq!(focal_groups[0].compact_sessions.len(), 1);
-            assert_eq!(focal_groups[0].compact_sessions[0].id, session_id);
+            assert!(
+                focal_groups
+                    .iter()
+                    .flat_map(|group| &group.compact_sessions)
+                    .any(|session| session.id == session_id)
+            );
 
             let runtime_groups = this.sidebar_filtered_groups_for_runtime("remote-b");
             assert_eq!(
                 runtime_groups.len(),
-                1,
+                2,
                 "subsequent sidebar_filtered_groups_for_runtime must not observe a poisoned empty cache"
             );
-            assert_eq!(runtime_groups[0].compact_sessions[0].id, session_id);
+
+            // Project header icons must not flash while `self.workspaces` is empty:
+            // - Temporary session project keeps its green Sparkles default icon instead of
+            //   falling back to `SidebarProjectAppearance::default()` (folder icon).
+            // - Projects with mirrored custom logos keep their custom appearance on first switch.
+            assert_eq!(
+                this.sidebar_project_appearance_for_runtime("remote-b", temp_project_id.as_str()),
+                expected_temp_appearance,
+                "temporary session project icon must not flash to the generic folder icon during focal switch"
+            );
+            assert_eq!(
+                this.sidebar_project_appearance(temp_project_id.as_str()),
+                expected_temp_appearance,
+                "direct sidebar_project_appearance must also fall back to the mirrored temporary project default"
+            );
+            assert_eq!(
+                this.sidebar_project_appearance_for_runtime("remote-b", project_id.as_str())
+                    .logo,
+                SidebarProjectLogo::Rocket,
+                "mirrored custom project appearance must hold during first-time focal switch"
+            );
 
             // First-time focal switch must also preserve the mirrored organization view
             // (folders, collapsed projects, unread markers) while live overview is loading.
