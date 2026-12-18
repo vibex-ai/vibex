@@ -1005,6 +1005,25 @@ pub const REMOTE_REPLAY_MAX_SESSIONS: usize = 16;
 /// The `ResyncRequired` reason for a replay the server cannot answer.
 pub const REMOTE_REPLAY_OUT_OF_RANGE: &str = "replay_out_of_range";
 
+/// Direct (LAN / Tailscale WebSocket) frame compression. A side that
+/// advertises it inflates binary WebSocket frames that start with the deflate
+/// frame marker (`0x01`, then raw deflate of one JSON frame; the codec of the
+/// Relay's `plaintext_deflate_v1`). The client advertises it in its Direct
+/// hello, the gateway in its Direct `ServerInfo`; each side compresses only
+/// toward a peer that advertised it, and only frames that carry no
+/// credential. Uncompressed text frames stay valid in both directions.
+pub const REMOTE_CAPABILITY_FRAME_DEFLATE_V1: &str = "frame_deflate_v1";
+
+/// Smallest JSON frame a `frame_deflate_v1` sender compresses. A frame is
+/// sent compressed only when that makes it smaller.
+pub const REMOTE_FRAME_DEFLATE_MIN_BYTES: usize = 1024;
+
+/// Most bytes one `frame_deflate_v1` frame may inflate to: the WebSocket
+/// message limit both ends already apply to an uncompressed frame (the
+/// tungstenite and axum default of 64 MiB). A frame that inflates past it
+/// closes the connection as a protocol error.
+pub const REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Most session ids one `sidebar` event names in each of its lists. A
 /// coalescing window that saw more sets `overflow` instead.
 pub const REMOTE_SIDEBAR_EVENT_MAX_IDS: usize = 32;

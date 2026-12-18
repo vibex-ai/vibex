@@ -64,7 +64,13 @@ RelaySession::establish(local_keypair, remote_public_key_base64,
   -> RelaySession
 RelaySession::seal_json(kind, correlation_id, business_payload_json)
   -> RelayEncryptedFrame
+RelaySession::seal_binary(kind, correlation_id, bytes) -> RelayEncryptedFrame
 RelaySession::open_json(RelayEncryptedFrame) -> RelayPlaintextEnvelope
+RelaySession::open_frame(RelayEncryptedFrame)
+  -> RelayOpenedFrame { envelope, binary: Option<Vec<u8>> }
+RelaySession::{set_compress_outbound, set_binary_outbound}(bool)
+deflate_frame(bytes, min_bytes) -> Option<Vec<u8>>   // 0x01 + raw deflate
+inflate_frame(bytes, max_bytes) -> Result<Vec<u8>, DeflateFrameError>
 ```
 
 ### 3. Contracts
@@ -93,6 +99,25 @@ RelaySession::open_json(RelayEncryptedFrame) -> RelayPlaintextEnvelope
 - Replay protection is strict and direction-local: each session direction starts
   at counter `1`; the receiver accepts only the next expected counter. Duplicate
   or lower counters fail as replayed. Higher counters fail as out-of-order.
+- Plaintext encodings, chosen per peer by handshake capability and told apart
+  by their first byte. Every peer opens a JSON plaintext (`{`). A plaintext
+  that starts with `0x01` is raw deflate of one of the others
+  (`plaintext_deflate_v1`: sent only to a peer that advertised it, only from
+  512 bytes and only when smaller; inflating past 16 MiB is
+  `relay_invalid_frame`). A plaintext that starts with `0x02`
+  (`relay_binary_v1`) is a binary plaintext: a 4-byte big-endian envelope
+  length, the envelope JSON (whose `business_payload_json` is
+  `{"encoding": "remote_binary_raw"}`), then the raw bytes of one Remote v2
+  binary frame. Without `relay_binary_v1` those bytes travel base64url-encoded
+  inside the envelope (`{"encoding": "remote_binary_base64url", "bytes"}`), so
+  a binary frame is base64-encoded twice (about ×1.78) instead of once
+  (×1.34). `seal_binary` picks the form from `set_binary_outbound`; `open_frame`
+  returns the raw bytes, and `open_json` refuses a binary plaintext rather
+  than dropping its bytes. A binary plaintext is deflated like any other when
+  `plaintext_deflate_v1` is on (terminal output shrinks; compressed file
+  chunks fall back to raw). The deflate codec (`deflate_frame` /
+  `inflate_frame`) is the one Remote codec: Direct `frame_deflate_v1` frames
+  use the same bytes.
 - Relay E2EE does not create a `RemoteAuthContext`. After the PC Relay client
   decrypts a business payload, it must still pass the embedded `RemoteAuthProof`
   or v2 authenticated device session through `crates/remote` auth and permission
@@ -138,6 +163,11 @@ RelaySession::open_json(RelayEncryptedFrame) -> RelayPlaintextEnvelope
   ciphertext, private keys, or decrypted business payloads.
 - Tamper, wrong-key, wrong-room/session, replay, and out-of-order tests with
   exact error-code assertions.
+- Codec and binary plaintext tests:
+  `deflate_frames_round_trip_above_the_threshold_only_when_smaller`,
+  `inflating_past_the_limit_is_refused`,
+  `binary_plaintexts_carry_raw_bytes_only_when_enabled` and
+  `malformed_binary_plaintexts_are_rejected`.
 - Regression checks: `cargo test -p vibex-core remote`,
   `cargo test -p vibex-remote`, `cargo test -p vibex-relay`, and `pnpm check:rust`.
 
@@ -553,6 +583,20 @@ RelayClientStatus {
   bucket (below) for its `retry_after_ms` (1 s when absent, clamped to
   100 ms–60 s, the Relay's own cap), because the room and address budgets
   it counts are shared by every peer.
+- Binary payloads (`relay_binary_v1`). A device that opens binary plaintexts
+  advertises `relay_binary_v1` in its Relay hello; the desktop then seals the
+  terminal output and file chunks it sends that device as raw
+  bytes (`RelaySession::seal_binary`), and as the base64url envelope to any
+  other device. The desktop advertises `relay_binary_v1` in the Relay
+  session's `ServerInfo` (never on Direct); a device sends its own binary
+  frames (uploads, terminal input, phone screen frames) raw only to a desktop
+  that did. The desktop
+  opens both forms from any device. The frame still crosses the Relay as a
+  JSON text frame (the Relay routes nothing else), so the one base64 of the
+  ciphertext remains. Each binary frame is still one sealed frame: the
+  pacer's frame budgets are unchanged, its estimate (lane thresholds,
+  intake) drops the base64url step for such a peer, and the window and the
+  buckets charge the exact sealed size as before.
 - **Relay writer pacing** (`crates/desktop-runtime/src/relay_pacer.rs`). The
   Relay gives a sender no backpressure: a frame it cannot queue or afford is
   dropped and charged to the desktop's address, and a dropped encrypted frame
@@ -726,7 +770,10 @@ RelayClientStatus {
 - Writer tests (`relay`): `paced_writer_never_overflows_a_slow_devices_relay_queue`
   (the real writer loop against a stand-in Relay enforcing a per-device queue
   in front of a slow, acknowledging device: no refused frame, every frame in
-  order), `without_acknowledgements_a_slower_device_can_still_overflow`
+  order), `handle_pair_sends_raw_binary_only_to_peers_that_advertise_it`
+  (negotiation, about three quarters of the base64url size, and the pacer
+  estimate following the encoding),
+  `without_acknowledgements_a_slower_device_can_still_overflow`
   (the same device without `flow_ack_v1`),
   `sender_feedback_resets_only_the_refused_peers_session`, and
   `bulk_backlog_never_holds_back_the_session_outbound`. Gateway:

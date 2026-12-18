@@ -32,14 +32,94 @@ pub const RELAY_CRYPTO_SUITE_V2: &str = "x25519-hkdf-sha256-xchacha20poly1305-v2
 /// [`PLAINTEXT_DEFLATE_MAGIC`].
 pub const RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1: &str = "plaintext_deflate_v1";
 
-/// Leading marker byte distinguishing a raw-deflate compressed plaintext
-/// envelope from an uncompressed JSON object (which always starts with `{`).
-const PLAINTEXT_DEFLATE_MAGIC: u8 = 0x01;
+/// Handshake capability advertised by peers whose [`RelaySession::open_frame`]
+/// accepts binary plaintexts ([`RelaySession::seal_binary`]): raw bytes after
+/// the envelope instead of base64url inside it. Sealing one for a peer that
+/// did not advertise it ends that peer's session, so callers enable
+/// [`RelaySession::set_binary_outbound`] only after seeing it.
+pub const RELAY_CAPABILITY_BINARY_V1: &str = "relay_binary_v1";
+
+/// Leading marker byte of a deflate frame: raw deflate follows. A JSON
+/// object always starts with `{` and a Remote v2 binary frame with `VBX2`, so
+/// neither can be mistaken for one.
+pub const DEFLATE_FRAME_MAGIC: u8 = 0x01;
+/// Leading marker byte of a binary plaintext: a 4-byte big-endian envelope
+/// length, the envelope JSON, then the raw payload bytes.
+const PLAINTEXT_BINARY_MAGIC: u8 = 0x02;
 /// Skip compression on small control/heartbeat/auth frames where deflate adds
 /// overhead without meaningful wire savings.
 const PLAINTEXT_DEFLATE_MIN_BYTES: usize = 512;
 /// Hard ceiling on decompressed plaintext size to reject zip-bomb frames.
 const MAX_DECOMPRESSED_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+/// What `business_payload_json` holds in the envelope of a binary plaintext.
+const BINARY_PLAINTEXT_ENCODING: &str = "remote_binary_raw";
+
+/// Why a deflate frame could not be inflated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeflateFrameError {
+    /// Not a deflate frame, or the deflate stream is corrupt.
+    Invalid,
+    /// It inflates past the caller's limit (a decompression bomb).
+    TooLarge,
+}
+
+/// Compresses `bytes` into a deflate frame ([`DEFLATE_FRAME_MAGIC`] followed
+/// by raw deflate), or `None` when `bytes` is shorter than `min_bytes` or the
+/// frame would not be smaller. Each call is independent: nothing is shared
+/// between frames, so one frame's contents never affect another's size.
+///
+/// The one codec for Remote traffic: the Relay's `plaintext_deflate_v1`
+/// plaintexts and the Direct `frame_deflate_v1` WebSocket frames.
+pub fn deflate_frame(bytes: &[u8], min_bytes: usize) -> Option<Vec<u8>> {
+    if bytes.len() < min_bytes {
+        return None;
+    }
+    let mut encoder = DeflateEncoder::new(vec![DEFLATE_FRAME_MAGIC], Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    encoder
+        .finish()
+        .ok()
+        .filter(|compressed| compressed.len() < bytes.len())
+}
+
+/// Whether `bytes` is a deflate frame.
+pub fn is_deflate_frame(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&DEFLATE_FRAME_MAGIC)
+}
+
+/// Inflates a deflate frame, refusing to produce more than `max_bytes`.
+pub fn inflate_frame(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, DeflateFrameError> {
+    if !is_deflate_frame(bytes) {
+        return Err(DeflateFrameError::Invalid);
+    }
+    let decoder = DeflateDecoder::new(&bytes[1..]);
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    let mut inflated = Vec::new();
+    limited
+        .read_to_end(&mut inflated)
+        .map_err(|_| DeflateFrameError::Invalid)?;
+    if inflated.len() > max_bytes {
+        return Err(DeflateFrameError::TooLarge);
+    }
+    Ok(inflated)
+}
+
+/// An opened Relay frame: its envelope and, for a binary plaintext
+/// ([`RelaySession::seal_binary`]), the raw payload.
+#[derive(Clone, PartialEq)]
+pub struct RelayOpenedFrame {
+    pub envelope: RelayPlaintextEnvelope,
+    pub binary: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for RelayOpenedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayOpenedFrame")
+            .field("envelope", &self.envelope)
+            .field("binary_len", &self.binary.as_ref().map(Vec::len))
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayCryptoSuite {
@@ -156,6 +236,7 @@ pub struct RelaySession {
     next_send_counter: u64,
     next_receive_counter: u64,
     compress_outbound: bool,
+    binary_outbound: bool,
 }
 
 impl RelaySession {
@@ -176,6 +257,17 @@ impl RelaySession {
 
     pub fn compress_outbound(&self) -> bool {
         self.compress_outbound
+    }
+
+    /// Lets [`Self::seal_binary`] send raw bytes. Callers enable this only
+    /// after the peer advertised [`RELAY_CAPABILITY_BINARY_V1`]; until then
+    /// `seal_binary` keeps the base64url envelope every peer understands.
+    pub fn set_binary_outbound(&mut self, enabled: bool) {
+        self.binary_outbound = enabled;
+    }
+
+    pub fn binary_outbound(&self) -> bool {
+        self.binary_outbound
     }
 
     pub fn establish(
@@ -265,6 +357,7 @@ impl RelaySession {
             next_send_counter: 1,
             next_receive_counter: 1,
             compress_outbound: false,
+            binary_outbound: false,
         })
     }
 
@@ -322,6 +415,7 @@ impl RelaySession {
             next_send_counter: 1,
             next_receive_counter: 1,
             compress_outbound: false,
+            binary_outbound: false,
         })
     }
 
@@ -330,6 +424,42 @@ impl RelaySession {
         kind: RelayFrameKind,
         correlation_id: Option<CorrelationId>,
         business_payload_json: JsonValue,
+    ) -> VibexResult<RelayEncryptedFrame> {
+        self.seal_plaintext(kind, correlation_id, business_payload_json, None)
+    }
+
+    /// Seals raw bytes (a Remote v2 binary frame). With
+    /// [`Self::set_binary_outbound`] the bytes follow the envelope as they
+    /// are; otherwise they travel base64url-encoded in the envelope's
+    /// `business_payload_json` (`remote_binary_base64url`), which every peer
+    /// understands.
+    pub fn seal_binary(
+        &mut self,
+        kind: RelayFrameKind,
+        correlation_id: Option<CorrelationId>,
+        bytes: &[u8],
+    ) -> VibexResult<RelayEncryptedFrame> {
+        if !self.binary_outbound {
+            let payload = serde_json::json!({
+                "encoding": "remote_binary_base64url",
+                "bytes": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
+            });
+            return self.seal_plaintext(kind, correlation_id, payload, None);
+        }
+        self.seal_plaintext(
+            kind,
+            correlation_id,
+            serde_json::json!({ "encoding": BINARY_PLAINTEXT_ENCODING }),
+            Some(bytes),
+        )
+    }
+
+    fn seal_plaintext(
+        &mut self,
+        kind: RelayFrameKind,
+        correlation_id: Option<CorrelationId>,
+        business_payload_json: JsonValue,
+        binary: Option<&[u8]>,
     ) -> VibexResult<RelayEncryptedFrame> {
         let counter = self.next_send_counter;
         self.next_send_counter = self.next_send_counter.checked_add(1).ok_or_else(|| {
@@ -347,12 +477,16 @@ impl RelaySession {
             issued_at_ms: unix_timestamp_ms(),
             business_payload_json,
         };
-        let plaintext_bytes = serde_json::to_vec(&plaintext).map_err(|_| {
+        let envelope_bytes = serde_json::to_vec(&plaintext).map_err(|_| {
             relay_error(
                 RelayErrorCode::InvalidFrame,
                 "failed to serialize relay plaintext envelope",
             )
         })?;
+        let plaintext_bytes = match binary {
+            Some(bytes) => encode_binary_plaintext(&envelope_bytes, bytes)?,
+            None => envelope_bytes,
+        };
         let plaintext_bytes = encode_plaintext_bytes(plaintext_bytes, self.compress_outbound);
 
         let nonce_bytes = match self.suite {
@@ -401,10 +535,25 @@ impl RelaySession {
         })
     }
 
+    /// Opens a frame that carries JSON. A binary plaintext
+    /// ([`Self::seal_binary`]) is refused; use [`Self::open_frame`] where
+    /// one may arrive.
     pub fn open_json(
         &mut self,
         frame: &RelayEncryptedFrame,
     ) -> VibexResult<RelayPlaintextEnvelope> {
+        let opened = self.open_frame(frame)?;
+        if opened.binary.is_some() {
+            return Err(relay_error(
+                RelayErrorCode::InvalidFrame,
+                "relay frame carried binary data where JSON was expected",
+            ));
+        }
+        Ok(opened.envelope)
+    }
+
+    /// Opens a frame that carries JSON or a binary plaintext.
+    pub fn open_frame(&mut self, frame: &RelayEncryptedFrame) -> VibexResult<RelayOpenedFrame> {
         self.validate_visible_frame(frame)?;
 
         let expected = self.next_receive_counter;
@@ -458,9 +607,10 @@ impl RelaySession {
                 ));
             }
         }
-        let plaintext_json = decode_plaintext_bytes(&plaintext_bytes)?;
+        let plaintext_bytes = decode_plaintext_bytes(&plaintext_bytes)?;
+        let (envelope_json, binary) = split_binary_plaintext(plaintext_bytes)?;
         let plaintext: RelayPlaintextEnvelope =
-            serde_json::from_slice(&plaintext_json).map_err(|_| {
+            serde_json::from_slice(&envelope_json).map_err(|_| {
                 relay_error(
                     RelayErrorCode::InvalidFrame,
                     "relay plaintext envelope was not valid JSON",
@@ -475,7 +625,10 @@ impl RelaySession {
             )
         })?;
 
-        Ok(plaintext)
+        Ok(RelayOpenedFrame {
+            envelope: plaintext,
+            binary,
+        })
     }
 
     fn validate_visible_frame(&self, frame: &RelayEncryptedFrame) -> VibexResult<()> {
@@ -961,40 +1114,68 @@ fn decode_ciphertext(value: &str) -> VibexResult<Vec<u8>> {
     })
 }
 
-fn encode_plaintext_bytes(json_bytes: Vec<u8>, compress: bool) -> Vec<u8> {
-    if !compress || json_bytes.len() < PLAINTEXT_DEFLATE_MIN_BYTES {
-        return json_bytes;
+fn encode_plaintext_bytes(plaintext_bytes: Vec<u8>, compress: bool) -> Vec<u8> {
+    if !compress {
+        return plaintext_bytes;
     }
-    let mut encoder = DeflateEncoder::new(vec![PLAINTEXT_DEFLATE_MAGIC], Compression::fast());
-    if encoder.write_all(&json_bytes).is_err() {
-        return json_bytes;
-    }
-    match encoder.finish() {
-        Ok(compressed) if compressed.len() < json_bytes.len() => compressed,
-        _ => json_bytes,
-    }
+    deflate_frame(&plaintext_bytes, PLAINTEXT_DEFLATE_MIN_BYTES).unwrap_or(plaintext_bytes)
 }
 
 fn decode_plaintext_bytes(raw: &[u8]) -> VibexResult<Vec<u8>> {
-    if raw.first() != Some(&PLAINTEXT_DEFLATE_MAGIC) {
+    if !is_deflate_frame(raw) {
         return Ok(raw.to_vec());
     }
-    let decoder = DeflateDecoder::new(&raw[1..]);
-    let mut limited = decoder.take((MAX_DECOMPRESSED_PLAINTEXT_BYTES + 1) as u64);
-    let mut inflated = Vec::new();
-    limited.read_to_end(&mut inflated).map_err(|_| {
-        relay_error(
+    inflate_frame(raw, MAX_DECOMPRESSED_PLAINTEXT_BYTES).map_err(|error| match error {
+        DeflateFrameError::Invalid => relay_error(
             RelayErrorCode::InvalidFrame,
             "compressed relay plaintext envelope could not be decoded",
-        )
-    })?;
-    if inflated.len() > MAX_DECOMPRESSED_PLAINTEXT_BYTES {
-        return Err(relay_error(
+        ),
+        DeflateFrameError::TooLarge => relay_error(
             RelayErrorCode::InvalidFrame,
             "decompressed relay plaintext envelope exceeded size limit",
-        ));
+        ),
+    })
+}
+
+fn encode_binary_plaintext(envelope: &[u8], bytes: &[u8]) -> VibexResult<Vec<u8>> {
+    let envelope_len = u32::try_from(envelope.len()).map_err(|_| {
+        relay_error(
+            RelayErrorCode::InvalidFrame,
+            "relay plaintext envelope is too large",
+        )
+    })?;
+    let mut plaintext = Vec::with_capacity(5 + envelope.len() + bytes.len());
+    plaintext.push(PLAINTEXT_BINARY_MAGIC);
+    plaintext.extend_from_slice(&envelope_len.to_be_bytes());
+    plaintext.extend_from_slice(envelope);
+    plaintext.extend_from_slice(bytes);
+    Ok(plaintext)
+}
+
+/// Splits a binary plaintext into its envelope and payload; a JSON plaintext
+/// is all envelope.
+fn split_binary_plaintext(plaintext: Vec<u8>) -> VibexResult<(Vec<u8>, Option<Vec<u8>>)> {
+    if plaintext.first() != Some(&PLAINTEXT_BINARY_MAGIC) {
+        return Ok((plaintext, None));
     }
-    Ok(inflated)
+    let invalid = || {
+        relay_error(
+            RelayErrorCode::InvalidFrame,
+            "relay binary plaintext was malformed",
+        )
+    };
+    let length: [u8; 4] = plaintext
+        .get(1..5)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(invalid)?;
+    let envelope_end = 5usize
+        .checked_add(u32::from_be_bytes(length) as usize)
+        .filter(|end| *end <= plaintext.len())
+        .ok_or_else(invalid)?;
+    let envelope = plaintext[5..envelope_end].to_vec();
+    let mut payload = plaintext;
+    payload.drain(..envelope_end);
+    Ok((envelope, Some(payload)))
 }
 
 fn associated_data(metadata: &RelayVisibleFrameMetadata) -> VibexResult<Vec<u8>> {
@@ -1356,7 +1537,7 @@ mod tests {
         assert_eq!(encoded, small);
 
         // Build a zip-bomb payload that expands past MAX_DECOMPRESSED_PLAINTEXT_BYTES.
-        let mut encoder = DeflateEncoder::new(vec![PLAINTEXT_DEFLATE_MAGIC], Compression::best());
+        let mut encoder = DeflateEncoder::new(vec![DEFLATE_FRAME_MAGIC], Compression::best());
         let zeros = vec![b'a'; 64 * 1024];
         for _ in 0..=(MAX_DECOMPRESSED_PLAINTEXT_BYTES / zeros.len()) {
             encoder.write_all(&zeros).unwrap();
@@ -1364,5 +1545,140 @@ mod tests {
         let bomb = encoder.finish().unwrap();
         let err = decode_plaintext_bytes(&bomb).unwrap_err();
         assert_eq!(err.code, RelayErrorCode::InvalidFrame.as_str());
+    }
+
+    /// Bytes deflate cannot shrink (xorshift output).
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deflate_frames_round_trip_above_the_threshold_only_when_smaller() {
+        let json = serde_json::to_vec(&serde_json::json!({
+            "items": (0..32).map(|i| serde_json::json!({"sequence": i, "text": "the same words again"}))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let frame = deflate_frame(&json, 1024).expect("repetitive JSON compresses");
+        assert!(is_deflate_frame(&frame));
+        assert!(frame.len() * 3 < json.len());
+        assert_eq!(inflate_frame(&frame, json.len()).unwrap(), json);
+
+        // Under the threshold nothing is compressed.
+        assert_eq!(deflate_frame(&json[..1023], 1024), None);
+        // Bytes deflate cannot shrink stay as they are.
+        assert_eq!(deflate_frame(&noise(4096), 1024), None);
+        // JSON and Remote v2 binary frames are never mistaken for one.
+        assert!(!is_deflate_frame(b"{}"));
+        assert!(!is_deflate_frame(b"VBX2"));
+        assert_eq!(inflate_frame(b"{}", 1024), Err(DeflateFrameError::Invalid));
+        assert_eq!(
+            inflate_frame(&[DEFLATE_FRAME_MAGIC, 0xff, 0xff], 1024),
+            Err(DeflateFrameError::Invalid)
+        );
+    }
+
+    #[test]
+    fn inflating_past_the_limit_is_refused() {
+        let zeros = vec![0_u8; 1024 * 1024];
+        let bomb = deflate_frame(&zeros, 0).unwrap();
+        assert!(bomb.len() * 64 < zeros.len(), "bomb={}", bomb.len());
+        assert_eq!(
+            inflate_frame(&bomb, zeros.len() - 1),
+            Err(DeflateFrameError::TooLarge)
+        );
+        assert_eq!(
+            inflate_frame(&bomb, zeros.len()).unwrap().len(),
+            zeros.len()
+        );
+    }
+
+    #[test]
+    fn binary_plaintexts_carry_raw_bytes_only_when_enabled() {
+        let bytes = noise(48 * 1024);
+
+        // Default: the base64url envelope every peer understands.
+        let (mut pc, mut phone) = session_pair();
+        let legacy = pc.seal_binary(RelayFrameKind::Event, None, &bytes).unwrap();
+        let opened = phone.open_frame(&legacy).unwrap();
+        assert_eq!(opened.binary, None);
+        assert_eq!(
+            opened.envelope.business_payload_json["encoding"],
+            "remote_binary_base64url"
+        );
+
+        // `relay_binary_v1`: raw bytes after the envelope, with or without
+        // deflate on the plaintext.
+        for compress in [false, true] {
+            let (mut pc, mut phone) = session_pair();
+            pc.set_compress_outbound(compress);
+            pc.set_binary_outbound(true);
+            let raw = pc.seal_binary(RelayFrameKind::Event, None, &bytes).unwrap();
+            assert!(
+                raw.ciphertext.len() * 4 < legacy.ciphertext.len() * 3 + 4096,
+                "raw={} legacy={}",
+                raw.ciphertext.len(),
+                legacy.ciphertext.len()
+            );
+            let followup = pc
+                .seal_json(
+                    RelayFrameKind::Response,
+                    None,
+                    serde_json::json!({"ok": true}),
+                )
+                .unwrap();
+            let opened = phone.open_frame(&raw).unwrap();
+            assert_eq!(opened.binary.as_deref(), Some(bytes.as_slice()));
+            assert_eq!(opened.envelope.counter, raw.counter);
+            // The counter moved on: the next JSON frame opens in order.
+            assert_eq!(
+                phone.open_json(&followup).unwrap().business_payload_json,
+                serde_json::json!({"ok": true})
+            );
+        }
+
+        // Compressible bytes (terminal output) still shrink under deflate.
+        let (mut pc, mut phone) = session_pair();
+        pc.set_compress_outbound(true);
+        pc.set_binary_outbound(true);
+        let text = b"cargo test --workspace\n".repeat(2048);
+        let frame = pc.seal_binary(RelayFrameKind::Event, None, &text).unwrap();
+        assert!(frame.ciphertext.len() * 10 < text.len());
+        assert_eq!(phone.open_frame(&frame).unwrap().binary.unwrap(), text);
+
+        // `open_json` refuses a binary plaintext instead of dropping its bytes.
+        let (mut pc, mut phone) = session_pair();
+        pc.set_binary_outbound(true);
+        let frame = pc
+            .seal_binary(RelayFrameKind::Event, None, b"VBX2")
+            .unwrap();
+        assert_eq!(
+            phone.open_json(&frame).unwrap_err().code,
+            RelayErrorCode::InvalidFrame.as_str()
+        );
+    }
+
+    #[test]
+    fn malformed_binary_plaintexts_are_rejected() {
+        assert!(split_binary_plaintext(vec![PLAINTEXT_BINARY_MAGIC, 0, 0]).is_err());
+        assert!(
+            split_binary_plaintext(vec![PLAINTEXT_BINARY_MAGIC, 0, 0, 0, 9, b'{', b'}']).is_err()
+        );
+        let (envelope, payload) =
+            split_binary_plaintext(vec![PLAINTEXT_BINARY_MAGIC, 0, 0, 0, 2, b'{', b'}', 7])
+                .unwrap();
+        assert_eq!(envelope, b"{}");
+        assert_eq!(payload, Some(vec![7]));
+        let (envelope, payload) = split_binary_plaintext(b"{}".to_vec()).unwrap();
+        assert_eq!(envelope, b"{}");
+        assert_eq!(payload, None);
     }
 }
