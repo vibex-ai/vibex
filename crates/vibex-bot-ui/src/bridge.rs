@@ -595,6 +595,9 @@ pub struct BotSpaceSnapshot {
     pub composer_queue: HashMap<String, Vec<BotComposerQueueItem>>,
     /// Scope keys whose pre-send queue auto-drain is currently paused (after Stop).
     pub composer_queue_paused: Vec<String>,
+    /// Scope keys with an in-flight queue send-now / steer / interrupt transition,
+    /// mapped to the target `queue_id`.
+    pub composer_queue_steering: HashMap<String, u64>,
     /// Permission request IDs optimistically resolved in the desktop shell while
     /// awaiting the backend timeline resolution item so the chat avatar leaves
     /// `Blocked` immediately on click.
@@ -762,6 +765,10 @@ impl BotSpaceSnapshot {
 
     pub fn is_queue_paused(&self, scope_key: &str) -> bool {
         self.composer_queue_paused.iter().any(|k| k == scope_key)
+    }
+
+    pub fn steering_queue_item_id(&self, scope_key: &str) -> Option<u64> {
+        self.composer_queue_steering.get(scope_key).copied()
     }
 }
 

@@ -599,6 +599,7 @@ pub fn render_composer_queue_tray(
     scope_key: &str,
     items: &[BotComposerQueueItem],
     paused: bool,
+    steering_queue_id: Option<u64>,
     content_max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
@@ -611,10 +612,12 @@ pub fn render_composer_queue_tray(
         "待傳送佇列 · {count}",
         &[("count", items.len().to_string())],
     );
+    let steering_in_flight = steering_queue_id.is_some();
 
     let mut list = view().w_full().gap(px(4.0));
     for item in items {
         let qid = item.id;
+        let is_steering_this_item = steering_queue_id == Some(qid);
         let b_now = bridge.clone();
         let b_edit = bridge.clone();
         let b_del = bridge.clone();
@@ -641,7 +644,11 @@ pub fn render_composer_queue_tray(
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(10.0))
-            .bg(theme.surface_subtle)
+            .bg(if is_steering_this_item {
+                theme.surface_hover
+            } else {
+                theme.surface_subtle
+            })
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -678,61 +685,105 @@ pub fn render_composer_queue_tray(
             );
         }
 
+        let send_now_btn = button()
+            .disabled(steering_in_flight)
+            .on_press(move || {
+                b_now.send(BotSpaceCommand::SendQueuedMessageNow {
+                    scope_key: sk_now.clone(),
+                    queue_id: qid,
+                });
+            })
+            .size(px(22.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .transition_all()
+            .duration(140.0)
+            .ease_out()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .active(|s| s.scale(0.92).opacity(0.8))
+            .disabled_style(|s| s.opacity(0.42))
+            .child(
+                svg(icons::arrow_up())
+                    .size(px(12.0))
+                    .text_color(if steering_in_flight {
+                        theme.fg_muted
+                    } else {
+                        theme.primary
+                    }),
+            );
+
+        let edit_btn = button()
+            .disabled(is_steering_this_item)
+            .on_press(move || {
+                composer_text.set(edit_text.clone());
+                if !edit_atts.is_empty() {
+                    b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
+                        scope_key: sk_edit.clone(),
+                        attachments: edit_atts.clone(),
+                    });
+                }
+                b_edit.send(BotSpaceCommand::RemoveQueuedMessage {
+                    scope_key: sk_edit.clone(),
+                    queue_id: qid,
+                });
+            })
+            .size(px(22.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .transition_all()
+            .duration(140.0)
+            .ease_out()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .active(|s| s.scale(0.92).opacity(0.8))
+            .disabled_style(|s| s.opacity(0.35))
+            .child(
+                svg(icons::edit_pencil())
+                    .size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+
+        let del_hover_bg = with_alpha(theme.danger, 0.14);
+        let delete_btn = button()
+            .disabled(is_steering_this_item)
+            .on_press(move || {
+                b_del.send(BotSpaceCommand::RemoveQueuedMessage {
+                    scope_key: sk_del.clone(),
+                    queue_id: qid,
+                });
+            })
+            .size(px(22.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .transition_all()
+            .duration(140.0)
+            .ease_out()
+            .hover(move |s| s.bg(del_hover_bg))
+            .active(|s| s.scale(0.92).opacity(0.8))
+            .disabled_style(|s| s.opacity(0.35))
+            .child(
+                svg(icons::trash())
+                    .size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+
         row = row.child(
             view()
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .child(icon_btn(
-                    icons::arrow_up(),
-                    22.0,
-                    12.0,
-                    theme.primary,
-                    theme.surface_hover,
-                    None,
-                    move || {
-                        b_now.send(BotSpaceCommand::SendQueuedMessageNow {
-                            scope_key: sk_now.clone(),
-                            queue_id: qid,
-                        });
-                    },
-                ))
-                .child(icon_btn(
-                    icons::edit_pencil(),
-                    22.0,
-                    11.5,
-                    theme.fg_muted,
-                    theme.surface_hover,
-                    None,
-                    move || {
-                        composer_text.set(edit_text.clone());
-                        if !edit_atts.is_empty() {
-                            b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
-                                scope_key: sk_edit.clone(),
-                                attachments: edit_atts.clone(),
-                            });
-                        }
-                        b_edit.send(BotSpaceCommand::RemoveQueuedMessage {
-                            scope_key: sk_edit.clone(),
-                            queue_id: qid,
-                        });
-                    },
-                ))
-                .child(icon_btn(
-                    icons::trash(),
-                    22.0,
-                    11.5,
-                    theme.fg_muted,
-                    with_alpha(theme.danger, 0.14),
-                    None,
-                    move || {
-                        b_del.send(BotSpaceCommand::RemoveQueuedMessage {
-                            scope_key: sk_del.clone(),
-                            queue_id: qid,
-                        });
-                    },
-                )),
+                .child(send_now_btn)
+                .child(edit_btn)
+                .child(delete_btn),
         );
 
         list = list.child(row);
@@ -761,7 +812,13 @@ pub fn render_composer_queue_tray(
                 ),
         );
 
-    if paused {
+    if steering_in_flight {
+        header = header.child(
+            text(locale.tr("Sending now…", "正在立即发送…", "正在立即傳送…"))
+                .text_size(px(10.5))
+                .text_color(theme.primary),
+        );
+    } else if paused {
         header = header.child(
             text(locale.tr(
                 "Paused after Stop · click ↑ to send",

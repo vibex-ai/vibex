@@ -746,6 +746,18 @@ impl AgentBackend for NativeBackend {
         Box::pin(async move {
             request.validate()?;
             runtime.ensure_accepting_actions()?;
+            if runtime
+                .bots()
+                .get_bot_session_link(&request.payload.session_id)
+                .map_err(crate::BackendError::from)?
+                .is_some()
+            {
+                return runtime
+                    .bots()
+                    .steer_bot_message(request.payload, "You", "desktop_chat")
+                    .await
+                    .map_err(Into::into);
+            }
             runtime
                 .agent()
                 .manager()
@@ -6583,6 +6595,22 @@ impl crate::BotBackend for NativeBackend {
                     "desktop_chat",
                     vibex_core::BotInputAuthority::Owner,
                 )
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn steer_bot_message(
+        &self,
+        request: MutationRequest<SteerAgentMessageRequest>,
+    ) -> BackendFuture<'_, SteerAgentMessageResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .steer_bot_message(request.payload, "You", "desktop_chat")
                 .await
                 .map_err(Into::into)
         })
