@@ -175,12 +175,17 @@ impl AgentManager {
             }
         };
 
-        if interaction == UiInteractionMode::Blocking {
-            SessionRepository::update_state(
+        if interaction == UiInteractionMode::Blocking
+            && let Err(err) = SessionRepository::update_state(
                 &conn,
                 &session.id,
                 vibex_core::AgentSessionState::NeedsInput,
-            )?;
+            )
+        {
+            if waiter.is_some() {
+                self.clear_ui_surface_waiter(&surface_id);
+            }
+            return Err(err);
         }
 
         Ok((record, item, waiter))
@@ -305,28 +310,54 @@ impl AgentManager {
         timeout_ms: u64,
         rx: oneshot::Receiver<UiSurfaceActionPayload>,
     ) -> Option<UiSurfaceActionPayload> {
+        struct WaiterCleanupGuard<'a> {
+            manager: &'a AgentManager,
+            surface_id: UiSurfaceId,
+            active: bool,
+        }
+
+        impl Drop for WaiterCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.manager.clear_ui_surface_waiter(&self.surface_id);
+                }
+            }
+        }
+
         let bounded = timeout_ms.clamp(
             MIN_UI_SURFACE_WAIT_TIMEOUT_MS,
             MAX_UI_SURFACE_WAIT_TIMEOUT_MS,
         );
+        let mut guard = WaiterCleanupGuard {
+            manager: self,
+            surface_id: surface_id.clone(),
+            active: true,
+        };
         match timeout(Duration::from_millis(bounded), rx).await {
-            Ok(Ok(action)) => Some(action),
-            Ok(Err(_)) => None,
+            Ok(Ok(action)) => {
+                guard.active = false;
+                Some(action)
+            }
+            Ok(Err(_)) => {
+                guard.active = false;
+                None
+            }
             Err(_) => {
-                self.clear_ui_surface_waiter(surface_id);
+                // `guard` removes any remaining waiter entry on drop.
                 None
             }
         }
     }
 
-    fn wake_ui_surface_waiter(&self, action: &UiSurfaceActionPayload) {
+    fn wake_ui_surface_waiter(&self, action: &UiSurfaceActionPayload) -> bool {
         let sender = self
             .ui_surface_waiters
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&action.surface_id);
-        if let Some(tx) = sender {
-            let _ = tx.send(action.clone());
+        match sender {
+            Some(tx) => tx.send(action.clone()).is_ok(),
+            None => false,
         }
     }
 
@@ -431,44 +462,54 @@ impl AgentManager {
         )?;
 
         self.settle_after_user_input_resolution(&conn, &request.session_id)?;
-        let passive_runtime_selection = if existing.interaction == UiInteractionMode::Passive {
+        let fallback_runtime_selection =
             AgentSessionRuntimeRepository::get_runtime_state(&conn, &request.session_id)?.and_then(
                 |state| {
                     state
                         .desired_runtime_selection
                         .or(state.effective_runtime_selection)
                 },
-            )
-        } else {
-            None
-        };
+            );
         drop(conn);
 
-        self.wake_ui_surface_waiter(&action_payload);
+        let delivered_to_waiter = self.wake_ui_surface_waiter(&action_payload);
 
-        // For passive surfaces without a waiting tool call, enqueue a structured
-        // user turn when the submission coordinator is available so button clicks
-        // naturally continue the conversation.
-        if let Some(desired_runtime) = passive_runtime_selection
+        // Enqueue a structured follow-up user turn when no live blocking tool
+        // waiter received the submission: passive surfaces always continue via
+        // a follow-up turn, and blocking surfaces degrade to the same path if
+        // the original tool call waiter timed out, disconnected, or was lost
+        // across a restart.
+        let should_enqueue_followup = existing.interaction == UiInteractionMode::Passive
+            || (existing.interaction == UiInteractionMode::Blocking && !delivered_to_waiter);
+        if should_enqueue_followup
+            && let Some(desired_runtime) = fallback_runtime_selection
             && self
                 .message_submission
                 .get()
                 .and_then(Weak::upgrade)
                 .is_some()
-        {
-            let _ = self.submit_message_in_background(SendAgentMessageRequest {
+            && let Err(err) = self.submit_message_in_background(SendAgentMessageRequest {
                 session_id: request.session_id.clone(),
                 message_idempotency_key: format!("ui_action_{}_{}", record.id, item.sequence),
                 desired_runtime,
-                text: format!("[UI Action: {}] {}", existing.title, summary),
+                text: format_ui_surface_followup_text(&existing.title, &action_payload),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
                 reasoning_effort: None,
                 correlation_id: Some(CorrelationId::new()),
                 delivery: UserMessageDelivery::Prompt,
                 prompt_context: None,
-                provenance: MessageProvenance::default(),
-            });
+                provenance: MessageProvenance::human_input(),
+            })
+        {
+            tracing::warn!(
+                target: "vibex_agent",
+                session_id = %request.session_id,
+                surface_id = %record.id,
+                error_code = %err.code,
+                error = %err.message,
+                "failed to enqueue background follow-up message for UI surface submission"
+            );
         }
 
         Ok(item)
@@ -575,7 +616,7 @@ impl AgentManager {
         self.settle_after_user_input_resolution(&conn, &request.session_id)?;
         drop(conn);
 
-        self.wake_ui_surface_waiter(&action_payload);
+        let _ = self.wake_ui_surface_waiter(&action_payload);
 
         Ok(item)
     }
@@ -633,7 +674,7 @@ impl AgentManager {
         drop(conn);
 
         for action in &actions {
-            self.wake_ui_surface_waiter(action);
+            let _ = self.wake_ui_surface_waiter(action);
         }
 
         Ok(items)
@@ -1217,6 +1258,26 @@ impl AgentManager {
     }
 }
 
+fn format_ui_surface_followup_text(title: &str, action: &UiSurfaceActionPayload) -> String {
+    let mut text = format!("[UI Action: {title}] {}", action.summary);
+    if let Some(action_id) = action
+        .action_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        text.push_str("\nactionId: ");
+        text.push_str(action_id);
+    }
+    if !action.values.is_empty()
+        && let Ok(values_json) = serde_json::to_string(&action.values)
+    {
+        text.push_str("\nvalues: ");
+        text.push_str(&values_json);
+    }
+    text
+}
+
 fn extract_meta_csp_content(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let needle = "http-equiv=\"content-security-policy\"";
@@ -1238,6 +1299,7 @@ fn extract_meta_csp_content(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use serde_json::json;
     use vibex_core::{
@@ -1518,5 +1580,606 @@ mod tests {
         assert_eq!(html_v2.revision, 2);
         assert!(html_v2.html.contains("V2"));
         assert_eq!(html_v2.preferred_height_px, 520);
+    }
+
+    struct FallbackTestFixture {
+        _dir: tempfile::TempDir,
+        manager: Arc<AgentManager>,
+        _dispatcher: Arc<dyn crate::MessageDispatchExecutor>,
+        _coordinator: Arc<crate::MessageSubmissionCoordinator>,
+        session_id: VibexSessionId,
+        dispatched: Arc<std::sync::Mutex<Vec<vibex_core::SendAgentMessageRequest>>>,
+        dispatched_notify: Arc<tokio::sync::Notify>,
+    }
+
+    fn setup_manager_with_background_submission() -> FallbackTestFixture {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use vibex_core::{
+            AcpAdapterId, AgentSessionRuntimeSelectionState, BindingState, MessageSubmissionId,
+            NativeStateHomeId, ProviderKind, ProviderProfileId, RuntimeBinding, RuntimeBindingId,
+            SendAgentMessageRequest, SessionRuntimeConfigState, SessionRuntimeSelection,
+            SessionRuntimeSelectionStatus, SetDesiredAgentSessionRuntimeRequest,
+            SwitchAgentSessionRuntimeResponse, TimelineItem, TimelinePayload,
+            TimelineRedactionState, TimelineSource, TransportKind, UserMessagePayload, VibexResult,
+        };
+        use vibex_db::{AgentSessionRuntimeRepository, TimelineRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ui-surface-fallback.db");
+        let workspace_root = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        let manager = Arc::new(AgentManager::new(&db_path).unwrap());
+        let mut conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("claude").unwrap();
+        let adapter_id = AcpAdapterId::parse("claude-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let now = unix_timestamp_ms();
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: "ui surface fallback test".to_string(),
+            project_id: project.id,
+            workspace_id: workspace.id,
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: agent_id.clone(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        let session_id = session.id.clone();
+        SessionRepository::insert(&conn, &session).unwrap();
+
+        let selection =
+            SessionRuntimeSelection::provider(agent_id.clone(), provider_profile_id, "test-model");
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session_id.clone(),
+            agent_id,
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id,
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "claude-acp@1".to_string(),
+            native_session_id: Some("native-ui-surface".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "ui-surface-fallback-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        drop(conn);
+
+        struct StaticRuntimeSelection {
+            selection: SessionRuntimeSelection,
+            binding_id: RuntimeBindingId,
+        }
+
+        #[async_trait]
+        impl crate::MessageRuntimeSelection for StaticRuntimeSelection {
+            fn get_selection_state(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<AgentSessionRuntimeSelectionState> {
+                Ok(AgentSessionRuntimeSelectionState {
+                    desired: self.selection.clone(),
+                    effective: self.selection.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: Some(self.binding_id.clone()),
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                })
+            }
+
+            async fn resolve_desired_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                desired: &SessionRuntimeSelection,
+            ) -> VibexResult<SessionRuntimeSelection> {
+                Ok(desired.clone())
+            }
+
+            async fn set_desired_runtime(
+                &self,
+                _request: SetDesiredAgentSessionRuntimeRequest,
+            ) -> VibexResult<AgentSessionRuntimeSelectionState> {
+                unreachable!("runtime already ready")
+            }
+
+            async fn force_fresh_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                _idempotency_key: String,
+                _target: SessionRuntimeSelection,
+            ) -> VibexResult<SwitchAgentSessionRuntimeResponse> {
+                unreachable!("runtime already ready")
+            }
+
+            async fn initialize_session_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                _desired: SessionRuntimeSelection,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        struct CapturingDispatcher {
+            db_path: std::path::PathBuf,
+            dispatched: Arc<Mutex<Vec<SendAgentMessageRequest>>>,
+            dispatched_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl crate::MessageDispatchExecutor for CapturingDispatcher {
+            async fn dispatch_message(
+                &self,
+                _submission_id: MessageSubmissionId,
+                request: SendAgentMessageRequest,
+            ) -> VibexResult<Vec<TimelineItem>> {
+                let mut conn = vibex_db::open_database(&self.db_path)?;
+                let user = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: request.text.clone(),
+                        attachments: request.attachments.clone(),
+                        mentions: request.mentions.clone(),
+                        delivery: request.delivery,
+                        provenance: request.provenance.clone(),
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                self.dispatched.lock().unwrap().push(request);
+                self.dispatched_notify.notify_waiters();
+                Ok(vec![user])
+            }
+        }
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let dispatched_notify = Arc::new(tokio::sync::Notify::new());
+        let runtime_selection: Arc<dyn crate::MessageRuntimeSelection> =
+            Arc::new(StaticRuntimeSelection {
+                selection,
+                binding_id: binding.binding_id,
+            });
+        let dispatcher: Arc<dyn crate::MessageDispatchExecutor> = Arc::new(CapturingDispatcher {
+            db_path: db_path.clone(),
+            dispatched: dispatched.clone(),
+            dispatched_notify: dispatched_notify.clone(),
+        });
+        let coordinator = Arc::new(
+            crate::MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime_selection,
+                Arc::downgrade(&dispatcher),
+                crate::MessageSubmissionCoordinatorConfig {
+                    poll_interval: std::time::Duration::from_millis(5),
+                    fallback_poll_interval: std::time::Duration::from_millis(5),
+                },
+            )
+            .unwrap(),
+        );
+        manager
+            .install_message_submission_coordinator(&coordinator)
+            .unwrap();
+
+        FallbackTestFixture {
+            _dir: dir,
+            manager,
+            _dispatcher: dispatcher,
+            _coordinator: coordinator,
+            session_id,
+            dispatched,
+            dispatched_notify,
+        }
+    }
+
+    fn multi_field_spec() -> serde_json::Value {
+        json!({
+            "version": 1,
+            "root": {
+                "id": "root",
+                "type": "stack",
+                "children": [
+                    {
+                        "id": "env",
+                        "type": "select",
+                        "state_key": "env",
+                        "label": "Environment",
+                        "required": true,
+                        "options": [
+                            { "value": "staging", "label": "Staging" },
+                            { "value": "prod", "label": "Production" }
+                        ]
+                    },
+                    {
+                        "id": "region",
+                        "type": "text_input",
+                        "state_key": "region",
+                        "label": "Region",
+                        "required": true
+                    },
+                    {
+                        "id": "replicas",
+                        "type": "number_input",
+                        "state_key": "replicas",
+                        "label": "Replicas",
+                        "required": true
+                    },
+                    {
+                        "id": "canary",
+                        "type": "switch",
+                        "state_key": "canary",
+                        "label": "Canary"
+                    },
+                    {
+                        "id": "notes",
+                        "type": "text_input",
+                        "state_key": "notes",
+                        "label": "Notes"
+                    },
+                    {
+                        "id": "confirm",
+                        "type": "button",
+                        "action_id": "confirm_deploy",
+                        "label": "Confirm Deploy",
+                        "kind": "primary",
+                        "submit": true
+                    }
+                ]
+            }
+        })
+    }
+
+    async fn wait_for_dispatched_count(
+        dispatched: &std::sync::Mutex<Vec<vibex_core::SendAgentMessageRequest>>,
+        notify: &tokio::sync::Notify,
+        expected: usize,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if dispatched.lock().unwrap().len() >= expected {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {expected} background message(s); got {}",
+                dispatched.lock().unwrap().len()
+            );
+            let _ = tokio::time::timeout(remaining, notify.notified()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_surface_live_waiter_delivers_without_duplicate_background_message() {
+        let fixture = setup_manager_with_background_submission();
+        let (record, _item, waiter) = fixture
+            .manager
+            .render_ui_surface_with_waiter(
+                &fixture.session_id,
+                "Deploy Approval",
+                None,
+                UiInteractionMode::Blocking,
+                &sample_spec(),
+                None,
+                true,
+            )
+            .unwrap();
+        let mut rx = waiter.expect("blocking waiter registered");
+
+        let mut values = BTreeMap::new();
+        values.insert("env".to_string(), json!("staging"));
+        fixture
+            .manager
+            .submit_ui_surface(SubmitUiSurfaceRequest {
+                session_id: fixture.session_id.clone(),
+                surface_id: record.id.clone(),
+                revision: 1,
+                action_id: Some("deploy".to_string()),
+                label: Some("Deploy".to_string()),
+                values,
+                actor_device_id: None,
+            })
+            .await
+            .unwrap();
+
+        let woken = rx.try_recv().expect("live waiter should receive action");
+        assert_eq!(woken.surface_id, record.id);
+        assert_eq!(woken.values.get("env"), Some(&json!("staging")));
+
+        // Give the coordinator a chance to run if anything had been enqueued.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            fixture.dispatched.lock().unwrap().is_empty(),
+            "live blocking waiter must not trigger a duplicate background message"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_surface_dropped_receiver_falls_back_to_background_message() {
+        let fixture = setup_manager_with_background_submission();
+        let (record, _item, waiter) = fixture
+            .manager
+            .render_ui_surface_with_waiter(
+                &fixture.session_id,
+                "Deploy Approval",
+                None,
+                UiInteractionMode::Blocking,
+                &sample_spec(),
+                None,
+                true,
+            )
+            .unwrap();
+        let rx = waiter.expect("blocking waiter registered");
+        // Simulate MCP client hard timeout / disconnect closing the receiver.
+        drop(rx);
+
+        let mut values = BTreeMap::new();
+        values.insert("env".to_string(), json!("prod"));
+        fixture
+            .manager
+            .submit_ui_surface(SubmitUiSurfaceRequest {
+                session_id: fixture.session_id.clone(),
+                surface_id: record.id.clone(),
+                revision: 1,
+                action_id: Some("deploy".to_string()),
+                label: Some("Deploy".to_string()),
+                values,
+                actor_device_id: None,
+            })
+            .await
+            .unwrap();
+
+        wait_for_dispatched_count(&fixture.dispatched, &fixture.dispatched_notify, 1).await;
+        let dispatched = fixture.dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(
+            dispatched[0].provenance,
+            vibex_core::MessageProvenance::HumanInput
+        );
+        assert!(
+            dispatched[0]
+                .text
+                .starts_with("[UI Action: Deploy Approval]")
+        );
+        assert!(dispatched[0].text.contains("actionId: deploy"));
+        assert!(dispatched[0].text.contains(r#"values: {"env":"prod"}"#));
+        assert!(
+            !fixture
+                .manager
+                .ui_surface_waiters
+                .lock()
+                .unwrap()
+                .contains_key(&record.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_surface_missing_waiter_falls_back_to_background_message() {
+        let fixture = setup_manager_with_background_submission();
+        // No waiter registered simulates a process restart between render and submit.
+        let (record, _item) = fixture
+            .manager
+            .render_ui_surface(
+                &fixture.session_id,
+                "Post-Restart Confirmation",
+                None,
+                UiInteractionMode::Blocking,
+                &sample_spec(),
+                None,
+            )
+            .unwrap();
+
+        let mut values = BTreeMap::new();
+        values.insert("env".to_string(), json!("staging"));
+        fixture
+            .manager
+            .submit_ui_surface(SubmitUiSurfaceRequest {
+                session_id: fixture.session_id.clone(),
+                surface_id: record.id.clone(),
+                revision: 1,
+                action_id: Some("deploy".to_string()),
+                label: Some("Deploy".to_string()),
+                values,
+                actor_device_id: None,
+            })
+            .await
+            .unwrap();
+
+        wait_for_dispatched_count(&fixture.dispatched, &fixture.dispatched_notify, 1).await;
+        let dispatched = fixture.dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(
+            dispatched[0].provenance,
+            vibex_core::MessageProvenance::HumanInput
+        );
+        assert!(
+            dispatched[0]
+                .text
+                .starts_with("[UI Action: Post-Restart Confirmation]")
+        );
+        assert!(dispatched[0].text.contains(r#"values: {"env":"staging"}"#));
+    }
+
+    #[tokio::test]
+    async fn wait_ui_surface_drop_cleans_up_waiter_and_allows_background_fallback() {
+        let fixture = setup_manager_with_background_submission();
+        let (record, _item, waiter) = fixture
+            .manager
+            .render_ui_surface_with_waiter(
+                &fixture.session_id,
+                "Cancellable Form",
+                None,
+                UiInteractionMode::Blocking,
+                &sample_spec(),
+                None,
+                true,
+            )
+            .unwrap();
+        let rx = waiter.expect("blocking waiter registered");
+        assert!(
+            fixture
+                .manager
+                .ui_surface_waiters
+                .lock()
+                .unwrap()
+                .contains_key(&record.id)
+        );
+
+        // Cancel the waiting future before timeout (simulating MCP client disconnect).
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            fixture.manager.wait_ui_surface(&record.id, 60_000, rx),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "outer timeout should cancel wait_ui_surface"
+        );
+        assert!(
+            !fixture
+                .manager
+                .ui_surface_waiters
+                .lock()
+                .unwrap()
+                .contains_key(&record.id),
+            "dropping wait_ui_surface must remove stale entry from ui_surface_waiters"
+        );
+
+        // Subsequent user submit must automatically fall back to background follow-up.
+        let mut values = BTreeMap::new();
+        values.insert("env".to_string(), json!("prod"));
+        fixture
+            .manager
+            .submit_ui_surface(SubmitUiSurfaceRequest {
+                session_id: fixture.session_id.clone(),
+                surface_id: record.id.clone(),
+                revision: 1,
+                action_id: Some("deploy".to_string()),
+                label: Some("Deploy".to_string()),
+                values,
+                actor_device_id: None,
+            })
+            .await
+            .unwrap();
+
+        wait_for_dispatched_count(&fixture.dispatched, &fixture.dispatched_notify, 1).await;
+        let dispatched = fixture.dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(
+            dispatched[0].provenance,
+            vibex_core::MessageProvenance::HumanInput
+        );
+    }
+
+    #[tokio::test]
+    async fn background_followup_preserves_more_than_three_fields_while_keeping_concise_summary() {
+        let fixture = setup_manager_with_background_submission();
+        let (record, _item, waiter) = fixture
+            .manager
+            .render_ui_surface_with_waiter(
+                &fixture.session_id,
+                "Release Parameters",
+                None,
+                UiInteractionMode::Blocking,
+                &multi_field_spec(),
+                None,
+                true,
+            )
+            .unwrap();
+        drop(waiter);
+
+        let mut values = BTreeMap::new();
+        values.insert("env".to_string(), json!("prod"));
+        values.insert("region".to_string(), json!("us-east-1"));
+        values.insert("replicas".to_string(), json!(4));
+        values.insert("canary".to_string(), json!(true));
+        values.insert("notes".to_string(), json!("rollout after freeze"));
+
+        let timeline_item = fixture
+            .manager
+            .submit_ui_surface(SubmitUiSurfaceRequest {
+                session_id: fixture.session_id.clone(),
+                surface_id: record.id.clone(),
+                revision: 1,
+                action_id: Some("confirm_deploy".to_string()),
+                label: Some("Confirm Deploy".to_string()),
+                values: values.clone(),
+                actor_device_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Timeline summary remains concise (+2 more for 5 fields).
+        let timeline_summary = match timeline_item.payload {
+            vibex_core::TimelinePayload::UiSurfaceAction(action) => action.summary,
+            other => panic!("expected UiSurfaceAction timeline item, got {other:?}"),
+        };
+        assert!(
+            timeline_summary.contains("+2 more"),
+            "timeline summary should stay concise, got: {timeline_summary}"
+        );
+
+        // Background follow-up carries every single field in full JSON without truncation.
+        wait_for_dispatched_count(&fixture.dispatched, &fixture.dispatched_notify, 1).await;
+        let dispatched = fixture.dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(
+            dispatched[0].provenance,
+            vibex_core::MessageProvenance::HumanInput
+        );
+        let text = &dispatched[0].text;
+        assert!(text.starts_with(&format!(
+            "[UI Action: Release Parameters] {timeline_summary}"
+        )));
+        assert!(text.contains("\nactionId: confirm_deploy"));
+        let values_line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("values: "))
+            .expect("background follow-up must include full values JSON line");
+        let parsed: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(values_line).expect("values payload must be valid JSON");
+        assert_eq!(parsed, values);
     }
 }
