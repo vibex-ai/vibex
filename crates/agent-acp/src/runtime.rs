@@ -3152,6 +3152,8 @@ fn antigravity_terminal_error_text(text: &str) -> bool {
         "unable to submit request because",
         "request payload size exceeds the limit",
         "the input token count exceeds the maximum number of tokens",
+        "the response was blocked by content safety filters",
+        "the request was blocked by content safety filters",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -3198,8 +3200,9 @@ fn antigravity_terminal_error(text: &str) -> Option<VibexError> {
 ///
 /// Deterministic terminal failures (evicted connection, invalid/expired API
 /// key, quota/usage limits, Google account verification/appeal prompts,
-/// browser/MCP initialization failures, or payload/token hard limits) fail
-/// immediately without incurring the background continuation probe window.
+/// browser/MCP initialization failures, content safety filter blocks, or
+/// payload/token hard limits) fail immediately without incurring the
+/// background continuation probe window.
 fn antigravity_error_eligible_for_background_continuation(error: &VibexError) -> bool {
     if error.code != ANTIGRAVITY_EXECUTION_ERROR_CODE || acp_prompt_error_evicted_session(error) {
         return false;
@@ -3223,6 +3226,8 @@ fn antigravity_error_eligible_for_background_continuation(error: &VibexError) ->
         "quota exceeded for quota metric",
         "request payload size exceeds the limit",
         "the input token count exceeds the maximum number of tokens",
+        "the response was blocked by content safety filters",
+        "the request was blocked by content safety filters",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -27268,17 +27273,22 @@ mod tests {
             "Unable to submit request because it has an empty text parameter.",
             "Account verification is required.\n\nVerify your account: https://accounts.google.com/verify",
             "Your access was suspended.\n\nSubmit Appeal: https://support.google.com/appeal",
+            "The response was blocked by content safety filters.",
+            "The request was blocked by content safety filters.",
         ] {
             assert!(antigravity_terminal_error_text(text), "{text}");
         }
         for prose in [
             "I checked the logs and found the 502 Bad Gateway cause.",
             "The upstream Gemini API returned Request contains an invalid argument. during streaming.",
+            "Google returned The response was blocked by content safety filters. during streaming.",
             "Error handling in Antigravity uses a dedicated helper.",
             "# Agent execution error analysis",
             "# Request contains an invalid argument.",
+            "# The response was blocked by content safety filters.",
             "```\nAgent execution error: example\n```",
             "```\nRequest contains an invalid argument.\n```",
+            "```\nThe response was blocked by content safety filters.\n```",
             "Please verify your account.\n\nVerify your account: https://example.com/verify",
             "model stream recovered",
         ] {
@@ -33562,6 +33572,23 @@ for line in sys.stdin:
                         "content": {
                             "type": "text",
                             "text": "API key not valid. Please pass a valid API key.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_content_safety_filter_error":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "The response was blocked by content safety filters.",
                         },
                     },
                 },
@@ -44229,6 +44256,8 @@ for line in sys.stdin:
             "Account verification required.\n\nVerify your account: https://accounts.google.com/verify",
             "Request payload size exceeds the limit: 10485760 bytes.",
             "The input token count exceeds the maximum number of tokens allowed.",
+            "The response was blocked by content safety filters.",
+            "The request was blocked by content safety filters.",
             "Agent connection was lost and could not be re-established: eof",
         ] {
             let err = antigravity_terminal_error(non_continuable).unwrap();
@@ -44562,6 +44591,81 @@ for line in sys.stdin:
             "deterministic API key error should fail before probe window, took {:?}",
             started.elapsed()
         );
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_content_safety_filter_block_surfaces_provider_error_without_probing() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-content-safety-filter-error",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_content_safety_filter_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = Instant::now();
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger content safety filter block".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            error.message,
+            "The response was blocked by content safety filters."
+        );
+        assert!(
+            started.elapsed() < ANTIGRAVITY_CONTINUATION_PROBE_WINDOW,
+            "content safety filter error should fail before probe window, took {:?}",
+            started.elapsed()
+        );
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AcpEvent::AssistantDelta { .. })),
+            "blocked safety filter text must not be emitted as assistant delta"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AcpEvent::AssistantMessage { .. })),
+            "blocked safety filter text must not be promoted into a final assistant message"
+        );
+
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
     }
