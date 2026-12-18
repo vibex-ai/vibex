@@ -654,6 +654,74 @@ async fn a_hostile_manifest_is_refused_before_anything_is_downloaded() {
     assert!(list_journals(&fixture.target.staging_root).is_empty());
 }
 
+fn export_dirs(fixture: &Fixture) -> Vec<String> {
+    std::fs::read_dir(fixture.source.exports.staging_root().join("exports"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Prepares a port and confirms its target, ready to run.
+async fn confirmed(fixture: &Fixture, source: &BackendFacade) -> (PortJournal, PathBuf) {
+    let control = PortControl::default();
+    let (mut journal, _) = prepare(source, &fixture.target, fixture.request.clone(), &control)
+        .await
+        .unwrap();
+    let primary = fixture.temp.path().join("dest").join("app");
+    confirm_target(&fixture.target, &mut journal, &primary).unwrap();
+    (journal, primary)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_renewed_import_releases_the_transfer_the_run_started() {
+    let fixture = fixture(None);
+    let source = facade(fixture.source.clone());
+    let (journal, _) = confirmed(&fixture, &source).await;
+    let first = journal.transfer_id.clone().unwrap();
+
+    // The source forgot the export (it expired); the run starts a new one.
+    assert!(fixture.source.exports.release(&owner(), &first).unwrap());
+    let control = Arc::new(PortControl::default());
+    *fixture.source.pause_after.lock().unwrap() = Some((2, control.clone()));
+    let progress = Mutex::new(PortProgress::default());
+    let stopped = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await;
+    assert_eq!(stopped.unwrap_err(), PortStop::Paused);
+    let renewed = load_journal(&fixture.target, &journal.import_id)
+        .unwrap()
+        .transfer_id
+        .unwrap();
+    assert_ne!(renewed, first);
+    assert_eq!(export_dirs(&fixture), std::slice::from_ref(&renewed));
+
+    // Cancelling with the copy taken before the run still releases it.
+    discard(&source, &fixture.target, &journal).await;
+    assert!(
+        export_dirs(&fixture).is_empty(),
+        "{:?}",
+        export_dirs(&fixture)
+    );
+    assert_eq!(
+        fixture
+            .source
+            .exports
+            .status(&owner(), &renewed)
+            .unwrap_err()
+            .code,
+        "snapshot_transfer_expired"
+    );
+    assert!(list_journals(&fixture.target.staging_root).is_empty());
+}
+
 #[test]
 fn target_conflicts_follow_the_matrix() {
     let temp = tempfile::tempdir().unwrap();

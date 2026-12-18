@@ -444,6 +444,7 @@ impl ProjectPortDialog {
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let result = engine::run(&source, &target, &import_id, &control, &progress).await;
             if matches!(result, Err(PortStop::Cancelled)) {
+                // Reloads `job.json`: the run may have renewed the transfer.
                 engine::discard(&source, &target, &journal).await;
             }
             result
@@ -455,6 +456,7 @@ impl ProjectPortDialog {
                 let _ = entity.update_in(cx, |this, window, cx| {
                     this.refresh_progress();
                     this.ticker = None;
+                    this.sync_journal();
                     match outcome {
                         Ok(Ok(outcome)) => {
                             this.outcome = Some(outcome);
@@ -488,6 +490,18 @@ impl ProjectPortDialog {
             },
         ));
         cx.notify();
+    }
+
+    /// Re-reads the journal the run kept on disk (a renewed source export
+    /// changes its transfer), so a later cancel releases the right one.
+    fn sync_journal(&mut self) {
+        let latest = match (self.port_target(), self.journal.as_ref()) {
+            (Some(target), Some(journal)) => engine::load_journal(&target, &journal.import_id),
+            _ => None,
+        };
+        if let Some(latest) = latest {
+            self.journal = Some(latest);
+        }
     }
 
     fn refresh_progress(&mut self) {

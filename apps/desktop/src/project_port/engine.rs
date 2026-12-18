@@ -285,6 +285,21 @@ fn save_journal(staging: &ImportStaging, journal: &mut PortJournal) -> Result<()
         .map_err(|error| PortStop::failed("project_port_journal_failed", error.to_string()))
 }
 
+fn read_journal(staging: &ImportStaging) -> Result<PortJournal, PortStop> {
+    let bytes = std::fs::read(journal_path(staging))
+        .map_err(|error| PortStop::failed("project_port_journal_missing", error.to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| PortStop::failed("project_port_journal_invalid", error.to_string()))
+}
+
+/// The journal as `job.json` has it now. A run rewrites it as it goes (a
+/// renewed source export changes `transfer_id`), so a copy taken before the
+/// run may be stale.
+pub(crate) fn load_journal(target: &PortTarget, import_id: &str) -> Option<PortJournal> {
+    let staging = ImportStaging::open(&target.staging_root, import_id).ok()?;
+    read_journal(&staging).ok()
+}
+
 /// Unfinished ports under `staging_root`, newest first.
 pub(crate) fn list_journals(staging_root: &Path) -> Vec<PortJournal> {
     let Ok(read_dir) = std::fs::read_dir(staging_root.join(IMPORTS_DIR_NAME)) else {
@@ -746,10 +761,7 @@ pub(crate) async fn run(
     progress: &Mutex<PortProgress>,
 ) -> Result<PortOutcome, PortStop> {
     let staging = ImportStaging::open(&target.staging_root, import_id)?;
-    let bytes = std::fs::read(journal_path(&staging))
-        .map_err(|error| PortStop::failed("project_port_journal_missing", error.to_string()))?;
-    let mut journal: PortJournal = serde_json::from_slice(&bytes)
-        .map_err(|error| PortStop::failed("project_port_journal_invalid", error.to_string()))?;
+    let mut journal = read_journal(&staging)?;
     let primary = journal
         .target_primary
         .clone()
@@ -991,8 +1003,19 @@ async fn import_sessions(
 }
 
 /// Releases the source transfer (best effort) and deletes local staging.
+/// The transfer is the one `job.json` names now, as well as `journal`'s: a
+/// run may have replaced an expired export since `journal` was read.
 pub(crate) async fn discard(source: &BackendFacade, target: &PortTarget, journal: &PortJournal) {
-    if let Some(transfer_id) = journal.transfer_id.clone() {
+    let staging = ImportStaging::open(&target.staging_root, &journal.import_id).ok();
+    let latest = staging
+        .as_ref()
+        .and_then(|staging| read_journal(staging).ok());
+    let transfers: BTreeSet<String> = latest
+        .iter()
+        .chain([journal])
+        .filter_map(|journal| journal.transfer_id.clone())
+        .collect();
+    for transfer_id in transfers {
         let _ = source
             .workspace()
             .project_port_release(
@@ -1001,7 +1024,7 @@ pub(crate) async fn discard(source: &BackendFacade, target: &PortTarget, journal
             )
             .await;
     }
-    if let Ok(staging) = ImportStaging::open(&target.staging_root, &journal.import_id) {
+    if let Some(staging) = staging {
         let _ = staging.remove();
     }
 }
