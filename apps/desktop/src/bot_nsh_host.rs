@@ -43,6 +43,168 @@ fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
 }
 
+enum DirectNativeSteerOutcome {
+    Injected,
+    PromptRequired {
+        refreshed_session: Option<AgentSession>,
+    },
+    FallbackToInterrupt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptRequiredNextAction {
+    DispatchNow,
+    WaitForSettleWithoutInterrupt,
+    InterruptAndDispatch,
+}
+
+fn decide_prompt_required_next_action(
+    refreshed_state: Option<AgentSessionState>,
+    sending_in_flight: bool,
+    fallback_busy: bool,
+) -> PromptRequiredNextAction {
+    match refreshed_state {
+        Some(AgentSessionState::Running | AgentSessionState::Initializing) => {
+            PromptRequiredNextAction::InterruptAndDispatch
+        }
+        Some(_) => {
+            if sending_in_flight {
+                PromptRequiredNextAction::WaitForSettleWithoutInterrupt
+            } else {
+                PromptRequiredNextAction::DispatchNow
+            }
+        }
+        None => {
+            if fallback_busy {
+                PromptRequiredNextAction::InterruptAndDispatch
+            } else {
+                PromptRequiredNextAction::DispatchNow
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RoomInterruptOutcome {
+    updated_sessions: Vec<AgentSession>,
+    first_error: Option<String>,
+}
+
+/// Filters room linked sessions to prefer known active/running/streaming
+/// sessions (plus locally uncached sessions that will be probed before
+/// interrupting) when interrupting a multi-Bot room, avoiding redundant
+/// interrupts against known-idle Bots. Returns `(session_id, known_active)` pairs.
+fn select_room_interrupt_targets(
+    candidates: &[(BotId, VibexSessionId, Option<AgentSessionState>)],
+    streaming_bot_ids: &HashSet<BotId>,
+) -> Vec<(VibexSessionId, bool)> {
+    let mut active = Vec::new();
+    let mut unknown = Vec::new();
+    let mut all = Vec::new();
+    let mut seen_all = HashSet::new();
+    let mut seen_active = HashSet::new();
+    let mut seen_unknown = HashSet::new();
+
+    for (bot_id, sid, state) in candidates {
+        if seen_all.insert(sid.clone()) {
+            all.push((sid.clone(), false));
+        }
+        let is_active = streaming_bot_ids.contains(bot_id)
+            || matches!(
+                state,
+                Some(
+                    AgentSessionState::Running
+                        | AgentSessionState::Initializing
+                        | AgentSessionState::NeedsInput
+                )
+            );
+        if is_active {
+            if seen_active.insert(sid.clone()) {
+                active.push((sid.clone(), true));
+            }
+        } else if state.is_none() && seen_unknown.insert(sid.clone()) {
+            unknown.push((sid.clone(), false));
+        }
+    }
+
+    if !active.is_empty() || !unknown.is_empty() {
+        active.extend(
+            unknown
+                .into_iter()
+                .filter(|(sid, _)| !seen_active.contains(sid)),
+        );
+        active
+    } else {
+        all
+    }
+}
+
+/// Applies the result of interrupting room sessions onto `BotShellState` after
+/// session snapshots have already been upserted. Preserves settled streaming
+/// cleanup even on partial interrupt failure while keeping all queued messages
+/// intact and surfacing `action_error`.
+fn reconcile_room_interrupt_outcome(
+    bot_shell: &mut super::bot_wiring::BotShellState,
+    scope_key: &str,
+    room_id: &str,
+    outcome: &RoomInterruptOutcome,
+    any_registered_session_running: bool,
+) -> Option<BotComposerQueueItem> {
+    let any_updated_running = outcome.updated_sessions.iter().any(|session| {
+        matches!(
+            session.state,
+            AgentSessionState::Running | AgentSessionState::Initializing
+        )
+    });
+    if outcome.first_error.is_none() && !any_updated_running {
+        bot_shell
+            .room_streaming_replies
+            .retain(|(rid, _), _| rid != room_id);
+    } else if !outcome.updated_sessions.is_empty() {
+        let settled_session_ids: HashSet<&VibexSessionId> = outcome
+            .updated_sessions
+            .iter()
+            .filter(|session| {
+                !matches!(
+                    session.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            })
+            .map(|session| &session.id)
+            .collect();
+        if !settled_session_ids.is_empty() {
+            let room_ref = format!("bot_room:{room_id}");
+            let settled_bot_ids: HashSet<BotId> = bot_shell
+                .linked_sessions
+                .iter()
+                .filter(|link| {
+                    link.external_ref.as_deref() == Some(room_ref.as_str())
+                        && settled_session_ids.contains(&link.session_id)
+                })
+                .map(|link| link.bot_id.clone())
+                .collect();
+            if !settled_bot_ids.is_empty() {
+                bot_shell
+                    .room_streaming_replies
+                    .retain(|(rid, bid), _| rid != room_id || !settled_bot_ids.contains(bid));
+            }
+        }
+    }
+
+    if let Some(err_msg) = outcome.first_error.as_ref() {
+        bot_shell.fail_queue_steer_interrupt(scope_key, err_msg.clone());
+        return None;
+    }
+
+    let still_busy = any_registered_session_running
+        || bot_shell.sending_room_ids.contains(room_id)
+        || bot_shell
+            .room_streaming_replies
+            .keys()
+            .any(|(rid, _)| rid == room_id);
+    bot_shell.complete_queue_steer_interrupt(scope_key, still_busy)
+}
+
 fn text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
     current_bot_locale().tr(en, zh_cn, zh_tw)
 }
@@ -2371,11 +2533,30 @@ impl VibexWorkbench {
                     attachments: item.attachments.clone(),
                     correlation_id: None,
                 };
+                let steer_sid = sid.clone();
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                    backend
-                        .agent()
-                        .steer_message(vibex_backend::MutationRequest::new(request))
+                    match backend
+                        .bot()
+                        .steer_bot_message(vibex_backend::MutationRequest::new(request))
                         .await
+                    {
+                        Ok(steer_result)
+                            if steer_result.outcome == SteerMessageOutcome::Injected =>
+                        {
+                            DirectNativeSteerOutcome::Injected
+                        }
+                        Ok(steer_result)
+                            if steer_result.outcome == SteerMessageOutcome::PromptRequired =>
+                        {
+                            let refreshed_session =
+                                backend.agent().open_session(steer_sid).await.ok();
+                            DirectNativeSteerOutcome::PromptRequired { refreshed_session }
+                        }
+                        // Non-owner turn (`bot_steer_requires_owner_turn`), unsupported
+                        // provider/backend steering, or transient steer error falls back to
+                        // serialized interrupt + `send_bot_message`.
+                        Ok(_) | Err(_) => DirectNativeSteerOutcome::FallbackToInterrupt,
+                    }
                 });
                 let task_scope_key = scope_key.clone();
                 let task = cx.spawn(async move |this, cx| {
@@ -2385,9 +2566,7 @@ impl VibexWorkbench {
                             return;
                         }
                         match result {
-                            Ok(Ok(steer_result))
-                                if steer_result.outcome == SteerMessageOutcome::Injected =>
-                            {
+                            Ok(DirectNativeSteerOutcome::Injected) => {
                                 let removed = this
                                     .bot_shell
                                     .finish_native_queue_steer_injected(&task_scope_key, queue_id);
@@ -2415,10 +2594,78 @@ impl VibexWorkbench {
                                 cx.notify();
                                 return;
                             }
-                            // `SteerMessageOutcome::PromptRequired` (turn just finished) or any
-                            // unsupported/failed native steer degrades to idle dispatch or
-                            // interrupt-then-dispatch without dropping the queued message.
-                            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                            Ok(DirectNativeSteerOutcome::PromptRequired { refreshed_session }) => {
+                                this.bot_shell
+                                    .in_flight_queue_steers
+                                    .remove(&task_scope_key);
+                                this.bot_shell.queue_steer_tasks.remove(&task_scope_key);
+                                let refreshed_state = refreshed_session.as_ref().map(|s| s.state);
+                                if let Some(session) = refreshed_session {
+                                    this.upsert_session_snapshot(session.clone());
+                                    this.sync_bot_topic_session_state(&bot_id, &session);
+                                }
+                                if this
+                                    .bot_shell
+                                    .find_queued_message(&task_scope_key, queue_id)
+                                    .is_none()
+                                {
+                                    cx.notify();
+                                    return;
+                                }
+                                let sending_in_flight =
+                                    this.bot_shell.sending_session_ids.contains(&sid)
+                                        || this.bot_shell.sending_bot_ids.contains(&bot_id);
+                                let fallback_busy =
+                                    this.is_direct_session_busy_for_queue(&bot_id, Some(&sid));
+                                match decide_prompt_required_next_action(
+                                    refreshed_state,
+                                    sending_in_flight,
+                                    fallback_busy,
+                                ) {
+                                    PromptRequiredNextAction::DispatchNow => {
+                                        if let Some(popped) =
+                                            this.bot_shell.take_queued_message_preserving_pause(
+                                                &task_scope_key,
+                                                queue_id,
+                                            )
+                                        {
+                                            this.dispatch_direct_bot_nsh_message(
+                                                bot_id,
+                                                session_id,
+                                                popped.text,
+                                                popped.attachments,
+                                                None,
+                                                false,
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                        return;
+                                    }
+                                    PromptRequiredNextAction::WaitForSettleWithoutInterrupt => {
+                                        this.bot_shell.arm_queue_steer_after_interrupt(
+                                            &task_scope_key,
+                                            queue_id,
+                                            false,
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
+                                    PromptRequiredNextAction::InterruptAndDispatch => {
+                                        this.interrupt_and_dispatch_direct_queued_message(
+                                            task_scope_key,
+                                            queue_id,
+                                            bot_id,
+                                            Some(sid),
+                                            session_id,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(DirectNativeSteerOutcome::FallbackToInterrupt) | Err(_) => {
                                 this.bot_shell
                                     .in_flight_queue_steers
                                     .remove(&task_scope_key);
@@ -2632,7 +2879,27 @@ impl VibexWorkbench {
             return;
         };
 
-        let initial_session_ids = self.room_linked_session_ids(&room_id);
+        let room_ref = format!("bot_room:{room_id}");
+        let candidates: Vec<(BotId, VibexSessionId, Option<AgentSessionState>)> = self
+            .bot_shell
+            .linked_sessions
+            .iter()
+            .filter(|link| link.external_ref.as_deref() == Some(room_ref.as_str()))
+            .map(|link| {
+                let state = self
+                    .registered_session(link.session_id.as_str())
+                    .map(|session| session.state);
+                (link.bot_id.clone(), link.session_id.clone(), state)
+            })
+            .collect();
+        let streaming_bot_ids: HashSet<BotId> = self
+            .bot_shell
+            .room_streaming_replies
+            .keys()
+            .filter(|(rid, _)| rid == &room_id)
+            .map(|(_, bot_id)| bot_id.clone())
+            .collect();
+        let initial_targets = select_room_interrupt_targets(&candidates, &streaming_bot_ids);
         let member_bot_ids: Vec<BotId> = self
             .bot_shell
             .bot_rooms
@@ -2652,10 +2919,9 @@ impl VibexWorkbench {
         cx.notify();
 
         let authority_generation = self.authority_generation;
-        let room_ref = format!("bot_room:{room_id}");
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let mut session_ids = initial_session_ids;
-            if session_ids.is_empty() {
+            let mut targets = initial_targets;
+            if targets.is_empty() {
                 let mut seen = HashSet::new();
                 for bot_id in member_bot_ids {
                     if let Ok(links) = backend.bot().list_bot_sessions(bot_id).await {
@@ -2663,16 +2929,30 @@ impl VibexWorkbench {
                             if link.external_ref.as_deref() == Some(room_ref.as_str())
                                 && seen.insert(link.session_id.clone())
                             {
-                                session_ids.push(link.session_id);
+                                targets.push((link.session_id, false));
                             }
                         }
                     }
                 }
             }
 
-            let mut updated_sessions = Vec::with_capacity(session_ids.len());
+            let mut updated_sessions = Vec::with_capacity(targets.len());
             let mut first_error: Option<String> = None;
-            for sid in session_ids {
+            for (sid, known_active) in targets {
+                if !known_active
+                    && let Ok(session) = backend.agent().open_session(sid.clone()).await
+                {
+                    let is_active = matches!(
+                        session.state,
+                        AgentSessionState::Running
+                            | AgentSessionState::Initializing
+                            | AgentSessionState::NeedsInput
+                    );
+                    if !is_active {
+                        updated_sessions.push(session);
+                        continue;
+                    }
+                }
                 match backend
                     .agent()
                     .interrupt(vibex_backend::MutationRequest::new(sid.clone()))
@@ -2691,9 +2971,9 @@ impl VibexWorkbench {
                 }
             }
 
-            match first_error {
-                Some(err) => Err(err),
-                None => Ok(updated_sessions),
+            RoomInterruptOutcome {
+                updated_sessions,
+                first_error,
             }
         });
         let task_scope_key = scope_key.clone();
@@ -2704,26 +2984,28 @@ impl VibexWorkbench {
                     return;
                 }
                 match result {
-                    Ok(Ok(updated_sessions)) => {
-                        let any_session_running = updated_sessions.iter().any(|session| {
-                            matches!(
-                                session.state,
-                                AgentSessionState::Running | AgentSessionState::Initializing
-                            )
-                        });
-                        for session in updated_sessions {
-                            this.upsert_session_snapshot(session);
+                    Ok(outcome) => {
+                        for session in &outcome.updated_sessions {
+                            this.upsert_session_snapshot(session.clone());
                         }
-                        if !any_session_running {
-                            this.bot_shell
-                                .room_streaming_replies
-                                .retain(|(rid, _), _| rid != &room_id);
-                        }
-                        let still_busy = this.is_room_busy_for_queue(&room_id);
-                        if let Some(item) = this
-                            .bot_shell
-                            .complete_queue_steer_interrupt(&task_scope_key, still_busy)
-                        {
+                        let any_registered_session_running =
+                            this.room_linked_session_ids(&room_id).iter().any(|sid| {
+                                this.registered_session(sid.as_str())
+                                    .is_some_and(|session| {
+                                        matches!(
+                                            session.state,
+                                            AgentSessionState::Running
+                                                | AgentSessionState::Initializing
+                                        )
+                                    })
+                            });
+                        if let Some(item) = reconcile_room_interrupt_outcome(
+                            &mut this.bot_shell,
+                            &task_scope_key,
+                            &room_id,
+                            &outcome,
+                            any_registered_session_running,
+                        ) {
                             this.dispatch_room_bot_nsh_message(
                                 room_id,
                                 item.text,
@@ -2732,14 +3014,12 @@ impl VibexWorkbench {
                                 false,
                                 cx,
                             );
-                        } else {
+                        } else if outcome.first_error.is_none()
+                            || !outcome.updated_sessions.is_empty()
+                        {
                             this.refresh_bots_snapshot(cx);
                             this.refresh_bot_room_messages(room_id, cx);
                         }
-                    }
-                    Ok(Err(err_msg)) => {
-                        this.bot_shell
-                            .fail_queue_steer_interrupt(&task_scope_key, err_msg);
                     }
                     Err(err) => {
                         this.bot_shell.fail_queue_steer_interrupt(
@@ -5371,5 +5651,276 @@ mod tests {
         assert!(!state.is_queue_steer_active(&other_room_scope));
         assert!(state.remove_queued_message(&other_room_scope, 20));
         assert!(!state.composer_queue.contains_key(&other_room_scope));
+    }
+
+    fn make_test_agent_session(id: VibexSessionId, state: AgentSessionState) -> AgentSession {
+        AgentSession {
+            id,
+            title: "Room Bot".to_string(),
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/bot".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: vibex_core::AgentId::parse("claude-code").expect("agent id"),
+            state,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 200,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            transport: vibex_core::SessionTransport::default(),
+            terminal: None,
+        }
+    }
+
+    #[test]
+    fn prompt_required_refreshes_stale_busy_state_before_deciding_interrupt() {
+        // Backend refreshed as Idle while local state was stale-busy -> dispatch directly
+        // without issuing a redundant interrupt RPC.
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Idle), false, true),
+            PromptRequiredNextAction::DispatchNow
+        );
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Error), false, true),
+            PromptRequiredNextAction::DispatchNow
+        );
+
+        // Backend refreshed as Idle while an in-flight desktop send task is still unwinding
+        // -> arm pending steer without sending an interrupt RPC.
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Idle), true, true),
+            PromptRequiredNextAction::WaitForSettleWithoutInterrupt
+        );
+
+        // Backend refreshed as Running / Initializing -> must interrupt before dispatching.
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Running), false, false),
+            PromptRequiredNextAction::InterruptAndDispatch
+        );
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Initializing), false, false),
+            PromptRequiredNextAction::InterruptAndDispatch
+        );
+
+        // Refresh RPC failed (`None`) -> fall back to local busy heuristic.
+        assert_eq!(
+            decide_prompt_required_next_action(None, false, true),
+            PromptRequiredNextAction::InterruptAndDispatch
+        );
+        assert_eq!(
+            decide_prompt_required_next_action(None, false, false),
+            PromptRequiredNextAction::DispatchNow
+        );
+    }
+
+    #[test]
+    fn select_room_interrupt_targets_prefers_active_and_probed_sessions_over_idle_bots() {
+        let bot_running = BotId::new();
+        let bot_idle = BotId::new();
+        let bot_unknown = BotId::new();
+        let sid_running = VibexSessionId::new();
+        let sid_idle = VibexSessionId::new();
+        let sid_unknown = VibexSessionId::new();
+
+        // Multi-Bot room with one running and one idle bot interrupts only the active bot.
+        let targets = select_room_interrupt_targets(
+            &[
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Running),
+                ),
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(targets, vec![(sid_running.clone(), true)]);
+
+        // Active + unknown + idle: active is interrupted directly, unknown is kept for
+        // open_session probing (`known_active = false`), and known-idle is skipped.
+        let targets_with_unknown = select_room_interrupt_targets(
+            &[
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+                (bot_unknown.clone(), sid_unknown.clone(), None),
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Running),
+                ),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            targets_with_unknown,
+            vec![(sid_running.clone(), true), (sid_unknown.clone(), false)]
+        );
+
+        // Streaming bot is treated as active even if its cached session state is Idle.
+        let mut streaming = HashSet::new();
+        streaming.insert(bot_idle.clone());
+        let streaming_targets = select_room_interrupt_targets(
+            &[
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+            ],
+            &streaming,
+        );
+        assert_eq!(streaming_targets, vec![(sid_idle.clone(), true)]);
+
+        // When all bots are cached Idle and none are streaming, fall back to probing all.
+        let all_idle_targets = select_room_interrupt_targets(
+            &[
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            all_idle_targets,
+            vec![(sid_idle, false), (sid_running, false)]
+        );
+    }
+
+    #[test]
+    fn reconcile_room_interrupt_outcome_preserves_partial_updates_and_handles_full_settle() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let room_id = "room-multi";
+        let room_scope = BotSpaceSnapshot::room_scope_key(room_id);
+        let room_ref = format!("bot_room:{room_id}");
+
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let sid_a = VibexSessionId::new();
+        let sid_b = VibexSessionId::new();
+
+        state.linked_sessions = vec![
+            vibex_core::BotSessionLink {
+                bot_id: bot_a.clone(),
+                session_id: sid_a.clone(),
+                kind: vibex_core::BotSessionKind::Thread,
+                external_ref: Some(room_ref.clone()),
+                is_home: false,
+                created_at_ms: 100,
+            },
+            vibex_core::BotSessionLink {
+                bot_id: bot_b.clone(),
+                session_id: sid_b.clone(),
+                kind: vibex_core::BotSessionKind::Thread,
+                external_ref: Some(room_ref),
+                is_home: false,
+                created_at_ms: 100,
+            },
+        ];
+        state.room_streaming_replies.insert(
+            (room_id.to_string(), bot_a.clone()),
+            ("msg-a".to_string(), "bot A streaming".to_string()),
+        );
+        state.room_streaming_replies.insert(
+            (room_id.to_string(), bot_b.clone()),
+            ("msg-b".to_string(), "bot B streaming".to_string()),
+        );
+        state.composer_queue.insert(
+            room_scope.clone(),
+            vec![make_queue_item(1, "queued"), make_queue_item(2, "urgent")],
+        );
+        state.composer_queue_paused.insert(room_scope.clone());
+
+        assert!(state.arm_queue_steer_after_interrupt(&room_scope, 2, true));
+
+        // Partial interrupt failure: Bot A settled to Idle while Bot B's interrupt RPC errored.
+        let partial_outcome = RoomInterruptOutcome {
+            updated_sessions: vec![make_test_agent_session(
+                sid_a.clone(),
+                AgentSessionState::Idle,
+            )],
+            first_error: Some("bot B interrupt failed".to_string()),
+        };
+        let dispatched = reconcile_room_interrupt_outcome(
+            &mut state,
+            &room_scope,
+            room_id,
+            &partial_outcome,
+            true,
+        );
+        assert!(dispatched.is_none());
+        // Settled Bot A's streaming reply is cleared, while Bot B's remains.
+        assert!(
+            !state
+                .room_streaming_replies
+                .contains_key(&(room_id.to_string(), bot_a.clone()))
+        );
+        assert!(
+            state
+                .room_streaming_replies
+                .contains_key(&(room_id.to_string(), bot_b.clone()))
+        );
+        // Steering markers cleared, error recorded, queued items & pause preserved.
+        assert!(!state.is_queue_steer_active(&room_scope));
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("bot B interrupt failed")
+        );
+        let remaining_ids: Vec<u64> = state
+            .composer_queue
+            .get(&room_scope)
+            .expect("queued items preserved")
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(remaining_ids, vec![1, 2]);
+        assert!(state.composer_queue_paused.contains(&room_scope));
+
+        // Retrying once Bot B interrupts cleanly settles the room and dispatches item 2.
+        state.action_error = None;
+        assert!(state.arm_queue_steer_after_interrupt(&room_scope, 2, true));
+        let success_outcome = RoomInterruptOutcome {
+            updated_sessions: vec![make_test_agent_session(sid_b, AgentSessionState::Idle)],
+            first_error: None,
+        };
+        let dispatched = reconcile_room_interrupt_outcome(
+            &mut state,
+            &room_scope,
+            room_id,
+            &success_outcome,
+            false,
+        );
+        assert_eq!(dispatched.as_ref().map(|item| item.id), Some(2));
+        assert!(state.room_streaming_replies.is_empty());
+        assert!(!state.is_queue_steer_active(&room_scope));
+        assert_eq!(
+            state
+                .composer_queue
+                .get(&room_scope)
+                .map(|items| items.iter().map(|i| i.id).collect::<Vec<_>>()),
+            Some(vec![1])
+        );
+        assert!(state.composer_queue_paused.contains(&room_scope));
     }
 }

@@ -6992,6 +6992,17 @@ impl AgentManager {
         &self,
         request: SteerAgentMessageRequest,
     ) -> VibexResult<SteerAgentMessageResult> {
+        self.steer_message_with_provider_text(request, None).await
+    }
+
+    /// Variant of [`Self::steer_message`] that sends `provider_text` (when
+    /// provided) to the active provider runtime while keeping the visible
+    /// timeline `UserMessagePayload` equal to `request.text`.
+    pub async fn steer_message_with_provider_text(
+        &self,
+        request: SteerAgentMessageRequest,
+        provider_text: Option<String>,
+    ) -> VibexResult<SteerAgentMessageResult> {
         let conn = self.open_migrated()?;
         let session = SessionRepository::get(&conn, &request.session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
@@ -7017,6 +7028,7 @@ impl AgentManager {
         }
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
+        let provider_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
         let outcome = provider
             .steer_turn(
                 ProviderSessionHandle {
@@ -7025,7 +7037,7 @@ impl AgentManager {
                 },
                 ProviderSteerRequest {
                     session_id: session.id.clone(),
-                    text: request.text.clone(),
+                    text: provider_steer_text,
                     attachments: request.attachments.clone(),
                     binding,
                 },
