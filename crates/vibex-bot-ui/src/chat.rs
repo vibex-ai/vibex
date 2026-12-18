@@ -3220,7 +3220,6 @@ struct DirectStreamMemo {
     btw: Option<BotBtwResponse>,
     show_pending_reset_divider: bool,
     can_undo_pending_reset: bool,
-    is_initial_empty: bool,
     show_typing: bool,
     show_proactive_greeting_chips: bool,
     empty_hero: Option<DirectEmptyHeroMemo>,
@@ -3439,9 +3438,6 @@ fn direct_stream_memo(
         .filter(|b| b.bot_id == bot.id)
         .cloned();
 
-    let show_typing_early = (is_working || effective_pending.awaiting_reply)
-        && !has_active_streaming
-        && !has_blocking_form;
     let pending_reset_at_ms =
         snap.pending_context_reset_at_ms_for(&bot.id, active_session_id.as_ref());
     let already_rendered_reset_divider = pending_reset_at_ms.is_some_and(|pending_ms| {
@@ -3469,11 +3465,6 @@ fn direct_stream_memo(
         && !is_working
         && !effective_pending.awaiting_reply
         && active_session_id.is_some();
-    let is_initial_empty = entries.is_empty()
-        && effective_pending.optimistic_messages.is_empty()
-        && needs_you.is_empty()
-        && !show_typing_early
-        && !show_pending_reset_divider;
 
     let has_pending_approval = needs_you.iter().any(|card| {
         card.entry.approval_request_id.is_some()
@@ -3494,12 +3485,12 @@ fn direct_stream_memo(
         && needs_you.is_empty()
         && !has_blocking_form;
 
-    let show_empty_hero = entries.is_empty()
+    let is_initial_empty = entries.is_empty()
         && effective_pending.optimistic_messages.is_empty()
         && needs_you.is_empty()
         && !show_typing
         && !show_pending_reset_divider;
-    let empty_hero = show_empty_hero.then(|| DirectEmptyHeroMemo {
+    let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
         avatar: bot.avatar.clone(),
         expression: status.expression,
         description: bot.description.clone(),
@@ -3538,7 +3529,6 @@ fn direct_stream_memo(
         btw,
         show_pending_reset_divider,
         can_undo_pending_reset,
-        is_initial_empty,
         show_typing,
         show_proactive_greeting_chips,
         empty_hero,
@@ -5515,17 +5505,18 @@ pub fn render_direct_chat_stage(
             let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
             let user_max_w = user_bubble_max_w_length(&memo.appearance);
 
+            let is_initial_empty = memo.empty_hero.is_some();
             let mut stream = view()
                 .w_full()
                 .min_w(px(0.0))
                 .max_w(content_max_w)
                 .px(px(24.0))
-                .pt(if memo.is_initial_empty {
+                .pt(if is_initial_empty {
                     if has_banners { px(56.0) } else { px(48.0) }
                 } else {
                     px(108.0)
                 })
-                .pb(if memo.is_initial_empty {
+                .pb(if is_initial_empty {
                     px(18.0)
                 } else {
                     px(DIRECT_STREAM_BOTTOM_PADDING_PX)
@@ -7141,6 +7132,23 @@ pub fn render_direct_chat_stage(
             }
         });
     }
+    let activity_drawer_escape_binding = when(
+        move || tool_drawer_open.get(),
+        move || {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    tool_drawer_open.set(false);
+                },
+            );
+            view()
+        },
+    );
     let activity_pill_overlay = view()
         .absolute()
         .left(px(0.0))
@@ -7150,6 +7158,7 @@ pub fn render_direct_chat_stage(
         .px(px(24.0))
         .items_center()
         .pointer_events(PointerEvents::None)
+        .child(activity_drawer_escape_binding)
         .child(dynamic(move || {
             let Some(memo) = direct_activity_pill_memo_sig.get() else {
                 return view().into_element();
@@ -7327,6 +7336,17 @@ pub fn render_direct_chat_stage(
             has_items.then_some(mode)
         })
     };
+    // Close the floating activity drawer whenever a composer overlay
+    // (runtime picker, quick-action menu, or `@`/`/` popover) opens so it
+    // never lingers underneath `composer_overlay`.
+    effect(move || {
+        let rt_open = runtime_menu_open.get();
+        let quick_open = quick_menu_open.get();
+        let popover_open = active_popover_memo.with(|p| p.is_some());
+        if (rt_open || quick_open || popover_open) && tool_drawer_open.get_untracked() {
+            tool_drawer_open.set(false);
+        }
+    });
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
         let has_attachments = !staged_attachments_memo.with(|a| a.is_empty());
@@ -7549,6 +7569,7 @@ pub fn render_direct_chat_stage(
                 let next = !runtime_menu_open.get();
                 if next {
                     quick_menu_open.set(false);
+                    tool_drawer_open.set(false);
                 }
                 runtime_menu_open.set(next);
             })
@@ -7672,6 +7693,7 @@ pub fn render_direct_chat_stage(
                         let next = !quick_menu_open.get();
                         if next {
                             runtime_menu_open.set(false);
+                            tool_drawer_open.set(false);
                         }
                         quick_menu_open.set(next);
                     },
@@ -7875,6 +7897,7 @@ pub fn render_direct_chat_stage(
                                 let next = !quick_menu_open.get();
                                 if next {
                                     runtime_menu_open.set(false);
+                                    tool_drawer_open.set(false);
                                 }
                                 quick_menu_open.set(next);
                             },
@@ -8108,10 +8131,16 @@ pub fn render_direct_chat_stage(
                                 {
                                     runtime_menu_open.set(false);
                                     quick_menu_open.set(false);
+                                    tool_drawer_open.set(false);
                                     return;
                                 }
                                 if active_popover_memo.get_untracked().is_some() {
                                     popover_dismissed_text.set(Some(composer_text.get_untracked()));
+                                    tool_drawer_open.set(false);
+                                    return;
+                                }
+                                if tool_drawer_open.get_untracked() {
+                                    tool_drawer_open.set(false);
                                     return;
                                 }
                                 if composer_text.with_untracked(|t| t.is_empty())
@@ -8303,8 +8332,12 @@ pub fn render_direct_chat_stage(
                         if runtime_menu_open.get_untracked() || quick_menu_open.get_untracked() {
                             runtime_menu_open.set(false);
                             quick_menu_open.set(false);
+                            tool_drawer_open.set(false);
                         } else if active_popover_memo.get_untracked().is_some() {
                             popover_dismissed_text.set(Some(composer_text.get_untracked()));
+                            tool_drawer_open.set(false);
+                        } else if tool_drawer_open.get_untracked() {
+                            tool_drawer_open.set(false);
                         }
                     },
                 );
@@ -18685,5 +18718,454 @@ mod tests {
             (h_hidden - baseline_scroll_h).abs() < 0.5,
             "hiding activity pill must not alter scroll height: baseline={baseline_scroll_h}, hidden={h_hidden}"
         );
+    }
+
+    #[test]
+    fn direct_chat_activity_drawer_closes_on_overlays_and_escape() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Points,
+            Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            keymap::{KeyMatch, Keymap, Keystroke},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, TimelinePayload,
+            ToolCallPayload, ToolCallStatus, UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let make_bot_status =
+            |id: BotId, slug: &str, name: &str, home_sid: VibexSessionId| BotStatusSnapshot {
+                bot: BotRecord {
+                    id,
+                    slug: slug.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: BotAvatar::default(),
+                    reply_style: BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    execution_policy: BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: WorkspaceId::new(),
+                    home_session_id: Some(home_sid),
+                    accepted_offers: Vec::new(),
+                    memory_config: BotMemoryConfig::default(),
+                    look_around: BotLookAroundConfig::default(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    archived_at_ms: None,
+                },
+                expression: BotExpressionState::Working,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            };
+
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let sid_a = VibexSessionId::new();
+        let sid_b = VibexSessionId::new();
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_a.clone()),
+            direct_session_running: Some(true),
+            ..Default::default()
+        };
+        snap.statuses.push(make_bot_status(
+            bot_a.clone(),
+            "drawer-bot",
+            "DrawerBot",
+            sid_a.clone(),
+        ));
+        snap.statuses
+            .push(make_bot_status(bot_b, "helper-bot", "HelperBot", sid_b));
+        snap.selected_session_by_bot.insert(bot_a.clone(), sid_a);
+        snap.direct_timeline.push(make_item(
+            1,
+            1_000,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Check workspace".into(),
+                ..Default::default()
+            }),
+        ));
+        snap.direct_timeline.push(make_item(
+            2,
+            1_200,
+            TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: "tc-drawer-1".into(),
+                tool_name: "read_file".into(),
+                status: ToolCallStatus::Started,
+                summary: "Reading Cargo.toml".into(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: None,
+            }),
+        ));
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        type DrawerOverlaySetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static DRAWER_OVERLAY_SETUP: RefCell<Option<DrawerOverlaySetup>> =
+                const { RefCell::new(None) };
+        }
+        DRAWER_OVERLAY_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_a.clone(), snap, bridge)));
+
+        #[component]
+        fn DrawerOverlayStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = DRAWER_OVERLAY_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("drawer overlay setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || runtime_menu_open.set(true))
+                        .child(text("__open_runtime_menu__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || runtime_menu_open.set(false))
+                        .child(text("__close_runtime_menu__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || quick_menu_open.set(true))
+                        .child(text("__open_quick_menu__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || quick_menu_open.set(false))
+                        .child(text("__close_quick_menu__")),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    quick_menu_open,
+                    runtime_menu_open,
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[derive(Default)]
+        struct OverlayTree {
+            root: Option<NodeId>,
+            parents: HashMap<NodeId, NodeId>,
+            kinds: HashMap<NodeId, ViewKind>,
+            texts: HashMap<NodeId, String>,
+            pressable: HashSet<NodeId>,
+            keymap: Option<Arc<Keymap>>,
+        }
+
+        impl OverlayTree {
+            fn pump(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..8 {
+                    let mut events = Vec::new();
+                    core.take_events(&mut events);
+                    let mut had_layout = false;
+                    for ev in events {
+                        if let JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } = ev
+                        {
+                            core.component_layout(host, id, &listener, frame);
+                            had_layout = true;
+                        }
+                    }
+                    let Some(batch) = core.commit() else {
+                        if !had_layout {
+                            break;
+                        }
+                        continue;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create { id, kind } => {
+                                self.kinds.insert(id, kind);
+                            }
+                            MountItem::Insert { parent, child, .. } => {
+                                if self.root.is_none() && !self.parents.contains_key(&parent) {
+                                    self.root = Some(parent);
+                                }
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
+                            MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.kinds.remove(&id);
+                                self.texts.remove(&id);
+                                self.pressable.remove(&id);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            MountItem::Events { id, events } => {
+                                if events.contains(EventKind::Press) {
+                                    self.pressable.insert(id);
+                                } else {
+                                    self.pressable.remove(&id);
+                                }
+                            }
+                            MountItem::Keymap(table) => {
+                                self.keymap = Some(table);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn is_mounted(&self, id: NodeId) -> bool {
+                let Some(root) = self.root else {
+                    return false;
+                };
+                let mut cur = id;
+                for _ in 0..128 {
+                    if cur == root {
+                        return true;
+                    }
+                    let Some(&parent) = self.parents.get(&cur) else {
+                        return false;
+                    };
+                    cur = parent;
+                }
+                false
+            }
+
+            fn text_node(&self, needle: &str) -> Option<NodeId> {
+                self.texts
+                    .iter()
+                    .find(|&(&id, txt)| self.is_mounted(id) && txt.contains(needle))
+                    .map(|(&id, _)| id)
+            }
+
+            fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let mut cur = self.text_node(needle)?;
+                for _ in 0..32 {
+                    if self.pressable.contains(&cur) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+
+            fn input_node(&self) -> Option<NodeId> {
+                self.kinds
+                    .iter()
+                    .find(|&(&id, kind)| *kind == ViewKind::Input && self.is_mounted(id))
+                    .map(|(&id, _)| id)
+            }
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<DrawerOverlayStage>(|| ());
+        core.mount_root(&root);
+        let mut tree = OverlayTree::default();
+        tree.pump(&mut core);
+
+        let root_id = tree.root.expect("mounted root id");
+        let input_id = tree.input_node().expect("composer input mounted");
+        let open_rt_btn = tree
+            .pressable_ancestor_of_text("__open_runtime_menu__")
+            .expect("open runtime menu button");
+        let close_rt_btn = tree
+            .pressable_ancestor_of_text("__close_runtime_menu__")
+            .expect("close runtime menu button");
+        let open_quick_btn = tree
+            .pressable_ancestor_of_text("__open_quick_menu__")
+            .expect("open quick menu button");
+        let close_quick_btn = tree
+            .pressable_ancestor_of_text("__close_quick_menu__")
+            .expect("close quick menu button");
+
+        let open_activity_drawer = |core: &mut Core<SimpleTextEngine>, tree: &mut OverlayTree| {
+            let pill_btn = tree
+                .pressable_ancestor_of_text("Reading files…")
+                .expect("activity pill button mounted");
+            core.component_event(pill_btn, EventKind::Press, &EventPayload::None);
+            tree.pump(core);
+            assert!(
+                tree.text_node("Recent activity").is_some(),
+                "pressing activity pill must open Recent activity drawer"
+            );
+        };
+
+        // 1. Opening `runtime_menu_open` closes the activity drawer.
+        open_activity_drawer(&mut core, &mut tree);
+        core.component_event(open_rt_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(
+            tree.text_node("Recent activity").is_none(),
+            "opening runtime menu must close Recent activity drawer"
+        );
+        core.component_event(close_rt_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+
+        // 2. Opening `quick_menu_open` closes the activity drawer.
+        open_activity_drawer(&mut core, &mut tree);
+        core.component_event(open_quick_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(
+            tree.text_node("Recent activity").is_none(),
+            "opening quick menu must close Recent activity drawer"
+        );
+        core.component_event(close_quick_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+
+        // 3. Opening `/` slash or `@` mention composer popovers closes the activity drawer.
+        for (idx, trigger) in ["/", "@"].into_iter().enumerate() {
+            open_activity_drawer(&mut core, &mut tree);
+            core.component_event(
+                input_id,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: trigger.into(),
+                    count: (idx as u32) * 2 + 1,
+                },
+            );
+            tree.pump(&mut core);
+            assert!(
+                tree.text_node("Recent activity").is_none(),
+                "opening `{trigger}` composer popover must close Recent activity drawer"
+            );
+            core.component_event(
+                input_id,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: String::new(),
+                    count: (idx as u32) * 2 + 2,
+                },
+            );
+            tree.pump(&mut core);
+        }
+
+        // 4a. Pressing Escape via the active keymap binding closes the activity drawer.
+        open_activity_drawer(&mut core, &mut tree);
+        let escape_stroke = Keystroke::parse_with("escape", false).expect("escape keystroke");
+        let KeyMatch::Fire(escape_cmd_id) =
+            tree.keymap
+                .as_ref()
+                .expect("active keymap")
+                .find(escape_stroke, false, false)
+        else {
+            panic!("Escape keybinding must be registered while Recent activity drawer is open");
+        };
+        core.component_event(
+            root_id,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(escape_cmd_id as f64)),
+        );
+        tree.pump(&mut core);
+        assert!(
+            tree.text_node("Recent activity").is_none(),
+            "global Escape binding must close Recent activity drawer"
+        );
+
+        // 4b. Pressing Escape while focused in the composer input closes the drawer
+        //     without stopping the running bot turn.
+        open_activity_drawer(&mut core, &mut tree);
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        );
+        tree.pump(&mut core);
+        assert!(
+            tree.text_node("Recent activity").is_none(),
+            "composer Escape key press must close Recent activity drawer"
+        );
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::StopDirectBot { .. }),
+                "closing activity drawer via Escape must not stop the active bot turn"
+            );
+        }
     }
 }
