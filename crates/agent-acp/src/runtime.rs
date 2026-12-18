@@ -15517,20 +15517,25 @@ impl AcpRuntimeClient {
             "__vibex_terminal_auth".to_string(),
             (terminal_host_available && config.terminal_auth).to_string(),
         );
-        if let Some(native_config_fingerprint) = native_agent_config_fingerprint(agent_id) {
+        if let Some(native_config_fingerprint) =
+            native_agent_config_fingerprint(agent_id, &env_unsets)
+        {
             non_secret_env.insert(
                 "__vibex_native_config_fingerprint".to_string(),
                 native_config_fingerprint,
             );
         }
+        let ambient_bridged_cli =
+            resolve_ambient_bridged_binary(agent_id, &non_secret_env, &env_unsets);
         Ok(ProcessSpawnConfigSnapshot {
             agent_id: agent_id.clone(),
             adapter_id: route_key.adapter_id,
             adapter_version: adapter_identity.adapter_version,
-            adapter_binary_identity: adapter_and_bridged_binary_identity(
+            adapter_binary_identity: adapter_and_bridged_binary_identity_with_extra(
                 &adapter_identity.compatibility_identity,
                 &config.command,
                 &non_secret_env,
+                ambient_bridged_cli.as_deref(),
             ),
             auth_source: auth_source.clone(),
             auth_source_revision,
@@ -15644,14 +15649,18 @@ impl AcpRuntimeClient {
         let skills_revision = runtime_skills_fingerprint(runtime_resources);
         let native_state_home_id = stable_native_state_home_id(profile_id, cwd)?;
         let model_provider_id = process_model_provider_id(profile);
+        let empty_unsets = BTreeSet::new();
+        let ambient_bridged_cli =
+            resolve_ambient_bridged_binary(&profile.agent_id, &non_secret_env, &empty_unsets);
         Ok(ProcessSpawnConfigSnapshot {
             agent_id: profile.agent_id.clone(),
             adapter_id: route_key.adapter_id,
             adapter_version: adapter_identity.adapter_version,
-            adapter_binary_identity: adapter_and_bridged_binary_identity(
+            adapter_binary_identity: adapter_and_bridged_binary_identity_with_extra(
                 &adapter_identity.compatibility_identity,
                 &config.command,
                 &non_secret_env,
+                ambient_bridged_cli.as_deref(),
             ),
             auth_source: RuntimeAuthSource::provider_profile(profile_id.clone()),
             auth_source_revision: profile.launch_revision(),
@@ -16319,13 +16328,15 @@ impl AcpRuntimeClient {
         }
         if agent_id.as_str() == crate::registry::ZCODE_AGENT_ID
             && !env_overlays.iter().any(|(key, _)| key == "ZCODE_BIN")
+            && !env_unsets
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case("ZCODE_BIN"))
             && std::env::var_os("ZCODE_BIN").is_none()
             && vibex_config_switch::host_shell_env_var("ZCODE_BIN").is_none()
-            && let Some(zcode_bin) = discover_zcode_cli_bundle()
+            && let Some(zcode_bin) = resolve_fallback_zcode_bin(&agent_id)
         {
-            // ZCode Desktop does not add its bundled CLI to PATH. Without
-            // this projection the managed ACP bridge initializes successfully
-            // but session materialization fails on the first prompt.
+            // Prefer the user's installed `zcode` CLI on PATH / login-shell
+            // PATH, falling back to ZCode Desktop's bundled CLI when absent.
             command.env("ZCODE_BIN", zcode_bin);
         }
         // Retained for the filesystem host: an agent's native state home is
@@ -20897,16 +20908,31 @@ pub(super) fn append_projection_process_args(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn adapter_and_bridged_binary_identity(
     compatibility_identity: &str,
     command: &str,
     non_secret_env: &BTreeMap<String, String>,
 ) -> String {
+    adapter_and_bridged_binary_identity_with_extra(
+        compatibility_identity,
+        command,
+        non_secret_env,
+        None,
+    )
+}
+
+fn adapter_and_bridged_binary_identity_with_extra(
+    compatibility_identity: &str,
+    command: &str,
+    non_secret_env: &BTreeMap<String, String>,
+    extra_bridged_cli: Option<&str>,
+) -> String {
     let mut identity = format!(
         "{compatibility_identity};binary={}",
         binary_identity(command)
     );
-    for env_key in ["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"] {
+    for env_key in ["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH", "ZCODE_BIN"] {
         if let Some(bridged_cli) = non_secret_env
             .get(env_key)
             .map(|value| value.trim())
@@ -20916,21 +20942,67 @@ fn adapter_and_bridged_binary_identity(
             identity.push_str(&binary_identity(bridged_cli));
         }
     }
+    if let Some(bridged_cli) = extra_bridged_cli
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        identity.push_str(";cli=");
+        identity.push_str(&binary_identity(bridged_cli));
+    }
     identity
+}
+
+fn resolve_fallback_zcode_bin(agent_id: &AgentId) -> Option<String> {
+    vibex_config_switch::resolve_user_native_cli_path(agent_id, None)
+        .or_else(|| discover_zcode_cli_bundle().map(|path| path.to_string_lossy().into_owned()))
+}
+
+fn resolve_ambient_bridged_binary(
+    agent_id: &AgentId,
+    non_secret_env: &BTreeMap<String, String>,
+    env_unsets: &BTreeSet<String>,
+) -> Option<String> {
+    if agent_id.as_str() != crate::registry::ZCODE_AGENT_ID {
+        return None;
+    }
+    if non_secret_env
+        .get("ZCODE_BIN")
+        .is_some_and(|value| !value.trim().is_empty())
+        || env_unsets
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case("ZCODE_BIN"))
+    {
+        return None;
+    }
+    std::env::var("ZCODE_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            vibex_config_switch::host_shell_env_var("ZCODE_BIN")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| resolve_fallback_zcode_bin(agent_id))
 }
 
 const NATIVE_CONFIG_FINGERPRINT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Computes a one-way, non-secret SHA-256 digest of the local native CLI
-/// configuration files that affect an Agent's model catalog or endpoint
-/// routing (for example `~/.codex/config.toml` plus any referenced
-/// `model_catalog_json`, or `~/.claude/settings.json`).
+/// configuration files and host gateway/model environment variables that
+/// affect an Agent's model catalog or endpoint routing (for example
+/// `~/.codex/config.toml` plus any referenced `model_catalog_json`,
+/// `~/.claude/settings.json`, `~/.copilot/settings.json`,
+/// `~/.pi/agent/models.json`, or host `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`).
 ///
 /// Ephemeral OAuth token files (such as `auth.json` or `.credentials.json`)
 /// are intentionally excluded so routine token refreshes do not invalidate the
 /// cached model catalog.
-fn native_agent_config_fingerprint(agent_id: &AgentId) -> Option<String> {
-    let env_lookup = |key: &str| {
+fn native_agent_config_fingerprint(
+    agent_id: &AgentId,
+    env_unsets: &BTreeSet<String>,
+) -> Option<String> {
+    let raw_env_lookup = |key: &str| {
         std::env::var(key)
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -20939,10 +21011,162 @@ fn native_agent_config_fingerprint(agent_id: &AgentId) -> Option<String> {
                     .filter(|value| !value.trim().is_empty())
             })
     };
-    let home = env_lookup("HOME")
-        .or_else(|| env_lookup("USERPROFILE"))
+    let home = raw_env_lookup("HOME")
+        .or_else(|| raw_env_lookup("USERPROFILE"))
         .map(PathBuf::from)?;
+    let env_lookup = |key: &str| {
+        if env_unsets
+            .iter()
+            .any(|unset| unset.eq_ignore_ascii_case(key))
+        {
+            return None;
+        }
+        raw_env_lookup(key)
+    };
     native_agent_config_fingerprint_with_home(agent_id.as_str(), &home, &env_lookup)
+}
+
+fn native_agent_config_env_keys(agent_id: &str) -> &'static [&'static str] {
+    match agent_id {
+        "claude" => &[
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "AWS_REGION",
+            "AWS_PROFILE",
+            "AWS_BEDROCK_ENDPOINT",
+            "CLOUD_ML_REGION",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "ANTHROPIC_FOUNDRY_RESOURCE",
+            "ANTHROPIC_FOUNDRY_BASE_URL",
+        ],
+        "codex" => &[
+            "CODEX_HOME",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT_ID",
+        ],
+        "copilot" => &[
+            "COPILOT_HOME",
+            "GH_CONFIG_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "COPILOT_GITHUB_TOKEN",
+            "COPILOT_MODEL",
+            "COPILOT_PROVIDER_BASE_URL",
+        ],
+        "gemini" => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GEMINI_API_BASE_URL",
+            "GEMINI_MODEL",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ],
+        "opencode" => &[
+            "XDG_CONFIG_HOME",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_MODEL",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "MISTRAL_API_KEY",
+            "AWS_REGION",
+            "AWS_PROFILE",
+        ],
+        "pi" => &[
+            "PI_CODING_AGENT_DIR",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "MISTRAL_API_KEY",
+        ],
+        "hermes" => &[
+            "HERMES_HOME",
+            "HERMES_MODEL",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "NOUS_API_KEY",
+        ],
+        "cline" => &[
+            "CLINE_DIR",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+        ],
+        "kimi" => &[
+            "KIMI_CODE_HOME",
+            "KIMI_HOME",
+            "KIMI_API_KEY",
+            "KIMI_BASE_URL",
+            "KIMI_MODEL_NAME",
+            "MOONSHOT_API_KEY",
+            "MOONSHOT_BASE_URL",
+        ],
+        "cursor" => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+        "grok" => &["XAI_API_KEY", "GROK_API_KEY", "GROK_BASE_URL", "GROK_MODEL"],
+        "devin" => &["DEVIN_API_KEY", "DEVIN_API_BASE_URL"],
+        "codebuddy-code" => &["CODEBUDDY_API_KEY", "CODEBUDDY_BASE_URL", "CODEBUDDY_MODEL"],
+        "antigravity" => &[
+            "AGY_ACP_DEFAULT_MODEL",
+            "AGY_ACP_ENABLE_GATEWAY_AUTH",
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_MODELS",
+            "ANTIGRAVITY_API_KEY",
+        ],
+        "deepseek-harness" => &[
+            "DSH_HOME",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DSH_MODEL",
+        ],
+        "zcode" => &[
+            "ZCODE_BIN",
+            "ZCODE_API_KEY",
+            "ZHIPU_API_KEY",
+            "GLM_API_KEY",
+            "GLM_BASE_URL",
+        ],
+        _ => &[],
+    }
 }
 
 fn native_agent_config_fingerprint_with_home<F>(
@@ -20960,16 +21184,21 @@ where
             .map(PathBuf::from)
     };
     let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let mut dynamic_env_keys: Vec<String> = Vec::new();
     let mut paths: Vec<PathBuf> = match agent_id {
         "codex" => {
             let codex_dir = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
             let config_path = codex_dir.join("config.toml");
             let mut candidates = vec![config_path.clone()];
-            if let Ok(raw) = fs::read_to_string(&config_path)
-                && let Some(catalog_path) =
+            if let Ok(raw) = fs::read_to_string(&config_path) {
+                if let Some(catalog_path) =
                     extract_codex_model_catalog_json_path(&raw, &codex_dir, home)
-            {
-                candidates.push(catalog_path);
+                {
+                    candidates.push(catalog_path);
+                }
+                if let Some(env_key) = extract_codex_active_provider_env_key(&raw) {
+                    dynamic_env_keys.push(env_key);
+                }
             }
             candidates
         }
@@ -20980,11 +21209,27 @@ where
                 claude_dir.join("settings.local.json"),
             ]
         }
-        "opencode" => vec![
-            xdg_config.join("opencode").join("opencode.json"),
-            home.join(".config").join("opencode").join("opencode.json"),
-            home.join(".opencode").join("opencode.json"),
-        ],
+        "copilot" => {
+            let copilot_dir = env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"));
+            vec![
+                copilot_dir.join("settings.json"),
+                copilot_dir.join("config.json"),
+            ]
+        }
+        "opencode" => {
+            let mut candidates = vec![
+                xdg_config.join("opencode").join("opencode.json"),
+                home.join(".config").join("opencode").join("opencode.json"),
+                home.join(".opencode").join("opencode.json"),
+            ];
+            if let Some(explicit_config) = env_dir("OPENCODE_CONFIG") {
+                candidates.push(explicit_config);
+            }
+            if let Some(config_dir) = env_dir("OPENCODE_CONFIG_DIR") {
+                candidates.push(config_dir.join("opencode.json"));
+            }
+            candidates
+        }
         "gemini" => vec![home.join(".gemini").join("settings.json")],
         "antigravity" => vec![
             home.join(".gemini")
@@ -21001,10 +21246,13 @@ where
         "pi" => {
             let pi_dir =
                 env_dir("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi").join("agent"));
-            vec![pi_dir.join("settings.json")]
+            vec![pi_dir.join("settings.json"), pi_dir.join("models.json")]
         }
         "cursor" => vec![home.join(".cursor").join("cli-config.json")],
-        "cline" => vec![home.join(".cline").join("data").join("globalState.json")],
+        "cline" => {
+            let cline_dir = env_dir("CLINE_DIR").unwrap_or_else(|| home.join(".cline"));
+            vec![cline_dir.join("data").join("globalState.json")]
+        }
         "codebuddy-code" => vec![home.join(".codebuddy").join("settings.json")],
         "kimi" => {
             let kimi_dir = env_dir("KIMI_CODE_HOME")
@@ -21034,8 +21282,14 @@ where
     let mut seen = BTreeSet::new();
     paths.retain(|path| seen.insert(path.clone()));
 
+    let mut env_keys: BTreeSet<String> = native_agent_config_env_keys(agent_id)
+        .iter()
+        .map(|key| (*key).to_string())
+        .collect();
+    env_keys.extend(dynamic_env_keys);
+
     let mut hasher = Sha256::new();
-    hash_component(&mut hasher, b"vibex/acp/native-config-fingerprint/v1");
+    hash_component(&mut hasher, b"vibex/acp/native-config-fingerprint/v2");
     hash_component(&mut hasher, agent_id.as_bytes());
     let mut hashed_any = false;
     for path in paths {
@@ -21045,6 +21299,7 @@ where
         if !metadata.is_file() {
             continue;
         }
+        hash_component(&mut hasher, b"file");
         hash_component(&mut hasher, path.to_string_lossy().as_bytes());
         if metadata.len() <= NATIVE_CONFIG_FINGERPRINT_MAX_BYTES
             && let Ok(bytes) = fs::read(&path)
@@ -21060,7 +21315,96 @@ where
         }
         hashed_any = true;
     }
+    for key in env_keys {
+        if let Some(value) = env_lookup(&key)
+            && !value.trim().is_empty()
+        {
+            hash_component(&mut hasher, b"env");
+            hash_component(&mut hasher, key.as_bytes());
+            hash_component(&mut hasher, value.trim().as_bytes());
+            hashed_any = true;
+        }
+    }
     hashed_any.then(|| format!("sha256:{}", hex_digest(hasher.finalize().as_slice())))
+}
+
+fn strip_toml_line_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote_toml_scalar(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(value)
+        .trim()
+}
+
+fn extract_toml_section_value(
+    content: &str,
+    target_section: Option<&str>,
+    key: &str,
+) -> Option<String> {
+    let mut current_section: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = strip_toml_line_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            let inner = line
+                .strip_prefix("[[")
+                .and_then(|s| s.strip_suffix("]]"))
+                .or_else(|| line.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            current_section = inner.map(|section| {
+                section
+                    .split('.')
+                    .map(|segment| unquote_toml_scalar(segment.trim()))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            });
+            continue;
+        }
+        if current_section.as_deref() != target_section {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let unquoted = unquote_toml_scalar(rhs.trim());
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+fn extract_codex_active_provider_env_key(config_toml: &str) -> Option<String> {
+    let provider = extract_toml_section_value(config_toml, None, "model_provider")?;
+    let section = format!("model_providers.{provider}");
+    extract_toml_section_value(config_toml, Some(&section), "env_key")
 }
 
 fn extract_codex_model_catalog_json_path(
@@ -21068,41 +21412,19 @@ fn extract_codex_model_catalog_json_path(
     codex_dir: &Path,
     home: &Path,
 ) -> Option<PathBuf> {
-    for raw_line in config_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with('[') {
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        if lhs.trim() != "model_catalog_json" {
-            continue;
-        }
-        let value = rhs.trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value)
-            .trim();
-        if unquoted.is_empty() {
-            continue;
-        }
-        if let Some(rest) = unquoted
-            .strip_prefix("~/")
-            .or_else(|| unquoted.strip_prefix("~\\"))
-        {
-            return Some(home.join(rest));
-        }
-        let path = PathBuf::from(unquoted);
-        return Some(if path.is_absolute() {
-            path
-        } else {
-            codex_dir.join(path)
-        });
+    let unquoted = extract_toml_section_value(config_toml, None, "model_catalog_json")?;
+    if let Some(rest) = unquoted
+        .strip_prefix("~/")
+        .or_else(|| unquoted.strip_prefix("~\\"))
+    {
+        return Some(home.join(rest));
     }
-    None
+    let path = PathBuf::from(&unquoted);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        codex_dir.join(path)
+    })
 }
 
 fn binary_identity(command: &str) -> String {
@@ -50296,5 +50618,117 @@ for line in sys.stdin:
                 ("gpt-5.5", false),
             ]
         );
+    }
+
+    #[test]
+    fn adapter_and_bridged_binary_identity_tracks_zcode_bin_and_ambient_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = dir.path().join("zcode-acp-server");
+        let zcode_v1 = dir.path().join("zcode-v1");
+        let zcode_v2 = dir.path().join("zcode-v2");
+        std::fs::write(&adapter, b"zcode-adapter").unwrap();
+        std::fs::write(&zcode_v1, b"zcode-1").unwrap();
+        std::fs::write(&zcode_v2, b"zcode-22").unwrap();
+
+        let empty_env = BTreeMap::new();
+        let mut env_v1 = BTreeMap::new();
+        env_v1.insert(
+            "ZCODE_BIN".to_string(),
+            zcode_v1.to_string_lossy().into_owned(),
+        );
+
+        let id_none = adapter_and_bridged_binary_identity_with_extra(
+            "zcode:1",
+            &adapter.to_string_lossy(),
+            &empty_env,
+            None,
+        );
+        let id_env = adapter_and_bridged_binary_identity_with_extra(
+            "zcode:1",
+            &adapter.to_string_lossy(),
+            &env_v1,
+            None,
+        );
+        let id_extra = adapter_and_bridged_binary_identity_with_extra(
+            "zcode:1",
+            &adapter.to_string_lossy(),
+            &empty_env,
+            Some(&zcode_v2.to_string_lossy()),
+        );
+
+        assert_ne!(id_none, id_env);
+        assert_ne!(id_env, id_extra);
+    }
+
+    #[test]
+    fn native_agent_config_fingerprint_covers_copilot_pi_models_and_host_env_vars() {
+        let home = tempfile::tempdir().unwrap();
+        let no_env = |_: &str| -> Option<String> { None };
+
+        // Copilot: ~/.copilot/settings.json
+        let copilot_dir = home.path().join(".copilot");
+        std::fs::create_dir_all(&copilot_dir).unwrap();
+        let copilot_settings = copilot_dir.join("settings.json");
+        std::fs::write(&copilot_settings, r#"{"model":"gpt-5"}"#).unwrap();
+        let copilot_fp1 =
+            native_agent_config_fingerprint_with_home("copilot", home.path(), &no_env)
+                .expect("copilot fingerprint");
+        std::fs::write(&copilot_settings, r#"{"model":"claude-sonnet-4.5"}"#).unwrap();
+        let copilot_fp2 =
+            native_agent_config_fingerprint_with_home("copilot", home.path(), &no_env)
+                .expect("copilot fingerprint");
+        assert_ne!(copilot_fp1, copilot_fp2);
+
+        // Pi: ~/.pi/agent/models.json
+        let pi_dir = home.path().join(".pi").join("agent");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let pi_models = pi_dir.join("models.json");
+        std::fs::write(&pi_models, r#"{"providers":{"a":{}}}"#).unwrap();
+        let pi_fp1 = native_agent_config_fingerprint_with_home("pi", home.path(), &no_env)
+            .expect("pi fingerprint");
+        std::fs::write(&pi_models, r#"{"providers":{"a":{},"b":{}}}"#).unwrap();
+        let pi_fp2 = native_agent_config_fingerprint_with_home("pi", home.path(), &no_env)
+            .expect("pi fingerprint");
+        assert_ne!(pi_fp1, pi_fp2);
+
+        // Pure env-var gateway switch with NO config files on disk.
+        let env_a = |key: &str| -> Option<String> {
+            (key == "ANTHROPIC_BASE_URL").then(|| "https://gateway-a.internal".to_string())
+        };
+        let env_b = |key: &str| -> Option<String> {
+            (key == "ANTHROPIC_BASE_URL").then(|| "https://gateway-b.internal".to_string())
+        };
+        let claude_env_a = native_agent_config_fingerprint_with_home("claude", home.path(), &env_a)
+            .expect("pure env fingerprint");
+        let claude_env_b = native_agent_config_fingerprint_with_home("claude", home.path(), &env_b)
+            .expect("pure env fingerprint");
+        assert_ne!(claude_env_a, claude_env_b);
+        assert!(!claude_env_a.contains("gateway-a"));
+
+        // Codex dynamic active provider env_key change.
+        let codex_dir = home.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            "model_provider = \"magpie\"\n[model_providers.magpie]\nenv_key = \"MAGPIE_TOKEN\"\n",
+        )
+        .unwrap();
+        let tok_a =
+            |key: &str| -> Option<String> { (key == "MAGPIE_TOKEN").then(|| "tok-a".to_string()) };
+        let tok_b =
+            |key: &str| -> Option<String> { (key == "MAGPIE_TOKEN").then(|| "tok-b".to_string()) };
+        let codex_tok_a = native_agent_config_fingerprint_with_home("codex", home.path(), &tok_a)
+            .expect("codex env_key fingerprint");
+        let codex_tok_b = native_agent_config_fingerprint_with_home("codex", home.path(), &tok_b)
+            .expect("codex env_key fingerprint");
+        assert_ne!(codex_tok_a, codex_tok_b);
+
+        // All 16 user-visible built-in agents must have env-key coverage.
+        for agent_id in vibex_core::USER_VISIBLE_AGENT_IDS {
+            assert!(
+                !native_agent_config_env_keys(agent_id).is_empty(),
+                "{agent_id} must declare native host env fingerprint keys"
+            );
+        }
     }
 }
