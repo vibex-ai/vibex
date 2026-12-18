@@ -46,7 +46,7 @@ fn current_bot_locale() -> BotSpaceLocale {
 enum DirectNativeSteerOutcome {
     Injected,
     PromptRequired {
-        refreshed_session: Option<AgentSession>,
+        refreshed_session: Option<Box<AgentSession>>,
     },
     FallbackToInterrupt,
 }
@@ -2555,8 +2555,12 @@ impl VibexWorkbench {
                         Ok(steer_result)
                             if steer_result.outcome == SteerMessageOutcome::PromptRequired =>
                         {
-                            let refreshed_session =
-                                backend.agent().open_session(steer_sid).await.ok();
+                            let refreshed_session = backend
+                                .agent()
+                                .open_session(steer_sid)
+                                .await
+                                .ok()
+                                .map(Box::new);
                             DirectNativeSteerOutcome::PromptRequired { refreshed_session }
                         }
                         // Non-owner turn (`bot_steer_requires_owner_turn`), unsupported
@@ -2606,10 +2610,10 @@ impl VibexWorkbench {
                                     .in_flight_queue_steers
                                     .remove(&task_scope_key);
                                 this.bot_shell.queue_steer_tasks.remove(&task_scope_key);
-                                let refreshed_state = refreshed_session.as_ref().map(|s| s.state);
+                                let refreshed_state = refreshed_session.as_deref().map(|s| s.state);
                                 if let Some(session) = refreshed_session {
-                                    this.upsert_session_snapshot(session.clone());
                                     this.sync_bot_topic_session_state(&bot_id, &session);
+                                    this.upsert_session_snapshot(*session);
                                 }
                                 if this
                                     .bot_shell

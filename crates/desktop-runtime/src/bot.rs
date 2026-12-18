@@ -2997,7 +2997,9 @@ impl BotService {
                 })?;
                 if !matches!(
                     session.state,
-                    AgentSessionState::Running | AgentSessionState::NeedsInput
+                    AgentSessionState::Initializing
+                        | AgentSessionState::Running
+                        | AgentSessionState::NeedsInput
                 ) {
                     return Ok(SteerAgentMessageResult {
                         outcome: SteerMessageOutcome::PromptRequired,
@@ -14396,6 +14398,11 @@ mod tests {
         assert!(formatted.contains("\\[From Fake · webhook · authority=owner]"));
 
         // 2. Idle session with no live turn context returns PromptRequired without erroring.
+        {
+            let conn = bots.service.open().expect("open db");
+            SessionRepository::update_state(&conn, &sid, AgentSessionState::Idle)
+                .expect("mark idle");
+        }
         let idle_res = bots
             .steer_bot_message(
                 SteerAgentMessageRequest {
@@ -14411,27 +14418,29 @@ mod tests {
             .expect("idle steer should report PromptRequired");
         assert_eq!(idle_res.outcome, SteerMessageOutcome::PromptRequired);
 
-        // 3. Running session with no tracked active_turn_contexts fails closed.
-        {
-            let conn = bots.service.open().expect("open db");
-            SessionRepository::update_state(&conn, &sid, AgentSessionState::Running)
-                .expect("mark running");
+        // 3. Initializing and Running sessions with no tracked active_turn_contexts fail closed.
+        for untracked_state in [AgentSessionState::Initializing, AgentSessionState::Running] {
+            {
+                let conn = bots.service.open().expect("open db");
+                SessionRepository::update_state(&conn, &sid, untracked_state)
+                    .expect("mark untracked active state");
+            }
+            let untracked_err = bots
+                .steer_bot_message(
+                    SteerAgentMessageRequest {
+                        session_id: sid.clone(),
+                        text: "use a tool".to_string(),
+                        attachments: Vec::new(),
+                        correlation_id: None,
+                    },
+                    "You",
+                    "desktop_chat",
+                )
+                .await
+                .err()
+                .expect("untracked active turn must reject native steer");
+            assert_eq!(untracked_err.code, "bot_steer_requires_owner_turn");
         }
-        let untracked_err = bots
-            .steer_bot_message(
-                SteerAgentMessageRequest {
-                    session_id: sid.clone(),
-                    text: "use a tool".to_string(),
-                    attachments: Vec::new(),
-                    correlation_id: None,
-                },
-                "You",
-                "desktop_chat",
-            )
-            .await
-            .err()
-            .expect("untracked running turn must reject native steer");
-        assert_eq!(untracked_err.code, "bot_steer_requires_owner_turn");
 
         // 4. Active InfoOnly turn (e.g., webhook / worker wake) must reject native steer so
         // desktop falls back to interrupt + send_bot_message with full Owner authority.
