@@ -1616,6 +1616,164 @@ pub(crate) fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRep
     }
 }
 
+/// Executes a staged `"forge_write_approval"` offer card after explicit owner
+/// confirmation.
+///
+/// Hard safety invariants enforced regardless of payload contents:
+/// - `submit_review` MUST NOT submit `ReviewEvent::Approve` (PR approvals remain
+///   human-only).
+/// - `create_release_draft` ALWAYS forces `draft = true` (automated releases
+///   never self-publish).
+pub(crate) async fn execute_forge_write_approval(
+    forge: &crate::forge::ForgeHandle,
+    idempotency_key: &str,
+    payload: &serde_json::Value,
+) -> VibexResult<Option<vibex_core::ForgeActionReceipt>> {
+    let Some(action_kind) = payload
+        .get("actionKind")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Err(VibexError::validation(
+            "forge_write_approval_missing_action",
+            "forge_write_approval payload is missing actionKind",
+        ));
+    };
+    let details = payload.get("details").cloned().unwrap_or_default();
+
+    let receipt = match action_kind {
+        "add_reaction" => {
+            let input: vibex_core::AddForgeReactionInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid add_reaction payload: {err}"),
+                    )
+                })?;
+            forge.add_reaction(idempotency_key, input).await?
+        }
+        "update_labels" => {
+            let input: vibex_core::UpdateForgeEntityInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid update_labels payload: {err}"),
+                    )
+                })?;
+            forge.update_forge_entity(idempotency_key, input).await?
+        }
+        "post_comment" => {
+            let input: vibex_core::PostCommentInput =
+                serde_json::from_value(details).map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid post_comment payload: {err}"),
+                    )
+                })?;
+            forge.post_comment(idempotency_key, input).await?
+        }
+        "reply_review_thread" => {
+            let input: vibex_core::ReplyReviewThreadInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid reply_review_thread payload: {err}"),
+                    )
+                })?;
+            forge.reply_review_thread(idempotency_key, input).await?
+        }
+        "resolve_review_thread" => {
+            let input: vibex_core::SetReviewThreadResolvedInput = serde_json::from_value(details)
+                .map_err(|err| {
+                VibexError::validation(
+                    "forge_write_approval_invalid_payload",
+                    format!("Invalid resolve_review_thread payload: {err}"),
+                )
+            })?;
+            forge
+                .set_review_thread_resolved(idempotency_key, input)
+                .await?
+        }
+        "submit_review" => {
+            let mut input: vibex_core::SubmitReviewInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid submit_review payload: {err}"),
+                    )
+                })?;
+            if input.event == vibex_core::ReviewEvent::Approve {
+                return Err(VibexError::validation(
+                    "forge_bot_review_approve_forbidden",
+                    "Bots may not submit APPROVE reviews even via forge_write_approval; PR approval requires a human reviewer.",
+                ));
+            }
+            input.human_confirmed = true;
+            forge.submit_review(idempotency_key, input).await?
+        }
+        "create_pr" => {
+            let input: vibex_core::CreateChangeRequestInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid create_pr payload: {err}"),
+                    )
+                })?;
+            forge.create_change_request(idempotency_key, input).await?
+        }
+        "rerun_ci" => {
+            let input: vibex_core::RerunCiInput =
+                serde_json::from_value(details).map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid rerun_ci payload: {err}"),
+                    )
+                })?;
+            forge.rerun_ci(idempotency_key, input).await?
+        }
+        "dispatch_workflow" => {
+            let mut input: vibex_core::DispatchWorkflowInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid dispatch_workflow payload: {err}"),
+                    )
+                })?;
+            input.human_confirmed = true;
+            forge.dispatch_workflow(idempotency_key, input).await?
+        }
+        "cancel_ci_run" => {
+            let input: vibex_core::CancelCiRunInput =
+                serde_json::from_value(details).map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid cancel_ci_run payload: {err}"),
+                    )
+                })?;
+            forge.cancel_ci_run(idempotency_key, input).await?
+        }
+        "create_release_draft" => {
+            let mut input: vibex_core::CreateReleaseDraftInput = serde_json::from_value(details)
+                .map_err(|err| {
+                    VibexError::validation(
+                        "forge_write_approval_invalid_payload",
+                        format!("Invalid create_release_draft payload: {err}"),
+                    )
+                })?;
+            input.draft = true;
+            forge.create_release_draft(idempotency_key, input).await?
+        }
+        other => {
+            tracing::warn!(
+                action_kind = other,
+                "ignoring unknown forge_write_approval actionKind"
+            );
+            return Ok(None);
+        }
+    };
+
+    Ok(Some(receipt))
+}
+
 impl BotService {
     fn bot_dispatch_gate(&self, bot_id: &BotId) -> Arc<Semaphore> {
         let mut gates = self
@@ -3694,7 +3852,12 @@ impl BotService {
             .load_offers_for_slug(&bot.slug)
             .unwrap_or_default()
             .into_iter()
-            .filter(|card| !card.accepted && !bot.accepted_offers.contains(&card.offer_id))
+            .filter(|card| {
+                !card.accepted
+                    && !bot.accepted_offers.contains(&card.offer_id)
+                    && marks.get(&format!("offer:{}", card.offer_id))
+                        != Some(&BotInboxMarkState::Cleared)
+            })
             .collect();
 
         Ok(BotStatusSnapshot {
@@ -4106,6 +4269,7 @@ impl BotService {
                             | "forge_cancel_ci_run"
                             | "forge_dispatch_workflow"
                             | "forge_default_branch_ci_fix"
+                            | "forge_write_approval"
                     ) {
                         accepted_forge_action = Some((card.kind.clone(), card.payload.clone()));
                     }
@@ -4343,6 +4507,17 @@ impl BotService {
                                 BotInputAuthority::Owner,
                             )
                             .await;
+                    }
+                    "forge_write_approval" => {
+                        if let Err(err) =
+                            execute_forge_write_approval(&forge, &idempotency_key, &payload).await
+                        {
+                            tracing::warn!(
+                                offer_id = %idempotency_key,
+                                error = %err,
+                                "failed to execute approved forge_write_approval offer"
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -14267,5 +14442,187 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forge_write_approval_executes_release_draft_and_forces_draft_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate");
+        drop(conn);
+
+        let mock = Arc::new(vibex_forge::MockCliRunner::new());
+        mock.push_ok_json(
+            "release",
+            "https://github.com/vibex-ai/vibex/releases/tag/v0.2.0",
+        );
+        let forge = crate::forge::ForgeHandle::with_runner(
+            db_path,
+            mock.clone(),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+
+        let payload = serde_json::json!({
+            "actionKind": "create_release_draft",
+            "repoKey": "github.com/vibex-ai/vibex",
+            "details": {
+                "repo": {
+                    "kind": "git_hub",
+                    "host": "github.com",
+                    "owner": "vibex-ai",
+                    "name": "vibex",
+                    "remoteName": "origin"
+                },
+                "tagName": "v0.2.0",
+                "targetCommitish": "main",
+                "title": "Vibex v0.2.0",
+                "notes": "## Changes\n- Release draft",
+                "prerelease": false,
+                "draft": false
+            }
+        });
+
+        let receipt = execute_forge_write_approval(&forge, "bot-offer:rel-1", &payload)
+            .await
+            .expect("create_release_draft must succeed")
+            .expect("receipt");
+        assert_eq!(receipt.state, vibex_core::ForgeActionState::Committed);
+
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].args.iter().any(|a| a == "--draft"),
+            "create_release_draft must force --draft even when payload specified draft=false; args={:?}",
+            requests[0].args
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_write_approval_executes_cancel_and_rerun_ci() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate");
+        drop(conn);
+
+        let mock = Arc::new(vibex_forge::MockCliRunner::new());
+        mock.push_ok_json("cancel", "");
+        mock.push_ok_json("rerun", "");
+        let forge = crate::forge::ForgeHandle::with_runner(
+            db_path,
+            mock.clone(),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+
+        let repo = serde_json::json!({
+            "kind": "git_hub",
+            "host": "github.com",
+            "owner": "vibex-ai",
+            "name": "vibex",
+            "remoteName": "origin"
+        });
+
+        let cancel_payload = serde_json::json!({
+            "actionKind": "cancel_ci_run",
+            "repoKey": "github.com/vibex-ai/vibex",
+            "details": {
+                "repo": repo,
+                "runId": 4242
+            }
+        });
+        execute_forge_write_approval(&forge, "bot-offer:cancel-1", &cancel_payload)
+            .await
+            .expect("cancel_ci_run must succeed");
+
+        let rerun_payload = serde_json::json!({
+            "actionKind": "rerun_ci",
+            "repoKey": "github.com/vibex-ai/vibex",
+            "details": {
+                "repo": repo,
+                "runId": 4243,
+                "failedOnly": true
+            }
+        });
+        execute_forge_write_approval(&forge, "bot-offer:rerun-1", &rerun_payload)
+            .await
+            .expect("rerun_ci must succeed");
+
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].args.iter().any(|a| a == "cancel"));
+        assert!(requests[0].args.iter().any(|a| a == "4242"));
+        assert!(requests[1].args.iter().any(|a| a == "rerun"));
+        assert!(requests[1].args.iter().any(|a| a == "--failed"));
+    }
+
+    #[tokio::test]
+    async fn forge_write_approval_blocks_approve_review_and_allows_comment_review() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate");
+        drop(conn);
+
+        let mock = Arc::new(vibex_forge::MockCliRunner::new());
+        mock.push_ok_json("review", "");
+        let forge = crate::forge::ForgeHandle::with_runner(
+            db_path,
+            mock.clone(),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+
+        let repo = serde_json::json!({
+            "kind": "git_hub",
+            "host": "github.com",
+            "owner": "vibex-ai",
+            "name": "vibex",
+            "remoteName": "origin"
+        });
+
+        let approve_payload = serde_json::json!({
+            "actionKind": "submit_review",
+            "repoKey": "github.com/vibex-ai/vibex",
+            "details": {
+                "repo": repo,
+                "prNumber": 77,
+                "event": "approve",
+                "body": "LGTM",
+                "humanConfirmed": true
+            }
+        });
+        let err =
+            execute_forge_write_approval(&forge, "bot-offer:review-approve", &approve_payload)
+                .await
+                .expect_err("ReviewEvent::Approve must be rejected");
+        assert!(
+            err.to_string().contains("APPROVE"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            mock.recorded_requests().is_empty(),
+            "rejected approve review must never invoke gh CLI"
+        );
+
+        let comment_payload = serde_json::json!({
+            "actionKind": "submit_review",
+            "repoKey": "github.com/vibex-ai/vibex",
+            "details": {
+                "repo": repo,
+                "prNumber": 77,
+                "event": "comment",
+                "body": "Please double-check edge case",
+                "humanConfirmed": false
+            }
+        });
+        let receipt =
+            execute_forge_write_approval(&forge, "bot-offer:review-comment", &comment_payload)
+                .await
+                .expect("comment review must succeed")
+                .expect("receipt");
+        assert_eq!(receipt.state, vibex_core::ForgeActionState::Committed);
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].args.iter().any(|a| a == "--comment"));
     }
 }

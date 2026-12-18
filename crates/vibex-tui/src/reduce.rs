@@ -143,6 +143,12 @@ impl App {
                 });
                 Outcome::effects(vec![])
             }
+            Intent::OpenBotNeedsYou => {
+                let mut state = crate::bot::TuiNeedsYouOverlayState::default();
+                state.open_with(self.bot_needs_you.clone());
+                self.overlay = Some(Overlay::BotNeedsYou(state));
+                Outcome::effects(vec![Effect::RefreshBotNeedsYou])
+            }
             Intent::ToggleHelp => {
                 self.overlay = Some(Overlay::Help {
                     query: String::new(),
@@ -5141,6 +5147,62 @@ impl App {
                 }
                 _ => Outcome::quiet(),
             },
+            Overlay::BotNeedsYou(mut state) => match intent {
+                Intent::CloseOverlay | Intent::Back => {
+                    self.overlay = None;
+                    Outcome::quiet()
+                }
+                Intent::SelectNext => {
+                    if !state.entries.is_empty() {
+                        state.selected = (state.selected + 1) % state.entries.len();
+                    }
+                    self.overlay = Some(Overlay::BotNeedsYou(state));
+                    Outcome::quiet()
+                }
+                Intent::SelectPrevious => {
+                    if !state.entries.is_empty() {
+                        state.selected = if state.selected == 0 {
+                            state.entries.len() - 1
+                        } else {
+                            state.selected - 1
+                        };
+                    }
+                    self.overlay = Some(Overlay::BotNeedsYou(state));
+                    Outcome::quiet()
+                }
+                Intent::ApprovalApprove => {
+                    if let Some(entry) = state.selected_entry().cloned() {
+                        self.approve_bot_needs_you_entry(&entry.bot_id, &entry.id, state)
+                    } else {
+                        self.overlay = Some(Overlay::BotNeedsYou(state));
+                        Outcome::quiet()
+                    }
+                }
+                Intent::ApprovalDeny => {
+                    if let Some(entry) = state.selected_entry().cloned() {
+                        self.dismiss_bot_needs_you_entry(&entry.bot_id, &entry.id, state)
+                    } else {
+                        self.overlay = Some(Overlay::BotNeedsYou(state));
+                        Outcome::quiet()
+                    }
+                }
+                Intent::ConfirmOverlay => {
+                    if let Some(entry) = state.selected_entry().cloned() {
+                        let sid = entry
+                            .worker_session_id
+                            .clone()
+                            .or_else(|| Some(entry.session_id.clone()));
+                        self.open_bot_needs_you_session(&entry.bot_id, sid, &entry.id)
+                    } else {
+                        self.overlay = None;
+                        Outcome::quiet()
+                    }
+                }
+                _ => {
+                    self.overlay = Some(Overlay::BotNeedsYou(state));
+                    Outcome::quiet()
+                }
+            },
             Overlay::Elicitation { .. } => match intent {
                 // `Enter` is the card's one key: it confirms the answer on a
                 // question tab and sends the form from the Confirm tab. `s`
@@ -7649,6 +7711,130 @@ impl App {
             *choice = index;
         }
         self.toggle_elicitation_choice()
+    }
+
+    /// Route raw keyboard events through [`crate::bot::TuiNeedsYouOverlayState`]
+    /// while `Overlay::BotNeedsYou` is active.
+    pub fn handle_bot_needs_you_key(&mut self, key: crossterm::event::KeyEvent) -> Outcome {
+        let Some(Overlay::BotNeedsYou(mut state)) = self.overlay.take() else {
+            return Outcome::quiet();
+        };
+        match state.handle_key(key) {
+            crate::bot::TuiNeedsYouAction::None => {
+                self.overlay = Some(Overlay::BotNeedsYou(state));
+                Outcome::quiet()
+            }
+            crate::bot::TuiNeedsYouAction::Close => Outcome::quiet(),
+            crate::bot::TuiNeedsYouAction::Approve { entry_id, bot_id } => {
+                self.approve_bot_needs_you_entry(&bot_id, &entry_id, state)
+            }
+            crate::bot::TuiNeedsYouAction::Dismiss { entry_id, bot_id } => {
+                self.dismiss_bot_needs_you_entry(&bot_id, &entry_id, state)
+            }
+            crate::bot::TuiNeedsYouAction::Open { bot_id, session_id } => {
+                let entry_id = state
+                    .selected_entry()
+                    .map(|entry| entry.id.clone())
+                    .unwrap_or_default();
+                self.open_bot_needs_you_session(&bot_id, session_id, &entry_id)
+            }
+        }
+    }
+
+    fn approve_bot_needs_you_entry(
+        &mut self,
+        bot_id: &vibex_core::BotId,
+        entry_id: &str,
+        mut state: crate::bot::TuiNeedsYouOverlayState,
+    ) -> Outcome {
+        let Some(entry) = state
+            .entries
+            .iter()
+            .find(|entry| &entry.bot_id == bot_id && entry.id == entry_id)
+            .cloned()
+        else {
+            self.overlay = Some(Overlay::BotNeedsYou(state));
+            return Outcome::quiet();
+        };
+        self.bot_needs_you
+            .retain(|item| !(item.bot_id == *bot_id && item.id == entry_id));
+        state.sync_entries(self.bot_needs_you.clone());
+        self.overlay = Some(Overlay::BotNeedsYou(state));
+        self.toast(Toast::success(self.strings.bot_needs_you_approved()));
+        let target_session = entry
+            .worker_session_id
+            .clone()
+            .unwrap_or_else(|| entry.session_id.clone());
+        Outcome::effects(vec![Effect::ApproveBotNeedsYou {
+            bot_id: bot_id.clone(),
+            entry_id: entry_id.to_string(),
+            item_id: entry.item_id,
+            approval_request_id: entry.approval_request_id,
+            session_id: target_session,
+        }])
+    }
+
+    fn dismiss_bot_needs_you_entry(
+        &mut self,
+        bot_id: &vibex_core::BotId,
+        entry_id: &str,
+        mut state: crate::bot::TuiNeedsYouOverlayState,
+    ) -> Outcome {
+        let Some(entry) = state
+            .entries
+            .iter()
+            .find(|entry| &entry.bot_id == bot_id && entry.id == entry_id)
+            .cloned()
+        else {
+            self.overlay = Some(Overlay::BotNeedsYou(state));
+            return Outcome::quiet();
+        };
+        if let Some(offer_id) = entry_id.strip_prefix("offer:") {
+            self.dismissed_bot_offer_ids.insert(offer_id.to_string());
+        }
+        self.bot_needs_you
+            .retain(|item| !(item.bot_id == *bot_id && item.id == entry_id));
+        state.sync_entries(self.bot_needs_you.clone());
+        self.overlay = Some(Overlay::BotNeedsYou(state));
+        self.toast(Toast::info(self.strings.bot_needs_you_dismissed()));
+        let target_session = entry
+            .worker_session_id
+            .clone()
+            .unwrap_or_else(|| entry.session_id.clone());
+        Outcome::effects(vec![Effect::DismissBotNeedsYou {
+            bot_id: bot_id.clone(),
+            entry_id: entry_id.to_string(),
+            item_id: entry.item_id,
+            approval_request_id: entry.approval_request_id,
+            session_id: target_session,
+        }])
+    }
+
+    fn open_bot_needs_you_session(
+        &mut self,
+        bot_id: &vibex_core::BotId,
+        session_id: Option<VibexSessionId>,
+        entry_id: &str,
+    ) -> Outcome {
+        self.overlay = None;
+        let resolved = if entry_id.starts_with("offer:") {
+            self.bots
+                .iter()
+                .find(|bot| &bot.id == bot_id)
+                .and_then(|bot| bot.home_session_id.clone())
+                .or(session_id)
+        } else {
+            session_id.or_else(|| {
+                self.bots
+                    .iter()
+                    .find(|bot| &bot.id == bot_id)
+                    .and_then(|bot| bot.home_session_id.clone())
+            })
+        };
+        match resolved {
+            Some(target_session_id) => self.open_session_effects(target_session_id),
+            None => Outcome::quiet(),
+        }
     }
 
     fn resolve_approval(&mut self, requested: PermissionResponseKind, index: usize) -> Outcome {
@@ -13625,6 +13811,91 @@ mod tests {
             "a change was sent for a send that is gone: {:?}",
             outcome.effects
         );
+        assert_eq!(app.overlay, None);
+    }
+
+    #[test]
+    fn bot_needs_you_overlay_opens_navigates_approves_dismisses_and_opens_session() {
+        let mut app = App::new(
+            vibex_backend::DisconnectedBackend::facade(),
+            crate::app::AppOptions::default(),
+        );
+        let bot_id = vibex_core::BotId::new();
+        let home_sid = VibexSessionId::new();
+        app.bot_needs_you = vec![
+            vibex_core::BotNeedsYouEntry {
+                id: "offer:forge-dispatch-1".to_string(),
+                bot_id: bot_id.clone(),
+                bot_name: "Steward".to_string(),
+                item_id: None,
+                item_number: None,
+                session_id: home_sid.clone(),
+                worker_session_id: None,
+                title: "Run deploy.yml on main".to_string(),
+                detail: "[Run Workflow] Workflow dispatch requires owner approval".to_string(),
+                approval_request_id: None,
+                unread: true,
+                created_at_ms: 200,
+            },
+            vibex_core::BotNeedsYouEntry {
+                id: "offer:forge-write-2".to_string(),
+                bot_id: bot_id.clone(),
+                bot_name: "Steward".to_string(),
+                item_id: None,
+                item_number: None,
+                session_id: home_sid.clone(),
+                worker_session_id: None,
+                title: "Create release draft v0.2.0".to_string(),
+                detail: "[Approve GitHub Action] Vibex v0.2.0".to_string(),
+                approval_request_id: None,
+                unread: true,
+                created_at_ms: 100,
+            },
+        ];
+
+        // Opening via Intent::OpenBotNeedsYou populates overlay and requests refresh.
+        let open_outcome = app.perform(Intent::OpenBotNeedsYou);
+        assert!(matches!(app.overlay, Some(Overlay::BotNeedsYou(_))));
+        assert!(
+            open_outcome
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::RefreshBotNeedsYou))
+        );
+
+        // Move down with `j`, approve second entry with `a`.
+        let _ = app.handle_bot_needs_you_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('j'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let approve_outcome = app.handle_bot_needs_you_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(approve_outcome.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ApproveBotNeedsYou { entry_id, .. } if entry_id == "offer:forge-write-2"
+        )));
+        assert_eq!(app.bot_needs_you.len(), 1);
+        assert_eq!(app.bot_needs_you[0].id, "offer:forge-dispatch-1");
+
+        // Dismiss remaining entry with `d`.
+        let dismiss_outcome = app.handle_bot_needs_you_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(dismiss_outcome.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::DismissBotNeedsYou { entry_id, .. } if entry_id == "offer:forge-dispatch-1"
+        )));
+        assert!(app.dismissed_bot_offer_ids.contains("forge-dispatch-1"));
+        assert!(app.bot_needs_you.is_empty());
+
+        // Close overlay with `Esc`.
+        let _ = app.handle_bot_needs_you_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
         assert_eq!(app.overlay, None);
     }
 }
