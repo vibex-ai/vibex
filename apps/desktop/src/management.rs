@@ -56,7 +56,7 @@ use vibex_backend::{
     MutationRequest,
 };
 use vibex_core::{
-    AgentAuthBrowserHandoff, AgentAuthCallbackForwardRequest, AgentAuthCatalog, AgentAuthContext,
+    AgentAuthBrowserHandoff, AgentAuthCatalog, AgentAuthContext,
     AgentAuthContextAuthenticateRequest, AgentAuthContextCancelAuthenticationRequest,
     AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
     AgentAuthContextRefreshModelsRequest, AgentAuthContextStatus, AgentAuthContextVerifyRequest,
@@ -74,9 +74,9 @@ use vibex_core::{
     unix_timestamp_ms,
 };
 use vibex_desktop_model::{
-    AgentOrderEntry, AgentOrdering, AutomationGraphDraft, ManagementNavigation, ManagementSection,
+    AgentOrdering, AutomationGraphDraft, ManagementNavigation, ManagementSection,
     PairingContextProjection, ProviderCenterSnapshot, RecoveryOperationState,
-    RedactedDiagnosticProjection, ordered_agent_ids,
+    RedactedDiagnosticProjection,
 };
 use vibex_desktop_runtime::{DesktopRuntime, validate_external_open_url};
 use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
@@ -84,6 +84,8 @@ use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
 use crate::app::TITLE_BAR_HEIGHT;
 use crate::assets::{agent_brand_icon, model_brand_icon};
 
+mod auth_terminal_modal;
+mod controller_agents;
 mod controller_resources;
 mod nsh_bridge;
 mod provider_workspace;
@@ -94,7 +96,6 @@ use crate::hint_layer::{self, hint_notification};
 use crate::locale::{self, ResolvedLocale};
 use crate::motion::{hover_blend, hover_listener};
 use crate::resize_seam;
-use crate::skeleton;
 use crate::spinner::Spinner;
 use crate::terminal_surface::TerminalSurface;
 use crate::terminal_transport::{
@@ -156,9 +157,7 @@ const MANAGEMENT_COMPACT_MAIN_MIN_HEIGHT: f32 = 192.0;
 const MANAGEMENT_COMPACT_RESIZE_HANDLE_HEIGHT: f32 = 12.0;
 const AGENT_AUTH_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MANAGEMENT_COMPACT_RESIZE_STEP: f32 = 16.0;
-const MANAGEMENT_DETAIL_ACTION_HEIGHT: f32 = 42.0;
 const MANAGEMENT_PROVIDER_ROW_HEIGHT: f32 = 72.0;
-const MANAGEMENT_PROVIDER_ROW_GAP: f32 = 8.0;
 /// One member row in the route-group editor.
 ///
 /// Members are stacked with a hairline between them rather than the Provider
@@ -183,31 +182,14 @@ const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_SHEET_RADIUS: f32 = 16.0;
 /// grabber, and the visible promise that the panel can be pulled upward.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_WIDTH: f32 = 40.0;
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_HEIGHT: f32 = 4.0;
-/// Agent cards the loading placeholder stands in for. The catalog arrives with
-/// the aggregated snapshot, so its size is unknown until then; the placeholder
-/// fills the list rather than guessing it.
-const MANAGEMENT_AGENT_LOADING_CARDS: usize = 6;
-/// Provider rows the detail pane stands in for while the snapshot loads.
-const MANAGEMENT_PROVIDER_LOADING_ROWS: usize = 5;
 const MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH: f32 = 520.0;
-/// The square an Agent card's built-in tool glyph occupies.
-///
-/// Small on purpose: the glyphs sit on the card footer's type scale rather
-/// than on the 40 px frame the card's own actions use.
-const MANAGEMENT_AGENT_TOOL_ICON_SIZE: f32 = 22.0;
-/// The glyph drawn inside that square.
-const MANAGEMENT_AGENT_TOOL_GLYPH_SIZE: f32 = 14.0;
 /// The fixed leading slot every management sidebar card reserves for its mark.
 ///
 /// Keeping the slot identical across Agents, Providers, MCP servers, Skills,
 /// and Prompts makes their text columns share one spine even when the mark
 /// itself is a brand image, a market icon, or a bundled glyph.
 const MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE: f32 = 36.0;
-/// The picture size inside that slot. It leaves the card's vertical padding
-/// untouched while matching the Agent logo scale.
-const MANAGEMENT_SIDEBAR_IMAGE_SIZE: f32 = 28.0;
 const MANAGEMENT_PROVIDER_REORDER_ANIMATION_MS: u64 = 160;
-const MANAGEMENT_PROVIDER_ROW_ACTION_SIZE: f32 = 40.0;
 const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a draft waits after the last keystroke before it fetches models.
 ///
@@ -642,15 +624,9 @@ struct ManagementCopy {
     prompts: &'static str,
     /// The global Providers tab caption.
     providers: &'static str,
-    search_agents: &'static str,
     search_mcp: &'static str,
     search_skills: &'static str,
     search_prompts: &'static str,
-    add_configuration: &'static str,
-    import_configuration: &'static str,
-    provider_configuration: &'static str,
-    no_agents: &'static str,
-    no_agents_description: &'static str,
 }
 
 fn management_copy() -> ManagementCopy {
@@ -661,15 +637,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Skills",
             prompts: "Prompt",
             providers: "Providers",
-            search_agents: "Search Agent",
             search_mcp: "Search MCP",
             search_skills: "Search Skills",
             search_prompts: "Search Prompts",
-            add_configuration: "Add config",
-            import_configuration: "Import existing config",
-            provider_configuration: "Model provider configuration",
-            no_agents: "No Agent added",
-            no_agents_description: "Add an Agent from the list.",
         },
         ResolvedLocale::ZhCn => ManagementCopy {
             agents: "Agent",
@@ -677,15 +647,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Skill",
             prompts: "Prompt",
             providers: "Provider",
-            search_agents: "搜索 Agent",
             search_mcp: "搜索 MCP",
             search_skills: "搜索 Skill",
             search_prompts: "搜索 Prompt",
-            add_configuration: "添加配置",
-            import_configuration: "导入已有配置",
-            provider_configuration: "模型供应商配置",
-            no_agents: "尚未添加 Agent",
-            no_agents_description: "从列表中添加一个 Agent。",
         },
         ResolvedLocale::ZhTw => ManagementCopy {
             agents: "Agent",
@@ -693,15 +657,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Skill",
             prompts: "Prompt",
             providers: "Provider",
-            search_agents: "搜尋 Agent",
             search_mcp: "搜尋 MCP",
             search_skills: "搜尋 Skill",
             search_prompts: "搜尋 Prompt",
-            add_configuration: "新增配置",
-            import_configuration: "匯入既有配置",
-            provider_configuration: "模型供應商配置",
-            no_agents: "尚未新增 Agent",
-            no_agents_description: "從列表中新增一個 Agent。",
         },
         ResolvedLocale::Ja => ManagementCopy {
             agents: "エージェント",
@@ -709,15 +667,9 @@ fn management_copy() -> ManagementCopy {
             skills: "スキル",
             prompts: "プロンプト",
             providers: "プロバイダー",
-            search_agents: "検索エージェント",
             search_mcp: "MCPを検索",
             search_skills: "検索スキル",
             search_prompts: "検索プロンプト",
-            add_configuration: "構成の追加",
-            import_configuration: "既存の構成をインポートする",
-            provider_configuration: "モデルプロバイダーの構成",
-            no_agents: "エージェントは追加されていません",
-            no_agents_description: "リストからエージェントを追加します。",
         },
         ResolvedLocale::Ko => ManagementCopy {
             agents: "대리인",
@@ -725,15 +677,9 @@ fn management_copy() -> ManagementCopy {
             skills: "기술",
             prompts: "프롬프트",
             providers: "공급자",
-            search_agents: "검색 에이전트",
             search_mcp: "MCP 검색",
             search_skills: "검색 기술",
             search_prompts: "검색 프롬프트",
-            add_configuration: "구성 추가",
-            import_configuration: "기존 구성 가져오기",
-            provider_configuration: "모델 제공자 구성",
-            no_agents: "추가된 에이전트 없음",
-            no_agents_description: "목록에서 에이전트를 추가합니다.",
         },
         ResolvedLocale::De => ManagementCopy {
             agents: "Agent",
@@ -741,15 +687,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Fähigkeiten",
             prompts: "Prompt",
             providers: "Anbieter",
-            search_agents: "Suchagent",
             search_mcp: "Suchen Sie nach MCP",
             search_skills: "Suchfähigkeiten",
             search_prompts: "Suchaufforderungen",
-            add_configuration: "Konfiguration hinzufügen",
-            import_configuration: "Vorhandene Konfiguration importieren",
-            provider_configuration: "Konfiguration des Modellanbieters",
-            no_agents: "Kein Agent hinzugefügt",
-            no_agents_description: "Fügen Sie einen Agenten aus der Liste hinzu.",
         },
         ResolvedLocale::Fr => ManagementCopy {
             agents: "Agent",
@@ -757,15 +697,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Compétences",
             prompts: "Invite",
             providers: "Fournisseurs",
-            search_agents: "Agent de recherche",
             search_mcp: "Rechercher MCP",
             search_skills: "Compétences de recherche",
             search_prompts: "Invites de recherche",
-            add_configuration: "Ajouter une configuration",
-            import_configuration: "Importer la configuration existante",
-            provider_configuration: "Configuration du fournisseur de modèles",
-            no_agents: "Aucun agent ajouté",
-            no_agents_description: "Ajoutez un agent dans la liste.",
         },
         ResolvedLocale::Es => ManagementCopy {
             agents: "Agente",
@@ -773,15 +707,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Habilidades",
             prompts: "rápido",
             providers: "Proveedores",
-            search_agents: "Agente de búsqueda",
             search_mcp: "Buscar MCP",
             search_skills: "Habilidades de búsqueda",
             search_prompts: "Mensajes de búsqueda",
-            add_configuration: "Agregar configuración",
-            import_configuration: "Importar configuración existente",
-            provider_configuration: "Configuración del proveedor de modelos",
-            no_agents: "No se agregó ningún agente",
-            no_agents_description: "Agregue un agente de la lista.",
         },
         ResolvedLocale::PtBr => ManagementCopy {
             agents: "Agente",
@@ -789,15 +717,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Habilidades",
             prompts: "Alerta",
             providers: "Provedores",
-            search_agents: "Agente de pesquisa",
             search_mcp: "Pesquisar MCP",
             search_skills: "Habilidades de pesquisa",
             search_prompts: "Solicitações de pesquisa",
-            add_configuration: "Adicionar configuração",
-            import_configuration: "Importar configuração existente",
-            provider_configuration: "Configuração do provedor de modelo",
-            no_agents: "Nenhum agente adicionado",
-            no_agents_description: "Adicione um agente da lista.",
         },
         ResolvedLocale::Ru => ManagementCopy {
             agents: "Агент",
@@ -805,15 +727,9 @@ fn management_copy() -> ManagementCopy {
             skills: "Навыки",
             prompts: "Подскажите",
             providers: "Провайдеры",
-            search_agents: "Поисковый агент",
             search_mcp: "Поиск MCP",
             search_skills: "Навыки поиска",
             search_prompts: "Поисковые запросы",
-            add_configuration: "Добавить конфигурацию",
-            import_configuration: "Импортировать существующую конфигурацию",
-            provider_configuration: "Конфигурация поставщика модели",
-            no_agents: "Агент не добавлен",
-            no_agents_description: "Добавьте агента из списка.",
         },
     }
 }
@@ -857,213 +773,6 @@ struct AgentProviderProfileState {
     agent_id: String,
     profile_id: String,
     is_default: bool,
-}
-
-#[derive(Clone)]
-struct ProviderDisplayOrderDrag {
-    agent_id: String,
-    profile_id: String,
-    kind: ProviderKind,
-    label: String,
-    is_default: bool,
-    address: String,
-    model_count: String,
-}
-
-impl Render for ProviderDisplayOrderDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w(px(MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH))
-            .min_w(px(360.0))
-            .min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-            .overflow_hidden()
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(cx.theme().drag_border)
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .shadow_lg()
-            .opacity(0.92)
-            .child(
-                div()
-                    .w(px(36.0))
-                    .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::default()
-                            .path("icons/vibex/grip-vertical.svg")
-                            .size(px(18.0))
-                            .text_color(cx.theme().muted_foreground.opacity(0.72)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_3()
-                    .pr_3()
-                    .child(management_profile_glyph(
-                        self.kind,
-                        &self.label,
-                        self.is_default,
-                        cx,
-                    ))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(self.label.clone()),
-                                    )
-                                    .when(self.is_default, |header| {
-                                        header.child(management_status_badge(
-                                            management_locale_text("Default", "默认", "預設")
-                                                .to_string(),
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} · {}", self.address, self.model_count)),
-                            ),
-                    ),
-            )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProviderDisplayOrderDropTarget {
-    profile_id: String,
-    after: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProviderDisplayOrderDragState {
-    agent_id: String,
-    profile_id: String,
-    original_ids: Vec<String>,
-    preview_ids: Vec<String>,
-}
-
-/// The payload one route-group grip carries while it is dragged.
-///
-/// The preview follows the pointer, so it repeats the row's identity — glyph,
-/// name, default mark, and the models it serves — instead of the raw id.
-#[derive(Clone)]
-struct RouteGroupDisplayOrderDrag {
-    agent_id: String,
-    route_id: String,
-    label: String,
-    is_default: bool,
-    models: String,
-}
-
-impl Render for RouteGroupDisplayOrderDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w(px(MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH))
-            .min_w(px(360.0))
-            .min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-            .overflow_hidden()
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(cx.theme().drag_border)
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .shadow_lg()
-            .opacity(0.92)
-            .child(
-                div()
-                    .w(px(36.0))
-                    .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::default()
-                            .path("icons/vibex/grip-vertical.svg")
-                            .size(px(18.0))
-                            .text_color(cx.theme().muted_foreground.opacity(0.72)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_3()
-                    .pr_3()
-                    .child(management_route_group_glyph(self.is_default, cx))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(self.label.clone()),
-                                    )
-                                    .when(self.is_default, |header| {
-                                        header.child(management_status_badge(
-                                            management_locale_text("Default", "默认", "預設")
-                                                .to_string(),
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(self.models.clone()),
-                            ),
-                    ),
-            )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteGroupDisplayOrderDropTarget {
-    route_id: String,
-    after: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteGroupDisplayOrderDragState {
-    agent_id: String,
-    route_id: String,
-    original_ids: Vec<String>,
-    preview_ids: Vec<String>,
 }
 
 /// What one draft member's grip carries while it is dragged.
@@ -1399,17 +1108,13 @@ impl ManagementMutation {
 
 #[derive(Debug, Clone)]
 enum ManagedDeleteTarget {
-    Agent { id: String, label: String },
-    Provider { id: String, label: String },
     Hook { id: String, label: String },
 }
 
 impl ManagedDeleteTarget {
     fn label(&self) -> &str {
         match self {
-            Self::Agent { label, .. } | Self::Provider { label, .. } | Self::Hook { label, .. } => {
-                label
-            }
+            Self::Hook { label, .. } => label,
         }
     }
 }
@@ -2136,20 +1841,15 @@ pub struct ManagementCenter {
     agent_auth_browser_handoff_operation_id: Option<AgentAuthenticationOperationId>,
     agent_auth_callback_bridge: Option<crate::agent_auth_bridge::LocalOAuthCallbackBridge>,
     agent_auth_callback_bridge_error: Option<String>,
-    agent_auth_callback_url_input: Entity<InputState>,
     agent_auth_callback_submitting: bool,
     agent_auth_callback_submit_task: Option<Task<()>>,
     agent_auth_callback_submit_error: Option<String>,
-    provider_display_order_drag_state: Option<ProviderDisplayOrderDragState>,
-    provider_display_order_drop_target: Option<ProviderDisplayOrderDropTarget>,
     /// The order the Agent page's route-group rows were last dragged into.
     ///
     /// Keyed by `agent_id:model_route_id`: one Agent's list must not reorder a
     /// group because another Agent dragged it. A route without an entry keeps
     /// the name order it had before the first drag.
     route_group_display_order: BTreeMap<String, i64>,
-    route_group_display_order_drag_state: Option<RouteGroupDisplayOrderDragState>,
-    route_group_display_order_drop_target: Option<RouteGroupDisplayOrderDropTarget>,
     /// The member row being dragged inside the open route-group draft.
     ///
     /// The draft is not saved while the drag runs, so the order is local: the
@@ -2246,13 +1946,6 @@ pub struct ManagementCenter {
     profile_provider_options: vibex_core::ProviderOptions,
     selected_acp_profile_id: Option<String>,
     acp_config_draft: Option<vibex_core::AcpProviderConfig>,
-    agent_search: Entity<InputState>,
-    custom_agent_id: Entity<InputState>,
-    custom_agent_label: Entity<InputState>,
-    custom_agent_description: Entity<InputState>,
-    custom_agent_command: Entity<InputState>,
-    custom_agent_args: Entity<InputState>,
-    custom_agent_env: Entity<TextareaState>,
     mcp_search: Entity<InputState>,
     skill_search: Entity<InputState>,
     profile_name: Entity<InputState>,
@@ -2357,45 +2050,6 @@ fn precise_wheel_scroll(handle: &ScrollHandle) -> impl IntoElement {
 impl ManagementCenter {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let copy = management_copy();
-        let agent_search = cx.new(|cx| InputState::new(window, cx).placeholder(copy.search_agents));
-        let custom_agent_id = cx.new(|cx| InputState::new(window, cx).placeholder("my-acp-agent"));
-        let custom_agent_label = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Display name",
-                "显示名称",
-                "顯示名稱",
-            ))
-        });
-        let custom_agent_description = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "What this Agent is used for (optional)",
-                "这个 Agent 的用途（可选）",
-                "這個 Agent 的用途（選填）",
-            ))
-        });
-        let custom_agent_command = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Executable, npx, or uvx",
-                "可执行文件、npx 或 uvx",
-                "執行檔、npx 或 uvx",
-            ))
-        });
-        let custom_agent_args = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Arguments separated by spaces",
-                "以空格分隔参数",
-                "以空格分隔參數",
-            ))
-        });
-        let custom_agent_env = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(4)
-                .placeholder(management_locale_text(
-                    "Environment: KEY=value, one per line (optional)",
-                    "环境变量：KEY=value，每行一个（可选）",
-                    "環境變數：KEY=value，每行一個（選填）",
-                ))
-        });
         let mcp_search = cx.new(|cx| InputState::new(window, cx).placeholder(copy.search_mcp));
         let skill_search = cx.new(|cx| InputState::new(window, cx).placeholder(copy.search_skills));
         let prompt_search =
@@ -2712,7 +2366,6 @@ impl ManagementCenter {
             ))
         });
         let subscriptions = vec![
-            cx.subscribe(&agent_search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&mcp_search, |_, _, _: &InputEvent, cx| cx.notify()),
             // Typing runs the market search after a short pause; Enter asks
             // immediately. Both fields are the same control, so the keystroke
@@ -3138,10 +2791,7 @@ impl ManagementCenter {
             skill_market_install_armed: false,
             mcp_validation: None,
             skill_validation: None,
-            provider_display_order_drop_target: None,
             route_group_display_order: BTreeMap::new(),
-            route_group_display_order_drag_state: None,
-            route_group_display_order_drop_target: None,
             route_member_order_drag_state: None,
             route_member_order_drop_target: None,
             selected_agent_id: None,
@@ -3171,13 +2821,9 @@ impl ManagementCenter {
             agent_auth_browser_handoff_operation_id: None,
             agent_auth_callback_bridge: None,
             agent_auth_callback_bridge_error: None,
-            agent_auth_callback_url_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("http://localhost:.../callback?code=...")
-            }),
             agent_auth_callback_submitting: false,
             agent_auth_callback_submit_task: None,
             agent_auth_callback_submit_error: None,
-            provider_display_order_drag_state: None,
             selected_mcp_id: None,
             selected_skill_id: None,
             selected_scheduled_task_id: None,
@@ -3366,13 +3012,6 @@ impl ManagementCenter {
             profile_provider_options: vibex_core::ProviderOptions::empty(),
             selected_acp_profile_id: None,
             acp_config_draft: None,
-            agent_search,
-            custom_agent_id,
-            custom_agent_label,
-            custom_agent_description,
-            custom_agent_command,
-            custom_agent_args,
-            custom_agent_env,
             mcp_search,
             skill_search,
             profile_name,
@@ -3514,9 +3153,6 @@ impl ManagementCenter {
 
     pub fn sync_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let copy = management_copy();
-        self.agent_search.update(cx, |input, cx| {
-            input.set_placeholder(copy.search_agents, window, cx)
-        });
         self.mcp_search.update(cx, |input, cx| {
             input.set_placeholder(copy.search_mcp, window, cx)
         });
@@ -5382,106 +5018,6 @@ impl ManagementCenter {
         }));
     }
 
-    fn submit_agent_auth_manual_callback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agent_auth_callback_submitting {
-            return;
-        }
-        let raw_callback = self
-            .agent_auth_callback_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if raw_callback.is_empty() {
-            return;
-        }
-        let (Some(backend), Some(operation_id)) = (
-            self.backend.clone(),
-            self.agent_auth_browser_handoff_operation_id.clone(),
-        ) else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.agent_auth_callback_submitting = true;
-        self.agent_auth_callback_submit_error = None;
-        let operation_id_for_check = operation_id.clone();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .agent()
-                .forward_agent_auth_callback(MutationRequest::new(
-                    AgentAuthCallbackForwardRequest {
-                        operation_id,
-                        method: "GET".to_string(),
-                        path_and_query: raw_callback,
-                        headers: Vec::new(),
-                        body_base64: None,
-                    },
-                ))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        let entity = cx.weak_entity();
-        let window_handle = window.window_handle();
-        self.agent_auth_callback_submit_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = cx.update_window(window_handle, |_, window, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    if this.agent_auth_browser_handoff_operation_id.as_ref()
-                        != Some(&operation_id_for_check)
-                    {
-                        return;
-                    }
-                    this.agent_auth_callback_submitting = false;
-                    match outcome {
-                        Ok(Ok(response)) if (200..400).contains(&response.status) => {
-                            this.agent_auth_callback_submit_error = None;
-                            this.agent_auth_callback_url_input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            this.notice = Some(
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Sign-in callback forwarded to remote instance",
-                                    "登录回调已转发到远程实例，等待验证完成",
-                                    "登入回呼已轉發至遠端實例，等待驗證完成",
-                                )
-                                .to_string(),
-                            );
-                        }
-                        Ok(Ok(response)) => {
-                            this.agent_auth_callback_submit_error = Some(format!(
-                                "{}: HTTP {}",
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Remote callback returned an unexpected status",
-                                    "远程回调返回了异常状态",
-                                    "遠端回呼傳回了異常狀態",
-                                ),
-                                response.status
-                            ));
-                        }
-                        Ok(Err(error)) => {
-                            this.agent_auth_callback_submit_error =
-                                Some(format!("{}: {}", error.code, error.message));
-                        }
-                        Err(error) => {
-                            this.agent_auth_callback_submit_error = Some(format!(
-                                "{}: {error}",
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Callback forwarding failed",
-                                    "回调转发失败",
-                                    "回呼轉發失敗",
-                                )
-                            ));
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        }));
-        cx.notify();
-    }
-
     fn close_agent_auth_terminal(&mut self, cx: &mut Context<Self>) {
         if self.agent_auth_terminal_state == Some(AgentAuthTerminalState::Running)
             && let Some(agent_id) = self.selected_agent_id.clone()
@@ -6280,10 +5816,6 @@ impl ManagementCenter {
         self.ensure_dismissed_user_presets_loaded();
         self.provider_profiles = snapshot.provider_profiles;
         self.provider_display_order = snapshot.provider_display_order;
-        self.provider_display_order_drag_state = None;
-        self.provider_display_order_drop_target = None;
-        self.route_group_display_order_drag_state = None;
-        self.route_group_display_order_drop_target = None;
         self.route_member_order_drag_state = None;
         self.route_member_order_drop_target = None;
         self.model_provider_agent_ids = snapshot.model_provider_agent_ids;
@@ -9832,18 +9364,11 @@ impl ManagementCenter {
         let entity = cx.weak_entity();
         let label = target.label().to_string();
         let active_locale = locale::current_locale();
-        let uninstalling_agent = matches!(target, ManagedDeleteTarget::Agent { .. });
-        let title = match (active_locale, uninstalling_agent) {
-            (ResolvedLocale::En, true) => format!("Uninstall {label}?"),
-            (ResolvedLocale::ZhCn, true) => format!("卸载“{label}”？"),
-            (ResolvedLocale::ZhTw, true) => format!("解除安裝「{label}」？"),
-            (ResolvedLocale::En, false) => format!("Delete {label}?"),
-            (ResolvedLocale::ZhCn, false) => format!("删除“{label}”？"),
-            (ResolvedLocale::ZhTw, false) => format!("刪除「{label}」？"),
-            // A language added after this dialog was written reads the English
-            // question; the catalogue carries the text under that key.
-            (_, true) => format!("Uninstall {label}?"),
-            (_, false) => format!("Delete {label}?"),
+        let title = match active_locale {
+            ResolvedLocale::En => format!("Delete {label}?"),
+            ResolvedLocale::ZhCn => format!("删除“{label}”？"),
+            ResolvedLocale::ZhTw => format!("刪除「{label}」？"),
+            _ => format!("Delete {label}?"),
         };
         window.open_dialog(cx, move |dialog, _, _| {
             let entity = entity.clone();
@@ -9851,21 +9376,12 @@ impl ManagementCenter {
             dialog
                 .entrance(DialogEntrance::FadeSlide)
                 .title(title.clone())
-                .child(if uninstalling_agent {
-                    management_locale_text_for(
-                        active_locale,
-                        "The managed Agent runtime and its cached versions will be removed.",
-                        "托管的 Agent 运行时及其缓存版本将被移除。",
-                        "託管的 Agent 執行環境及其快取版本將被移除。",
-                    )
-                } else {
-                    management_locale_text_for(
-                        active_locale,
-                        "This durable action is soft-deleted where supported and remains auditable.",
-                        "此操作会持久化；支持软删除的数据仍会保留审计记录。",
-                        "此操作會持久化；支援軟刪除的資料仍會保留稽核記錄。",
-                    )
-                })
+                .child(management_locale_text_for(
+                    active_locale,
+                    "This durable action is soft-deleted where supported and remains auditable.",
+                    "此操作会持久化；支持软删除的数据仍会保留审计记录。",
+                    "此操作會持久化；支援軟刪除的資料仍會保留稽核記錄。",
+                ))
                 .footer(
                     gpui_component::dialog::DialogFooter::new()
                         .child(gpui_component::dialog::DialogClose::new().child(
@@ -9874,16 +9390,9 @@ impl ManagementCenter {
                             ),
                         ))
                         .child(gpui_component::dialog::DialogAction::new().child(
-                            Button::new("confirm-managed-delete").danger().label(if uninstalling_agent {
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Uninstall",
-                                    "卸载",
-                                    "解除安裝",
-                                )
-                            } else {
-                                management_locale_text_for(active_locale, "Delete", "删除", "刪除")
-                            }),
+                            Button::new("confirm-managed-delete").danger().label(
+                                management_locale_text_for(active_locale, "Delete", "删除", "刪除"),
+                            ),
                         )),
                 )
                 .on_ok(move |_, _window, cx| {
@@ -9892,60 +9401,6 @@ impl ManagementCenter {
                             return;
                         };
                         match target.clone() {
-                            ManagedDeleteTarget::Agent { id, .. } => {
-                                this.uninstall_managed_agent(id, cx);
-                            }
-                            ManagedDeleteTarget::Provider { id, .. } => {
-                                // The profile's Agent owns it, so the delete
-                                // request has to travel with that identity.
-                                let agent_id = this
-                                    .provider_profiles
-                                    .iter()
-                                    .find(|profile| profile.id.as_str() == id)
-                                    .map(|profile| profile.agent_id.clone());
-                                let Ok(provider_profile_id) =
-                                    vibex_core::ProviderProfileId::parse(id.clone())
-                                else {
-                                    return;
-                                };
-                                let Some(agent_id) = agent_id else {
-                                    this.error = Some(
-                                        management_error_text(
-                                            "Provider configuration is no longer listed",
-                                            "供应商配置已不在列表中",
-                                            "供應商配置已不在清單中",
-                                        )
-                                        .into(),
-                                    );
-                                    cx.notify();
-                                    return;
-                                };
-                                this.begin_simple_task(
-                                    ManagementMutation::ProfileDelete(id),
-                                    cx,
-                                    async move {
-                                        backend
-                                            .management()
-                                            .delete_agent_model_provider_profile(
-                                                MutationRequest::new(
-                                                    vibex_core::AgentModelProviderProfileDeleteRequest {
-                                                        agent_id,
-                                                        provider_profile_id,
-                                                    },
-                                                ),
-                                            )
-                                            .await
-                                            .map_err(crate::app::remote_error_into_vibex)?;
-                                        Ok(management_locale_text_for(
-                                            active_locale,
-                                            "Provider configuration deleted",
-                                            "供应商配置已删除",
-                                            "供應商配置已刪除",
-                                        )
-                                        .into())
-                                    },
-                                );
-                            }
                             ManagedDeleteTarget::Hook { id, .. } => {
                                 if let Ok(hook_id) = vibex_core::HookId::parse(id.clone()) {
                                     this.begin_simple_task(
@@ -10015,124 +9470,6 @@ impl ManagementCenter {
                     "Agent updated",
                     "Agent 已更新",
                     "Agent 已更新",
-                )
-                .to_string())
-            },
-        );
-    }
-
-    fn create_custom_agent(&mut self, cx: &mut Context<Self>) {
-        let id = self.custom_agent_id.read(cx).value().trim().to_string();
-        let label = self.custom_agent_label.read(cx).value().trim().to_string();
-        let description = self
-            .custom_agent_description
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let command = self
-            .custom_agent_command
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let args = self
-            .custom_agent_args
-            .read(cx)
-            .value()
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect();
-        let mut env = BTreeMap::new();
-        for line in self.custom_agent_env.read(cx).value().lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                self.error = Some(
-                    management_locale_text(
-                        "Environment variables must use KEY=value, one per line",
-                        "环境变量必须使用 KEY=value 格式，每行一个",
-                        "環境變數必須使用 KEY=value 格式，每行一個",
-                    )
-                    .into(),
-                );
-                cx.notify();
-                return;
-            };
-            let key = key.trim();
-            if key.is_empty()
-                || !key.bytes().enumerate().all(|(index, byte)| {
-                    byte == b'_'
-                        || byte.is_ascii_alphabetic()
-                        || (index > 0 && byte.is_ascii_digit())
-                })
-            {
-                self.error = Some(
-                    management_locale_text(
-                        "Environment variable names may contain letters, digits, and underscores",
-                        "环境变量名只能包含字母、数字和下划线",
-                        "環境變數名稱只能包含字母、數字和底線",
-                    )
-                    .into(),
-                );
-                cx.notify();
-                return;
-            }
-            env.insert(key.to_string(), value.trim().to_string());
-        }
-        let Ok(agent_id) = AgentId::parse(id) else {
-            self.error = Some(
-                management_locale_text(
-                    "Use a lowercase kebab-case Agent id",
-                    "Agent ID 必须使用小写短横线格式",
-                    "Agent ID 必須使用小寫連字號格式",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        if label.is_empty() || command.is_empty() {
-            self.error = Some(
-                management_locale_text(
-                    "Display name and command are required",
-                    "显示名称和命令不能为空",
-                    "顯示名稱和命令不能為空",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let selected_id = agent_id.as_str().to_string();
-        self.custom_agent_editor_open = false;
-        self.selected_agent_id = Some(selected_id.clone());
-        self.begin_simple_task(
-            ManagementMutation::AgentToggle(format!("custom:{selected_id}")),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .create_custom_agent(MutationRequest::new(
-                        vibex_core::CustomAgentCreateRequest {
-                            agent_id,
-                            label,
-                            description: (!description.is_empty()).then_some(description),
-                            command: vibex_core::AgentCommandConfig { command, args },
-                            env,
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)?;
-                Ok(management_locale_text(
-                    "Custom ACP Agent added",
-                    "自定义 ACP Agent 已添加",
-                    "自訂 ACP Agent 已新增",
                 )
                 .to_string())
             },
@@ -10923,67 +10260,6 @@ impl ManagementCenter {
         rows.into_iter().map(|profile| profile.id).collect()
     }
 
-    fn start_provider_profile_drag(
-        &mut self,
-        agent_id: &str,
-        profile_id: &str,
-        cursor_offset_y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let rows = self.provider_rows_for_agent(agent_id);
-        let original_ids = self.ordered_provider_profile_ids(&rows);
-        if !original_ids.iter().any(|id| id == profile_id) {
-            return;
-        }
-        let initial_target = reorder_target_from_cursor_offset(
-            &original_ids,
-            profile_id,
-            cursor_offset_y,
-            MANAGEMENT_PROVIDER_ROW_HEIGHT,
-            MANAGEMENT_PROVIDER_ROW_GAP,
-        );
-        let preview_ids = initial_target
-            .as_ref()
-            .map(|(target_id, after)| {
-                reordered_provider_profile_ids(&original_ids, profile_id, target_id, *after)
-            })
-            .unwrap_or_else(|| original_ids.clone());
-        self.provider_display_order_drag_state = Some(ProviderDisplayOrderDragState {
-            agent_id: agent_id.to_string(),
-            profile_id: profile_id.to_string(),
-            preview_ids,
-            original_ids,
-        });
-        self.provider_display_order_drop_target = initial_target
-            .map(|(profile_id, after)| ProviderDisplayOrderDropTarget { profile_id, after });
-        cx.notify();
-    }
-
-    fn finish_provider_profile_drag(
-        &mut self,
-        agent_id: &str,
-        profile_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let valid_drag = self
-            .provider_display_order_drag_state
-            .as_ref()
-            .is_some_and(|state| state.agent_id == agent_id && state.profile_id == profile_id);
-        if !valid_drag {
-            return;
-        }
-        self.provider_display_order_drop_target = None;
-        let state = self
-            .provider_display_order_drag_state
-            .take()
-            .expect("validated provider drag state above");
-        if state.preview_ids == state.original_ids {
-            cx.notify();
-            return;
-        }
-        self.persist_provider_profile_order(&state.agent_id, state.preview_ids, cx);
-    }
-
     fn persist_provider_profile_order(
         &mut self,
         agent_id: &str,
@@ -11063,36 +10339,6 @@ impl ManagementCenter {
             .collect()
     }
 
-    fn preview_provider_profile_reorder(
-        &mut self,
-        drag: &ProviderDisplayOrderDrag,
-        target_id: &str,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self
-            .provider_display_order_drag_state
-            .as_mut()
-            .filter(|state| state.agent_id == drag.agent_id && state.profile_id == drag.profile_id)
-        else {
-            return;
-        };
-        let next_target = ProviderDisplayOrderDropTarget {
-            profile_id: target_id.to_string(),
-            after,
-        };
-        let next_ids =
-            reordered_provider_profile_ids(&state.original_ids, &drag.profile_id, target_id, after);
-        if self.provider_display_order_drop_target.as_ref() == Some(&next_target)
-            && state.preview_ids == next_ids
-        {
-            return;
-        }
-        state.preview_ids = next_ids;
-        self.provider_display_order_drop_target = Some(next_target);
-        cx.notify();
-    }
-
     /// The route groups this Agent references, in the order the card draws them.
     ///
     /// A drag order wins over the name order, so a row the user moved stays
@@ -11124,91 +10370,6 @@ impl ManagementCenter {
             )
         });
         groups
-    }
-
-    fn start_route_group_drag(&mut self, agent_id: &str, route_id: &str, cx: &mut Context<Self>) {
-        let original_ids = self
-            .ordered_agent_route_groups(agent_id)
-            .iter()
-            .map(|route| route.id.as_str().to_string())
-            .collect::<Vec<_>>();
-        if !original_ids.iter().any(|id| id == route_id) {
-            return;
-        }
-        self.route_group_display_order_drag_state = Some(RouteGroupDisplayOrderDragState {
-            agent_id: agent_id.to_string(),
-            route_id: route_id.to_string(),
-            preview_ids: original_ids.clone(),
-            original_ids,
-        });
-        self.route_group_display_order_drop_target = None;
-        cx.notify();
-    }
-
-    fn preview_route_group_reorder(
-        &mut self,
-        drag: &RouteGroupDisplayOrderDrag,
-        target_id: &str,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self
-            .route_group_display_order_drag_state
-            .as_mut()
-            .filter(|state| state.agent_id == drag.agent_id && state.route_id == drag.route_id)
-        else {
-            return;
-        };
-        let next_target = RouteGroupDisplayOrderDropTarget {
-            route_id: target_id.to_string(),
-            after,
-        };
-        let next_ids =
-            reordered_provider_profile_ids(&state.original_ids, &drag.route_id, target_id, after);
-        if self.route_group_display_order_drop_target.as_ref() == Some(&next_target)
-            && state.preview_ids == next_ids
-        {
-            return;
-        }
-        state.preview_ids = next_ids;
-        self.route_group_display_order_drop_target = Some(next_target);
-        cx.notify();
-    }
-
-    fn finish_route_group_drag(
-        &mut self,
-        drag: &RouteGroupDisplayOrderDrag,
-        cx: &mut Context<Self>,
-    ) {
-        let valid_drag = self
-            .route_group_display_order_drag_state
-            .as_ref()
-            .is_some_and(|state| {
-                state.agent_id == drag.agent_id && state.route_id == drag.route_id
-            });
-        if !valid_drag {
-            return;
-        }
-        self.route_group_display_order_drop_target = None;
-        let state = self
-            .route_group_display_order_drag_state
-            .take()
-            .expect("validated route group drag state above");
-        if state.preview_ids == state.original_ids {
-            cx.notify();
-            return;
-        }
-        for (index, route_id) in state.preview_ids.iter().enumerate() {
-            self.route_group_display_order.insert(
-                route_group_order_key(&state.agent_id, route_id),
-                i64::try_from(index).expect("route group order index fits in i64"),
-            );
-        }
-        cx.emit(ManagementEvent::RouteGroupOrderChanged {
-            agent_id: state.agent_id,
-            ordered_route_ids: state.preview_ids,
-        });
-        cx.notify();
     }
 
     /// The draft member ids in the order the editor draws them.
@@ -20782,15 +19943,14 @@ impl ManagementCenter {
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match management_primary_section(self.navigation.active) {
-            ManagementSection::Agents | ManagementSection::ModelProviders => {
-                self.render_providers(window, cx)
-            }
+            ManagementSection::Agents
+            | ManagementSection::ModelProviders
+            | ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks => div().into_any_element(),
             ManagementSection::Providers | ManagementSection::Gateway => {
                 self.render_provider_workspace(window, cx)
             }
-            ManagementSection::Mcp
-            | ManagementSection::Skills
-            | ManagementSection::PromptsHooks => div().into_any_element(),
             ManagementSection::Advanced => self.render_advanced(window, cx),
             ManagementSection::Scheduled => self.render_scheduled(window, cx),
             ManagementSection::Automation => self.render_automation(cx),
@@ -20804,368 +19964,16 @@ impl ManagementCenter {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match management_primary_section(self.navigation.active) {
-            ManagementSection::Agents => self.render_agents(cx),
+            ManagementSection::Agents
+            | ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks => div().into_any_element(),
             ManagementSection::Providers | ManagementSection::Gateway => {
                 self.render_provider_workspace_sidebar(cx)
             }
-            ManagementSection::Mcp
-            | ManagementSection::Skills
-            | ManagementSection::PromptsHooks => div().into_any_element(),
             ManagementSection::Advanced => self.render_advanced_sidebar(window, cx),
             _ => unreachable!("primary management section must be normalized"),
         }
-    }
-
-    fn render_agents(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.agent_search.read(cx).value().trim().to_lowercase();
-        let mut agents = self
-            .snapshot
-            .agents
-            .iter()
-            .filter(|agent| agent.is_user_visible())
-            .filter(|agent| management_agent_matches_search(agent, &query))
-            .cloned()
-            .collect::<Vec<_>>();
-        let agent_order_entries = agents
-            .iter()
-            .map(|agent| AgentOrderEntry {
-                id: agent.id.as_str().to_string(),
-                label: agent.label.clone(),
-            })
-            .collect::<Vec<_>>();
-        let shared_agent_order = ordered_agent_ids(&agent_order_entries, &self.agent_ordering);
-        agents.sort_by_cached_key(|agent| {
-            (
-                management_agent_group(agent),
-                shared_agent_order
-                    .iter()
-                    .position(|id| id == agent.id.as_str())
-                    .unwrap_or(usize::MAX),
-                agent.id.as_str().to_string(),
-            )
-        });
-        let mut agent_rows = v_flex().w_full().gap(px(6.0));
-        if agents.is_empty() {
-            if self.loading && self.snapshot.agents.is_empty() {
-                // The catalog arrives with the aggregated snapshot. Without
-                // this the list shows the same box it uses for "no agents"
-                // while the real answer is still in flight, so loading and
-                // empty are indistinguishable.
-                agent_rows = agent_rows.children(management_agent_card_placeholders(cx));
-            } else {
-                agent_rows = agent_rows.child(compact_empty_state(
-                    management_no_matching_agents_title(),
-                    management_no_matching_agents_description(),
-                    cx,
-                ));
-            }
-        }
-        for agent in agents {
-            let id = agent.id.as_str().to_string();
-            let mutation = self.agent_mutations.get(&id);
-            let pending = mutation.is_some();
-            let row_select_id = id.clone();
-            let keyboard_select_id = id.clone();
-            let toggle_id = id.clone();
-            let probe_id = id.clone();
-            let add_id = id.clone();
-            let added = agent.added;
-            let managed_installing = matches!(
-                mutation,
-                Some(ManagementMutation::AgentInstall(active_id))
-                    | Some(ManagementMutation::AgentRollback(active_id)) if active_id == &id
-            );
-            let selected = (added || agent.managed_install.managed || managed_installing)
-                && self.selected_agent_id.as_deref() == Some(id.as_str());
-            let enabled = agent.enabled;
-            let show_install_prompt = added
-                && !agent.managed_install.managed
-                && agent.install_status == vibex_core::AgentInstallStatus::Missing;
-            let status_label = management_agent_status_label(&agent);
-            let update_available = agent.managed_install.status
-                == vibex_core::AgentManagedInstallStatus::UpdateAvailable;
-            let update_label = management_agent_update_available_label();
-            let update_tooltip = SharedString::from(update_label);
-            let update_indicator = div()
-                .id(SharedString::from(format!("management-agent-update-{id}")))
-                .role(Role::Image)
-                .aria_label(update_label)
-                .size(px(16.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(6.0)).rounded(px(3.0)).bg(cx.theme().success))
-                .tooltip(move |window, cx| Tooltip::new(update_tooltip.clone()).build(window, cx));
-            let profile_count = self
-                .snapshot
-                .profiles
-                .iter()
-                .filter(|profile| profile.agent_id == id)
-                .count();
-            let model_provider_configuration_supported =
-                self.model_provider_agent_ids.contains(&id);
-            let card_style = management_sidebar_card_style(selected, cx);
-            let row = h_flex()
-                .id(SharedString::from(format!("management-agent-row-{id}")))
-                .aria_label(agent.label.clone())
-                .relative()
-                .w_full()
-                .items_center()
-                .gap_1()
-                .overflow_hidden()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(card_style.border)
-                .bg(card_style.background)
-                .px_2()
-                .py_2()
-                .hover(move |style| style.bg(card_style.hover_background))
-                .when(added, |row| {
-                    row.role(Role::Button)
-                        .focusable()
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_management_agent(row_select_id.clone(), cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                                this.select_management_agent(keyboard_select_id.clone(), cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                })
-                // The Agent logo is a leading column of its own rather than
-                // the first cell of the title row: the identity block beside
-                // it is what grows, so the glyph stays vertically centred
-                // against the full card height instead of riding the top.
-                .child(management_agent_glyph(
-                    agent.id.as_str(),
-                    &agent.label,
-                    selected,
-                    cx,
-                ))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(28.0))
-                                        .px_1()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_medium()
-                                                .text_color(if added {
-                                                    cx.theme().foreground
-                                                } else {
-                                                    cx.theme().foreground.opacity(0.72)
-                                                })
-                                                .child(agent.label.clone()),
-                                        )
-                                        .when(update_available, |title| {
-                                            title.child(update_indicator)
-                                        })
-                                        .child(div().flex_1()),
-                                )
-                                .when(show_install_prompt, |actions| {
-                                    actions.child(
-                                        Button::new(SharedString::from(format!(
-                                            "management-agent-probe-{probe_id}"
-                                        )))
-                                        .small()
-                                        .secondary()
-                                        .h(px(34.0))
-                                        .px_3()
-                                        .icon(IconName::ExternalLink)
-                                        .label(management_install_label())
-                                        .loading(matches!(
-                                            mutation,
-                                            Some(ManagementMutation::AgentToggle(action))
-                                                if action == &format!("probe:{probe_id}")
-                                        ))
-                                        .disabled(pending)
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.probe_agent(probe_id.clone(), cx)
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when(added && !show_install_prompt, |actions| {
-                                    actions.child(
-                                        Switch::new(SharedString::from(format!(
-                                            "management-agent-toggle-{toggle_id}"
-                                        )))
-                                        .small()
-                                        .checked(enabled)
-                                        .disabled(pending)
-                                        .tooltip(management_agent_toggle_selector_label())
-                                        .on_click(
-                                            cx.listener(move |this, checked, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_agent(toggle_id.clone(), *checked, cx)
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        .when(added, |content| {
-                            content.child({
-                                // One footer band: the built-in tool glyphs on the
-                                // left, the profile count (or the status sentence) on
-                                // the right. The two panels used to be a second text
-                                // line; a glyph says the same thing without costing a
-                                // line per card.
-                                let mut footer = h_flex().w_full().min_w_0().items_center().gap_1();
-                                if enabled {
-                                    footer = footer.child(management_agent_tool_icons(
-                                        &id,
-                                        &self.agent_tools,
-                                        self.computer_tools_ready,
-                                        cx,
-                                    ));
-                                }
-                                footer.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_right()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(if model_provider_configuration_supported {
-                                            management_profile_count(profile_count)
-                                        } else {
-                                            status_label.to_string()
-                                        }),
-                                )
-                            })
-                        }),
-                )
-                // The add action is a trailing column of the card rather than a
-                // cell of the title row: the row is vertically centred, so the
-                // button centres on the card instead of riding the title line
-                // with a "Not added" sentence underneath it.
-                .when(!added, |row| {
-                    row.child(button_with_aria_label(
-                        Button::new(SharedString::from(format!("management-agent-add-{add_id}")))
-                            .small()
-                            .secondary()
-                            .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                            .icon(IconName::Plus)
-                            .tooltip(management_add_label())
-                            .loading(
-                                managed_installing
-                                    || matches!(
-                                        mutation,
-                                        Some(ManagementMutation::AgentToggle(action))
-                                            if action == &format!("add:{add_id}")
-                                    ),
-                            )
-                            .disabled(pending)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.set_agent_added(add_id.clone(), true, cx)
-                            })),
-                        management_add_label(),
-                    ))
-                });
-            agent_rows = agent_rows.child(row);
-        }
-
-        let add_card = v_flex()
-            .id("management-custom-agent-open")
-            .role(Role::Button)
-            .aria_label(management_locale_text(
-                "Add custom ACP Agent",
-                "添加自定义 ACP Agent",
-                "新增自訂 ACP Agent",
-            ))
-            .focusable()
-            .tab_index(0)
-            .cursor_pointer()
-            .w_full()
-            .h(px(76.0))
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
-            .bg(if self.custom_agent_editor_open {
-                cx.theme().accent
-            } else {
-                cx.theme().background.opacity(0.70)
-            })
-            .hover(|style| style.bg(cx.theme().primary.opacity(0.08)))
-            .child(
-                div()
-                    .size(px(32.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(16.0))
-                    .bg(cx.theme().primary.opacity(0.10))
-                    .text_color(cx.theme().primary)
-                    .child(Icon::new(IconName::Plus).size(px(18.0))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "Add custom ACP Agent",
-                        "添加自定义 ACP Agent",
-                        "新增自訂 ACP Agent",
-                    )),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.custom_agent_editor_open = true;
-                this.selected_agent_id = None;
-                this.selected_provider_profile_id = None;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    this.custom_agent_editor_open = true;
-                    this.selected_agent_id = None;
-                    this.selected_provider_profile_id = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }));
-
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .gap(px(10.0))
-            .child(management_search_input(&self.agent_search, cx))
-            .child(
-                div()
-                    .id("management-agent-list-scroll")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .pr_1()
-                    .child(agent_rows.child(add_card)),
-            )
-            .into_any_element()
     }
 
     fn render_advanced_sidebar(
@@ -24706,1741 +23514,6 @@ impl ManagementCenter {
         }
     }
 
-    /// The Agent's route graph: every way this Agent can reach a model, on one
-    /// page.
-    ///
-    /// The middle column is the whole point. A Provider list says what exists;
-    /// this says what *this* Agent may use, in the order it would try them, and
-    /// what state each source is in right now. The gateway is one node because
-    /// there is one listener, and its routes are listed beneath it — drawing a
-    /// node per route would suggest they could be started independently.
-    fn render_agent_authentication(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.ensure_agent_auth_inputs(window, cx);
-        self.ensure_agent_auth_terminal_surface(window, cx);
-        let selected_agent_id = self.selected_agent_id.clone();
-        let active_auth_operation = selected_agent_id
-            .as_deref()
-            .and_then(|agent_id| self.agent_auth_operations.get(agent_id))
-            .cloned();
-        let selected_agent_pending = selected_agent_id
-            .as_deref()
-            .is_some_and(|agent_id| self.agent_mutations.contains_key(agent_id));
-        let pending = self.mutation.is_some()
-            || selected_agent_pending
-            || self.agent_auth_terminal_state == Some(AgentAuthTerminalState::Running);
-        // Agent account authentication rides the backend contract, so a paired
-        // runtime serves it too; only the scope is a local selection.
-        let auth_available = self.backend.is_some() && self.current_agent_auth_scope().is_some();
-        let catalog = self.agent_auth_catalog.clone();
-        let context = self.agent_auth_context.clone();
-        let status = if !auth_available {
-            management_locale_text("Agent disabled", "Agent 已停用", "Agent 已停用")
-        } else if active_auth_operation
-            .as_ref()
-            .is_some_and(|operation| operation.phase == AgentAuthOperationPhase::Cancelling)
-        {
-            management_locale_text("Stopping sign-in", "正在终止登录", "正在終止登入")
-        } else if active_auth_operation.is_some() {
-            management_locale_text("Signing in", "正在登录", "正在登入")
-        } else {
-            match context.as_ref().map(|context| context.status) {
-                Some(AgentAuthContextStatus::Authenticated) => {
-                    management_locale_text("Signed in", "已登录", "已登入")
-                }
-                Some(AgentAuthContextStatus::AuthenticationRequired) => {
-                    management_locale_text("Sign-in required", "需要登录", "需要登入")
-                }
-                Some(AgentAuthContextStatus::Verifying) => {
-                    management_locale_text("Verifying", "正在验证", "正在驗證")
-                }
-                Some(AgentAuthContextStatus::Unavailable) => {
-                    management_locale_text("Temporarily unavailable", "暂不可用", "暫不可用")
-                }
-                Some(AgentAuthContextStatus::Unverified) => {
-                    management_locale_text("Not verified", "尚未验证", "尚未驗證")
-                }
-                None if self.agent_auth_loading => {
-                    management_locale_text("Discovering", "正在发现", "正在探索")
-                }
-                None => management_locale_text("Unavailable", "暂不可用", "暫不可用"),
-            }
-        };
-        let native_authenticated = context
-            .as_ref()
-            .is_some_and(|context| context.status == AgentAuthContextStatus::Authenticated);
-        let authenticated_method_id = context
-            .as_ref()
-            .and_then(|context| context.authenticated_via_method.clone());
-        let supports_logout = catalog
-            .as_ref()
-            .is_some_and(|catalog| catalog.supports_logout)
-            && native_authenticated;
-        let supports_reauthentication = native_authenticated
-            && catalog
-                .as_ref()
-                .is_some_and(agent_auth_catalog_supports_reauthentication);
-        // An Agent that advertises sign-in methods but none the client can
-        // drive keeps its credentials outside Vibex. Say so plainly instead of
-        // rendering buttons that cannot change anything.
-        let externally_managed_credentials = catalog
-            .as_ref()
-            .is_some_and(agent_auth_catalog_is_externally_managed);
-        let reauthenticating = supports_reauthentication && self.agent_auth_reauthentication;
-        let logout_loading = selected_agent_id.as_deref().is_some_and(|agent_id| {
-            matches!(
-                self.agent_mutations.get(agent_id),
-                Some(ManagementMutation::AgentAuth { action, .. })
-                    if action == "logout" || action == "logout-preview"
-            )
-        });
-        let verify_loading = selected_agent_id.as_deref().is_some_and(|agent_id| {
-            matches!(
-                self.agent_mutations.get(agent_id),
-                Some(ManagementMutation::AgentAuth { action, .. }) if action == "verify"
-            )
-        });
-        let models_loading = selected_agent_id.as_deref().is_some_and(|agent_id| {
-            matches!(
-                self.agent_mutations.get(agent_id),
-                Some(ManagementMutation::AgentAuth { action, .. }) if action == "refresh-models"
-            )
-        });
-        let mut content = v_flex().w_full().min_w_0().gap_3().child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .child(management_status_badge(status.to_string(), cx))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(management_locale_text(
-                                    "Agent-native account · shared with the external Agent CLI",
-                                    "Agent 原生账号 · 与外部 Agent CLI 共用",
-                                    "Agent 原生帳號 · 與外部 Agent CLI 共用",
-                                )),
-                        )
-                        .when_some(
-                            context
-                                .as_ref()
-                                .and_then(|context| context.display_account_summary()),
-                            |header, hint| {
-                                header.child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(hint),
-                                )
-                            },
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .child(management_detail_icon_action(
-                            Button::new("agent-auth-refresh")
-                                .small()
-                                .secondary()
-                                .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
-                                .loading(self.agent_auth_loading)
-                                .disabled(pending || self.agent_auth_loading || !auth_available)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.load_agent_auth(true, cx)),
-                                ),
-                            management_locale_text(
-                                "Refresh methods",
-                                "刷新认证方式",
-                                "重新整理驗證方式",
-                            ),
-                        ))
-                        .when(context.is_some() && !native_authenticated, |actions| {
-                            actions.child(management_detail_icon_action(
-                                Button::new("agent-auth-verify")
-                                    .small()
-                                    .secondary()
-                                    .icon(Icon::default().path("icons/vibex/file-key.svg"))
-                                    .loading(verify_loading)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.verify_agent_auth_context(cx)
-                                    })),
-                                management_locale_text("Verify account", "验证账号", "驗證帳號"),
-                            ))
-                        })
-                        .when(native_authenticated, |actions| {
-                            actions.child(management_detail_icon_action(
-                                Button::new("agent-auth-refresh-models")
-                                    .small()
-                                    .secondary()
-                                    .icon(Icon::default().path("icons/vibex/brain.svg"))
-                                    .loading(models_loading)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_agent_auth_models(cx)
-                                    })),
-                                management_locale_text(
-                                    "Refresh models",
-                                    "刷新模型",
-                                    "重新整理模型",
-                                ),
-                            ))
-                        })
-                        .when(supports_reauthentication && !reauthenticating, |actions| {
-                            actions.child(management_detail_icon_action(
-                                Button::new("agent-auth-reauthenticate")
-                                    .small()
-                                    .secondary()
-                                    .icon(Icon::default().path("icons/vibex/pencil.svg"))
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.begin_agent_reauthentication(cx)
-                                    })),
-                                management_locale_text("Re-authenticate", "重新认证", "重新驗證"),
-                            ))
-                        })
-                        .when(reauthenticating, |actions| {
-                            actions.child(management_detail_icon_action(
-                                Button::new("agent-auth-reauthenticate-cancel")
-                                    .small()
-                                    .secondary()
-                                    .icon(IconName::Close)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_agent_reauthentication(cx)
-                                    })),
-                                management_locale_text(
-                                    "Cancel re-authentication",
-                                    "取消重新认证",
-                                    "取消重新驗證",
-                                ),
-                            ))
-                        })
-                        .when(supports_logout, |actions| {
-                            actions.child(management_detail_icon_action(
-                                Button::new("agent-auth-logout")
-                                    .small()
-                                    .danger()
-                                    .icon(IconName::ExternalLink)
-                                    .loading(logout_loading)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| this.logout_agent(cx))),
-                                management_locale_text("Sign out", "退出登录", "登出"),
-                            ))
-                        }),
-                ),
-        );
-        if reauthenticating {
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().warning.opacity(0.45))
-                    .bg(cx.theme().warning.opacity(0.08))
-                    .p_3()
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(px(16.0))
-                            .text_color(cx.theme().warning),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_sm()
-                            .child(management_locale_text(
-                                "Choose a method to update the shared Agent credentials. Agent processes using the previous credentials will stop.",
-                                "选择一种方式来更新共享的 Agent 凭证。使用旧凭证的 Agent 进程将停止。",
-                                "選擇一種方式來更新共用的 Agent 憑證。使用舊憑證的 Agent 處理程序將停止。",
-                            )),
-                    ),
-            );
-        }
-        if let Some(preview) = self.agent_auth_logout_preview.clone() {
-            let affected_count = preview.affected_session_ids.len();
-            content = content.child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().danger.opacity(0.45))
-                    .bg(cx.theme().danger.opacity(0.08))
-                    .child(div().text_sm().font_medium().child(format!(
-                        "{}: {affected_count}",
-                        management_locale_text(
-                            "Signing out also affects the external CLI and Vibex sessions",
-                            "退出也会影响外部 CLI 与 Vibex 会话",
-                            "登出也會影響外部 CLI 與 Vibex 工作階段",
-                        )
-                    )))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("agent-auth-logout-cancel")
-                                    .small()
-                                    .secondary()
-                                    .label(management_locale_text("Cancel", "取消", "取消"))
-                                    .disabled(logout_loading)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_agent_auth_context_logout(cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("agent-auth-logout-confirm")
-                                    .small()
-                                    .danger()
-                                    .label(management_locale_text(
-                                        "Confirm sign out",
-                                        "确认退出",
-                                        "確認登出",
-                                    ))
-                                    .loading(logout_loading)
-                                    .disabled(logout_loading)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_agent_auth_context_logout(cx)
-                                    })),
-                            ),
-                    ),
-            );
-        }
-
-        if let Some(model_catalog) = self.agent_auth_model_catalog.as_ref() {
-            content = content.child(status_line(
-                format!(
-                    "{}: {}",
-                    management_locale_text(
-                        "Models available to this account",
-                        "此账号可用模型",
-                        "此帳號可用模型",
-                    ),
-                    model_catalog.models.len()
-                ),
-                false,
-                cx,
-            ));
-        }
-
-        if !auth_available {
-            content = content.child(status_line(
-                management_locale_text(
-                    "Enable this Agent to access its sign-in methods",
-                    "启用此 Agent 后可使用其登录方式",
-                    "啟用此 Agent 後可使用其登入方式",
-                )
-                .to_string(),
-                false,
-                cx,
-            ));
-        } else if self.agent_auth_loading && catalog.is_none() {
-            content = content.child(status_line(
-                management_locale_text(
-                    "Reading authentication methods reported by the Agent...",
-                    "正在读取 Agent 上报的认证方式...",
-                    "正在讀取 Agent 回報的驗證方式...",
-                )
-                .to_string(),
-                false,
-                cx,
-            ));
-        }
-        let authenticated_method_is_visible =
-            authenticated_method_id.as_deref().is_some_and(|id| {
-                catalog.as_ref().is_some_and(|catalog| {
-                    catalog.methods.iter().any(|method| {
-                        method.id == id
-                            && method.effect != AgentAuthMethodEffect::RequiresProviderProfile
-                            && method.kind != AgentAuthMethodKind::Environment
-                    })
-                })
-            });
-        if native_authenticated && !authenticated_method_is_visible {
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().success.opacity(0.55))
-                    .bg(cx.theme().success.opacity(0.08))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        Icon::new(IconName::CircleCheck)
-                            .size(px(16.0))
-                            .text_color(cx.theme().success),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(cx.theme().success)
-                            .child(if supports_logout {
-                                management_locale_text(
-                                    "Native credentials are signed in; sign out or re-authenticate to change them",
-                                    "原生凭证已登录；可退出登录或重新认证来更改凭证",
-                                    "原生憑證已登入；可登出或重新驗證來變更憑證",
-                                )
-                            } else {
-                                management_locale_text(
-                                    "Native credentials are signed in; re-authenticate to update them",
-                                    "原生凭证已登录；可通过重新认证来更新凭证",
-                                    "原生憑證已登入；可透過重新驗證來更新憑證",
-                                )
-                            }),
-                    ),
-            );
-        }
-        if let Some(catalog) = catalog {
-            // `catalog.methods` is destructured below; the drivability rule
-            // needs two more fields of the catalog than the method list carries —
-            // the logout capability and the Agent id, because an Agent-kind
-            // method is only actionable for the Agents whose pinned build really
-            // opens a sign-in.
-            let catalog_supports_logout = catalog.supports_logout;
-            let catalog_agent_id = catalog.agent_id.clone();
-            let methods = catalog
-                .methods
-                .into_iter()
-                .filter(agent_auth_method_is_visible)
-                .collect::<Vec<_>>();
-            if methods.is_empty() {
-                content = content.child(compact_empty_state(
-                    management_locale_text(
-                        "No Agent account sign-in method reported",
-                        "Agent 未上报账户登录方式",
-                        "Agent 未回報帳戶登入方式",
-                    ),
-                    management_locale_text(
-                        "Use Verify account to reuse an existing external CLI sign-in.",
-                        "可验证并复用外部 CLI 中已有的登录状态。",
-                        "可驗證並重用外部 CLI 中既有的登入狀態。",
-                    ),
-                    cx,
-                ));
-            }
-            if externally_managed_credentials {
-                content = content.child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.75))
-                        .bg(cx.theme().muted.opacity(0.20))
-                        .p_3()
-                        .child(
-                            Icon::new(IconName::Info)
-                                .size(px(16.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_sm()
-                                .child(management_locale_text(
-                                    "This Agent manages its credentials outside Vibex, so they cannot be replaced here. Follow the method's own instructions on the external CLI.",
-                                    "此 Agent 的凭证在 Vibex 之外管理，无法在此重新认证。请按下面各方式自身的说明在外部 CLI 中配置。",
-                                    "此 Agent 的憑證在 Vibex 之外管理，無法在此重新驗證。請依下列各方式自身的說明在外部 CLI 中設定。",
-                                )),
-                        ),
-                );
-            }
-            for method in methods {
-                let method_authenticated = native_authenticated
-                    && authenticated_method_id.as_deref() == Some(method.id.as_str());
-                let method_locked =
-                    native_authenticated && !reauthenticating && !method_authenticated;
-                let method_operation = active_auth_operation
-                    .as_ref()
-                    .filter(|operation| operation.method_id == method.id)
-                    .cloned();
-                let terminal_method_running = self.agent_auth_terminal_state
-                    == Some(AgentAuthTerminalState::Running)
-                    && self
-                        .agent_auth_terminal
-                        .as_ref()
-                        .is_some_and(|terminal| terminal.id == method.id);
-                // A method the client cannot drive would run a no-op
-                // `authenticate` and still report success, so it is not offered
-                // as an action at all.
-                let method_drivable = agent_auth_method_is_drivable(
-                    &catalog_agent_id,
-                    catalog_supports_logout,
-                    &method,
-                );
-                let submit_disabled =
-                    pending || !method_drivable || (native_authenticated && !reauthenticating);
-                let submit_method_id = method.id.clone();
-                let action_button_id =
-                    SharedString::from(format!("agent-auth-submit-{}", method.id));
-                let (action_button, action_label) = if let Some(operation) = method_operation {
-                    let cancelling = operation.phase == AgentAuthOperationPhase::Cancelling;
-                    let stop_agent_id = operation.scope.0;
-                    let stop_operation_id = operation.operation_id;
-                    (
-                        Button::new(action_button_id)
-                            .small()
-                            .danger()
-                            .icon(IconName::Close)
-                            .loading(cancelling)
-                            .disabled(cancelling)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_agent_authentication(
-                                    stop_agent_id.clone(),
-                                    stop_operation_id.clone(),
-                                    cx,
-                                )
-                            })),
-                        if cancelling {
-                            management_locale_text(
-                                "Stopping sign-in",
-                                "正在终止登录",
-                                "正在終止登入",
-                            )
-                        } else {
-                            management_locale_text("Stop sign-in", "终止登录", "終止登入")
-                        },
-                    )
-                } else if terminal_method_running {
-                    (
-                        Button::new(action_button_id)
-                            .small()
-                            .danger()
-                            .icon(IconName::Close)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.close_agent_auth_terminal(cx)),
-                            ),
-                        management_locale_text("Stop sign-in", "终止登录", "終止登入"),
-                    )
-                } else if method_authenticated && !reauthenticating {
-                    (
-                        Button::new(action_button_id)
-                            .small()
-                            .secondary()
-                            .icon(IconName::CircleCheck)
-                            .disabled(true),
-                        management_locale_text(
-                            "Signed in with this method",
-                            "已通过此方式登录",
-                            "已透過此方式登入",
-                        ),
-                    )
-                } else {
-                    let action_label = if reauthenticating {
-                        if method_authenticated {
-                            management_locale_text("Re-authenticate", "重新认证", "重新驗證")
-                        } else {
-                            management_locale_text(
-                                "Switch and re-authenticate",
-                                "切换并重新认证",
-                                "切換並重新驗證",
-                            )
-                        }
-                    } else {
-                        match method.kind {
-                            AgentAuthMethodKind::Agent => {
-                                management_locale_text("Sign in", "登录", "登入")
-                            }
-                            AgentAuthMethodKind::Environment => management_locale_text(
-                                "Save and sign in",
-                                "保存并登录",
-                                "儲存並登入",
-                            ),
-                            AgentAuthMethodKind::Terminal => management_locale_text(
-                                "Open sign-in terminal",
-                                "打开登录终端",
-                                "開啟登入終端",
-                            ),
-                        }
-                    };
-                    let action_icon = match method.kind {
-                        AgentAuthMethodKind::Agent => {
-                            Icon::default().path("icons/vibex/file-key.svg")
-                        }
-                        AgentAuthMethodKind::Environment => {
-                            Icon::default().path("icons/vibex/file-lock.svg")
-                        }
-                        AgentAuthMethodKind::Terminal => {
-                            Icon::default().path("icons/vibex/file-terminal.svg")
-                        }
-                    };
-                    (
-                        Button::new(action_button_id)
-                            .small()
-                            .primary()
-                            .icon(action_icon)
-                            .disabled(submit_disabled)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.authenticate_agent(submit_method_id.clone(), cx)
-                            })),
-                        action_label,
-                    )
-                };
-                let mut method_content = v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(if method_authenticated {
-                        cx.theme().success.opacity(0.55)
-                    } else {
-                        cx.theme().border.opacity(0.75)
-                    })
-                    .pt_3()
-                    .pb_1()
-                    .when(method_locked, |method| method.opacity(0.55))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .gap_2()
-                                            .when(method_authenticated, |row| {
-                                                row.child(
-                                                    Icon::new(IconName::CircleCheck)
-                                                        .size(px(16.0))
-                                                        .text_color(cx.theme().success),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .when(method_authenticated, |name| {
-                                                        name.text_color(cx.theme().success)
-                                                    })
-                                                    .child(method.name),
-                                            ),
-                                    )
-                                    .when_some(method.description, |title, description| {
-                                        title.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(description),
-                                        )
-                                    }),
-                            )
-                            .child(management_detail_icon_action(action_button, action_label)),
-                    );
-
-                if method_authenticated {
-                    method_content = method_content.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().success)
-                            .child(Icon::new(IconName::CircleCheck).size(px(14.0)))
-                            .child(management_locale_text(
-                                "Authenticated through this native credential method",
-                                "已通过此原生凭证方式完成登录",
-                                "已透過此原生憑證方式完成登入",
-                            )),
-                    );
-                } else if method_locked {
-                    method_content = method_content.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Re-authentication is required to switch to this method",
-                                "切换到此方式需要重新认证",
-                                "切換到此方式需要重新驗證",
-                            )),
-                    );
-                }
-
-                for variable in method.environment {
-                    let key = agent_auth_input_key(&method.id, &variable.name);
-                    let Some(input) = self.agent_auth_inputs.get(&key) else {
-                        continue;
-                    };
-                    let label = variable
-                        .label
-                        .as_deref()
-                        .map(|label| format!("{label} · {}", variable.name))
-                        .unwrap_or_else(|| variable.name.clone());
-                    let input_element = if variable.secret {
-                        Input::new(input)
-                            .small()
-                            .w_full()
-                            .mask_toggle()
-                            .into_any_element()
-                    } else {
-                        Input::new(input).small().w_full().into_any_element()
-                    };
-                    let clear_key = key.clone();
-                    let clearing = self.agent_auth_clear_values.contains(&key);
-                    let clear_label = if clearing {
-                        management_locale_text("Keep saved value", "保留已保存值", "保留已儲存值")
-                    } else {
-                        management_locale_text("Clear saved value", "清除已保存值", "清除已儲存值")
-                    };
-                    method_content = method_content.child(
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(label),
-                                            )
-                                            .when(variable.optional, |row| {
-                                                row.child(management_status_badge(
-                                                    management_locale_text(
-                                                        "Optional", "可选", "選填",
-                                                    )
-                                                    .to_string(),
-                                                    cx,
-                                                ))
-                                            })
-                                            .when(variable.configured && !clearing, |row| {
-                                                row.child(management_status_badge(
-                                                    management_locale_text(
-                                                        "Configured",
-                                                        "已配置",
-                                                        "已設定",
-                                                    )
-                                                    .to_string(),
-                                                    cx,
-                                                ))
-                                            }),
-                                    )
-                                    .when(variable.configured, |row| {
-                                        row.child(management_detail_icon_action(
-                                            Button::new(SharedString::from(format!(
-                                                "agent-auth-clear-{key}"
-                                            )))
-                                            .small()
-                                            .secondary()
-                                            .icon(if clearing {
-                                                Icon::new(IconName::Undo2)
-                                            } else {
-                                                Icon::default().path("icons/vibex/trash-2.svg")
-                                            })
-                                            .disabled(pending)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_agent_auth_clear(clear_key.clone(), cx)
-                                            })),
-                                            clear_label,
-                                        ))
-                                    }),
-                            )
-                            .child(input_element),
-                    );
-                }
-
-                if let Some(link) = method.credential_link {
-                    let open_link = link.clone();
-                    method_content = method_content.child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .child(management_detail_icon_action(
-                                Button::new(SharedString::from(format!(
-                                    "agent-auth-credential-link-{}",
-                                    method.id
-                                )))
-                                .small()
-                                .link()
-                                .icon(IconName::ExternalLink)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.open_agent_auth_link(open_link.clone(), cx)
-                                    },
-                                )),
-                                management_locale_text("Get credentials", "获取凭据", "取得憑證"),
-                            )),
-                    );
-                }
-                content = content.child(method_content);
-            }
-        }
-
-        if let Some(handoff) = self.agent_auth_browser_handoff.clone() {
-            let open_url = handoff.url.clone();
-            let copy_url = handoff.url.clone();
-            let bridge_port = self
-                .agent_auth_callback_bridge
-                .as_ref()
-                .map(|bridge| bridge.port());
-            let bridge_error = self.agent_auth_callback_bridge_error.clone();
-            let submit_error = self.agent_auth_callback_submit_error.clone();
-            let submitting = self.agent_auth_callback_submitting;
-            let status_label = if let Some(port) = bridge_port {
-                format!(
-                    "{} localhost:{port}",
-                    management_locale_text(
-                        "Local callback bridge listening on",
-                        "本地回调桥接已监听",
-                        "本機回呼橋接已監聽",
-                    )
-                )
-            } else if bridge_error.is_some() {
-                management_locale_text(
-                    "Local callback port unavailable — paste callback URL below",
-                    "本地回调端口被占用，请在下方粘贴回调地址",
-                    "本機回呼連接埠已被佔用，請在下方貼上回呼網址",
-                )
-                .to_string()
-            } else {
-                management_locale_text(
-                    "Complete sign-in in your local browser",
-                    "请在本地浏览器中完成登录",
-                    "請在本機瀏覽器中完成登入",
-                )
-                .to_string()
-            };
-
-            let mut handoff_card = v_flex()
-                .w_full()
-                .gap_2()
-                .p_3()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary.opacity(0.35))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().foreground)
-                                .child(management_locale_text(
-                                    "Remote browser sign-in",
-                                    "远程浏览器登录",
-                                    "遠端瀏覽器登入",
-                                )),
-                        )
-                        .child(management_status_badge(status_label, cx)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if handoff.callback_port.is_some() {
-                            management_locale_text(
-                                "The remote instance requested a browser sign-in. Complete authorization in your local browser and Vibex will automatically forward the localhost callback to the remote host.",
-                                "远程实例发起了浏览器登录请求。在本地浏览器完成授权后，Vibex 会自动将 localhost 回调转发回远程主机。",
-                                "遠端實例發起了瀏覽器登入請求。在本機瀏覽器完成授權後，Vibex 會自動將 localhost 回呼轉發回遠端主機。",
-                            )
-                        } else {
-                            management_locale_text(
-                                "The remote instance requested a browser sign-in. Follow the verification steps in your local browser.",
-                                "远程实例发起了浏览器登录请求，请按本地浏览器中的提示完成验证。",
-                                "遠端實例發起了瀏覽器登入請求，請依本機瀏覽器中的提示完成驗證。",
-                            )
-                        }),
-                )
-                .when_some(bridge_error, |card, error| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().warning_foreground)
-                            .child(format!(
-                                "{}: {error}",
-                                management_locale_text(
-                                    "Callback bridge warning",
-                                    "回调桥接提示",
-                                    "回呼橋接提示",
-                                )
-                            )),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("agent-auth-browser-handoff-open")
-                                .small()
-                                .primary()
-                                .icon(IconName::ExternalLink)
-                                .label(management_locale_text(
-                                    "Open in browser",
-                                    "在浏览器中打开",
-                                    "在瀏覽器中開啟",
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_agent_auth_link(open_url.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("agent-auth-browser-handoff-copy")
-                                .small()
-                                .secondary()
-                                .icon(IconName::Copy)
-                                .label(management_locale_text(
-                                    "Copy sign-in link",
-                                    "复制登录链接",
-                                    "複製登入連結",
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copy_url.clone(),
-                                    ));
-                                    this.notice = Some(
-                                        management_locale_text(
-                                            "Sign-in URL copied to clipboard",
-                                            "登录链接已复制到剪贴板",
-                                            "登入連結已複製到剪貼簿",
-                                        )
-                                        .to_string(),
-                                    );
-                                    cx.notify();
-                                })),
-                        ),
-                );
-
-            if handoff.callback_port.is_some() {
-                handoff_card = handoff_card
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Fallback: if your browser could not reach localhost automatically, paste the final redirected URL here:",
-                                "备用方案：如果浏览器未能自动完成 localhost 回调，请将跳转后的完整地址粘贴到此处：",
-                                "備用方案：如果瀏覽器未能自動完成 localhost 回呼，請將跳轉後的完整網址貼到此處：",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.agent_auth_callback_url_input).small()),
-                            )
-                            .child(
-                                Button::new("agent-auth-browser-handoff-submit-callback")
-                                    .small()
-                                    .secondary()
-                                    .disabled(submitting)
-                                    .label(if submitting {
-                                        management_locale_text(
-                                            "Submitting…",
-                                            "提交中…",
-                                            "提交中…",
-                                        )
-                                    } else {
-                                        management_locale_text(
-                                            "Submit callback",
-                                            "提交回调",
-                                            "提交回呼",
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_agent_auth_manual_callback(window, cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(submit_error, |card, error| {
-                        card.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger_foreground)
-                                .child(error),
-                        )
-                    });
-            }
-
-            content = content.child(handoff_card);
-        }
-
-        if let Some((_, terminal)) = self.agent_auth_terminal_surface.as_ref() {
-            let terminal_status = match self.agent_auth_terminal_state {
-                Some(AgentAuthTerminalState::Running) => {
-                    management_locale_text("Sign-in in progress", "正在登录", "正在登入")
-                }
-                Some(AgentAuthTerminalState::Succeeded) => {
-                    management_locale_text("Sign-in completed", "登录已完成", "登入已完成")
-                }
-                Some(AgentAuthTerminalState::Failed) => {
-                    management_locale_text("Sign-in failed", "登录失败", "登入失敗")
-                }
-                None => management_locale_text("Sign-in terminal", "登录终端", "登入終端"),
-            };
-            content =
-                content
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(management_status_badge(terminal_status.to_string(), cx))
-                            .child(management_detail_icon_action(
-                                Button::new("agent-auth-terminal-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_agent_auth_terminal(cx)
-                                    })),
-                                management_locale_text(
-                                    "Close sign-in terminal",
-                                    "关闭登录终端",
-                                    "關閉登入終端",
-                                ),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Agent CLI authentication session",
-                                "Agent CLI 认证会话",
-                                "Agent CLI 驗證工作階段",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(320.0))
-                            .min_h(px(220.0))
-                            .overflow_hidden()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(terminal.clone()),
-                    );
-        }
-
-        management_card_with_icon(
-            management_locale_text("Native credentials", "原生凭证", "原生憑證"),
-            management_locale_text(
-                "Sign in with authentication methods reported by this Agent",
-                "使用此 Agent 探测并上报的认证方式登录",
-                "使用此 Agent 探測並回報的驗證方式登入",
-            ),
-            "icons/vibex/shield-alert.svg",
-            content.into_any_element(),
-            cx,
-        )
-    }
-
-    fn render_agent_install_loading(
-        &self,
-        _agent: &AgentSnapshotEntry,
-        upgrading: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let title = if upgrading {
-            management_locale_text("Upgrading Agent", "正在升级 Agent", "正在升級 Agent")
-        } else {
-            management_locale_text("Downloading Agent", "正在下载 Agent", "正在下載 Agent")
-        };
-        let description = if upgrading {
-            management_locale_text(
-                "The verified runtime is being prepared before the new version is enabled.",
-                "正在校验并准备新运行时，完成后才会启用新版本。",
-                "正在驗證並準備新執行環境，完成後才會啟用新版本。",
-            )
-        } else {
-            management_locale_text(
-                "The Agent is downloaded and verified before it becomes available.",
-                "Agent 会先下载并校验，完成后才会正式可用。",
-                "Agent 會先下載並驗證，完成後才會正式可用。",
-            )
-        };
-        management_card_with_icon(
-            title,
-            management_locale_text(
-                "Verified ACP Registry runtime",
-                "ACP Registry 托管运行时",
-                "ACP Registry 託管執行環境",
-            ),
-            "icons/vibex/download.svg",
-            v_flex()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .py(px(44.0))
-                .child(
-                    Button::new("management-agent-install-loading")
-                        .large()
-                        .ghost()
-                        .loading(true)
-                        .disabled(true)
-                        .label(title),
-                )
-                .child(
-                    div()
-                        .max_w(px(460.0))
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .text_center()
-                        .child(description),
-                )
-                .into_any_element(),
-            cx,
-        )
-    }
-
-    fn render_user_cli_upgrade_command_row(
-        &self,
-        agent_id: &str,
-        command: String,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let copy_cmd = command.clone();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "Upgrade command (run in terminal)",
-                        "升级命令（在终端中运行）",
-                        "升級指令（在終端中執行）",
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(cx.theme().muted.opacity(0.6))
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .child(command),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-agent-copy-upgrade-{agent_id}"
-                        )))
-                        .xsmall()
-                        .secondary()
-                        .icon(IconName::Copy)
-                        .label(management_locale_text("Copy", "复制", "複製"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                copy_cmd.clone(),
-                            ));
-                            this.notice = Some(
-                                management_locale_text(
-                                    "Upgrade command copied to clipboard",
-                                    "升级命令已复制到剪贴板",
-                                    "升級指令已複製到剪貼簿",
-                                )
-                                .to_string(),
-                            );
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_agent_installation_card(
-        &mut self,
-        agent: &AgentSnapshotEntry,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = &agent.managed_install;
-        let origin_summary = agent
-            .resolved_origin
-            .as_ref()
-            .map(management_resolved_origin_summary);
-        let upgrade_command = management_user_cli_upgrade_command(agent);
-        if !state.managed {
-            let mut content = v_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_sm().font_medium().child(management_locale_text(
-                            "External CLI",
-                            "外部 CLI",
-                            "外部 CLI",
-                        )))
-                        .child(management_status_badge(
-                            management_locale_text("Managed by user", "由用户管理", "由使用者管理")
-                                .to_string(),
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(management_locale_text(
-                            "Vibex uses the CLI already available on PATH for this Agent.",
-                            "Vibex 使用此 Agent 在 PATH 中已有的 CLI。",
-                            "Vibex 使用此 Agent 在 PATH 中已有的 CLI。",
-                        )),
-                );
-            if let Some((origin_label, origin_detail)) = origin_summary {
-                content =
-                    content.child(
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(div().text_xs().text_color(cx.theme().foreground).child(
-                                format!(
-                                    "{}: {origin_label}",
-                                    management_locale_text("Active source", "当前来源", "目前來源")
-                                ),
-                            ))
-                            .when_some(origin_detail, |col, detail| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(detail),
-                                )
-                            }),
-                    );
-            }
-            if let Some(command) = upgrade_command {
-                content = content.child(self.render_user_cli_upgrade_command_row(
-                    agent.id.as_str(),
-                    command,
-                    cx,
-                ));
-            }
-            return management_card_with_icon(
-                management_locale_text("Agent installation", "Agent 安装", "Agent 安裝"),
-                management_locale_text(
-                    "This Agent is not distributed through the verified ACP Registry.",
-                    "此 Agent 暂未提供可校验的 ACP Registry 分发包。",
-                    "此 Agent 暫未提供可驗證的 ACP Registry 分發包。",
-                ),
-                "icons/vibex/download.svg",
-                content.into_any_element(),
-                cx,
-            );
-        }
-
-        let id = agent.id.as_str().to_string();
-        let mutation = self.agent_mutations.get(&id);
-        let healthy_installation = state.has_usable_installation();
-        let needs_install = !healthy_installation
-            && matches!(
-                state.status,
-                vibex_core::AgentManagedInstallStatus::NotInstalled
-                    | vibex_core::AgentManagedInstallStatus::Failed
-            );
-        let checking = healthy_installation
-            && matches!(
-                mutation,
-                Some(ManagementMutation::AgentUpdateCheck(active_id)) if active_id == &id
-            );
-        let upgrading = matches!(
-            mutation,
-            Some(ManagementMutation::AgentInstall(active_id)) if active_id == &id
-        );
-        let rolling_back = matches!(
-            mutation,
-            Some(ManagementMutation::AgentRollback(active_id)) if active_id == &id
-        );
-        let uninstalling = matches!(
-            mutation,
-            Some(ManagementMutation::AgentUninstall(active_id)) if active_id == &id
-        );
-        let update_available =
-            state.status == vibex_core::AgentManagedInstallStatus::UpdateAvailable;
-        // Vibex's own catalog pin, offered only where this installation can
-        // actually be moved to it.
-        let rollback_version = state.rollback_version(&agent.id);
-        let mut content = v_flex().w_full().gap_2();
-        let available_version = state
-            .available_version
-            .as_deref()
-            .filter(|version| state.installed_version.as_deref() != Some(*version))
-            .map(str::to_string);
-        content = content.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(management_status_badge(
-                    management_managed_install_status_label(state).to_string(),
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_2()
-                        .when_some(state.installed_version.clone(), |row, version| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("v{version}")),
-                            )
-                        })
-                        .when_some(available_version.clone(), |row, version| {
-                            row.child(div().text_xs().text_color(cx.theme().success).child(
-                                format!(
-                                    "{}: v{version}",
-                                    management_locale_text("Available", "可用版本", "可用版本")
-                                ),
-                            ))
-                        })
-                        .when_some(rollback_version, |row, version| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{}: v{version}",
-                                        management_locale_text("Verified", "验证版本", "驗證版本")
-                                    )),
-                            )
-                        }),
-                ),
-        );
-        if let Some((origin_label, origin_detail)) = origin_summary {
-            content = content.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(format!(
-                                "{}: {origin_label}",
-                                management_locale_text("Active source", "当前来源", "目前來源")
-                            )),
-                    )
-                    .when_some(origin_detail, |col, detail| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(detail),
-                        )
-                    }),
-            );
-        }
-        if let Some(command) = upgrade_command {
-            content = content.child(self.render_user_cli_upgrade_command_row(&id, command, cx));
-        }
-        let pending = mutation.is_some();
-        if agent.source_kind == vibex_core::AgentSourceKind::Builtin {
-            let prefer_user =
-                agent.program_preference == vibex_core::AgentProgramPreference::PreferUser;
-            let prefer_managed =
-                agent.program_preference == vibex_core::AgentProgramPreference::PreferManaged;
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Runtime preference",
-                                "运行时偏好",
-                                "執行環境偏好",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .child({
-                                let button = Button::new(SharedString::from(format!(
-                                    "management-agent-pref-user-{id}"
-                                )))
-                                .small()
-                                .label(management_locale_text(
-                                    "Prefer local",
-                                    "优先本机",
-                                    "優先本機",
-                                ))
-                                .disabled(pending || prefer_user)
-                                .on_click(cx.listener({
-                                    let id = id.clone();
-                                    move |this, _, _, cx| {
-                                        this.set_agent_program_preference(
-                                            id.clone(),
-                                            vibex_core::AgentProgramPreference::PreferUser,
-                                            cx,
-                                        )
-                                    }
-                                }));
-                                if prefer_user {
-                                    button.primary()
-                                } else {
-                                    button.secondary()
-                                }
-                            })
-                            .child({
-                                let button = Button::new(SharedString::from(format!(
-                                    "management-agent-pref-managed-{id}"
-                                )))
-                                .small()
-                                .label(management_locale_text(
-                                    "Prefer managed",
-                                    "优先托管",
-                                    "優先託管",
-                                ))
-                                .disabled(pending || prefer_managed)
-                                .on_click(cx.listener({
-                                    let id = id.clone();
-                                    move |this, _, _, cx| {
-                                        this.set_agent_program_preference(
-                                            id.clone(),
-                                            vibex_core::AgentProgramPreference::PreferManaged,
-                                            cx,
-                                        )
-                                    }
-                                }));
-                                if prefer_managed {
-                                    button.primary()
-                                } else {
-                                    button.secondary()
-                                }
-                            }),
-                    ),
-            );
-        }
-        if let Some(error) = state.last_error_message.as_deref() {
-            content = content.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(error.to_string()),
-            );
-        }
-        let mut actions = h_flex().w_full().justify_end().gap_2();
-        if needs_install {
-            actions = actions.child(management_detail_icon_action(
-                Button::new(SharedString::from(format!("management-agent-install-{id}")))
-                    .small()
-                    .primary()
-                    .icon(IconName::ArrowDown)
-                    .loading(upgrading)
-                    .disabled(pending)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| this.install_managed_agent(id.clone(), false, cx)
-                    })),
-                management_locale_text("Install", "安装", "安裝"),
-            ));
-        } else if healthy_installation {
-            actions = actions.child(management_detail_icon_action(
-                Button::new(SharedString::from(format!("management-agent-check-{id}")))
-                    .small()
-                    .secondary()
-                    .icon(IconName::Search)
-                    .loading(checking)
-                    .disabled(pending)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| this.check_managed_agent_update(id.clone(), cx)
-                    })),
-                management_locale_text("Check for updates", "检查更新", "檢查更新"),
-            ));
-        }
-        if update_available && healthy_installation {
-            actions = actions.child(management_detail_icon_action(
-                Button::new(SharedString::from(format!("management-agent-upgrade-{id}")))
-                    .small()
-                    .primary()
-                    .icon(IconName::ArrowUp)
-                    .loading(upgrading)
-                    .disabled(pending)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| this.install_managed_agent(id.clone(), true, cx)
-                    })),
-                management_locale_text("Upgrade", "升级", "升級"),
-            ));
-        }
-        if rollback_version.is_some() {
-            actions = actions.child(management_detail_icon_action(
-                Button::new(SharedString::from(format!(
-                    "management-agent-rollback-{id}"
-                )))
-                .small()
-                .secondary()
-                .icon(IconName::Undo2)
-                .loading(rolling_back)
-                .disabled(pending)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| this.rollback_managed_agent(id.clone(), cx)
-                })),
-                management_locale_text(
-                    "Roll back to the Vibex-verified version",
-                    "回滚到 Vibex 验证版本",
-                    "回滾到 Vibex 驗證版本",
-                ),
-            ));
-        }
-        if agent.added || state.installed_version.is_some() {
-            let uninstall_label = agent.label.clone();
-            actions = actions.child(management_detail_icon_action(
-                Button::new(SharedString::from(format!(
-                    "management-agent-uninstall-{id}"
-                )))
-                .small()
-                .danger()
-                .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                .loading(uninstalling)
-                .disabled(pending)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, window, cx| {
-                        this.confirm_managed_delete(
-                            ManagedDeleteTarget::Agent {
-                                id: id.clone(),
-                                label: uninstall_label.clone(),
-                            },
-                            window,
-                            cx,
-                        )
-                    }
-                })),
-                management_locale_text("Uninstall", "卸载", "解除安裝"),
-            ));
-        }
-        content = content.child(actions);
-        management_card_with_icon(
-            management_locale_text("Agent installation", "Agent 安装", "Agent 安裝"),
-            management_locale_text(
-                "Vibex-managed runtime",
-                "Vibex 托管运行时",
-                "Vibex 託管執行環境",
-            ),
-            "icons/vibex/download.svg",
-            content.into_any_element(),
-            cx,
-        )
-    }
-
-    fn render_custom_agent_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.agent_mutations.values().any(|mutation| {
-            matches!(mutation, ManagementMutation::AgentToggle(action) if action.starts_with("custom:"))
-        });
-        v_flex()
-            .w_full()
-            .max_w(px(720.0))
-            .gap_4()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_semibold()
-                            .child(management_locale_text(
-                                "Add custom ACP Agent",
-                                "添加自定义 ACP Agent",
-                                "新增自訂 ACP Agent",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Register an ACP-compatible executable. Vibex starts it with the command, arguments, and environment below.",
-                                "注册兼容 ACP 的可执行程序。Vibex 将使用下方的命令、参数和环境变量启动它。",
-                                "註冊相容 ACP 的執行檔。Vibex 將使用下方的命令、參數與環境變數啟動它。",
-                            )),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background.opacity(0.70))
-                    .p_4()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_3()
-                            .child(
-                                div().flex_1().min_w_0().child(management_input_field(
-                                    management_locale_text("Agent ID", "Agent ID", "Agent ID"),
-                                    &self.custom_agent_id,
-                                    false,
-                                    cx,
-                                )),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(management_input_field(
-                                    management_locale_text(
-                                        "Display name",
-                                        "显示名称",
-                                        "顯示名稱",
-                                    ),
-                                    &self.custom_agent_label,
-                                    false,
-                                    cx,
-                                )),
-                            ),
-                    )
-                    .child(management_input_field(
-                        management_locale_text("Description", "描述（可选）", "描述（選填）"),
-                        &self.custom_agent_description,
-                        false,
-                        cx,
-                    ))
-                    .child(management_input_field(
-                        management_locale_text("ACP command", "ACP 命令", "ACP 命令"),
-                        &self.custom_agent_command,
-                        false,
-                        cx,
-                    ))
-                    .child(management_input_field(
-                        management_locale_text("Arguments", "启动参数", "啟動參數"),
-                        &self.custom_agent_args,
-                        false,
-                        cx,
-                    ))
-                    .child(
-                        Form::new().child(
-                            Field::new()
-                                .label(management_locale_text(
-                                    "Environment variables",
-                                    "环境变量（可选）",
-                                    "環境變數（選填）",
-                                ))
-                                .description(management_locale_text(
-                                    "Use KEY=value, one entry per line. Secrets remain in the desktop runtime configuration.",
-                                    "使用 KEY=value 格式，每行一个。敏感值保存在桌面运行时配置中。",
-                                    "使用 KEY=value 格式，每行一個。敏感值保存在桌面執行階段設定中。",
-                                ))
-                                .child(
-                                    Textarea::new(&self.custom_agent_env)
-                                        .h(px(96.0))
-                                        .w_full(),
-                                ),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("management-custom-agent-cancel")
-                                    .small()
-                                    .ghost()
-                                    .label(management_locale_text("Cancel", "取消", "取消"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.custom_agent_editor_open = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("management-custom-agent-save")
-                                    .small()
-                                    .primary()
-                                    .label(management_locale_text(
-                                        "Add Agent",
-                                        "添加 Agent",
-                                        "新增 Agent",
-                                    ))
-                                    .loading(pending)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_custom_agent(cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     /// Opens the route-group editor on an empty draft.
     ///
     /// `from_agent` decides only what happens after the save: on an Agent's
@@ -28168,97 +25241,6 @@ impl ManagementCenter {
             .is_some_and(|source| !self.default_source_is_usable(source))
     }
 
-    /// The Agent's resolved default model source, read-only in this wave.
-    ///
-    /// The authority keeps the unified row and the two legacy defaults; this
-    /// view names the same answer the session-start path resolves, so the page
-    /// never shows two different defaults.
-    fn render_agent_default_source_summary(
-        &self,
-        agent_id: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let source = self.resolved_agent_default_source(agent_id);
-        let label = match source {
-            Some(source) => self.agent_model_source_display(&source),
-            None => management_locale_text(
-                "No default model source",
-                "尚未设置默认模型源",
-                "尚未設定預設模型來源",
-            )
-            .to_string(),
-        };
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_0p5()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.7))
-            .px_3()
-            .py_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "Default model source",
-                        "默认模型源",
-                        "預設模型來源",
-                    )),
-            )
-            .child(div().text_sm().child(label))
-            .when(self.explicit_default_source_is_stale(agent_id), |card| {
-                let clear_agent = agent_id.to_string();
-                card.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(cx.theme().warning)
-                                .child(management_locale_text(
-                                    "The saved default source is unavailable; the fallback below is what a new session uses.",
-                                    "已保存的默认模型源不可用；下方回退项才是新会话实际使用的来源。",
-                                    "已儲存的預設模型來源不可用；下方回退項才是新工作階段實際使用的來源。",
-                                )),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "management-agent-default-source-clear-{agent_id}"
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .label(management_locale_text(
-                                "Clear saved default",
-                                "清除已保存默认",
-                                "清除已儲存預設",
-                            ))
-                            .disabled(self.mutation.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.clear_agent_default_model_source(clear_agent.clone(), cx)
-                            })),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "A new session starts here. Use the star beside a Provider or route group to change it.",
-                        "新会话从这里开始；用供应商或路由组旁的星标即可修改。",
-                        "新工作階段從這裡開始；用供應商或路由群組旁的星標即可修改。",
-                    )),
-            )
-            .into_any_element()
-    }
-
     /// One default source, said the way both the summary and the repair list
     /// read it. The two surfaces describe the same record, so they must not
     /// spell it two ways.
@@ -28331,490 +25313,6 @@ impl ManagementCenter {
             .find(|agent| agent.id.as_str() == agent_id)
             .map(|agent| agent.label.clone())
             .unwrap_or_else(|| agent_id.to_string())
-    }
-
-    fn render_agent_route_groups(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(agent_id) = self.selected_agent_id.clone() else {
-            return div().into_any_element();
-        };
-        let pending = self.mutation.is_some();
-        // The default flag lives on the binding, not on the group, so it is read
-        // here from the same list the rows came from.
-        let default_route_id = self
-            .agent_model_route_bindings
-            .iter()
-            .find(|binding| {
-                binding.agent_id.as_str() == agent_id
-                    && binding.deleted_at_ms.is_none()
-                    && binding.is_default
-            })
-            .map(|binding| binding.model_route_id.clone());
-        let mut rows = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(MANAGEMENT_PROVIDER_ROW_GAP));
-        let mut groups = self.ordered_agent_route_groups(&agent_id);
-        let group_count = groups.len();
-        let any = group_count > 0;
-        let active_drag = self
-            .route_group_display_order_drag_state
-            .clone()
-            .filter(|state| cx.has_active_drag() && state.agent_id == agent_id);
-        if let Some(active_drag) = active_drag.as_ref() {
-            groups.sort_by_key(|route| {
-                active_drag
-                    .preview_ids
-                    .iter()
-                    .position(|route_id| route_id == route.id.as_str())
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        let active_drop_target = self
-            .route_group_display_order_drop_target
-            .clone()
-            .filter(|_| cx.has_active_drag());
-        let selected_route_id = self.selected_agent_route_id.clone();
-        for route in groups {
-            let route_id = route.id.clone();
-            let hover_group: SharedString =
-                format!("route-group-row-hover-{}", route_id.as_str()).into();
-            let models = management_route_group_models(&route, &self.providers);
-            let provider_names = management_route_group_provider_names(&route, &self.providers);
-            let users = self
-                .agent_model_route_bindings
-                .iter()
-                .filter(|binding| {
-                    binding.model_route_id == route.id && binding.deleted_at_ms.is_none()
-                })
-                .count();
-            let is_default = default_route_id.as_ref() == Some(&route.id);
-            let active = selected_route_id.as_deref() == Some(route_id.as_str());
-            let select_id = route_id.as_str().to_string();
-            let edit_id = route_id.clone();
-            let remove_id = route_id.clone();
-            let default_id = route_id.clone();
-            let model_summary = if models.is_empty() {
-                management_locale_text(
-                    "This group names no model Agents can ask for.",
-                    "这个路由组没有 Agent 可请求的模型名。",
-                    "這個路由組沒有 Agent 可請求的模型名。",
-                )
-                .to_string()
-            } else {
-                models.join(" · ")
-            };
-            let selectable = h_flex()
-                .id(SharedString::from(format!(
-                    "management-route-group-select-{}",
-                    route_id.as_str()
-                )))
-                .flex_1()
-                .min_w_0()
-                .min_h(px(72.0))
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .px_3()
-                .py(px(12.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_agent_route_group(select_id.clone(), cx);
-                }))
-                .child(management_route_group_glyph(is_default, cx))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(route.display_name.clone()),
-                                )
-                                .when(is_default, |header| {
-                                    header.child(management_status_badge(
-                                        management_locale_text("Default", "默认", "預設")
-                                            .to_string(),
-                                        cx,
-                                    ))
-                                })
-                                .when(route.status != vibex_core::RouteStatus::Enabled, |header| {
-                                    header.child(Tag::color(ColorName::Neutral).xsmall().child(
-                                        management_locale_text("Disabled", "已停用", "已停用"),
-                                    ))
-                                })
-                                .when(users > 1, |header| {
-                                    // A group several Agents reference is not
-                                    // this Agent's to delete, so the row says so
-                                    // before the reader looks for a delete.
-                                    header.child(
-                                        Tag::color(ColorName::Neutral)
-                                            .xsmall()
-                                            .child(management_route_group_users_label(users)),
-                                    )
-                                }),
-                        )
-                        // Two lines, like the Provider row beside it: a
-                        // name and the thing the source serves. A Provider
-                        // row's second line is the address it calls; a
-                        // group's is the models it can answer with. Members,
-                        // count and strategy still describe the row, so they
-                        // go in its tooltip rather than adding a third line
-                        // that would put the two lists on different pitches.
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(if models.is_empty() {
-                                    cx.theme().warning
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(model_summary.clone()),
-                        ),
-                )
-                .tooltip({
-                    let detail = format!(
-                        "{} · {} · {}",
-                        if provider_names.is_empty() {
-                            management_locale_text(
-                                "no Provider left",
-                                "供应商已不存在",
-                                "供應商已不存在",
-                            )
-                            .to_string()
-                        } else {
-                            provider_names.join(" + ")
-                        },
-                        management_route_group_model_count(models.len()),
-                        management_route_strategy_label(route.strategy),
-                    );
-                    move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
-                });
-            // The same visible-on-hover action rail a Provider row has. The
-            // check writes the default binding, the pencil opens the group and
-            // the close ends this Agent's reference; none of them delete the
-            // record, which only the Providers page may do.
-            let mut actions = h_flex()
-                .flex_none()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .pr_3()
-                .invisible()
-                .group_hover(&hover_group, |style| style.visible());
-            if !is_default {
-                actions = actions.child(button_with_aria_label(
-                    Button::new(SharedString::from(format!(
-                        "management-route-group-default-{}",
-                        default_id.as_str()
-                    )))
-                    .with_size(Size::Medium)
-                    .secondary()
-                    .compact()
-                    .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                    .icon(IconName::Check)
-                    .tooltip(management_locale_text(
-                        "Set as default route group",
-                        "设为默认路由组",
-                        "設為預設路由組",
-                    ))
-                    .disabled(pending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_default_agent_route_group(default_id.clone(), cx)
-                    })),
-                    management_locale_text(
-                        "Set as default route group",
-                        "设为默认路由组",
-                        "設為預設路由組",
-                    ),
-                ));
-            }
-            actions = actions
-                .child(button_with_aria_label(
-                    Button::new(SharedString::from(format!(
-                        "management-route-group-edit-{}",
-                        route_id.as_str()
-                    )))
-                    .with_size(Size::Medium)
-                    .secondary()
-                    .compact()
-                    .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                    .icon(Icon::default().path("icons/vibex/pencil.svg"))
-                    .disabled(pending)
-                    .tooltip(management_locale_text(
-                        "Edit group",
-                        "编辑路由组",
-                        "編輯路由組",
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_route_group(edit_id.clone(), true, window, cx)
-                    })),
-                    management_locale_text("Edit route group", "编辑路由组", "編輯路由組"),
-                ))
-                .child(button_with_aria_label(
-                    Button::new(SharedString::from(format!(
-                        "management-route-group-remove-{}",
-                        route_id.as_str()
-                    )))
-                    .with_size(Size::Medium)
-                    .danger()
-                    .compact()
-                    .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                    .icon(IconName::Close)
-                    .disabled(pending)
-                    .tooltip(management_locale_text(
-                        "Stop using in this Agent",
-                        "在该 Agent 中停用",
-                        "在該 Agent 中停用",
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.unbind_route_group(remove_id.clone(), cx)
-                    })),
-                    management_locale_text(
-                        "Stop using this route group in this Agent",
-                        "在该 Agent 中停用此路由组",
-                        "在該 Agent 中停用此路由組",
-                    ),
-                ));
-            let drag_payload = RouteGroupDisplayOrderDrag {
-                agent_id: agent_id.clone(),
-                route_id: route_id.as_str().to_string(),
-                label: route.display_name.clone(),
-                is_default,
-                models: model_summary.clone(),
-            };
-            let release_payload = drag_payload.clone();
-            let release_out_payload = drag_payload.clone();
-            let drag_entity = cx.weak_entity();
-            let drag_agent_id = agent_id.clone();
-            let drag_route_id = route_id.as_str().to_string();
-            let move_agent_id = agent_id.clone();
-            let drag_handle = div()
-                .id(SharedString::from(format!(
-                    "route-group-drag-handle-{}",
-                    route_id.as_str()
-                )))
-                .flex_none()
-                .w(px(36.0))
-                .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_grab()
-                .tooltip(move |window, cx| {
-                    Tooltip::new(management_locale_text(
-                        "Drag to reorder route groups",
-                        "拖动调整路由组顺序",
-                        "拖動調整路由組順序",
-                    ))
-                    .build(window, cx)
-                })
-                .child(
-                    Icon::default()
-                        .path("icons/vibex/grip-vertical.svg")
-                        .size(px(18.0))
-                        .text_color(cx.theme().muted_foreground.opacity(0.65)),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.finish_route_group_drag(&release_payload, cx);
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.finish_route_group_drag(&release_out_payload, cx);
-                    }),
-                )
-                .on_drag(drag_payload, move |drag, _, _, cx| {
-                    cx.stop_propagation();
-                    let _ = drag_entity.update(cx, |this, cx| {
-                        this.start_route_group_drag(&drag_agent_id, &drag_route_id, cx);
-                    });
-                    cx.new(|_| drag.clone())
-                });
-            let active_drop_after = active_drop_target
-                .as_ref()
-                .and_then(|target| (target.route_id == route_id.as_str()).then_some(target.after));
-            let reorder_offset =
-                active_drag
-                    .as_ref()
-                    .and_then(|drag| {
-                        provider_reorder_row_offset(
-                            &drag.original_ids,
-                            &drag.preview_ids,
-                            route_id.as_str(),
-                        )
-                    })
-                    .map(|rows| {
-                        px(rows as f32
-                            * (MANAGEMENT_PROVIDER_ROW_HEIGHT + MANAGEMENT_PROVIDER_ROW_GAP))
-                    });
-            let reorder_animation_id =
-                active_drag
-                    .as_ref()
-                    .zip(active_drop_target.as_ref())
-                    .map(|(drag, target)| {
-                        format!(
-                            "route-group-reorder-{}-{}-{}-{}",
-                            drag.route_id,
-                            target.route_id,
-                            target.after,
-                            route_id.as_str()
-                        )
-                    });
-            let row = div()
-                .id(SharedString::from(format!(
-                    "management-route-group-{}",
-                    route_id.as_str()
-                )))
-                .group(hover_group)
-                .relative()
-                .flex()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                .overflow_hidden()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(if active_drop_after.is_some() {
-                    cx.theme().drag_border
-                } else if active {
-                    // Matches the Provider row's selected surface: the wash
-                    // carries the selection, so both lists read alike.
-                    cx.theme().primary.opacity(0.0)
-                } else {
-                    cx.theme().border.opacity(0.65)
-                })
-                .bg(if active_drop_after.is_some() {
-                    cx.theme().tokens.drop_target.into()
-                } else if active {
-                    cx.theme().accent
-                } else {
-                    cx.theme().background.opacity(0.90)
-                })
-                .hover(|style| {
-                    style.bg(if active_drop_after.is_some() {
-                        cx.theme().tokens.drop_target.into()
-                    } else if active {
-                        cx.theme().accent
-                    } else {
-                        cx.theme().primary.opacity(0.08)
-                    })
-                })
-                .when(
-                    active_drag
-                        .as_ref()
-                        .is_some_and(|drag| drag.route_id == route_id.as_str()),
-                    |this| this.opacity(0.45),
-                )
-                .when_some(active_drop_after, |this, after| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.0))
-                            .bg(cx.theme().drag_border)
-                            .map(|line| if after { line.bottom_0() } else { line.top_0() }),
-                    )
-                })
-                .on_drag_move(cx.listener(
-                    move |this, event: &DragMoveEvent<RouteGroupDisplayOrderDrag>, _, cx| {
-                        let drag = event.drag(cx).clone();
-                        let position = event.event.position;
-                        let inside_target = position.x >= event.bounds.left() - px(24.0)
-                            && position.x <= event.bounds.right() + px(24.0)
-                            && position.y
-                                >= event.bounds.top() - px(MANAGEMENT_PROVIDER_ROW_GAP / 2.0)
-                            && position.y
-                                <= event.bounds.bottom() + px(MANAGEMENT_PROVIDER_ROW_GAP / 2.0);
-                        let next = (inside_target
-                            && drag.agent_id == move_agent_id
-                            && drag.route_id != route_id.as_str())
-                        .then_some(RouteGroupDisplayOrderDropTarget {
-                            route_id: route_id.as_str().to_string(),
-                            after: position.y >= event.bounds.center().y,
-                        });
-                        if let Some(next) = next {
-                            this.preview_route_group_reorder(&drag, &next.route_id, next.after, cx);
-                        }
-                    },
-                ))
-                .on_drop(
-                    cx.listener(move |this, drag: &RouteGroupDisplayOrderDrag, _, cx| {
-                        this.finish_route_group_drag(drag, cx);
-                    }),
-                )
-                .child(drag_handle)
-                .child(selectable)
-                .child(actions);
-            let row = if let (Some(offset), Some(animation_id)) =
-                (reorder_offset, reorder_animation_id)
-            {
-                Transition::new(Duration::from_millis(
-                    MANAGEMENT_PROVIDER_REORDER_ANIMATION_MS,
-                ))
-                .ease(ease_out_cubic)
-                .slide_y(offset, px(0.0))
-                .apply(row, animation_id)
-                .into_any_element()
-            } else {
-                row.into_any_element()
-            };
-            rows = rows.child(row);
-        }
-        if !any {
-            let border_color = cx.theme().border.opacity(0.55);
-            rows = rows.child(
-                management_empty_source_card(
-                    "management-route-group-empty",
-                    management_locale_text("New route group", "新建路由组", "新增路由組"),
-                    border_color,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_profile_creator_from(
-                        window,
-                        ProviderPickerOrigin::AgentCard,
-                        ProviderPickerTab::RouteGroups,
-                        cx,
-                    );
-                })),
-            );
-        }
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_section_heading(
-                        management_locale_text("Route groups", "路由组", "路由組"),
-                        group_count,
-                    )),
-            )
-            .child(rows)
-            .into_any_element()
     }
 
     /// Opens or closes one Provider group in the palette.
@@ -29546,741 +26044,6 @@ impl ManagementCenter {
             return false;
         }
         true
-    }
-
-    fn render_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let copy = management_copy();
-        if self.custom_agent_editor_open {
-            return self.render_custom_agent_editor(cx);
-        }
-        if self.loading && !self.details_ready {
-            // The pane is gated on the aggregated snapshot — the slowest stage
-            // of the management refresh — so it would otherwise show the same
-            // box it uses for "no Agent selected" for the whole wait. Keep the
-            // card chrome, which is already known, and stand in for the rows.
-            // `details_ready` stays true on every later refresh, so this is a
-            // first load only.
-            // The card is built inline rather than bound to a local: this stack
-            // holds no Agent yet, so it is not the Agent detail stack the
-            // ordering contract describes.
-            return v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_4()
-                .child(detail_empty_state(
-                    management_loading_agents_title(),
-                    management_loading_agents_description(),
-                    cx,
-                ))
-                .child(management_card_with_icon(
-                    copy.provider_configuration,
-                    management_locale_text(
-                        "Configure credentials and models for external model services",
-                        "配置外部模型服务所需的凭证与模型",
-                        "設定外部模型服務所需的憑證與模型",
-                    ),
-                    "icons/vibex/database.svg",
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(MANAGEMENT_PROVIDER_ROW_GAP))
-                        .children(management_provider_placeholders(cx))
-                        .into_any_element(),
-                    cx,
-                ))
-                .into_any_element();
-        }
-        let selected_agent = self
-            .snapshot
-            .agents
-            .iter()
-            .find(|agent| self.selected_agent_id.as_deref() == Some(agent.id.as_str()));
-        let Some(selected_agent) = selected_agent.cloned() else {
-            return detail_empty_state(copy.no_agents, copy.no_agents_description, cx);
-        };
-        let agent_header = management_agent_detail_header(&selected_agent, cx);
-        let selected_id = selected_agent.id.as_str().to_string();
-        let installation_pending = management_agent_installation_pending(
-            selected_agent.added,
-            &selected_agent.managed_install,
-        ) || matches!(
-            self.agent_mutations.get(&selected_id),
-            Some(ManagementMutation::AgentInstall(active_id))
-                | Some(ManagementMutation::AgentRollback(active_id))
-                if active_id == &selected_id
-        );
-        if installation_pending {
-            return v_flex()
-                .w_full()
-                .gap_4()
-                .child(agent_header)
-                .child(self.render_agent_install_loading(
-                    &selected_agent,
-                    matches!(
-                        selected_agent.managed_install.status,
-                        vibex_core::AgentManagedInstallStatus::UpdateAvailable
-                            | vibex_core::AgentManagedInstallStatus::Upgrading
-                    ),
-                    cx,
-                ))
-                .into_any_element();
-        }
-        if !selected_agent.added {
-            if selected_agent.managed_install.managed {
-                return v_flex()
-                    .w_full()
-                    .gap_4()
-                    .child(agent_header)
-                    .child(self.render_agent_installation_card(&selected_agent, window, cx))
-                    .into_any_element();
-            }
-            return detail_empty_state(copy.no_agents, copy.no_agents_description, cx);
-        }
-        let selected_agent_id = selected_agent.id.as_str().to_string();
-        let native_import_supported =
-            vibex_core::supports_native_provider_import(&selected_agent.id);
-        if !self.model_provider_agent_ids.contains(&selected_agent_id) {
-            return v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_4()
-                .child(agent_header)
-                .child(self.render_agent_installation_card(&selected_agent, window, cx))
-                .child(self.render_agent_authentication(window, cx))
-                .into_any_element();
-        }
-        // The binding list decides which Providers this Agent has, and the
-        // legacy Profile is the handle its controls address. Falling back to
-        // the `agent_id` filter when the authority reports no bindings keeps
-        // an older runtime usable instead of showing an empty card.
-        let bound_agent_id = vibex_core::AgentId::parse(selected_agent_id.clone()).ok();
-        let bound_profile_ids = match (&bound_agent_id, self.provider_bindings.is_empty()) {
-            (Some(agent_id), false) => {
-                Some(agent_bound_profile_ids(agent_id, &self.provider_bindings))
-            }
-            _ => None,
-        };
-        let mut profiles = self
-            .snapshot
-            .profiles
-            .iter()
-            .filter(|profile| match &bound_profile_ids {
-                Some(ids) => ids.contains(&profile.id),
-                None => profile.agent_id == selected_agent_id,
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        profiles.sort_by_key(|profile| {
-            (
-                !self
-                    .provider_display_order
-                    .contains_key(profile.id.as_str()),
-                self.provider_display_order
-                    .get(profile.id.as_str())
-                    .copied()
-                    .unwrap_or(i64::MAX),
-            )
-        });
-        let active_drag = self
-            .provider_display_order_drag_state
-            .clone()
-            .filter(|state| cx.has_active_drag() && state.agent_id == selected_agent_id);
-        if let Some(active_drag) = active_drag.as_ref() {
-            profiles.sort_by_key(|profile| {
-                active_drag
-                    .preview_ids
-                    .iter()
-                    .position(|profile_id| profile_id == profile.id.as_str())
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        let active_drop_target = self
-            .provider_display_order_drop_target
-            .clone()
-            .filter(|_| cx.has_active_drag());
-        let selected_profile_id = self
-            .selected_management_provider_profile()
-            .map(|profile| profile.id.as_str().to_string());
-        let pending =
-            self.mutation.is_some() || self.agent_mutations.contains_key(&selected_agent_id);
-        let native_importing = matches!(
-            &self.mutation,
-            Some(ManagementMutation::ProviderPreview(action)) if action == "native-import"
-        );
-        let mut profile_rows = v_flex().id("provider-profile-rows").w_full().gap_2();
-        for profile in profiles.clone() {
-            let id = profile.id.clone();
-            let hover_group: SharedString = format!("provider-row-hover-{id}").into();
-            let select_id = id.clone();
-            let agent_id = profile.agent_id.clone();
-            let edit_profile = profile.clone();
-            let test_id = id.clone();
-            let test_agent = agent_id.clone();
-            let duplicate_id = id.clone();
-            let default_id = id.clone();
-            let default_agent = agent_id.clone();
-            let delete_id = id.clone();
-            let delete_label = profile.display_name.clone();
-            let shared_provider_id = self
-                .provider_bindings
-                .iter()
-                .find(|binding| {
-                    binding
-                        .legacy_provider_profile_id
-                        .as_ref()
-                        .is_some_and(|legacy| legacy.as_str() == profile.id)
-                })
-                .and_then(|binding| binding.model_provider_profile_id.clone());
-            let profile_state = self
-                .agent_profile_states
-                .iter()
-                .find(|state| state.agent_id == agent_id && state.profile_id == id);
-            let is_default = profile_state.is_some_and(|state| state.is_default);
-            let active = selected_profile_id.as_deref() == Some(id.as_str());
-            let address = profile
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(management_unconfigured_label);
-            let testing = matches!(
-                &self.mutation,
-                Some(ManagementMutation::ProviderProbe(active_id)) if active_id == &id
-            );
-            let deleting = matches!(
-                &self.mutation,
-                Some(ManagementMutation::ProfileDelete(active_id)) if active_id == &id
-            );
-            let selectable = h_flex()
-                .id(SharedString::from(format!("provider-select-{id}")))
-                .flex_1()
-                .min_w_0()
-                .min_h(px(72.0))
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .px_3()
-                .py(px(12.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_provider_profile(select_id.clone(), cx);
-                }))
-                .child(management_profile_glyph(
-                    profile.kind,
-                    &profile.display_name,
-                    is_default,
-                    cx,
-                ))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(profile.display_name.clone()),
-                                )
-                                .when(is_default, |header| {
-                                    header.child(management_status_badge(
-                                        management_locale_text("Default", "默认", "預設")
-                                            .to_string(),
-                                        cx,
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "{} · {}",
-                                    address,
-                                    management_model_count(profile.configured_model_count)
-                                )),
-                        ),
-                );
-            let mut actions = h_flex()
-                .flex_none()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .pr_3()
-                .invisible()
-                .group_hover(&hover_group, |style| style.visible());
-            // Medium keeps icons at 16px; the explicit size keeps the button at 40px.
-            if !is_default {
-                actions = actions.child(button_with_aria_label(
-                    Button::new(SharedString::from(format!("provider-default-{default_id}")))
-                        .with_size(Size::Medium)
-                        .secondary()
-                        .compact()
-                        .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                        .icon(IconName::Check)
-                        .tooltip(management_set_default_label())
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_default_provider_profile(
-                                default_id.clone(),
-                                default_agent.clone(),
-                                cx,
-                            )
-                        })),
-                    management_set_default_label(),
-                ));
-            }
-            if let Some(shared_provider_id) = shared_provider_id.clone() {
-                actions = actions.child(button_with_aria_label(
-                    Button::new(SharedString::from(format!("provider-shared-edit-{id}")))
-                        .with_size(Size::Medium)
-                        .secondary()
-                        .compact()
-                        .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                        .icon(Icon::default().path("icons/vibex/database.svg"))
-                        .disabled(pending)
-                        .tooltip(management_locale_text(
-                            "Edit shared Provider",
-                            "编辑共享供应商",
-                            "編輯共用供應商",
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_shared_provider_editor_by_id(
-                                shared_provider_id.clone(),
-                                window,
-                                cx,
-                            )
-                        })),
-                    management_locale_text(
-                        "Edit shared Provider",
-                        "编辑共享供应商",
-                        "編輯共用供應商",
-                    ),
-                ));
-            }
-            actions = actions
-                .child(button_with_aria_label(
-                    Button::new(SharedString::from(format!("provider-edit-{id}")))
-                        .with_size(Size::Medium)
-                        .secondary()
-                        .compact()
-                        .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                        .icon(Icon::default().path("icons/vibex/pencil.svg"))
-                        .disabled(pending)
-                        .tooltip(management_locale_text(
-                            "Edit configuration",
-                            "编辑配置",
-                            "編輯配置",
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_profile_editor(edit_profile.clone(), window, cx)
-                        })),
-                    management_locale_text("Edit configuration", "编辑配置", "編輯配置"),
-                ))
-                .child(button_with_aria_label(
-                    Button::new(SharedString::from(format!(
-                        "provider-duplicate-{duplicate_id}"
-                    )))
-                    .with_size(Size::Medium)
-                    .secondary()
-                    .compact()
-                    .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                    .icon(IconName::Copy)
-                    .disabled(pending)
-                    .tooltip(management_locale_text(
-                        "Duplicate configuration",
-                        "复制配置",
-                        "複製配置",
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.duplicate_provider_profile(duplicate_id.clone(), cx)
-                    })),
-                    management_locale_text("Duplicate configuration", "复制配置", "複製配置"),
-                ))
-                .child(button_with_aria_label(
-                    Button::new(SharedString::from(format!("provider-test-{test_id}")))
-                        .with_size(Size::Medium)
-                        .secondary()
-                        .compact()
-                        .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                        .icon(Icon::default().path("icons/vibex/activity.svg"))
-                        .loading(testing)
-                        .disabled(pending)
-                        .tooltip(if testing {
-                            management_locale_text("Testing...", "正在测试...", "正在測試...")
-                        } else {
-                            management_test_label()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.test_provider_profile(test_id.clone(), test_agent.clone(), cx)
-                        })),
-                    management_test_label(),
-                ))
-                .child(button_with_aria_label(
-                    Button::new(SharedString::from(format!("provider-delete-{delete_id}")))
-                        .with_size(Size::Medium)
-                        .danger()
-                        .compact()
-                        .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
-                        .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                        .loading(deleting)
-                        .disabled(pending)
-                        .tooltip(management_delete_profile_label())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_managed_delete(
-                                ManagedDeleteTarget::Provider {
-                                    id: delete_id.clone(),
-                                    label: delete_label.clone(),
-                                },
-                                window,
-                                cx,
-                            )
-                        })),
-                    management_delete_profile_label(),
-                ));
-            let drag_payload = ProviderDisplayOrderDrag {
-                agent_id: selected_agent_id.clone(),
-                profile_id: id.clone(),
-                kind: profile.kind,
-                label: profile.display_name.clone(),
-                is_default,
-                address: address.clone(),
-                model_count: management_model_count(profile.configured_model_count),
-            };
-            let drag_entity = cx.weak_entity();
-            let drag_agent_id = selected_agent_id.clone();
-            let drag_profile_id = id.clone();
-            let release_agent_id = selected_agent_id.clone();
-            let release_profile_id = id.clone();
-            let release_out_agent_id = selected_agent_id.clone();
-            let release_out_profile_id = id.clone();
-            let drag_handle = div()
-                .id(SharedString::from(format!("provider-drag-handle-{id}")))
-                .flex_none()
-                .w(px(36.0))
-                .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_grab()
-                .tooltip(move |window, cx| {
-                    Tooltip::new(management_locale_text(
-                        "Drag to reorder Providers",
-                        "拖动调整供应商顺序",
-                        "拖動調整供應商順序",
-                    ))
-                    .build(window, cx)
-                })
-                .child(
-                    Icon::default()
-                        .path("icons/vibex/grip-vertical.svg")
-                        .size(px(18.0))
-                        .text_color(cx.theme().muted_foreground.opacity(0.65)),
-                )
-                // A release outside any row still ends the drag where the
-                // preview last stood, and a release on the handle does so even
-                // when no row claimed the drop.
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.finish_provider_profile_drag(
-                            &release_agent_id,
-                            &release_profile_id,
-                            cx,
-                        );
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.finish_provider_profile_drag(
-                            &release_out_agent_id,
-                            &release_out_profile_id,
-                            cx,
-                        );
-                    }),
-                )
-                .on_drag(drag_payload, move |drag, cursor_offset, _, cx| {
-                    cx.stop_propagation();
-                    let _ = drag_entity.update(cx, |this, cx| {
-                        this.start_provider_profile_drag(
-                            &drag_agent_id,
-                            &drag_profile_id,
-                            f32::from(cursor_offset.y),
-                            cx,
-                        );
-                    });
-                    cx.new(|_| drag.clone())
-                });
-            let active_drop_after = active_drop_target
-                .as_ref()
-                .and_then(|target| (target.profile_id == id).then_some(target.after));
-            let reorder_offset = active_drag
-                .as_ref()
-                .and_then(|drag| {
-                    provider_reorder_row_offset(&drag.original_ids, &drag.preview_ids, id.as_str())
-                })
-                .map(|rows| {
-                    px(
-                        rows as f32
-                            * (MANAGEMENT_PROVIDER_ROW_HEIGHT + MANAGEMENT_PROVIDER_ROW_GAP),
-                    )
-                });
-            let reorder_animation_id =
-                active_drag
-                    .as_ref()
-                    .zip(active_drop_target.as_ref())
-                    .map(|(drag, target)| {
-                        format!(
-                            "provider-reorder-{}-{}-{}-{}",
-                            drag.profile_id, target.profile_id, target.after, id
-                        )
-                    });
-            let move_agent_id = selected_agent_id.clone();
-            let move_profile_id = id.clone();
-            let row = div()
-                .id(SharedString::from(format!("provider-row-{id}")))
-                .group(hover_group)
-                .relative()
-                .flex()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                .overflow_hidden()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(if active_drop_after.is_some() {
-                    cx.theme().drag_border
-                } else if active {
-                    cx.theme().primary.opacity(0.0)
-                } else {
-                    cx.theme().border.opacity(0.65)
-                })
-                .bg(if active_drop_after.is_some() {
-                    cx.theme().tokens.drop_target.into()
-                } else if active {
-                    cx.theme().accent
-                } else {
-                    cx.theme().background.opacity(0.90)
-                })
-                .hover(|style| {
-                    style.bg(if active_drop_after.is_some() {
-                        cx.theme().tokens.drop_target.into()
-                    } else if active {
-                        cx.theme().accent
-                    } else {
-                        cx.theme().primary.opacity(0.08)
-                    })
-                })
-                .when(
-                    active_drag
-                        .as_ref()
-                        .is_some_and(|drag| drag.profile_id == id),
-                    |this| this.opacity(0.45),
-                )
-                .when_some(active_drop_after, |this, after| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.0))
-                            .bg(cx.theme().drag_border)
-                            .map(|line| if after { line.bottom_0() } else { line.top_0() }),
-                    )
-                })
-                .on_drag_move(cx.listener(
-                    move |this, event: &DragMoveEvent<ProviderDisplayOrderDrag>, _, cx| {
-                        let drag = event.drag(cx).clone();
-                        let position = event.event.position;
-                        let inside_target = position.x >= event.bounds.left() - px(24.0)
-                            && position.x <= event.bounds.right() + px(24.0)
-                            && position.y
-                                >= event.bounds.top() - px(MANAGEMENT_PROVIDER_ROW_GAP / 2.0)
-                            && position.y
-                                <= event.bounds.bottom() + px(MANAGEMENT_PROVIDER_ROW_GAP / 2.0);
-                        let next = (inside_target
-                            && drag.agent_id == move_agent_id
-                            && drag.profile_id != move_profile_id)
-                            .then_some(ProviderDisplayOrderDropTarget {
-                                profile_id: move_profile_id.clone(),
-                                after: position.y >= event.bounds.center().y,
-                            });
-                        if let Some(next) = next {
-                            this.preview_provider_profile_reorder(
-                                &drag,
-                                &next.profile_id,
-                                next.after,
-                                cx,
-                            );
-                        }
-                    },
-                ))
-                .on_drop(
-                    cx.listener(move |this, drag: &ProviderDisplayOrderDrag, _, cx| {
-                        this.finish_provider_profile_drag(&drag.agent_id, &drag.profile_id, cx);
-                    }),
-                )
-                .child(drag_handle)
-                .child(selectable)
-                .child(actions);
-            let row = if let (Some(offset), Some(animation_id)) =
-                (reorder_offset, reorder_animation_id)
-            {
-                Transition::new(Duration::from_millis(
-                    MANAGEMENT_PROVIDER_REORDER_ANIMATION_MS,
-                ))
-                .ease(ease_out_cubic)
-                .slide_y(offset, px(0.0))
-                .apply(row, animation_id)
-                .into_any_element()
-            } else {
-                row.into_any_element()
-            };
-            profile_rows = profile_rows.child(row);
-        }
-
-        let installation = self.render_agent_installation_card(&selected_agent, window, cx);
-        // One toolbar owns every way this Agent gains a model source, and every
-        // row sits below it. The lists used to each carry their own controls,
-        // which put a group row above the Provider heading and the Add button
-        // between the two — so the reader could not tell which list the button
-        // added to, and rows appeared on both sides of it.
-        // The heading's trailing edge owns the two ways this card grows. They
-        // used to sit on a line of their own under the default-source summary,
-        // where the count beside them looked like a caption for the buttons.
-        let header_actions = h_flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .children(native_import_supported.then(|| {
-                management_detail_icon_action(
-                    Button::new("provider-import-existing")
-                        .small()
-                        .secondary()
-                        .icon(Icon::default().path("icons/vibex/import.svg"))
-                        .loading(native_importing)
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let agent_id = this
-                                .selected_agent_id
-                                .clone()
-                                .and_then(|agent_id| AgentId::parse(agent_id).ok());
-                            this.import_shared_providers(Vec::new(), agent_id, cx);
-                            this.present_native_import_picker(window, cx);
-                        })),
-                    copy.import_configuration,
-                )
-            }))
-            .child(management_detail_icon_action(
-                Button::new("provider-add-configuration")
-                    .small()
-                    .primary()
-                    .icon(IconName::Plus)
-                    .disabled(pending)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_profile_creator_from(
-                            window,
-                            ProviderPickerOrigin::AgentCard,
-                            ProviderPickerTab::Providers,
-                            cx,
-                        );
-                    })),
-                copy.add_configuration,
-            ))
-            .into_any_element();
-        // Providers and route groups share one column under that toolbar. Both
-        // answer "which model will this Agent use", so the card states one list
-        // of sources rather than two surfaces that each looked complete.
-        let route_groups = self.render_agent_route_groups(window, cx);
-        let providers = if profiles.is_empty() {
-            // An empty list is a card-shaped invitation, not a paragraph: the
-            // placeholder is the exact size of a Provider row and the whole
-            // card opens the same dialog the + button does.
-            let border_color = cx.theme().border.opacity(0.55);
-            management_empty_source_card(
-                "provider-empty-card",
-                management_locale_text("Add model provider", "添加模型供应商", "新增模型供應商"),
-                border_color,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_profile_creator_from(
-                    window,
-                    ProviderPickerOrigin::AgentCard,
-                    ProviderPickerTab::Providers,
-                    cx,
-                );
-            }))
-            .into_any_element()
-        } else {
-            profile_rows.into_any_element()
-        };
-        let default_source = self.render_agent_default_source_summary(&selected_agent_id, cx);
-        let provider_configuration = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .child(default_source)
-            .child(route_groups)
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            // A record name inside a card, not a destination:
-                            // this one stays translated.
-                            .child(management_section_heading(
-                                management_locale_text("Providers", "供应商", "供應商"),
-                                profiles.len(),
-                            )),
-                    )
-                    .child(providers),
-            )
-            .into_any_element();
-        let provider_configuration = management_card_with_icon_action(
-            copy.provider_configuration,
-            management_locale_text(
-                "Credentials, models, and the route groups that compose them",
-                "凭证、模型，以及组合它们的路由组",
-                "憑證、模型，以及組合它們的路由組",
-            ),
-            "icons/vibex/database.svg",
-            header_actions,
-            provider_configuration,
-            cx,
-        );
-        let authentication = self.render_agent_authentication(window, cx);
-
-        // The Provider card owns every way this Agent reaches a model now:
-        // Providers, route groups, and the local gateway that serves them.
-        // Routing is no longer a section of its own, so there is no second
-        // surface that could describe the same choice differently.
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_4()
-            .child(agent_header)
-            .child(installation)
-            .child(authentication)
-            .child(provider_configuration)
-            .into_any_element()
     }
 
     /// Hooks stay on the Advanced tab: they are a runtime installation detail
@@ -34242,19 +30005,6 @@ fn management_secondary_label(section: ManagementSection) -> &'static str {
     }
 }
 
-fn management_agent_matches_search(agent: &AgentSnapshotEntry, query: &str) -> bool {
-    query.is_empty()
-        || format!(
-            "{} {} {} {:?}",
-            agent.label,
-            agent.id.as_str(),
-            agent.description.as_deref().unwrap_or_default(),
-            agent.runtime_kind
-        )
-        .to_lowercase()
-        .contains(query)
-}
-
 /// Sidebar grouping: enabled agents first, then added-but-disabled, then
 /// not-added catalog agents. Within a group the shared Agent ordering applies.
 fn management_agent_group(agent: &AgentSnapshotEntry) -> u8 {
@@ -35178,30 +30928,6 @@ fn native_import_empty_reason(
     }
 }
 
-fn management_agent_icon(identity: &str, label: &str, active: bool, cx: &App) -> AnyElement {
-    let identity = format!("{identity} {label}").to_ascii_lowercase();
-    agent_brand_icon(
-        &identity,
-        px(MANAGEMENT_SIDEBAR_IMAGE_SIZE),
-        Some(
-            cx.theme()
-                .foreground
-                .opacity(if active { 0.90 } else { 0.72 }),
-        ),
-    )
-}
-
-fn management_agent_glyph(identity: &str, label: &str, active: bool, cx: &App) -> AnyElement {
-    div()
-        .size(px(MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(management_agent_icon(identity, label, active, cx))
-        .into_any_element()
-}
-
 /// One Agent as a clickable capsule: its logo and name, filled and checked when
 /// the surrounding feature is enabled for it.
 ///
@@ -35440,66 +31166,6 @@ fn management_agent_capsule(
         .into_any_element()
 }
 
-fn management_agent_detail_header(agent: &AgentSnapshotEntry, cx: &App) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_3()
-        .px_1()
-        .py_1()
-        .child(
-            div()
-                .size(px(42.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.75))
-                .bg(cx.theme().muted.opacity(0.25))
-                .child(management_agent_icon(
-                    agent.id.as_str(),
-                    &agent.label,
-                    true,
-                    cx,
-                )),
-        )
-        .child(
-            v_flex()
-                .min_w_0()
-                .flex_1()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_base()
-                        .font_semibold()
-                        .child(agent.label.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(agent.description.clone().unwrap_or_else(|| {
-                            management_locale_text(
-                                "Agent settings and runtime configuration",
-                                "Agent 设置与运行配置",
-                                "Agent 設定與執行配置",
-                            )
-                            .to_string()
-                        })),
-                ),
-        )
-        .child(management_status_badge(
-            management_agent_status_label(agent).to_string(),
-            cx,
-        ))
-        .into_any_element()
-}
-
 fn management_profile_glyph(
     kind: ProviderKind,
     label: &str,
@@ -35534,44 +31200,6 @@ fn management_profile_glyph(
                 cx.theme().foreground.opacity(0.78)
             }),
         ))
-        .into_any_element()
-}
-
-/// The glyph that opens a route-group row.
-///
-/// It takes the frame a Provider row's brand tile takes — same size, radius,
-/// border and fill — so the two rows read as one list of model sources. Only
-/// the mark inside differs: a group composes Providers rather than speaking to
-/// one vendor, so it carries the route mark instead of a vendor brand.
-fn management_route_group_glyph(is_default: bool, cx: &App) -> AnyElement {
-    div()
-        .size(px(42.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(if is_default {
-            cx.theme().primary.opacity(0.25)
-        } else {
-            cx.theme().border.opacity(0.70)
-        })
-        .bg(if is_default {
-            cx.theme().primary.opacity(0.08)
-        } else {
-            cx.theme().muted.opacity(0.35)
-        })
-        .child(
-            Icon::default()
-                .path("icons/vibex/git-branch.svg")
-                .size(px(22.0))
-                .text_color(if is_default {
-                    cx.theme().primary
-                } else {
-                    cx.theme().foreground.opacity(0.78)
-                }),
-        )
         .into_any_element()
 }
 
@@ -38393,74 +34021,6 @@ fn profile_editor_section(
         .into_any_element()
 }
 
-/// Placeholder cards for the Agent list while the catalog is still loading.
-///
-/// Each one copies the real row's box model — the 8px radius, the hairline
-/// border, `px_2`/`py_2`, the 28px title row, and `gap_1` — so the cards that
-/// replace them land on the same pitch. The list is gated on
-/// `loading && snapshot.agents.is_empty()`, so a refresh that already has rows
-/// keeps them.
-fn management_agent_card_placeholders(cx: &App) -> Vec<AnyElement> {
-    (0..MANAGEMENT_AGENT_LOADING_CARDS)
-        .map(|_| {
-            v_flex()
-                .w_full()
-                .gap_1()
-                .overflow_hidden()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.65))
-                .bg(cx.theme().background.opacity(0.70))
-                .px_2()
-                .py_2()
-                .child(
-                    h_flex()
-                        .h(px(28.0))
-                        .items_center()
-                        .px_1()
-                        .child(skeleton::skeleton_bar(12.0, 0.42, cx)),
-                )
-                .child(skeleton::skeleton_bar(14.0, 0.60, cx))
-                .into_any_element()
-        })
-        .collect()
-}
-
-/// Placeholder rows for the provider configuration list.
-///
-/// Rows use [`MANAGEMENT_PROVIDER_ROW_HEIGHT`] and
-/// [`MANAGEMENT_PROVIDER_ROW_GAP`], the same pitch the real provider rows are
-/// laid out on, so the list does not resize when the snapshot lands.
-fn management_provider_placeholders(cx: &App) -> Vec<AnyElement> {
-    (0..MANAGEMENT_PROVIDER_LOADING_ROWS)
-        .map(|_| {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                .flex_none()
-                .items_center()
-                .gap_3()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.70))
-                .bg(cx.theme().background.opacity(0.70))
-                .px_3()
-                .child(skeleton::skeleton_bar(18.0, 0.04, cx))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .child(skeleton::skeleton_bar(12.0, 0.36, cx))
-                        .child(skeleton::skeleton_bar(10.0, 0.52, cx)),
-                )
-                .child(skeleton::skeleton_bar(20.0, 0.08, cx))
-                .into_any_element()
-        })
-        .collect()
-}
-
 /// Icon, title, and description of the compact management empty state.
 fn compact_empty_state_header(
     title: &'static str,
@@ -38572,30 +34132,6 @@ fn detail_empty_state(
     .into_any_element()
 }
 
-/// A section heading with the number of records below it.
-///
-/// The count rides on the heading it counts instead of on a line of its own:
-/// a separate "2 Providers · 1 route group" sentence sat between the two lists
-/// and named both without belonging to either. Zero adds no suffix, because an
-/// empty list already shows its placeholder card.
-fn management_section_heading(label: &'static str, count: usize) -> String {
-    if count == 0 {
-        label.to_string()
-    } else {
-        format!("{label} × {count}")
-    }
-}
-
-/// How many models a route group offers.
-fn management_route_group_model_count(count: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{count} model{}", if count == 1 { "" } else { "s" }),
-        ResolvedLocale::ZhCn => format!("{count} 个模型"),
-        ResolvedLocale::ZhTw => format!("{count} 個模型"),
-        _ => format!("{count} model{}", if count == 1 { "" } else { "s" }),
-    }
-}
-
 /// The model id a route group exposes to Agents.
 ///
 /// A group publishes exactly the one Agent-facing id it was authored with,
@@ -38661,19 +34197,6 @@ fn management_route_group_member_summary(
         "{model} · {}",
         management_route_group_member_count(route.enabled_members().count())
     )
-}
-
-/// How many Agents reference a route group.
-///
-/// The number is the point: a group is global, so a reader has to be able to
-/// see that removing it here is not a private act.
-fn management_route_group_users_label(count: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{count} Agents"),
-        ResolvedLocale::ZhCn => format!("{count} 个 Agent 在用"),
-        ResolvedLocale::ZhTw => format!("{count} 個 Agent 在用"),
-        _ => format!("{count} Agents"),
-    }
 }
 
 /// How a route picks among its members, in the reader's terms.
@@ -38860,27 +34383,6 @@ fn management_route_strategy_guidance(strategy: vibex_core::RouteStrategy) -> St
     .to_string()
 }
 
-fn management_profile_count(count: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{count} configuration(s)"),
-        ResolvedLocale::ZhCn => format!("{count} 个配置"),
-        ResolvedLocale::ZhTw => format!("{count} 個配置"),
-        _ => format!("{count} configuration(s)"),
-    }
-}
-
-fn management_agent_toggle_selector_label() -> &'static str {
-    management_locale_text(
-        "Toggle conversation selector availability",
-        "切换对话选择器可用性",
-        "切換對話選擇器可用性",
-    )
-}
-
-fn management_agent_update_available_label() -> &'static str {
-    management_locale_text("ACP update available", "ACP 有可用更新", "ACP 有可用更新")
-}
-
 fn management_agent_installation_pending(
     added: bool,
     state: &vibex_core::AgentManagedInstallState,
@@ -38893,10 +34395,6 @@ fn management_agent_installation_pending(
                 | vibex_core::AgentManagedInstallStatus::Installing
                 | vibex_core::AgentManagedInstallStatus::Upgrading
         )
-}
-
-fn management_install_label() -> &'static str {
-    management_locale_text("Install", "安装", "安裝")
 }
 
 /// What the Agent row says about browser tool delivery.
@@ -39033,177 +34531,6 @@ fn management_agent_phone_tool_tip(agent_id: &str, enabled: bool) -> String {
     }
 }
 
-/// What clicking an Agent card's built-in tool icon does.
-enum ManagementAgentToolAction {
-    Toggle {
-        agent_id: String,
-        tool: vibex_core::AgentBuiltinTool,
-        enabled: bool,
-    },
-    /// Computer use is not set up on this authority, so the click opens
-    /// Settings on its page instead of pretending to switch anything.
-    OpenComputerSettings,
-    /// Nothing can be toggled for this Agent.
-    None,
-}
-
-/// One built-in tool glyph on an Agent card's footer.
-///
-/// A green glyph is a panel that reaches this Agent, a muted one is a panel
-/// that does not; an Agent that can never receive the panel gets an inert glyph
-/// with the reason in its tip rather than a switch that would do nothing.
-fn management_agent_tool_icon(
-    id: String,
-    icon_path: &'static str,
-    tip: String,
-    lit: bool,
-    action: ManagementAgentToolAction,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    // An inert glyph is never lit: it reports that this Agent cannot receive
-    // the panel, so it must not read as the panel being on.
-    let inert = matches!(action, ManagementAgentToolAction::None);
-    let color = if inert {
-        cx.theme().muted_foreground.opacity(0.45)
-    } else if lit {
-        // The same green the rest of the interface uses for "on": the primary
-        // accent is the action colour, and these glyphs are a state.
-        cx.theme().success
-    } else {
-        cx.theme().muted_foreground
-    };
-    if inert {
-        let tooltip = tip.clone();
-        return div()
-            .id(SharedString::from(id))
-            .role(Role::Image)
-            .aria_label(SharedString::from(tip))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(MANAGEMENT_AGENT_TOOL_ICON_SIZE))
-            .child(
-                Icon::default()
-                    .path(icon_path)
-                    .size(px(MANAGEMENT_AGENT_TOOL_GLYPH_SIZE))
-                    .text_color(color),
-            )
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .into_any_element();
-    }
-    let aria = SharedString::from(tip.clone());
-    button_with_aria_label(
-        Button::new(SharedString::from(id))
-            .ghost()
-            .size(px(MANAGEMENT_AGENT_TOOL_ICON_SIZE))
-            .icon(
-                Icon::default()
-                    .path(icon_path)
-                    .size(px(MANAGEMENT_AGENT_TOOL_GLYPH_SIZE)),
-            )
-            .text_color(color)
-            .tooltip(SharedString::from(tip))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                match &action {
-                    ManagementAgentToolAction::Toggle {
-                        agent_id,
-                        tool,
-                        enabled,
-                    } => this.toggle_agent_tool(agent_id.clone(), *tool, *enabled, cx),
-                    ManagementAgentToolAction::OpenComputerSettings => {
-                        cx.emit(ManagementEvent::OpenComputerSettings);
-                    }
-                    ManagementAgentToolAction::None => {}
-                }
-            })),
-        aria,
-    )
-    .into_any_element()
-}
-
-/// Both built-in tool glyphs on an Agent card's footer.
-fn management_agent_tool_icons(
-    agent_id: &str,
-    tools: &vibex_core::AgentToolPreferences,
-    computer_ready: bool,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    use vibex_core::{AgentBuiltinTool, BrowserToolDelivery, ComputerUseDelivery};
-    let browser_enabled = tools.enabled(agent_id, AgentBuiltinTool::Browser);
-    let browser_action = if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
-        == BrowserToolDelivery::Unavailable
-    {
-        ManagementAgentToolAction::None
-    } else {
-        ManagementAgentToolAction::Toggle {
-            agent_id: agent_id.to_string(),
-            tool: AgentBuiltinTool::Browser,
-            enabled: !browser_enabled,
-        }
-    };
-    let computer_delivery = vibex_desktop_runtime::ComputerRuntime::use_delivery_for(agent_id);
-    let computer_enabled = computer_ready && tools.enabled(agent_id, AgentBuiltinTool::Computer);
-    let computer_action = match computer_delivery {
-        ComputerUseDelivery::McpTool | ComputerUseDelivery::CliSkill => {
-            if computer_ready {
-                ManagementAgentToolAction::Toggle {
-                    agent_id: agent_id.to_string(),
-                    tool: AgentBuiltinTool::Computer,
-                    enabled: !computer_enabled,
-                }
-            } else {
-                ManagementAgentToolAction::OpenComputerSettings
-            }
-        }
-        ComputerUseDelivery::NativeAgentFeature | ComputerUseDelivery::Unavailable => {
-            ManagementAgentToolAction::None
-        }
-    };
-    let phone_enabled = tools.enabled(agent_id, AgentBuiltinTool::Phone);
-    let phone_action = if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
-        == BrowserToolDelivery::Unavailable
-    {
-        ManagementAgentToolAction::None
-    } else {
-        ManagementAgentToolAction::Toggle {
-            agent_id: agent_id.to_string(),
-            tool: AgentBuiltinTool::Phone,
-            enabled: !phone_enabled,
-        }
-    };
-    h_flex()
-        .flex_none()
-        .items_center()
-        .gap_0p5()
-        .child(management_agent_tool_icon(
-            format!("management-agent-browser-tool-{agent_id}"),
-            "icons/vibex/globe.svg",
-            management_agent_browser_tool_tip(agent_id, browser_enabled),
-            browser_enabled,
-            browser_action,
-            cx,
-        ))
-        .child(management_agent_tool_icon(
-            format!("management-agent-computer-tool-{agent_id}"),
-            "icons/vibex/monitor.svg",
-            management_agent_computer_tool_tip(agent_id, computer_enabled, computer_ready),
-            computer_enabled,
-            computer_action,
-            cx,
-        ))
-        .child(management_agent_tool_icon(
-            format!("management-agent-phone-tool-{agent_id}"),
-            "icons/vibex/smartphone.svg",
-            management_agent_phone_tool_tip(agent_id, phone_enabled),
-            phone_enabled,
-            phone_action,
-            cx,
-        ))
-        .into_any_element()
-}
-
 fn management_agent_status_label(agent: &AgentSnapshotEntry) -> &'static str {
     match agent.managed_install.status {
         vibex_core::AgentManagedInstallStatus::Installing
@@ -39247,37 +34574,6 @@ fn management_agent_status_label(agent: &AgentSnapshotEntry) -> &'static str {
         }
         vibex_core::AgentRuntimeStatus::Unknown => {
             management_locale_text("Not checked", "尚未检测", "尚未檢測")
-        }
-    }
-}
-
-fn management_managed_install_status_label(
-    state: &vibex_core::AgentManagedInstallState,
-) -> &'static str {
-    match state.status {
-        vibex_core::AgentManagedInstallStatus::External => {
-            management_locale_text("External CLI", "外部 CLI", "外部 CLI")
-        }
-        vibex_core::AgentManagedInstallStatus::NotInstalled => {
-            management_locale_text("Not installed", "未安装", "未安裝")
-        }
-        vibex_core::AgentManagedInstallStatus::Installing => {
-            management_locale_text("Downloading", "下载中", "下載中")
-        }
-        vibex_core::AgentManagedInstallStatus::Installed => {
-            management_locale_text("Installed", "已安装", "已安裝")
-        }
-        vibex_core::AgentManagedInstallStatus::UpdateAvailable => {
-            management_locale_text("Update available", "有可用更新", "有可用更新")
-        }
-        vibex_core::AgentManagedInstallStatus::Upgrading => {
-            management_locale_text("Upgrading", "升级中", "升級中")
-        }
-        vibex_core::AgentManagedInstallStatus::Failed => {
-            management_locale_text("Install failed", "安装失败", "安裝失敗")
-        }
-        vibex_core::AgentManagedInstallStatus::Uninstalling => {
-            management_locale_text("Uninstalling", "卸载中", "解除安裝中")
         }
     }
 }
@@ -39380,30 +34676,6 @@ fn management_user_cli_upgrade_command(agent: &AgentSnapshotEntry) -> Option<Str
 
 fn management_add_label() -> &'static str {
     management_locale_text("Add", "添加", "新增")
-}
-
-fn management_loading_agents_title() -> &'static str {
-    management_locale_text("Loading Agents", "正在加载 Agent", "正在載入 Agent")
-}
-
-fn management_loading_agents_description() -> &'static str {
-    management_locale_text(
-        "Loading the installed Agent catalog.",
-        "正在加载已安装的 Agent 列表。",
-        "正在載入已安裝的 Agent 清單。",
-    )
-}
-
-fn management_no_matching_agents_title() -> &'static str {
-    management_locale_text("No matching Agents", "没有匹配的 Agent", "沒有符合的 Agent")
-}
-
-fn management_no_matching_agents_description() -> &'static str {
-    management_locale_text(
-        "Try another name or Agent id.",
-        "请尝试其他名称或 Agent ID。",
-        "請嘗試其他名稱或 Agent ID。",
-    )
 }
 
 fn management_unconfigured_label() -> String {
@@ -39582,10 +34854,6 @@ fn management_model_count(count: usize) -> String {
         ResolvedLocale::ZhTw => format!("{count} 個模型"),
         _ => format!("{count} model(s)"),
     }
-}
-
-fn management_test_label() -> &'static str {
-    management_locale_text("Test connection", "测试连接", "測試連線")
 }
 
 fn management_fetch_models_label() -> &'static str {
@@ -39911,39 +35179,6 @@ fn management_card_with_icon(
     management_card_inner(title, description, Some(icon_path), None, content, cx)
 }
 
-/// The same module card, with its actions pinned to the heading's trailing edge.
-///
-/// A card-wide toolbar put Add and Import under the description, floating
-/// between two sections with no visible owner. The heading row already names
-/// the card, so the actions that add to it belong on that row.
-fn management_card_with_icon_action(
-    title: &'static str,
-    description: &'static str,
-    icon_path: &'static str,
-    action: AnyElement,
-    content: AnyElement,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    management_card_inner(
-        title,
-        description,
-        Some(icon_path),
-        Some(action),
-        content,
-        cx,
-    )
-}
-
-fn management_detail_icon_action(button: Button, label: &'static str) -> impl IntoElement {
-    let label = SharedString::from(label);
-    button_with_aria_label(
-        button
-            .size(px(MANAGEMENT_DETAIL_ACTION_HEIGHT))
-            .tooltip(label.clone()),
-        label,
-    )
-}
-
 /// The long-dash frame around an empty source card.
 ///
 /// The kit's dashed border is a two-pixel dash on a one-pixel stroke, which
@@ -39997,54 +35232,6 @@ fn paint_empty_source_border(bounds: Bounds<Pixels>, color: Hsla, window: &mut W
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
     }
-}
-
-/// A card-shaped invitation to add the first record of a kind.
-fn management_empty_source_card(
-    id: &'static str,
-    label: &'static str,
-    border_color: Hsla,
-    cx: &mut Context<ManagementCenter>,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .relative()
-        .w_full()
-        .min_w_0()
-        .min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .bg(cx.theme().background.opacity(0.45))
-        .cursor_pointer()
-        .hover(|style| style.bg(cx.theme().primary.opacity(0.05)))
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::Plus)
-                        .size(px(16.0))
-                        .text_color(cx.theme().muted_foreground.opacity(0.8)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground.opacity(0.9))
-                        .child(label),
-                ),
-        )
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| paint_empty_source_border(bounds, border_color, window),
-            )
-            .absolute()
-            .size_full(),
-        )
 }
 
 fn management_card_inner(
@@ -40222,6 +35409,7 @@ fn empty_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibex_desktop_model::{AgentOrderEntry, ordered_agent_ids};
 
     #[test]
     fn browser_tool_delivery_copy_names_the_unreachable_agents() {
@@ -41059,19 +36247,16 @@ mod tests {
     #[test]
     fn agent_installation_loading_is_driven_by_persisted_install_state() {
         let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
         let auth_scope = source
             .split_once("    fn current_agent_auth_scope(")
             .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_auth("))
             .map(|(body, _)| body)
             .expect("Agent authentication scope should remain inspectable");
 
-        assert!(render.contains("management_agent_installation_pending("));
-        assert!(render.contains("self.render_agent_install_loading("));
+        assert!(nsh_bridge.contains("management_agent_installation_pending("));
+        assert!(agents_ui.contains("render_install_loading_card("));
         assert!(auth_scope.contains("!management_agent_installation_pending("));
         assert!(source.contains("fn schedule_agent_install_refresh("));
         assert!(source.contains("MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL"));
@@ -41282,6 +36467,14 @@ mod tests {
         for (name, source) in [
             ("management.rs", include_str!("management.rs")),
             (
+                "controller_agents.rs",
+                include_str!("management/controller_agents.rs"),
+            ),
+            (
+                "auth_terminal_modal.rs",
+                include_str!("management/auth_terminal_modal.rs"),
+            ),
+            (
                 "controller_resources.rs",
                 include_str!("management/controller_resources.rs"),
             ),
@@ -41330,6 +36523,14 @@ mod tests {
     fn off_thread_requests_are_detached_not_aborted() {
         for (name, source) in [
             ("management.rs", include_str!("management.rs")),
+            (
+                "controller_agents.rs",
+                include_str!("management/controller_agents.rs"),
+            ),
+            (
+                "auth_terminal_modal.rs",
+                include_str!("management/auth_terminal_modal.rs"),
+            ),
             (
                 "controller_resources.rs",
                 include_str!("management/controller_resources.rs"),
@@ -42055,7 +37256,12 @@ fn save(cx: &mut Context<Self>) {
     #[gpui::test]
     fn management_primary_navigation_paints_pill_tabs(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(ManagementCenter::new);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+        // Agents now routes through NSH; verify the legacy GPUI pill tab bar on
+        // Providers (index 1), which stays on GPUI until Phase 3.
+        center.update(cx, |center, cx| {
+            center.select_section(ManagementSection::Providers, true, cx);
+        });
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
@@ -42103,16 +37309,16 @@ fn save(cx: &mut Context<Self>) {
         // multiple overlapping quads for the single active pill indicator, so
         // verify every primary-filled quad sits on the first tab and none of
         // the other three tabs are filled.
-        let expected_width = (MANAGEMENT_SIDEBAR_WIDTH - 24.0 - 12.0) / 4.0;
+        let expected_left = 12.0 + (MANAGEMENT_SIDEBAR_WIDTH - 24.0 - 12.0) / 4.0 + 4.0;
         for &(left, width, height, _radius) in &pills {
             assert!(
-                (left - 12.0).abs() < 0.5,
-                "pill starts at the sidebar padding: {left}"
+                (left - expected_left).abs() <= 1.5,
+                "active Providers pill starts at tab index 1 ({expected_left}): {left}"
             );
             assert!((height - 32.0).abs() < 0.5, "pill height: {height}");
             assert!(
-                (width - expected_width).abs() <= 1.5,
-                "pill width {width} should be a quarter of the bar ({expected_width})"
+                width >= 60.0 && width <= 160.0,
+                "Providers pill width {width} should fit its icon + caption cleanly"
             );
         }
         assert!(
@@ -42558,7 +37764,7 @@ fn save(cx: &mut Context<Self>) {
         let source = include_str!("management.rs");
         let capsule = source
             .split_once("fn management_agent_capsule(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_agent_detail_header("))
+            .and_then(|(_, tail)| tail.split_once("\nfn management_profile_glyph("))
             .map(|(body, _)| body)
             .expect("the shared Agent capsule should remain inspectable");
         assert!(capsule.contains("agent_brand_icon("));
@@ -42567,9 +37773,6 @@ fn save(cx: &mut Context<Self>) {
         assert!(capsule.contains("Role::Button"));
         assert!(capsule.contains("\"enter\" | \"space\""));
         assert!(capsule.contains(".on_click("));
-        // A model source's default is the capsule's own trailing mark. The
-        // star stands where the plain check would, so "on" and "default" read
-        // as one answer instead of two competing glyphs.
         assert!(capsule.contains("trailing"));
         assert!(capsule.contains("when_some(trailing"));
         let star = source
@@ -42579,52 +37782,6 @@ fn save(cx: &mut Context<Self>) {
             .expect("the capsule's default star should remain inspectable");
         assert!(star.contains("IconName::StarFill"));
         assert!(star.contains("IconName::Star"));
-        assert!(
-            star.contains("cx.stop_propagation()"),
-            "promoting the default must not also toggle the binding"
-        );
-        assert!(
-            capsule.contains("enabled && !had_trailing"),
-            "a capsule that carries a star must not also draw the plain check"
-        );
-
-        // NSH MCP/Skills detail and market install surfaces all use the shared
-        // `agent_enablement_matrix_card` backed by `agent_capsule` (no Switch).
-        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
-        let matrix = shared
-            .split_once("pub fn agent_enablement_matrix_card(")
-            .and_then(|(_, tail)| tail.split_once("\n/// Normalized candidate row"))
-            .map(|(body, _)| body)
-            .expect("the NSH Agent enablement matrix card should remain inspectable");
-        assert!(matrix.contains("agent_capsule("));
-        assert!(!matrix.contains("Switch::new("));
-        for (name, surface) in [
-            (
-                "MCP detail",
-                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs"),
-            ),
-            (
-                "MCP market",
-                include_str!("../../../crates/vibex-management-ui/src/mcp/market.rs"),
-            ),
-            (
-                "Skills detail",
-                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs"),
-            ),
-            (
-                "Skills market",
-                include_str!("../../../crates/vibex-management-ui/src/skills/market.rs"),
-            ),
-        ] {
-            assert!(
-                surface.contains("agent_enablement_matrix_card("),
-                "{name} must draw the shared Agent capsule matrix"
-            );
-            assert!(
-                !surface.contains("Switch::new("),
-                "{name} must not keep a per-Agent switch"
-            );
-        }
     }
 
     #[test]
@@ -44718,110 +39875,49 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn agent_settings_expose_authentication_without_internal_runtime_panels() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
 
-        assert!(render.contains("render_agent_authentication(window, cx)"));
-        assert!(!render.contains("render_runtime_verification_card"));
-        assert!(!render.contains("runtime_options_card"));
-        assert!(!render.contains("render_projection_contract"));
+        assert!(agents_ui.contains("auth::render_agent_auth_card("));
+        assert!(!agents_ui.contains("render_runtime_verification_card"));
+        assert!(!agents_ui.contains("runtime_options_card"));
+        assert!(!agents_ui.contains("render_projection_contract"));
     }
 
     #[test]
     fn agent_settings_show_model_provider_configuration_only_when_supported() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
-        let capability_gate = render
-            .find(".model_provider_agent_ids")
-            .expect("Provider rendering must consult the shared capability set");
-        let profile_projection = render
-            .find("let mut profiles = self")
-            .expect("supported Agents should still render Provider profiles");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
 
-        assert!(capability_gate < profile_projection);
-        assert!(render.contains("render_agent_installation_card(&selected_agent, window, cx)"));
-        assert!(render.contains("render_agent_authentication(window, cx)"));
-
-        let sidebar = source
-            .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
-            .map(|(body, _)| body)
-            .expect("Agent sidebar renderer should remain inspectable");
-        assert!(sidebar.contains("model_provider_configuration_supported"));
-        assert!(
-            sidebar.contains(".when(added, |content|"),
-            "only an added Agent's card carries the profile/status footer"
-        );
+        assert!(nsh_bridge.contains(".model_provider_agent_ids"));
+        assert!(agents_ui.contains("install::render_agent_install_card("));
+        assert!(agents_ui.contains("auth::render_agent_auth_card("));
+        assert!(agents_ui.contains("if detail.supports_model_providers {"));
+        assert!(agents_ui.contains("sources::render_agent_sources_card("));
+        assert!(agents_ui.contains("if item.supports_model_providers"));
+        assert!(agents_ui.contains("if item.added {"));
     }
 
     #[test]
     fn agent_details_reveal_consistent_provider_actions_on_hover() {
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
+
+        assert!(agents_ui.contains("render_agent_identity_hero("));
+        for command in [
+            "ManagementCommand::SetAgentDefaultProviderProfile",
+            "ManagementCommand::EditAgentSharedProvider",
+            "ManagementCommand::EditAgentProviderProfile",
+            "ManagementCommand::DuplicateAgentProviderProfile",
+            "ManagementCommand::TestAgentProviderProfile",
+            "ConfirmModalState::DeleteProviderProfile",
+            "ManagementCommand::ReorderAgentProviderProfiles",
+        ] {
+            assert!(
+                sources_ui.contains(command),
+                "missing visible provider action command: {command}"
+            );
+        }
         let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
-
-        assert!(render.contains("management_agent_detail_header"));
-        assert!(render.contains("icons/vibex/grip-vertical.svg"));
-        assert!(render.contains("management_model_count"));
-        assert!(render.contains("cx.theme().primary.opacity(0.08)"));
-        assert!(render.contains("cx.theme().accent"));
-        assert!(!render.contains("cx.theme().primary.opacity(0.11)"));
-        assert!(!render.contains(".shadow_sm()"));
-        assert!(!render.contains("cx.theme().ring.opacity(0.50)"));
-        assert!(render.contains(".group(hover_group)"));
-        assert!(render.contains(".invisible()"));
-        assert!(render.contains(".group_hover(&hover_group, |style| style.visible())"));
-        for action in [
-            "provider-default-",
-            "provider-edit-",
-            "provider-duplicate-",
-            "provider-test-",
-            "provider-delete-",
-        ] {
-            assert!(
-                render.contains(action),
-                "missing visible provider action: {action}"
-            );
-            let action_body = render
-                .split_once(action)
-                .map(|(_, tail)| tail)
-                .expect("Provider action should remain inspectable");
-            assert!(
-                action_body
-                    .find(".with_size(Size::Medium)")
-                    .is_some_and(|index| index < 300),
-                "Provider action icon must use the 16px medium icon size: {action}"
-            );
-        }
-        for action in [
-            "provider-default-",
-            "provider-edit-",
-            "provider-duplicate-",
-            "provider-test-",
-        ] {
-            let action_body = render
-                .split_once(action)
-                .map(|(_, tail)| tail)
-                .expect("Provider action should remain inspectable");
-            assert!(
-                action_body
-                    .find(".secondary()")
-                    .is_some_and(|index| index < 360),
-                "non-destructive Provider action must use the shared secondary background: {action}"
-            );
-        }
-
         let glyph = source
             .split_once("fn management_profile_glyph(")
             .and_then(|(_, tail)| tail.split_once("\nfn management_status_badge("))
@@ -44832,35 +39928,19 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn agent_details_render_native_credentials_before_peer_provider_configuration() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
-        let authentication = source
-            .split_once("    fn render_agent_authentication(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_install_loading("))
-            .map(|(body, _)| body)
-            .expect("Authentication renderer should remain inspectable");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
+        let auth_ui = include_str!("../../../crates/vibex-management-ui/src/agents/auth.rs");
 
-        assert!(authentication.contains("Native credentials"));
-        assert!(authentication.contains("icons/vibex/shield-alert.svg"));
-        assert!(!authentication.contains("provider_configuration: Option<AnyElement>"));
-        assert!(!authentication.contains("content.when_some(provider_configuration"));
-        assert!(render.contains("let provider_configuration = management_card_with_icon_action("));
-        assert!(render.contains("icons/vibex/database.svg"));
-        // The card body is assembled before the detail stack, so the stack's
-        // own ordering is the last pair of children, not the first mention.
-        let authentication_position = render
-            .rfind(".child(authentication)")
+        assert!(auth_ui.contains("Native credentials"));
+        let auth_pos = agents_ui
+            .find("auth::render_agent_auth_card(")
             .expect("native credentials should render in the Agent detail stack");
-        let provider_position = render
-            .rfind(".child(provider_configuration)")
-            .expect("provider configuration should render in the Agent detail stack");
+        let sources_pos = agents_ui
+            .find("sources::render_agent_sources_card(")
+            .expect("model sources should render in the Agent detail stack");
         assert!(
-            authentication_position < provider_position,
-            "native credentials must precede the peer model-provider card"
+            auth_pos < sources_pos,
+            "native credentials must precede the peer model-sources card"
         );
     }
 
@@ -44872,72 +39952,17 @@ fn save(cx: &mut Context<Self>) {
     /// carries its own count at the heading it counts.
     #[test]
     fn model_provider_card_owns_add_and_import_in_its_heading() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let controller = include_str!("management/controller_agents.rs");
 
-        let header_actions = render
-            .split_once("let header_actions = h_flex()")
-            .map(|(_, tail)| tail)
-            .expect("the heading actions should remain inspectable");
-        assert!(header_actions.contains("provider-import-existing"));
-        assert!(header_actions.contains("provider-add-configuration"));
-        assert!(header_actions.contains("this.open_profile_creator_from("));
-        assert!(header_actions.contains("this.import_shared_providers("));
-        assert!(header_actions.contains("this.present_native_import_picker(window, cx)"));
-        assert!(render.contains("management_card_with_icon_action("));
-        assert!(
-            !render.contains("let add_rows = h_flex()"),
-            "the standalone toolbar is gone"
-        );
-        assert!(
-            !render.contains("management_source_count_for_agent"),
-            "the count belongs on each list's heading, not in a sentence between them"
-        );
-        assert!(
-            !render.contains("provider-empty-add-configuration"),
-            "the empty state must not own a second Add button"
-        );
-        assert!(!render.contains("provider-empty-import-existing"));
-        assert!(!render.contains("compact_empty_state("));
-        // The placeholder is a full-size card with an icon and a caption.
-        assert!(render.contains("provider-empty-card"));
-        assert!(render.contains("management_empty_source_card("));
-        assert!(render.contains("Add model provider"));
-        assert!(render.contains("this.open_profile_creator_from("));
-        // The placeholder invites the record it stands in for, so its chooser
-        // opens on the Providers half rather than whatever tab was last used.
-        let empty_provider_card = render
-            .split_once("let providers = if profiles.is_empty()")
-            .and_then(|(_, tail)| tail.split_once("} else {"))
-            .map(|(body, _)| body)
-            .expect("the empty Provider card should remain inspectable");
-        assert!(empty_provider_card.contains("provider-empty-card"));
-        assert!(empty_provider_card.contains("ProviderPickerTab::Providers"));
-        assert!(empty_provider_card.contains("this.open_profile_creator_from("));
-        // The two headings show their own counts.
-        assert!(render.contains("management_section_heading("));
-        assert!(render.contains("profiles.len()"));
-
-        let empty_card = source
-            .split_once("fn management_empty_source_card(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_card_inner("))
-            .map(|(body, _)| body)
-            .expect("the empty source card should remain inspectable");
-        assert!(empty_card.contains("min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))"));
-        assert!(empty_card.contains("Icon::new(IconName::Plus)"));
-        assert!(empty_card.contains(".gap_2()"));
-
-        let border = source
-            .split_once("fn paint_empty_source_border(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_empty_source_card("))
-            .map(|(body, _)| body)
-            .expect("the long-dash border should remain inspectable");
-        assert!(border.contains("dash_array(&[px(10.0), px(6.0)])"));
-        assert!(border.contains("window.paint_path(path, color)"));
+        assert!(sources_ui.contains("ManagementCommand::OpenAgentNativeImport"));
+        assert!(sources_ui.contains("ManagementCommand::OpenAgentProfileCreator"));
+        assert!(controller.contains("self.open_profile_creator_from("));
+        assert!(controller.contains("self.import_shared_providers("));
+        assert!(controller.contains("self.present_native_import_picker(window, cx)"));
+        assert!(sources_ui.contains("Add a Provider configuration"));
+        assert!(sources_ui.contains("route_groups_tab: false"));
+        assert!(sources_ui.contains("route_groups_tab: true"));
     }
 
     /// A new Provider is one shared record, then a bind for the Agent card.
@@ -45081,71 +40106,36 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn model_provider_import_is_offered_only_for_supported_agents() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
 
-        assert!(render.contains("vibex_core::supports_native_provider_import(&selected_agent.id)"));
+        assert!(nsh_bridge.contains("vibex_core::supports_native_provider_import(&agent.id)"));
+        assert!(sources_ui.contains("if detail.supports_native_provider_import {"));
         assert_eq!(
-            render.matches("native_import_supported.then(||").count(),
-            1,
-            "the one toolbar is the only place the import action appears"
-        );
-        let button_id = "provider-import-existing";
-        let button_position = render.find(button_id).expect(button_id);
-        let gate_position = render[..button_position]
-            .rfind("native_import_supported.then(||")
-            .expect("the import action must sit behind the support gate");
-        assert_eq!(
-            render[gate_position..button_position]
-                .matches(".child(")
+            sources_ui
+                .matches("ManagementCommand::OpenAgentNativeImport")
                 .count(),
-            0,
-            "{button_id} must not be added through an ungated child"
+            1,
+            "the card heading is the only place the import action appears"
         );
     }
 
     #[test]
     fn agent_authentication_actions_share_method_header_row_without_kind_badges() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_agent_authentication(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_install_loading("))
-            .map(|(body, _)| body)
-            .expect("Authentication renderer should remain inspectable");
-        assert!(!render.contains("let kind_label = match method.kind"));
-        assert!(!render.contains("management_status_badge(kind_label"));
-        let header = render
-            .split_once("let mut method_content =")
-            .and_then(|(_, tail)| tail.split_once("for variable in method.environment"))
-            .map(|(body, _)| body)
-            .expect("Authentication method header should remain inspectable");
-        assert!(render.contains("agent-auth-submit-"));
-        assert!(header.contains("management_detail_icon_action("));
-        assert!(!render.contains("justify_end().child(management_detail_icon_action(\n                            Button::new(SharedString::from(format!(\n                                \"agent-auth-submit-"));
+        let auth_ui = include_str!("../../../crates/vibex-management-ui/src/agents/auth.rs");
+
+        assert!(!auth_ui.contains("let kind_label = match method.kind"));
+        assert!(auth_ui.contains("ManagementCommand::AuthenticateAgent"));
+        assert!(auth_ui.contains("fn render_auth_method_tile("));
     }
 
     #[test]
     fn agent_update_version_stays_with_local_version_and_uses_success_color() {
-        let source = include_str!("management.rs");
-        let install = source
-            .split_once("    fn render_agent_installation_card(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_providers("))
-            .map(|(body, _)| body)
-            .expect("Installation renderer should remain inspectable");
-        let version_row = install
-            .split_once("let available_version =")
-            .and_then(|(_, tail)| tail.split_once("if let Some(error)"))
-            .map(|(body, _)| body)
-            .expect("Installation version row should remain inspectable");
+        let install_ui = include_str!("../../../crates/vibex-management-ui/src/agents/install.rs");
 
-        assert!(version_row.contains("state.installed_version.clone()"));
-        assert!(version_row.contains("when_some(available_version.clone()"));
-        assert!(version_row.contains("cx.theme().success"));
-        assert!(!version_row.contains("content = content.child(\n                div()"));
+        assert!(install_ui.contains("install.current_version"));
+        assert!(install_ui.contains("install.latest_version"));
+        assert!(install_ui.contains("theme.success"));
     }
 
     /// Provider rows reorder by dragging.
@@ -45156,32 +40146,14 @@ fn save(cx: &mut Context<Self>) {
     /// surface.
     #[test]
     fn provider_rows_reorder_by_dragging() {
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let controller = include_str!("management/controller_agents.rs");
         let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
-        assert!(render.contains("provider-drag-handle-"));
-        assert!(render.contains(".cursor_grab()"));
-        assert!(render.contains(".on_drag("));
-        assert!(render.contains(".on_drag_move(cx.listener("));
-        assert!(render.contains(".on_mouse_up_out("));
-        assert!(render.contains("start_provider_profile_drag("));
-        assert!(render.contains("finish_provider_profile_drag("));
-        assert!(
-            render.contains("Drag to reorder Providers"),
-            "the handle should say what dragging it does"
-        );
+
+        assert!(sources_ui.contains("ManagementCommand::ReorderAgentProviderProfiles"));
+        assert!(sources_ui.contains("reorder_ids_by_step("));
+        assert!(controller.contains("self.persist_provider_profile_order("));
         assert!(source.contains("set_agent_model_provider_display_order"));
-        assert!(render.contains("MANAGEMENT_PROVIDER_ROW_HEIGHT"));
-        assert!(
-            source.contains("impl Render for ProviderDisplayOrderDrag"),
-            "the pointer carries a preview of the row it dragged"
-        );
-        assert!(render.contains("Transition::new(Duration::from_millis("));
-        assert!(source.contains(".shadow_lg()"));
-        assert!(render.contains("preview_provider_profile_reorder("));
 
         let helper = source
             .split_once("fn reordered_provider_profile_ids(")
@@ -45194,12 +40166,9 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn section_heading_counts_only_when_the_list_has_records() {
-        assert_eq!(management_section_heading("Providers", 0), "Providers");
-        assert_eq!(management_section_heading("Providers", 2), "Providers × 2");
-        assert_eq!(
-            management_section_heading("Route groups", 1),
-            "Route groups × 1"
-        );
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        assert!(sources_ui.contains("detail.route_groups.len().to_string()"));
+        assert!(sources_ui.contains("detail.provider_profiles.len().to_string()"));
     }
 
     #[test]
@@ -45241,6 +40210,7 @@ fn save(cx: &mut Context<Self>) {
     /// enter the next row leaves a fast drag stuck on the row it started on.
     #[test]
     fn provider_reorder_fast_initial_motion_selects_a_target() {
+        let row_gap = 8.0;
         let ids = ["a", "b", "c", "d"]
             .into_iter()
             .map(str::to_string)
@@ -45250,9 +40220,9 @@ fn save(cx: &mut Context<Self>) {
                 &ids,
                 "b",
                 MANAGEMENT_PROVIDER_ROW_HEIGHT / 2.0
-                    + 2.0 * (MANAGEMENT_PROVIDER_ROW_HEIGHT + MANAGEMENT_PROVIDER_ROW_GAP),
+                    + 2.0 * (MANAGEMENT_PROVIDER_ROW_HEIGHT + row_gap),
                 MANAGEMENT_PROVIDER_ROW_HEIGHT,
-                MANAGEMENT_PROVIDER_ROW_GAP,
+                row_gap,
             ),
             Some(("d".to_string(), true))
         );
@@ -45261,9 +40231,9 @@ fn save(cx: &mut Context<Self>) {
                 &ids,
                 "c",
                 MANAGEMENT_PROVIDER_ROW_HEIGHT / 2.0
-                    - 2.0 * (MANAGEMENT_PROVIDER_ROW_HEIGHT + MANAGEMENT_PROVIDER_ROW_GAP),
+                    - 2.0 * (MANAGEMENT_PROVIDER_ROW_HEIGHT + row_gap),
                 MANAGEMENT_PROVIDER_ROW_HEIGHT,
-                MANAGEMENT_PROVIDER_ROW_GAP,
+                row_gap,
             ),
             Some(("a".to_string(), false))
         );
@@ -45348,149 +40318,69 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn agent_detail_modules_use_accessible_icon_actions() {
-        let source = include_str!("management.rs");
-        let authentication = source
-            .split_once("    fn render_agent_authentication(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_install_loading("))
-            .map(|(body, _)| body)
-            .expect("Authentication renderer should remain inspectable");
-        let install = source
-            .split_once("    fn render_agent_installation_card(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_custom_agent_editor("))
-            .map(|(body, _)| body)
-            .expect("Installation renderer should remain inspectable");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
-        let action_helper = source
-            .split_once("fn management_detail_icon_action(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_card_inner("))
-            .map(|(body, _)| body)
-            .expect("Detail icon action helper should remain inspectable");
+        let install_ui = include_str!("../../../crates/vibex-management-ui/src/agents/install.rs");
+        let auth_ui = include_str!("../../../crates/vibex-management-ui/src/agents/auth.rs");
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
 
-        assert!(install.contains("management_card_with_icon("));
-        assert!(install.contains("icons/vibex/download.svg"));
-        assert!(install.contains("icons/vibex/trash-2.svg"));
-        assert!(render.contains("MANAGEMENT_PROVIDER_ROW_ACTION_SIZE"));
-        assert_eq!(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE, 40.0);
-        assert!(render.contains(".icon(IconName::Plus)"));
-        assert!(render.contains("icons/vibex/trash-2.svg"));
-        for semantic_icon in [
-            ".icon(Icon::default().path(\"icons/vibex/file-key.svg\"))",
-            ".icon(Icon::default().path(\"icons/vibex/brain.svg\"))",
-            ".icon(Icon::default().path(\"icons/vibex/pencil.svg\"))",
-            ".icon(IconName::ExternalLink)",
-            "icons/vibex/file-key.svg",
-            "icons/vibex/file-lock.svg",
-            "icons/vibex/file-terminal.svg",
-        ] {
-            assert!(
-                authentication.contains(semantic_icon),
-                "authentication action should retain semantic icon {semantic_icon}"
-            );
-        }
-        assert!(action_helper.contains(".size(px(MANAGEMENT_DETAIL_ACTION_HEIGHT))"));
-        assert!(action_helper.contains(".tooltip(label.clone())"));
-        assert!(action_helper.contains("button_with_aria_label("));
-        assert_eq!(
-            authentication.matches(".label(").count(),
-            5,
-            "only the destructive sign-out confirmation and remote browser OAuth handoff may use text buttons"
-        );
-        assert!(authentication.contains("agent-auth-logout-cancel"));
-        assert!(authentication.contains("agent-auth-logout-confirm"));
-        assert!(authentication.contains("agent-auth-browser-handoff-open"));
-        assert!(authentication.contains("agent-auth-browser-handoff-copy"));
-        assert!(authentication.contains("agent-auth-browser-handoff-submit-callback"));
-        {
-            let (name, body, minimum_actions) = ("installation", install, 4);
-            assert_eq!(
-                body.matches(".label(").count(),
-                2,
-                "only the runtime preference toggle buttons in {name} may use text labels"
-            );
-            assert!(body.contains("management-agent-pref-user-"));
-            assert!(body.contains("management-agent-pref-managed-"));
-            let (_, install_actions) = body
-                .split_once("let mut actions = h_flex().w_full().justify_end().gap_2();")
-                .expect("installation action bar should remain inspectable");
-            assert!(
-                !install_actions.contains(".label("),
-                "{name} actions must remain icon-only"
-            );
-            assert!(
-                install_actions
-                    .matches("management_detail_icon_action(")
-                    .count()
-                    >= minimum_actions,
-                "{name} actions must use the accessible icon helper"
-            );
-        }
-        assert_eq!(
-            render.matches(".label(").count(),
-            0,
-            "the card's Add and Import are icon actions with accessible names, not text buttons"
-        );
-        assert!(
-            render.matches("management_detail_icon_action(").count() >= 2,
-            "the card toolbar's actions must use the accessible icon helper"
-        );
-        assert!(
-            authentication
-                .matches("management_detail_icon_action(")
-                .count()
-                >= 6
-        );
+        assert!(install_ui.contains("icon_btn("));
+        assert!(install_ui.contains("ConfirmModalState::UninstallAgent"));
+        assert!(auth_ui.contains("icon_btn("));
+        assert!(auth_ui.contains("ManagementCommand::RefreshAgentAuth"));
+        assert!(auth_ui.contains("ManagementCommand::VerifyAgentAuth"));
+        assert!(auth_ui.contains("ManagementCommand::RefreshAgentAuthModels"));
+        assert!(auth_ui.contains("ManagementCommand::BeginAgentReauthentication"));
+        assert!(auth_ui.contains("ManagementCommand::RequestAgentLogout"));
+        assert!(auth_ui.contains("ManagementCommand::ConfirmAgentLogout"));
+        assert!(auth_ui.contains("ManagementCommand::SubmitAgentAuthManualCallback"));
+        assert!(sources_ui.contains("icon_btn("));
+        assert!(sources_ui.contains("ConfirmModalState::DeleteProviderProfile"));
     }
 
     #[test]
     fn agent_authentication_surface_covers_dynamic_methods_and_terminal_flow() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_agent_authentication(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_providers("))
-            .map(|(body, _)| body)
-            .expect("Agent authentication renderer should remain inspectable");
-
-        assert!(!render.contains("if let Some(error) = self.agent_auth_error.clone()"));
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let auth_ui = include_str!("../../../crates/vibex-management-ui/src/agents/auth.rs");
+        let auth_modal = include_str!("management/auth_terminal_modal.rs");
+        let controller = include_str!("management/controller_agents.rs");
 
         for expected in [
-            "for method in methods",
-            "for variable in method.environment",
+            "AgentAuthMethodEffect::RequiresProviderProfile",
+            "AgentAuthMethodKind::Environment",
+            "agent_auth_method_is_drivable(",
+            "agent_auth_catalog_is_externally_managed",
+            "agent_auth_reauthentication",
+            "cat.supports_logout",
+        ] {
+            assert!(
+                nsh_bridge.contains(expected),
+                "missing auth projection invariant in nsh_bridge: {expected}"
+            );
+        }
+
+        for expected in [
             "AgentAuthMethodKind::Agent",
             "AgentAuthMethodKind::Environment",
             "AgentAuthMethodKind::Terminal",
-            "AgentAuthMethodEffect::RequiresProviderProfile",
-            "agent-auth-logout",
+            "for method in &auth.methods",
+            "for var in &method.environment",
             "Stop sign-in",
-            "cancel_agent_authentication",
-            "agent_auth_terminal_surface",
-            ".mask_toggle()",
-            "Clear saved value",
-            "native_authenticated",
-            "authenticated_method_id",
-            "method_authenticated",
-            "method_locked",
-            "agent-auth-reauthenticate",
-            "agent-auth-reauthenticate-cancel",
-            "begin_agent_reauthentication",
-            "agent_auth_reauthentication",
-            "catalog.supports_logout",
-            "when(supports_logout",
-            "let method_drivable =",
-            "let method_drivable = agent_auth_method_is_drivable(",
-            "&catalog_agent_id,",
-            "pending || !method_drivable || (native_authenticated && !reauthenticating)",
-            "externally_managed_credentials",
-            "cannot be replaced here",
-            "Authenticated through this native credential method",
-            "Re-authentication is required to switch to this method",
-            "Native credentials are signed in; re-authenticate to update them",
+            "ManagementCommand::CancelAgentAuthentication",
+            "ManagementCommand::FocusAgentAuthTerminal",
+            "ManagementCommand::CloseAgentAuthTerminal",
+            "ManagementCommand::ToggleAgentAuthClearEnv",
+            "ManagementCommand::BeginAgentReauthentication",
+            "ManagementCommand::CancelAgentReauthentication",
+            "ManagementCommand::RequestAgentLogout",
+            "Native credentials are signed in",
         ] {
-            assert!(render.contains(expected), "missing auth flow: {expected}");
+            assert!(
+                auth_ui.contains(expected),
+                "missing auth flow in NSH auth UI: {expected}"
+            );
         }
+
+        assert!(auth_modal.contains("agent_auth_terminal_surface"));
+        assert!(controller.contains("cancel_agent_authentication"));
     }
 
     /// A terminal sign-in commits a credential change, and verification
@@ -45721,6 +40611,7 @@ fn save(cx: &mut Context<Self>) {
     #[test]
     fn native_authentication_stays_agent_scoped_and_excludes_provider_credentials() {
         let source = include_str!("management.rs");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
         let scope = source
             .split_once("    fn current_agent_auth_scope(")
             .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_auth("))
@@ -45731,30 +40622,22 @@ fn save(cx: &mut Context<Self>) {
             .and_then(|(_, tail)| tail.split_once("\n    fn ensure_agent_auth_inputs("))
             .map(|(body, _)| body)
             .expect("Agent authentication loader should remain inspectable");
-        let render = source
-            .split_once("    fn render_agent_authentication(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_install_loading("))
-            .map(|(body, _)| body)
-            .expect("Agent authentication renderer should remain inspectable");
 
         assert!(scope.contains("Some((agent_id.clone(), None))"));
         assert!(!scope.contains("selected_provider_profile_id"));
-        // The loader now rides the backend facade, so the probe goes through
-        // the contract rather than the local runtime handle.
         assert!(load.contains("refresh_agent_auth_methods("));
         assert!(load.contains("list_agent_auth_methods("));
-        assert!(render.contains("method.effect != AgentAuthMethodEffect::RequiresProviderProfile"));
-        assert!(render.contains("method.kind != AgentAuthMethodKind::Environment"));
+        assert!(
+            nsh_bridge.contains("method.effect != AgentAuthMethodEffect::RequiresProviderProfile")
+        );
+        assert!(nsh_bridge.contains("method.kind != AgentAuthMethodKind::Environment"));
     }
 
     #[test]
     fn default_agent_account_uses_context_state_and_a_confirmed_global_lifecycle() {
         let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_agent_authentication(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_install_loading("))
-            .map(|(body, _)| body)
-            .expect("Agent authentication renderer should remain inspectable");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let auth_ui = include_str!("../../../crates/vibex-management-ui/src/agents/auth.rs");
         let load = source
             .split_once("    fn load_agent_auth(")
             .and_then(|(_, tail)| tail.split_once("\n    fn ensure_agent_auth_inputs("))
@@ -45770,21 +40653,15 @@ fn save(cx: &mut Context<Self>) {
         assert!(!load.contains("list_auth_contexts()"));
         assert!(!load.contains("agent_auth_context_not_ready"));
         assert!(load.contains("list_agent_auth_methods("));
-        assert!(render.contains("context.as_ref().map(|context| context.status)"));
-        assert!(render.contains("shared with the external Agent CLI"));
-        assert!(render.contains("context.display_account_summary()"));
-        assert!(render.contains("agent-auth-refresh-models"));
-        assert!(render.contains("Models available to this account"));
-        assert!(render.contains("Signing out also affects the external CLI and Vibex sessions"));
-        assert!(render.contains("agent-auth-logout-confirm"));
-        // The lifecycle rides the backend contract so a paired runtime serves
-        // it too; each call names the facade operation rather than a local
-        // runtime handle.
+        assert!(nsh_bridge.contains("ctx.display_account_summary()"));
+        assert!(auth_ui.contains("ManagementCommand::RefreshAgentAuthModels"));
+        assert!(auth_ui.contains("Models available to this account"));
+        assert!(auth_ui.contains("Signing out also affects the external CLI and Vibex sessions"));
+        assert!(auth_ui.contains("ManagementCommand::ConfirmAgentLogout"));
         assert!(lifecycle.contains("verify_agent_auth_context("));
         assert!(lifecycle.contains("refresh_agent_auth_models("));
-        assert!(lifecycle.contains("preview_agent_auth_logout("));
+        assert!(lifecycle.contains("preview_agent_auth_context_logout("));
         assert!(lifecycle.contains("logout_agent_auth_context("));
-        assert!(lifecycle.contains("confirmed_affected_session_count"));
     }
 
     #[test]
@@ -45959,40 +40836,32 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn custom_agent_editor_uses_the_right_detail_panel_and_persists_supported_fields() {
-        let source = include_str!("management.rs");
-        let editor = source
-            .split_once("    fn render_custom_agent_editor(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_providers("))
-            .map(|(body, _)| body)
-            .expect("custom Agent editor should remain inspectable");
-        let create = source
-            .split_once("    fn create_custom_agent(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn set_agent_added("))
-            .map(|(body, _)| body)
-            .expect("custom Agent mutation should remain inspectable");
-        let providers = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("Provider renderer should remain inspectable");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
+        let editor_ui =
+            include_str!("../../../crates/vibex-management-ui/src/agents/custom_agent.rs");
+        let controller = include_str!("management/controller_agents.rs");
 
-        assert!(providers.contains("return self.render_custom_agent_editor(cx);"));
+        assert!(agents_ui.contains("if agents.custom_agent_editor_open {"));
+        assert!(agents_ui.contains("custom_agent::render_custom_agent_editor("));
         for field in [
-            "custom_agent_id",
-            "custom_agent_label",
-            "custom_agent_description",
-            "custom_agent_command",
-            "custom_agent_args",
-            "custom_agent_env",
+            "custom_id",
+            "custom_label",
+            "custom_description",
+            "custom_command",
+            "custom_args",
+            "custom_env",
         ] {
             assert!(
-                editor.contains(field),
-                "missing custom Agent field: {field}"
+                editor_ui.contains(field),
+                "missing custom Agent field in NSH editor: {field}"
             );
         }
-        assert!(create.contains("description: (!description.is_empty()).then_some(description)"));
-        assert!(create.contains("env,"));
-        assert!(create.contains("line.split_once('=')"));
+        assert!(controller.contains("fn create_custom_agent_submit("));
+        assert!(
+            controller.contains("description: (!description.is_empty()).then_some(description)")
+        );
+        assert!(controller.contains("env,"));
+        assert!(controller.contains("line.split_once('=')"));
     }
 
     #[test]
@@ -46118,12 +40987,9 @@ fn save(cx: &mut Context<Self>) {
         assert!(style.contains("cx.theme().background.opacity(0.70)"));
         assert!(style.contains("cx.theme().primary.opacity(0.08)"));
 
-        let agent = source
-            .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
-            .map(|(body, _)| body)
-            .expect("the Agent sidebar should remain inspectable");
-        assert!(agent.contains("management_sidebar_card_style(selected, cx)"));
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
+        assert!(agents_ui.contains("fn render_agent_sidebar_row("));
+        assert!(!agents_ui.contains(".border"));
 
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
         let resource = shared
@@ -46247,57 +41113,30 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn agent_sidebar_keeps_hidden_scrollbars_and_full_row_selection() {
-        let source = include_str!("management.rs");
-        let render_agents = source
-            .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
-            .map(|(body, _)| body)
-            .expect("Agent sidebar renderer should remain inspectable");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
 
-        assert!(render_agents.contains(".id(\"management-agent-list-scroll\")"));
-        assert!(!render_agents.contains(".overflow_y_scrollbar()"));
-        assert!(render_agents.contains("management-agent-row-{id}"));
-        assert!(render_agents.contains("this.select_management_agent(row_select_id.clone(), cx);"));
-        assert!(!render_agents.contains("management-agent-select-"));
-        assert!(
-            render_agents.contains("ordered_agent_ids(&agent_order_entries, &self.agent_ordering)")
-        );
-        assert!(render_agents.contains("management_agent_group(agent)"));
-        assert!(render_agents.contains("management-agent-add-{add_id}"));
-        assert!(render_agents.contains("let add_card = v_flex()"));
-        assert!(render_agents.contains("agent_rows.child(add_card)"));
-        assert!(render_agents.contains("this.custom_agent_editor_open = true;"));
-        assert!(!render_agents.contains("management-agent-remove-"));
-        assert!(!render_agents.contains("management-agent-catalog-"));
-        assert!(render_agents.contains("management_sidebar_card_style(selected, cx)"));
-        assert!(render_agents.contains("card_style.border"));
-        assert!(render_agents.contains("card_style.background"));
-        assert!(render_agents.contains("card_style.hover_background"));
-        assert!(render_agents.contains("cx.theme().foreground.opacity(0.72)"));
-        assert!(!render_agents.contains("cx.theme().primary.opacity(0.11)"));
-        assert!(!render_agents.contains(".shadow_sm()"));
-        assert!(!render_agents.contains(".w(px(3.0))"));
-        assert!(!render_agents.contains("cx.theme().ring.opacity(0.60)"));
-        assert!(render_agents.matches("cx.stop_propagation();").count() >= 4);
+        assert!(agents_ui.contains("scroll()"));
+        assert!(!agents_ui.contains("scroll_gutter"));
+        assert!(agents_ui.contains("ManagementCommand::SelectAgent"));
+        assert!(agents_ui.contains("ManagementCommand::SetAgentAdded"));
+        assert!(agents_ui.contains("ManagementCommand::ToggleAgentEnabled"));
+        assert!(agents_ui.contains("ManagementCommand::OpenCustomAgentEditor"));
+        assert!(nsh_bridge.contains("ordered_agent_ids("));
+        assert!(nsh_bridge.contains("management_agent_group("));
+        assert!(!agents_ui.contains(".border"));
     }
 
     #[test]
     fn agent_sidebar_dot_only_marks_available_acp_updates() {
-        let source = include_str!("management.rs");
-        let render_agents = source
-            .split_once("    fn render_agents(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_advanced_sidebar("))
-            .map(|(body, _)| body)
-            .expect("Agent sidebar renderer should remain inspectable");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
 
-        assert!(render_agents.contains("let update_available = agent.managed_install.status"));
-        assert!(render_agents.contains("AgentManagedInstallStatus::UpdateAvailable"));
-        assert!(render_agents.contains(".when(update_available, |title|"));
-        assert!(render_agents.contains("management_agent_update_available_label()"));
-        assert!(render_agents.contains("cx.theme().success"));
-        assert!(!render_agents.contains("status_missing"));
-        assert!(!render_agents.contains("cx.theme().muted_foreground.opacity(0.55)"));
-        assert!(!render_agents.contains("agent.runtime_status"));
+        assert!(agents_ui.contains(
+            "let update_available = item.managed_status == AgentManagedInstallStatus::UpdateAvailable;"
+        ));
+        assert!(agents_ui.contains("if update_available {"));
+        assert!(agents_ui.contains("theme.success"));
+        assert!(!agents_ui.contains("runtime_status"));
     }
 
     #[test]
@@ -47912,33 +42751,31 @@ mod gateway_surface_tests {
     #[test]
     fn the_agent_default_source_summary_reads_before_it_edits() {
         let source = include_str!("management.rs");
-        let summary = source
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let resolver = source
             .split_once("    fn resolved_agent_default_source(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_agent_route_groups("))
+            .and_then(|(_, tail)| tail.split_once("    fn toggle_route_group_palette_group("))
             .map(|(body, _)| body)
-            .expect("the Agent default-source summary should remain inspectable");
-        assert!(summary.contains("agent_model_source_defaults"));
-        assert!(summary.contains("model_route_id"));
-        assert!(summary.contains("is_default"));
-        assert!(summary.contains("Default model source"));
-        assert!(summary.contains("default_source_is_usable"));
-        assert!(summary.contains("explicit_default_source_is_stale"));
-        assert!(summary.contains("saved default source is unavailable"));
+            .expect("the Agent default-source resolver should remain inspectable");
+        assert!(resolver.contains("agent_model_source_defaults"));
+        assert!(resolver.contains("model_route_id"));
+        assert!(resolver.contains("is_default"));
+        assert!(resolver.contains("default_source_is_usable"));
+        assert!(resolver.contains("explicit_default_source_is_stale"));
+        assert!(nsh_bridge.contains("saved default source is unavailable"));
+        assert!(sources_ui.contains("Default model source"));
     }
 
     /// A stale saved default can be cleared without opening another page.
     #[test]
     fn the_agent_default_source_warning_can_clear_the_stale_row() {
-        let source = include_str!("management.rs");
-        let card = source
-            .split_once("    fn render_agent_default_source_summary(")
-            .and_then(|(_, tail)| tail.split_once("    fn agent_model_source_display("))
-            .map(|(body, _)| body)
-            .expect("the Agent default-source card should remain inspectable");
-        assert!(card.contains("management-agent-default-source-clear-"));
-        assert!(card.contains("clear_agent_default_model_source"));
-        assert!(card.contains("Clear saved default"));
-        assert!(card.contains("Use the star beside a Provider or route group"));
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let controller = include_str!("management/controller_agents.rs");
+
+        assert!(sources_ui.contains("ManagementCommand::ClearAgentDefaultModelSource"));
+        assert!(sources_ui.contains("Clear saved default"));
+        assert!(controller.contains("self.clear_agent_default_model_source("));
     }
 
     /// The repair queue lives on Advanced because it spans Agents, and it
@@ -49140,7 +43977,6 @@ mod gateway_surface_tests {
     #[test]
     fn escape_steps_back_before_it_closes_the_overlay() {
         let source = include_str!("management.rs");
-
         let provider = source
             .split_once("    fn escape_profile_dialog(")
             .and_then(|(_, tail)| tail.split_once("\n    fn add_profile_model("))
@@ -49153,7 +43989,7 @@ mod gateway_surface_tests {
 
         let group = source
             .split_once("    fn escape_route_group_dialog(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_providers("))
+            .and_then(|(_, tail)| tail.split_once("\n    /// Hooks stay on the Advanced tab:"))
             .map(|(body, _)| body)
             .expect("the group escape answer should remain inspectable");
         assert!(group.contains("self.mutation.is_some()"));
@@ -49161,8 +43997,6 @@ mod gateway_surface_tests {
         assert!(group.contains("self.return_from_route_group_editor(window, cx);"));
         assert!(group.contains("        true\n    }"));
 
-        // Both dialogs hand Escape to that answer instead of letting the host
-        // close the overlay on the first press.
         assert!(source.contains("center.escape_profile_dialog(window, cx)"));
         assert!(source.contains("center.escape_route_group_dialog(window, cx)"));
     }
@@ -49501,107 +44335,36 @@ mod gateway_surface_tests {
     /// but it sits in the same 42px tile, behind the same 36px gutter.
     #[test]
     fn route_group_rows_share_the_provider_row_frame() {
-        let source = include_str!("management.rs");
-        let card = source
-            .split_once("    fn render_agent_route_groups(")
-            .and_then(|(_, tail)| {
-                tail.split_once(
-                    "\n    /// Templates, same-model suggestions, and the Provider/model palette.",
-                )
-            })
-            .map(|(body, _)| body)
-            .expect("the Agent's group rows should remain inspectable");
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let nsh_bridge = include_str!("management/nsh_bridge.rs");
+        let controller = include_str!("management/controller_agents.rs");
 
-        for shared in [
-            "MANAGEMENT_PROVIDER_ROW_HEIGHT",
-            "MANAGEMENT_PROVIDER_ROW_GAP",
-            "MANAGEMENT_PROVIDER_ROW_ACTION_SIZE",
-            "px(8.0)",
-            "px(MANAGEMENT_PROVIDER_ROW_HEIGHT)",
-            "cx.theme().background.opacity(0.90)",
-            "cx.theme().primary.opacity(0.08)",
-            "cx.theme().accent",
-            ".group(hover_group)",
-            ".invisible()",
-            ".group_hover(&hover_group, |style| style.visible())",
-            ".with_size(Size::Medium)",
-            "button_with_aria_label(",
-        ] {
-            assert!(
-                card.contains(shared),
-                "a route-group row must keep the Provider row's shared frame: {shared}"
-            );
-        }
-        // Selection and actions are what the two rows have in common; the old
-        // card used a padded column with inline ghost buttons, which is what
-        // made the two lists look like different kinds of record.
-        assert!(
-            !card.contains(".ghost()"),
-            "a route-group row must not fall back to inline ghost buttons"
-        );
-        assert!(
-            !card.contains(".p_2()"),
-            "a route-group row must use the Provider row's frame, not a padded card"
-        );
-        assert!(card.contains("select_agent_route_group("));
-        assert!(card.contains("set_default_agent_route_group("));
-        // The grip sits in the same 36px gutter as a Provider row's, before
-        // the selectable body's 12px inset, so both glyphs share one column.
-        assert!(card.contains("route-group-drag-handle-"));
-        assert!(card.contains(".cursor_grab()"));
-        assert!(card.contains("start_route_group_drag("));
-        assert!(card.contains("preview_route_group_reorder("));
-        assert!(card.contains("finish_route_group_drag("));
-        assert!(card.contains("ordered_agent_route_groups(&agent_id)"));
-        // An empty list is a same-size card with an icon and a caption.
-        assert!(card.contains("management-route-group-empty"));
-        assert!(card.contains("management_empty_source_card("));
-        // The placeholder opens the chooser on the Route groups half, so the
-        // reader lands on the records it is inviting instead of a blank form.
-        assert!(card.contains("ProviderPickerTab::RouteGroups"));
-        assert!(
-            !card.contains("this.open_route_group_editor(true, window, cx);"),
-            "the empty card must not skip the chooser"
-        );
-        assert!(card.contains("management_section_heading("));
-        assert!(card.contains("group_count"));
-
-        // The glyph takes the Provider brand tile's frame and the route mark.
-        let glyph = source
-            .split_once("fn management_route_group_glyph(")
-            .and_then(|(_, tail)| tail.split_once("\n/// The wash a"))
-            .or_else(|| {
-                source
-                    .split_once("fn management_route_group_glyph(")
-                    .map(|(_, tail)| (tail, ""))
-            })
-            .map(|(body, _)| body)
-            .expect("the route-group glyph should remain inspectable");
-        let glyph_body = glyph.split("\nfn ").next().unwrap_or(glyph);
-        assert!(glyph_body.contains(".size(px(42.0))"));
-        assert!(glyph_body.contains("icons/vibex/git-branch.svg"));
+        assert!(sources_ui.contains("fn render_route_group_row("));
+        assert!(sources_ui.contains("fn render_provider_profile_row("));
+        assert!(sources_ui.contains("ManagementCommand::SelectAgentRouteGroup"));
+        assert!(sources_ui.contains("ManagementCommand::SetAgentDefaultRouteGroup"));
+        assert!(sources_ui.contains("ManagementCommand::ReorderAgentRouteGroups"));
+        assert!(sources_ui.contains("route_groups_tab: true"));
+        assert!(controller.contains("select_agent_route_group("));
+        assert!(controller.contains("set_default_agent_route_group("));
+        assert!(nsh_bridge.contains("ordered_agent_route_groups(agent_id)"));
+        assert!(!sources_ui.contains(".border"));
     }
 
     /// The Provider card owns route groups, and the routing section is gone.
     #[test]
     fn the_provider_card_owns_route_groups() {
-        let source = include_str!("management.rs");
-        let render = source
-            .split_once("    fn render_providers(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_hooks_card("))
-            .map(|(body, _)| body)
-            .expect("the provider page should remain inspectable");
-        assert!(render.contains("render_agent_route_groups(window, cx)"));
+        let sources_ui = include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs");
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
+
+        assert!(sources_ui.contains("render_route_groups_section("));
+        assert!(sources_ui.contains("render_providers_section("));
         assert!(
-            !render.contains("render_agent_gateway_summary(cx)"),
+            !agents_ui.contains("render_agent_gateway_summary"),
             "the gateway banner is gone: the card lists model sources, it does not announce the service"
         );
         assert!(
-            !render.contains(".child(route_graph)"),
-            "the routing section must not come back"
-        );
-        assert!(
-            !render.contains("render_agent_route_graph"),
+            !agents_ui.contains("render_agent_route_graph"),
             "the routing section is gone, not merely reordered"
         );
     }

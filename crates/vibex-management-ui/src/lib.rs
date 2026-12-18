@@ -10,6 +10,7 @@
 //! - Full Prompts workspace (sidebar, full-height Markdown editor, `Cmd/Ctrl+S`,
 //!   live dirty-state tracking & section-switch confirmation guard).
 
+pub mod agents;
 pub mod bridge;
 pub mod i18n;
 pub mod mcp;
@@ -24,16 +25,22 @@ use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{NshTheme, apply_ui_font, begin_page_render, use_bridge_snapshot};
 
 pub use bridge::{
-    AgentTargetInfo, MARKET_PAGE_SIZE, ManagementBridge, ManagementCommand, ManagementSnapshot,
-    McpEditorDraftInit, McpEditorSubmit, McpSlice, NavSummarySlice, PromptEditorDraftInit,
-    PromptsSlice, SKILL_BUNDLE_VISIBLE_ROWS, SkillEditorDraftInit, SkillEditorSubmit, SkillsSlice,
-    market_page_slice, market_timestamp_date, mcp_market_command_preview,
-    mcp_server_endpoint_summary, normalized_prompt_draft, parse_mcp_args_lines,
-    parse_mcp_env_lines, parse_mcp_header_lines, prompt_body_preview, prompt_draft_differs_from,
-    resource_market_icon_url, skill_market_repo_url, skill_market_search_query,
+    AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
+    AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
+    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
+    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, CustomAgentSubmit,
+    MARKET_PAGE_SIZE, ManagementBridge, ManagementCommand, ManagementSnapshot, McpEditorDraftInit,
+    McpEditorSubmit, McpSlice, NavSummarySlice, PromptEditorDraftInit, PromptsSlice,
+    SKILL_BUNDLE_VISIBLE_ROWS, SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit,
+    SkillsSlice, agent_matches_search, market_page_slice, market_timestamp_date,
+    mcp_market_command_preview, mcp_server_endpoint_summary, normalized_prompt_draft,
+    parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines, prompt_body_preview,
+    prompt_draft_differs_from, reorder_ids_by_step, resource_market_icon_url,
+    skill_market_repo_url, skill_market_search_query,
 };
 
 use crate::{
+    agents::AgentsLocalState,
     mcp::McpLocalState,
     nav::{
         COMPACT_LAYOUT_MAX_WIDTH, NAV_RAIL_WIDE_MIN_WIDTH, render_compact_top_nav, render_nav_rail,
@@ -52,6 +59,7 @@ impl Component for ManagementRoot {
 
     fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
         let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
+        let agents_local = AgentsLocalState::init();
         let mcp_local = McpLocalState::init();
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
@@ -73,6 +81,7 @@ impl Component for ManagementRoot {
                 _ => 6,
             };
             begin_page_render(section_scope, false);
+            agents_local.sync_from_snapshot(&snap);
             mcp_local.sync_from_snapshot(&snap);
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
@@ -83,6 +92,21 @@ impl Component for ManagementRoot {
             let master_width = if icon_rail_only { 272.0 } else { 296.0 };
 
             let (master_view, detail_view) = match snap.active_section {
+                ManagementSection::Agents => (
+                    agents::render_agents_sidebar(
+                        snap.clone(),
+                        agents_local,
+                        theme,
+                        b_main.clone(),
+                    ),
+                    agents::render_agents_detail(
+                        snap.clone(),
+                        agents_local,
+                        confirm_modal,
+                        theme,
+                        b_main.clone(),
+                    ),
+                ),
                 ManagementSection::Mcp => (
                     mcp::render_mcp_sidebar(snap.clone(), mcp_local, theme, b_main.clone()),
                     mcp::render_mcp_detail(
@@ -251,6 +275,14 @@ mod tests {
             ("nav.rs", include_str!("nav.rs")),
             ("overlays.rs", include_str!("overlays.rs")),
             ("shared.rs", include_str!("shared.rs")),
+            ("agents/mod.rs", include_str!("agents/mod.rs")),
+            ("agents/install.rs", include_str!("agents/install.rs")),
+            ("agents/auth.rs", include_str!("agents/auth.rs")),
+            ("agents/sources.rs", include_str!("agents/sources.rs")),
+            (
+                "agents/custom_agent.rs",
+                include_str!("agents/custom_agent.rs"),
+            ),
             ("mcp/mod.rs", include_str!("mcp/mod.rs")),
             ("mcp/editor.rs", include_str!("mcp/editor.rs")),
             ("mcp/market.rs", include_str!("mcp/market.rs")),
@@ -268,6 +300,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn agents_search_and_reorder_helpers_behave_consistently() {
+        let item = AgentSidebarItem {
+            id: "claude-code".into(),
+            label: "Claude Code".into(),
+            description: Some("Anthropic coding CLI".into()),
+            added: true,
+            enabled: true,
+            installed: true,
+            managed: true,
+            install_status: vibex_core::AgentInstallStatus::Installed,
+            managed_status: vibex_core::AgentManagedInstallStatus::Installed,
+            status_label: "Enabled".into(),
+            supports_model_providers: true,
+            provider_profile_count: 2,
+            show_install_prompt: false,
+            pending: false,
+            tools: vec![],
+        };
+        assert!(agent_matches_search(&item, ""));
+        assert!(agent_matches_search(&item, "claude"));
+        assert!(agent_matches_search(&item, "anthropic"));
+        assert!(!agent_matches_search(&item, "codex"));
+
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(reorder_ids_by_step(&ids, 0, true), None);
+        assert_eq!(reorder_ids_by_step(&ids, 2, false), None);
+        assert_eq!(
+            reorder_ids_by_step(&ids, 1, true),
+            Some(vec!["b".to_string(), "a".to_string(), "c".to_string()])
+        );
+        assert_eq!(
+            reorder_ids_by_step(&ids, 1, false),
+            Some(vec!["a".to_string(), "c".to_string(), "b".to_string()])
+        );
     }
 
     #[test]

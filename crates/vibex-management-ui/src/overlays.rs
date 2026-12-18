@@ -12,6 +12,8 @@ use crate::bridge::{ManagementBridge, ManagementCommand};
 /// Active confirmation modal mounted in the root overlay layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmModalState {
+    UninstallAgent { id: String, name: String },
+    DeleteProviderProfile { id: String, name: String },
     DeleteMcp { id: String, name: String },
     DeleteSkill { id: String, name: String },
     DeletePrompt { id: String, name: String },
@@ -30,6 +32,40 @@ pub fn render_confirm_modal(
     };
 
     let (title, description, confirm_label, cancel_label) = match &state {
+        ConfirmModalState::UninstallAgent { name, .. } => (
+            locale.tr_fmt(
+                "Uninstall {name}?",
+                "卸载 {name}？",
+                "解除安裝 {name}？",
+                &[("name", name.clone())],
+            ),
+            locale
+                .tr(
+                    "This removes the Vibex-managed runtime files for this Agent. Your projects, sessions, and external CLI installations are not affected.",
+                    "此操作将移除 Vibex 托管的该 Agent 运行时文件。你的项目、会话以及外部自行安装的 CLI 不会受到影响。",
+                    "此操作將移除 Vibex 託管的該 Agent 執行階段檔案。你的專案、工作階段以及外部自行安裝的 CLI 不會受到影響。",
+                )
+                .to_string(),
+            locale.tr("Uninstall", "卸载", "解除安裝"),
+            locale.tr("Cancel", "取消", "取消"),
+        ),
+        ConfirmModalState::DeleteProviderProfile { name, .. } => (
+            locale.tr_fmt(
+                "Delete {name}?",
+                "删除 {name}？",
+                "刪除 {name}？",
+                &[("name", name.clone())],
+            ),
+            locale
+                .tr(
+                    "This removes this Provider configuration from the Agent. Shared Provider definitions in the Providers section remain available.",
+                    "此操作将从该 Agent 中移除此模型供应商配置。Providers 分区中的共享供应商定义仍会保留。",
+                    "此操作將從該 Agent 中移除此模型供應商設定。Providers 分區中的共用供應商定義仍會保留。",
+                )
+                .to_string(),
+            locale.tr("Delete", "删除", "刪除"),
+            locale.tr("Cancel", "取消", "取消"),
+        ),
         ConfirmModalState::DeleteMcp { name, .. } => (
             locale.tr_fmt(
                 "Delete {name}?",
@@ -110,6 +146,16 @@ pub fn render_confirm_modal(
         danger_btn(confirm_label, None, true, false, 30.0, theme, move || {
             modal_state.set(None);
             match &state_confirm {
+                ConfirmModalState::UninstallAgent { id, .. } => {
+                    b_confirm.send(ManagementCommand::UninstallManagedAgent {
+                        agent_id: id.clone(),
+                    });
+                }
+                ConfirmModalState::DeleteProviderProfile { id, .. } => {
+                    b_confirm.send(ManagementCommand::DeleteAgentProviderProfile {
+                        profile_id: id.clone(),
+                    });
+                }
                 ConfirmModalState::DeleteMcp { id, .. } => {
                     b_confirm.send(ManagementCommand::DeleteMcpServer { id: id.clone() });
                 }

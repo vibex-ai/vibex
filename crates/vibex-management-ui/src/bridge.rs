@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vibex_core::{
-    McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse,
-    McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind, Prompt,
-    PromptStatus, Skill, SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry,
-    SkillMarketSort,
+    AgentAuthMethodKind, AgentBuiltinTool, AgentInstallStatus, AgentManagedInstallStatus,
+    AgentProgramPreference, McpMarketEntry, McpMarketTransportFilter, McpServer,
+    McpServerDiscoveryResponse, McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind,
+    McpServerTransportKind, Prompt, PromptStatus, ProviderKind, Skill, SkillDiscoveryResponse,
+    SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
 };
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance};
@@ -235,6 +236,264 @@ pub struct PromptsSlice {
     pub editor_init: PromptEditorDraftInit,
 }
 
+// ── Agents Section Projections (Phase 2) ─────────────────────────────────────
+
+/// Action available on a built-in tool glyph in an Agent sidebar card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentBuiltinToolAction {
+    #[default]
+    None,
+    Toggle,
+    OpenComputerSettings,
+}
+
+/// Built-in tool indicator (Browser, Computer, Phone) shown on an enabled Agent
+/// sidebar card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentBuiltinToolState {
+    pub tool: AgentBuiltinTool,
+    pub enabled: bool,
+    pub action: AgentBuiltinToolAction,
+    pub tooltip: String,
+}
+
+/// One visible Agent row projected into the Agents sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSidebarItem {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub added: bool,
+    pub enabled: bool,
+    pub installed: bool,
+    pub managed: bool,
+    pub install_status: AgentInstallStatus,
+    pub managed_status: AgentManagedInstallStatus,
+    pub status_label: String,
+    pub supports_model_providers: bool,
+    pub provider_profile_count: usize,
+    pub show_install_prompt: bool,
+    pub pending: bool,
+    pub tools: Vec<AgentBuiltinToolState>,
+}
+
+/// Installation & version card projection for the selected Agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInstallView {
+    pub managed: bool,
+    pub is_builtin: bool,
+    pub installed: bool,
+    pub install_status: AgentInstallStatus,
+    pub managed_status: AgentManagedInstallStatus,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub rollback_version: Option<String>,
+    pub resolved_origin_summary: String,
+    pub user_cli_upgrade_command: Option<String>,
+    pub program_preference: AgentProgramPreference,
+    pub last_error_message: Option<String>,
+    pub installing_or_upgrading: bool,
+    pub checking_update: bool,
+    pub rolling_back: bool,
+    pub uninstalling: bool,
+    pub preference_updating: bool,
+    pub probing: bool,
+    pub can_install: bool,
+    pub can_check_update: bool,
+    pub can_upgrade: bool,
+    pub can_rollback: bool,
+    pub can_uninstall: bool,
+}
+
+/// Semantic tone for an Agent authentication status badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentAuthStatusTone {
+    Success,
+    Warning,
+    Danger,
+    Info,
+    #[default]
+    Muted,
+}
+
+/// One environment variable credential field inside an Agent authentication
+/// method.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentAuthEnvVarView {
+    pub input_key: String,
+    pub name: String,
+    pub label: Option<String>,
+    pub secret: bool,
+    pub optional: bool,
+    pub configured: bool,
+    pub clearing: bool,
+}
+
+/// One visible authentication method reported by an Agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentAuthMethodView {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: AgentAuthMethodKind,
+    pub authenticated: bool,
+    pub locked: bool,
+    pub drivable: bool,
+    pub active_operation_id: Option<String>,
+    pub cancelling: bool,
+    pub terminal_running: bool,
+    pub credential_link: Option<String>,
+    pub environment: Vec<AgentAuthEnvVarView>,
+}
+
+/// Remote browser OAuth handoff card state inside Agent authentication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentAuthBrowserHandoffView {
+    pub url: String,
+    pub callback_port: Option<u16>,
+    pub bridge_port: Option<u16>,
+    pub bridge_error: Option<String>,
+    pub submit_error: Option<String>,
+    pub submitting: bool,
+    pub nonce: u64,
+}
+
+/// Lifecycle state of an active CLI authentication terminal session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentAuthTerminalStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Ready,
+}
+
+/// Status projection of the GPUI interactive CLI authentication terminal slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentAuthTerminalView {
+    pub status: AgentAuthTerminalStatus,
+    pub modal_open: bool,
+}
+
+/// Native credentials / Account & Authentication card projection for the
+/// selected Agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentAuthView {
+    pub available: bool,
+    pub loading: bool,
+    pub pending: bool,
+    pub status_label: String,
+    pub status_tone: AgentAuthStatusTone,
+    pub account_summary: Option<String>,
+    pub native_authenticated: bool,
+    pub authenticated_method_visible: bool,
+    pub supports_logout: bool,
+    pub supports_reauthentication: bool,
+    pub reauthenticating: bool,
+    pub externally_managed_credentials: bool,
+    pub logout_loading: bool,
+    pub verify_loading: bool,
+    pub models_loading: bool,
+    pub logout_preview_affected_count: Option<usize>,
+    pub model_catalog_count: Option<usize>,
+    pub has_context: bool,
+    pub has_catalog: bool,
+    pub methods: Vec<AgentAuthMethodView>,
+    pub browser_handoff: Option<AgentAuthBrowserHandoffView>,
+    pub terminal: Option<AgentAuthTerminalView>,
+    pub error: Option<String>,
+}
+
+/// Default model source summary & stale-default repair state for the selected
+/// Agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentDefaultSourceView {
+    pub effective_summary: String,
+    pub effective_kind_badge: Option<String>,
+    pub stale_warning: Option<String>,
+    pub can_clear_stale: bool,
+}
+
+/// One ordered route group bound to the selected Agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRouteGroupItem {
+    pub id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub model_summary: String,
+    pub model_tooltip: Option<String>,
+    pub shared_agent_names: Vec<String>,
+    pub member_count: usize,
+}
+
+/// One ordered provider profile belonging to the selected Agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProviderProfileItem {
+    pub id: String,
+    pub shared_provider_id: Option<String>,
+    pub display_name: String,
+    pub kind: ProviderKind,
+    pub brand_identity: String,
+    pub is_default: bool,
+    pub endpoint_summary: String,
+    pub model_count: usize,
+    pub primary_model: Option<String>,
+    pub testing: bool,
+    /// `(formatted_message, failed)`
+    pub test_status: Option<(String, bool)>,
+}
+
+/// Complete detail projection for the currently selected Agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedAgentDetailView {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub added: bool,
+    pub enabled: bool,
+    pub status_label: String,
+    pub managed: bool,
+    pub supports_model_providers: bool,
+    pub supports_native_provider_import: bool,
+    pub installation_pending: bool,
+    pub installation_pending_title: String,
+    pub installation_pending_subtitle: String,
+    pub install: AgentInstallView,
+    pub auth: AgentAuthView,
+    pub default_source: AgentDefaultSourceView,
+    pub route_groups: Vec<AgentRouteGroupItem>,
+    pub provider_profiles: Vec<AgentProviderProfileItem>,
+    pub selected_profile_id: Option<String>,
+    pub selected_route_group_id: Option<String>,
+    pub mutating: bool,
+}
+
+/// Sharded Agents section state pushed from the desktop runtime host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentsSlice {
+    pub loading: bool,
+    pub details_ready: bool,
+    pub busy: bool,
+    pub items: Vec<AgentSidebarItem>,
+    pub selected_agent_id: Option<String>,
+    pub selected_detail: Option<SelectedAgentDetailView>,
+    pub custom_agent_editor_open: bool,
+    pub custom_agent_editor_nonce: u64,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+/// Form payload sent when creating a custom ACP Agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomAgentSubmit {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub command: String,
+    pub args: String,
+    pub env_text: String,
+}
+
 /// Complete Arc-sharded snapshot sent from GPUI `ManagementCenter` into NSH
 /// `ManagementRoot`.
 #[derive(Clone, Debug, PartialEq)]
@@ -248,6 +507,7 @@ pub struct ManagementSnapshot {
     pub refreshing: bool,
     pub nav: Arc<NavSummarySlice>,
     pub agents: Arc<Vec<AgentTargetInfo>>,
+    pub agents_section: Arc<AgentsSlice>,
     /// Runtime-fetched market & installed resource icons encoded as
     /// `data:<mime>;base64,...` URIs keyed by MCP market `entry.id` or asset URL.
     pub market_icons: Arc<BTreeMap<String, String>>,
@@ -264,10 +524,11 @@ impl Default for ManagementSnapshot {
             appearance: NshUiAppearance::default(),
             locale: NshLocale::En,
             dark_mode: false,
-            active_section: ManagementSection::Mcp,
+            active_section: ManagementSection::Agents,
             refreshing: false,
             nav: Arc::new(NavSummarySlice::default()),
             agents: Arc::new(Vec::new()),
+            agents_section: Arc::new(AgentsSlice::default()),
             market_icons: Arc::new(BTreeMap::new()),
             mcp: Arc::new(McpSlice::default()),
             skills: Arc::new(SkillsSlice::default()),
@@ -311,6 +572,129 @@ pub enum ManagementCommand {
     RefreshAll,
     OpenExternalUrl {
         url: String,
+    },
+    CopyToClipboard {
+        text: String,
+        notice: String,
+    },
+
+    // ── Agents ───────────────────────────────────────────────────────────
+    SelectAgent {
+        agent_id: String,
+    },
+    ToggleAgentEnabled {
+        agent_id: String,
+        enabled: bool,
+    },
+    SetAgentAdded {
+        agent_id: String,
+        added: bool,
+    },
+    ProbeAgent {
+        agent_id: String,
+    },
+    ToggleAgentBuiltinTool {
+        agent_id: String,
+        tool: AgentBuiltinTool,
+        enabled: bool,
+    },
+    OpenComputerSettings,
+    OpenCustomAgentEditor,
+    CloseCustomAgentEditor,
+    CreateCustomAgent(CustomAgentSubmit),
+    InstallManagedAgent {
+        agent_id: String,
+        upgrading: bool,
+    },
+    CheckManagedAgentUpdate {
+        agent_id: String,
+    },
+    RollbackManagedAgent {
+        agent_id: String,
+    },
+    UninstallManagedAgent {
+        agent_id: String,
+    },
+    SetAgentProgramPreference {
+        agent_id: String,
+        preference: AgentProgramPreference,
+    },
+    RefreshAgentAuth,
+    VerifyAgentAuth,
+    RefreshAgentAuthModels,
+    BeginAgentReauthentication,
+    CancelAgentReauthentication,
+    RequestAgentLogout,
+    CancelAgentLogout,
+    ConfirmAgentLogout,
+    ToggleAgentAuthClearEnv {
+        key: String,
+    },
+    AuthenticateAgent {
+        method_id: String,
+        env_values: BTreeMap<String, String>,
+    },
+    CancelAgentAuthentication {
+        agent_id: String,
+        operation_id: String,
+    },
+    SubmitAgentAuthManualCallback {
+        callback_url: String,
+    },
+    FocusAgentAuthTerminal,
+    CloseAgentAuthTerminal,
+    ClearAgentDefaultModelSource {
+        agent_id: String,
+    },
+    OpenAgentProfileCreator {
+        agent_id: String,
+        route_groups_tab: bool,
+    },
+    OpenAgentNativeImport {
+        agent_id: String,
+    },
+    SelectAgentRouteGroup {
+        route_id: String,
+    },
+    SetAgentDefaultRouteGroup {
+        agent_id: String,
+        route_id: String,
+    },
+    EditAgentRouteGroup {
+        route_id: String,
+    },
+    UnbindAgentRouteGroup {
+        route_id: String,
+    },
+    ReorderAgentRouteGroups {
+        agent_id: String,
+        ordered_route_ids: Vec<String>,
+    },
+    SelectAgentProviderProfile {
+        profile_id: String,
+    },
+    SetAgentDefaultProviderProfile {
+        agent_id: String,
+        profile_id: String,
+    },
+    EditAgentSharedProvider {
+        shared_provider_id: String,
+    },
+    EditAgentProviderProfile {
+        profile_id: String,
+    },
+    DuplicateAgentProviderProfile {
+        profile_id: String,
+    },
+    TestAgentProviderProfile {
+        profile_id: String,
+    },
+    DeleteAgentProviderProfile {
+        profile_id: String,
+    },
+    ReorderAgentProviderProfiles {
+        agent_id: String,
+        ordered_profile_ids: Vec<String>,
     },
 
     // ── MCP ──────────────────────────────────────────────────────────────
@@ -658,4 +1042,39 @@ pub fn skill_market_icon_url_for_source_uri(source_uri: &str) -> Option<String> 
     let entry_id = source_uri.strip_prefix("market:")?;
     let owner = entry_id.split('/').next()?.trim();
     (!owner.is_empty()).then(|| format!("https://github.com/{owner}.png?size=96"))
+}
+
+/// Case-insensitive filter for an Agent sidebar entry matching against label,
+/// id, or description.
+pub fn agent_matches_search(item: &AgentSidebarItem, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    item.label.to_lowercase().contains(&needle)
+        || item.id.to_lowercase().contains(&needle)
+        || item
+            .description
+            .as_deref()
+            .is_some_and(|desc| desc.to_lowercase().contains(&needle))
+}
+
+/// Move the element at `index` up (`delta = -1`) or down (`delta = 1`) in
+/// `ids`, returning `Some(new_ids)` when the move changes the ordering.
+pub fn reorder_ids_by_step(ids: &[String], index: usize, move_up: bool) -> Option<Vec<String>> {
+    if ids.len() < 2 || index >= ids.len() {
+        return None;
+    }
+    let target = if move_up {
+        index.checked_sub(1)?
+    } else {
+        let next = index + 1;
+        if next >= ids.len() {
+            return None;
+        }
+        next
+    };
+    let mut next = ids.to_vec();
+    next.swap(index, target);
+    Some(next)
 }

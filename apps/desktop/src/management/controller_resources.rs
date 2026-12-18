@@ -31,6 +31,9 @@ impl ManagementCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(cmd) = self.handle_nsh_agent_command(cmd, window, cx) else {
+            return;
+        };
         match cmd {
             // ── Global / Navigation ──────────────────────────────────────
             ManagementCommand::SelectSection {
@@ -314,6 +317,8 @@ impl ManagementCenter {
                     .mark_dirty(ManagementSection::PromptsHooks, dirty);
                 cx.notify();
             }
+            // Agents & CopyToClipboard commands are dispatched by `handle_nsh_agent_command` above.
+            _ => {}
         }
     }
 

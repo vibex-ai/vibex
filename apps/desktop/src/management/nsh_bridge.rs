@@ -2,8 +2,9 @@
 //!
 //! Owns the embedded `nsh_platform_gpui::AppView` lifecycle via
 //! [`crate::nsh_host::NshSurfaceHost`], Arc-sharded [`ManagementSnapshot`]
-//! projection, runtime-fetched market icon base64 data URI cache, and
-//! command-channel dispatch into `controller_resources.rs`.
+//! projection, runtime-fetched market icon base64 data URI cache, interactive
+//! CLI auth terminal modal overlay layering, and command-channel dispatch into
+//! `controller_agents.rs` and `controller_resources.rs`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,12 +17,22 @@ use gpui::{
     Styled as _, Window, div,
 };
 use gpui_component::ActiveTheme as _;
+use vibex_core::{
+    AgentAuthContextStatus, AgentAuthMethodEffect, AgentAuthMethodKind, AgentBuiltinTool,
+    AgentInstallStatus, AgentManagedInstallStatus, AgentSourceKind, BrowserToolDelivery,
+    ComputerUseDelivery,
+};
 use vibex_desktop_model::{AgentOrderEntry, ManagementSection, ordered_agent_ids};
 use vibex_management_ui::{
-    AgentTargetInfo, ManagementBridge, ManagementCommand, ManagementRoot, ManagementSnapshot,
-    McpEditorDraftInit, McpSlice, NavSummarySlice, PromptEditorDraftInit, PromptsSlice,
+    AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
+    AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
+    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
+    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, ManagementBridge,
+    ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit, McpSlice,
+    NavSummarySlice, PromptEditorDraftInit, PromptsSlice, SelectedAgentDetailView,
     SkillEditorDraftInit, SkillsSlice,
 };
+use vibex_nsh_ui::NshLocale;
 
 use crate::nsh_host::{
     NshSurfaceHost, build_nsh_theme_palette, current_nsh_appearance, current_nsh_locale,
@@ -29,13 +40,26 @@ use crate::nsh_host::{
 };
 
 use super::{
-    ManagementCenter, ManagementMutation, MarketTransportFilter, management_primary_section,
+    AgentAuthOperationPhase, AgentAuthTerminalState, ManagementCenter, ManagementMutation,
+    MarketTransportFilter, agent_auth_catalog_is_externally_managed,
+    agent_auth_catalog_supports_reauthentication, agent_auth_input_key,
+    agent_auth_method_is_drivable, agent_auth_method_is_visible, agent_bound_profile_ids,
+    management_agent_browser_tool_tip, management_agent_computer_tool_tip, management_agent_group,
+    management_agent_installation_pending, management_agent_phone_tool_tip,
+    management_agent_status_label, management_locale_text, management_primary_section,
+    management_resolved_origin_summary, management_route_group_models,
+    management_route_group_provider_names, management_unconfigured_label,
+    management_user_cli_upgrade_command,
 };
 
 /// Per-`ManagementCenter` state backing the embedded NSH Config Center surface.
 #[derive(Default)]
 pub(super) struct ManagementNshState {
     pub host: Option<NshSurfaceHost<ManagementSnapshot, ManagementCommand>>,
+    pub custom_agent_editor_nonce: u64,
+    pub auth_callback_handoff_nonce: u64,
+    pub auth_terminal_modal_open: bool,
+    pub last_auth_terminal_id: Option<String>,
     pub mcp_editor_nonce: u64,
     pub mcp_market_query_nonce: u64,
     pub mcp_install_nonce: u64,
@@ -46,6 +70,7 @@ pub(super) struct ManagementNshState {
     pub market_icon_data_uris: BTreeMap<String, String>,
     cached_nav: Option<Arc<NavSummarySlice>>,
     cached_agents: Option<Arc<Vec<AgentTargetInfo>>>,
+    cached_agents_section: Option<Arc<AgentsSlice>>,
     cached_icons: Option<Arc<BTreeMap<String, String>>>,
     cached_mcp: Option<Arc<McpSlice>>,
     cached_skills: Option<Arc<SkillsSlice>>,
@@ -53,6 +78,14 @@ pub(super) struct ManagementNshState {
 }
 
 impl ManagementNshState {
+    pub fn bump_custom_agent_editor(&mut self) {
+        self.custom_agent_editor_nonce = self.custom_agent_editor_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_auth_callback_handoff(&mut self) {
+        self.auth_callback_handoff_nonce = self.auth_callback_handoff_nonce.wrapping_add(1);
+    }
+
     pub fn bump_mcp_editor(&mut self) {
         self.mcp_editor_nonce = self.mcp_editor_nonce.wrapping_add(1);
     }
@@ -124,12 +157,15 @@ pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> O
 }
 
 /// Returns `true` when `section` is rendered by the NSH `ManagementRoot`
-/// surface (Phase 1: MCP, Skills, Prompts). Agents and Providers/Gateway
-/// remain in GPUI until Phase 2–3.
+/// surface (Phase 1–2: Agents, MCP, Skills, Prompts). Providers & Gateway
+/// remain in GPUI until Phase 3.
 pub(super) fn section_uses_nsh(section: ManagementSection) -> bool {
     matches!(
         management_primary_section(section),
-        ManagementSection::Mcp | ManagementSection::Skills | ManagementSection::PromptsHooks
+        ManagementSection::Agents
+            | ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks
     )
 }
 
@@ -146,6 +182,21 @@ impl ManagementCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Keep the interactive CLI auth terminal modal auto-opened whenever a
+        // new PTY auth session starts, and reset cleanly when cleared.
+        let current_terminal_id = self
+            .agent_auth_terminal
+            .as_ref()
+            .and_then(|terminal| terminal.terminal_id.as_ref())
+            .map(|id| id.as_str().to_string());
+        if current_terminal_id != self.nsh.last_auth_terminal_id {
+            self.nsh.last_auth_terminal_id = current_terminal_id.clone();
+            self.nsh.auth_terminal_modal_open = current_terminal_id.is_some();
+        }
+        if self.agent_auth_terminal.is_some() {
+            self.ensure_agent_auth_terminal_surface(window, cx);
+        }
+
         // Linux font-table reload: recreate the NSH view when GPUI's TextSystem
         // loads new fonts so the embedded engine picks up the updated font table.
         if self
@@ -158,6 +209,26 @@ impl ManagementCenter {
         }
 
         let reduced_motion = crate::motion::reduced_motion(cx);
+
+        // `nsh_platform_gpui::rt::init` binds a single process-wide `OnceLock`
+        // channel to the first GPUI scheduler that mounts an `AppView`. Because
+        // `ManagementCenter` opens on `Agents` (routed to NSH) across dozens of
+        // parallel `#[gpui::test]` cases, skip mounting `AppView` under unit
+        // tests while still exercising snapshot projection and the GPUI auth
+        // terminal overlay.
+        if cfg!(test) {
+            let _snapshot = self.build_management_nsh_snapshot(1, reduced_motion, cx);
+            let auth_terminal_overlay = self.render_auth_terminal_modal_overlay(window, cx);
+            return div()
+                .id("management-center-nsh")
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(cx.theme().background)
+                .children(auth_terminal_overlay)
+                .into_any_element();
+        }
 
         if self.nsh.host.is_none() {
             let initial = self.build_management_nsh_snapshot(1, reduced_motion, cx);
@@ -223,13 +294,17 @@ impl ManagementCenter {
             return div().size_full().into_any_element();
         };
 
+        let auth_terminal_overlay = self.render_auth_terminal_modal_overlay(window, cx);
+
         div()
             .id("management-center-nsh")
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(cx.theme().background)
             .child(view)
+            .children(auth_terminal_overlay)
             .into_any_element()
     }
 
@@ -304,6 +379,8 @@ impl ManagementCenter {
             gateway_port,
             remote_label,
         };
+
+        let agents_section_slice = self.build_agents_slice(&ordered_ids, locale);
 
         let mcp_busy = match &self.mutation {
             Some(ManagementMutation::McpAction(action)) => Some(action.clone()),
@@ -391,6 +468,10 @@ impl ManagementCenter {
         let nav = ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_nav, nav_slice);
         let agents_arc =
             ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_agents, agents);
+        let agents_section = ManagementNshState::reuse_or_update_arc(
+            &mut self.nsh.cached_agents_section,
+            agents_section_slice,
+        );
         let market_icons = ManagementNshState::reuse_or_update_arc(
             &mut self.nsh.cached_icons,
             self.nsh.market_icon_data_uris.clone(),
@@ -411,11 +492,731 @@ impl ManagementCenter {
             refreshing: self.loading,
             nav,
             agents: agents_arc,
+            agents_section,
             market_icons,
             mcp,
             skills,
             prompts,
         }
+    }
+
+    fn build_agents_slice(&self, ordered_ids: &[String], locale: NshLocale) -> AgentsSlice {
+        let mut visible: Vec<&vibex_core::AgentSnapshotEntry> = self
+            .snapshot
+            .agents
+            .iter()
+            .filter(|agent| agent.is_user_visible())
+            .collect();
+        visible.sort_by_key(|agent| {
+            let id = agent.id.as_str();
+            let pos = ordered_ids
+                .iter()
+                .position(|candidate| candidate == id)
+                .unwrap_or(usize::MAX);
+            (management_agent_group(agent), pos, id.to_string())
+        });
+
+        let items: Vec<AgentSidebarItem> = visible
+            .iter()
+            .map(|agent| {
+                let id = agent.id.as_str().to_string();
+                let managed = agent.managed_install.managed;
+                let show_install_prompt =
+                    agent.added && !managed && agent.install_status == AgentInstallStatus::Missing;
+                let pending = self.agent_mutations.contains_key(&id)
+                    || management_agent_installation_pending(agent.added, &agent.managed_install);
+                let supports_model_providers = self.model_provider_agent_ids.contains(&id);
+                let provider_profile_count = self.visible_provider_profiles_for_agent(&id).len();
+                let tools = self.build_agent_builtin_tools(&id);
+
+                AgentSidebarItem {
+                    id,
+                    label: agent.label.clone(),
+                    description: agent.description.clone(),
+                    added: agent.added,
+                    enabled: agent.enabled,
+                    installed: agent.installed,
+                    managed,
+                    install_status: agent.install_status,
+                    managed_status: agent.managed_install.status,
+                    status_label: management_agent_status_label(agent).to_string(),
+                    supports_model_providers,
+                    provider_profile_count,
+                    show_install_prompt,
+                    pending,
+                    tools,
+                }
+            })
+            .collect();
+
+        let selected_detail = self
+            .selected_agent_id
+            .as_deref()
+            .and_then(|sel_id| {
+                self.snapshot
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id.as_str() == sel_id)
+            })
+            .map(|agent| self.build_selected_agent_detail(agent, locale));
+
+        AgentsSlice {
+            loading: self.loading,
+            details_ready: self.details_ready,
+            busy: self.mutation.is_some(),
+            items,
+            selected_agent_id: self.selected_agent_id.clone(),
+            selected_detail,
+            custom_agent_editor_open: self.custom_agent_editor_open,
+            custom_agent_editor_nonce: self.nsh.custom_agent_editor_nonce,
+            error: self.error.clone(),
+            notice: self.notice.clone(),
+        }
+    }
+
+    fn build_agent_builtin_tools(&self, agent_id: &str) -> Vec<AgentBuiltinToolState> {
+        let computer_ready = self.computer_tools_ready;
+        let browser_enabled = self
+            .agent_tools
+            .enabled(agent_id, AgentBuiltinTool::Browser);
+        let browser_action = if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
+            == BrowserToolDelivery::Unavailable
+        {
+            AgentBuiltinToolAction::None
+        } else {
+            AgentBuiltinToolAction::Toggle
+        };
+
+        let computer_delivery = vibex_desktop_runtime::ComputerRuntime::use_delivery_for(agent_id);
+        let computer_enabled = computer_ready
+            && self
+                .agent_tools
+                .enabled(agent_id, AgentBuiltinTool::Computer);
+        let computer_action = match computer_delivery {
+            ComputerUseDelivery::McpTool | ComputerUseDelivery::CliSkill => {
+                if computer_ready {
+                    AgentBuiltinToolAction::Toggle
+                } else {
+                    AgentBuiltinToolAction::OpenComputerSettings
+                }
+            }
+            ComputerUseDelivery::NativeAgentFeature | ComputerUseDelivery::Unavailable => {
+                AgentBuiltinToolAction::None
+            }
+        };
+
+        let phone_enabled = self.agent_tools.enabled(agent_id, AgentBuiltinTool::Phone);
+        let phone_action = if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
+            == BrowserToolDelivery::Unavailable
+        {
+            AgentBuiltinToolAction::None
+        } else {
+            AgentBuiltinToolAction::Toggle
+        };
+
+        vec![
+            AgentBuiltinToolState {
+                tool: AgentBuiltinTool::Browser,
+                enabled: browser_enabled,
+                action: browser_action,
+                tooltip: management_agent_browser_tool_tip(agent_id, browser_enabled),
+            },
+            AgentBuiltinToolState {
+                tool: AgentBuiltinTool::Computer,
+                enabled: computer_enabled,
+                action: computer_action,
+                tooltip: management_agent_computer_tool_tip(
+                    agent_id,
+                    computer_enabled,
+                    computer_ready,
+                ),
+            },
+            AgentBuiltinToolState {
+                tool: AgentBuiltinTool::Phone,
+                enabled: phone_enabled,
+                action: phone_action,
+                tooltip: management_agent_phone_tool_tip(agent_id, phone_enabled),
+            },
+        ]
+    }
+
+    fn visible_provider_profiles_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Vec<vibex_desktop_model::ProviderProfileProjection> {
+        let bound_agent_id = vibex_core::AgentId::parse(agent_id.to_string()).ok();
+        let bound_profile_ids = match (&bound_agent_id, self.provider_bindings.is_empty()) {
+            (Some(parsed), false) => Some(agent_bound_profile_ids(parsed, &self.provider_bindings)),
+            _ => None,
+        };
+        let mut profiles: Vec<_> = self
+            .snapshot
+            .profiles
+            .iter()
+            .filter(|profile| match &bound_profile_ids {
+                Some(ids) => ids.contains(&profile.id),
+                None => profile.agent_id == agent_id,
+            })
+            .cloned()
+            .collect();
+        profiles.sort_by_key(|profile| {
+            (
+                !self
+                    .provider_display_order
+                    .contains_key(profile.id.as_str()),
+                self.provider_display_order
+                    .get(profile.id.as_str())
+                    .copied()
+                    .unwrap_or(i64::MAX),
+            )
+        });
+        profiles
+    }
+
+    fn build_selected_agent_detail(
+        &self,
+        agent: &vibex_core::AgentSnapshotEntry,
+        locale: NshLocale,
+    ) -> SelectedAgentDetailView {
+        let id = agent.id.as_str().to_string();
+        let state = &agent.managed_install;
+        let mutation = self.agent_mutations.get(&id);
+
+        let installation_pending = management_agent_installation_pending(agent.added, state)
+            || matches!(
+                mutation,
+                Some(ManagementMutation::AgentInstall(active_id))
+                    | Some(ManagementMutation::AgentRollback(active_id))
+                    if active_id == &id
+            );
+        let is_upgrading = matches!(
+            state.status,
+            AgentManagedInstallStatus::UpdateAvailable | AgentManagedInstallStatus::Upgrading
+        );
+        let installation_pending_title = if is_upgrading {
+            locale
+                .tr(
+                    "Upgrading Agent runtime",
+                    "正在升级 Agent 运行时",
+                    "正在升級 Agent 執行階段",
+                )
+                .to_string()
+        } else {
+            locale
+                .tr(
+                    "Downloading Agent runtime",
+                    "正在下载 Agent 运行时",
+                    "正在下載 Agent 執行階段",
+                )
+                .to_string()
+        };
+        let installation_pending_subtitle = locale
+            .tr(
+                "Vibex is fetching and verifying the managed package. This completes automatically.",
+                "Vibex 正在拉取并校验托管安装包，完成后将自动刷新。",
+                "Vibex 正在拉取並驗證託管安裝套件，完成後將自動重新整理。",
+            )
+            .to_string();
+
+        let install = self.build_agent_install_view(agent, locale);
+        let auth = self.build_agent_auth_view(&id);
+        let default_source = self.build_agent_default_source_view(&id, locale);
+        let route_groups = self.build_agent_route_groups_view(&id);
+        let provider_profiles = self.build_agent_provider_profiles_view(&id);
+
+        SelectedAgentDetailView {
+            id: id.clone(),
+            label: agent.label.clone(),
+            description: agent.description.clone(),
+            added: agent.added,
+            enabled: agent.enabled,
+            status_label: management_agent_status_label(agent).to_string(),
+            managed: state.managed,
+            supports_model_providers: self.model_provider_agent_ids.contains(&id),
+            supports_native_provider_import: vibex_core::supports_native_provider_import(&agent.id),
+            installation_pending,
+            installation_pending_title,
+            installation_pending_subtitle,
+            install,
+            auth,
+            default_source,
+            route_groups,
+            provider_profiles,
+            selected_profile_id: self
+                .selected_management_provider_profile()
+                .map(|p| p.id.as_str().to_string()),
+            selected_route_group_id: self.selected_agent_route_id.clone(),
+            mutating: self.mutation.is_some() || self.agent_mutations.contains_key(&id),
+        }
+    }
+
+    fn build_agent_install_view(
+        &self,
+        agent: &vibex_core::AgentSnapshotEntry,
+        locale: NshLocale,
+    ) -> AgentInstallView {
+        let id = agent.id.as_str().to_string();
+        let state = &agent.managed_install;
+        let mutation = self.agent_mutations.get(&id);
+        let healthy_installation = state.has_usable_installation();
+        let needs_install = state.managed
+            && !healthy_installation
+            && matches!(
+                state.status,
+                AgentManagedInstallStatus::NotInstalled | AgentManagedInstallStatus::Failed
+            );
+        let update_available = state.status == AgentManagedInstallStatus::UpdateAvailable;
+        let rollback_version = if state.managed {
+            state.rollback_version(&agent.id).map(ToString::to_string)
+        } else {
+            None
+        };
+        let available_version = state
+            .available_version
+            .as_deref()
+            .filter(|v| state.installed_version.as_deref() != Some(*v))
+            .map(ToString::to_string);
+
+        let resolved_origin_summary = agent
+            .resolved_origin
+            .as_ref()
+            .map(|origin| {
+                let (label, detail) = management_resolved_origin_summary(origin);
+                match detail {
+                    Some(d) => format!("{label} · {d}"),
+                    None => label.to_string(),
+                }
+            })
+            .unwrap_or_else(|| {
+                if state.managed {
+                    locale
+                        .tr(
+                            "Vibex managed package",
+                            "Vibex 托管运行时",
+                            "Vibex 託管執行階段",
+                        )
+                        .to_string()
+                } else {
+                    locale
+                        .tr("System PATH", "系统 PATH", "系統 PATH")
+                        .to_string()
+                }
+            });
+
+        AgentInstallView {
+            managed: state.managed,
+            is_builtin: agent.source_kind == AgentSourceKind::Builtin,
+            installed: agent.installed,
+            install_status: agent.install_status,
+            managed_status: state.status,
+            current_version: state.installed_version.clone(),
+            latest_version: available_version,
+            rollback_version: rollback_version.clone(),
+            resolved_origin_summary,
+            user_cli_upgrade_command: management_user_cli_upgrade_command(agent),
+            program_preference: agent.program_preference,
+            last_error_message: state.last_error_message.clone(),
+            installing_or_upgrading: matches!(
+                mutation,
+                Some(ManagementMutation::AgentInstall(active_id)) if active_id == &id
+            ),
+            checking_update: matches!(
+                mutation,
+                Some(ManagementMutation::AgentUpdateCheck(active_id)) if active_id == &id
+            ),
+            rolling_back: matches!(
+                mutation,
+                Some(ManagementMutation::AgentRollback(active_id)) if active_id == &id
+            ),
+            uninstalling: matches!(
+                mutation,
+                Some(ManagementMutation::AgentUninstall(active_id)) if active_id == &id
+            ),
+            preference_updating: matches!(
+                &self.mutation,
+                Some(ManagementMutation::AgentToggle(tag)) if tag == &format!("pref:{id}")
+            ),
+            probing: matches!(
+                &self.mutation,
+                Some(ManagementMutation::AgentToggle(tag)) if tag == &format!("probe:{id}")
+            ),
+            can_install: needs_install,
+            can_check_update: state.managed && !needs_install && healthy_installation,
+            can_upgrade: state.managed && update_available && healthy_installation,
+            can_rollback: state.managed && rollback_version.is_some(),
+            can_uninstall: state.managed && (agent.added || state.installed_version.is_some()),
+        }
+    }
+
+    fn build_agent_auth_view(&self, selected_agent_id: &str) -> AgentAuthView {
+        let active_auth_operation = self.agent_auth_operations.get(selected_agent_id).cloned();
+        let selected_agent_pending = self.agent_mutations.contains_key(selected_agent_id);
+        let pending = self.mutation.is_some()
+            || selected_agent_pending
+            || self.agent_auth_terminal_state == Some(AgentAuthTerminalState::Running);
+        let auth_available = self.backend.is_some() && self.current_agent_auth_scope().is_some();
+        let catalog = self.agent_auth_catalog.as_ref();
+        let context = self.agent_auth_context.as_ref();
+
+        let (status_label, status_tone) = if !auth_available {
+            (
+                management_locale_text("Agent disabled", "Agent 已停用", "Agent 已停用"),
+                AgentAuthStatusTone::Muted,
+            )
+        } else if active_auth_operation
+            .as_ref()
+            .is_some_and(|op| op.phase == AgentAuthOperationPhase::Cancelling)
+        {
+            (
+                management_locale_text("Stopping sign-in", "正在终止登录", "正在終止登入"),
+                AgentAuthStatusTone::Warning,
+            )
+        } else if active_auth_operation.is_some() {
+            (
+                management_locale_text("Signing in", "正在登录", "正在登入"),
+                AgentAuthStatusTone::Info,
+            )
+        } else {
+            match context.map(|ctx| ctx.status) {
+                Some(AgentAuthContextStatus::Authenticated) => (
+                    management_locale_text("Signed in", "已登录", "已登入"),
+                    AgentAuthStatusTone::Success,
+                ),
+                Some(AgentAuthContextStatus::AuthenticationRequired) => (
+                    management_locale_text("Sign-in required", "需要登录", "需要登入"),
+                    AgentAuthStatusTone::Warning,
+                ),
+                Some(AgentAuthContextStatus::Verifying) => (
+                    management_locale_text("Verifying", "正在验证", "正在驗證"),
+                    AgentAuthStatusTone::Info,
+                ),
+                Some(AgentAuthContextStatus::Unavailable) => (
+                    management_locale_text("Temporarily unavailable", "暂不可用", "暫不可用"),
+                    AgentAuthStatusTone::Danger,
+                ),
+                Some(AgentAuthContextStatus::Unverified) => (
+                    management_locale_text("Not verified", "尚未验证", "尚未驗證"),
+                    AgentAuthStatusTone::Muted,
+                ),
+                None if self.agent_auth_loading => (
+                    management_locale_text("Discovering", "正在发现", "正在探索"),
+                    AgentAuthStatusTone::Info,
+                ),
+                None => (
+                    management_locale_text("Unavailable", "暂不可用", "暫不可用"),
+                    AgentAuthStatusTone::Muted,
+                ),
+            }
+        };
+
+        let native_authenticated =
+            context.is_some_and(|ctx| ctx.status == AgentAuthContextStatus::Authenticated);
+        let authenticated_method_id =
+            context.and_then(|ctx| ctx.authenticated_via_method.as_deref());
+        let supports_logout =
+            catalog.is_some_and(|cat| cat.supports_logout) && native_authenticated;
+        let supports_reauthentication = native_authenticated
+            && catalog.is_some_and(agent_auth_catalog_supports_reauthentication);
+        let externally_managed_credentials =
+            catalog.is_some_and(agent_auth_catalog_is_externally_managed);
+        let reauthenticating = supports_reauthentication && self.agent_auth_reauthentication;
+
+        let logout_loading = matches!(
+            self.agent_mutations.get(selected_agent_id),
+            Some(ManagementMutation::AgentAuth { action, .. })
+                if action == "logout" || action == "logout-preview"
+        );
+        let verify_loading = matches!(
+            self.agent_mutations.get(selected_agent_id),
+            Some(ManagementMutation::AgentAuth { action, .. }) if action == "verify"
+        );
+        let models_loading = matches!(
+            self.agent_mutations.get(selected_agent_id),
+            Some(ManagementMutation::AgentAuth { action, .. }) if action == "refresh-models"
+        );
+
+        let authenticated_method_visible = authenticated_method_id.is_some_and(|id| {
+            catalog.is_some_and(|cat| {
+                cat.methods.iter().any(|method| {
+                    method.id == id
+                        && method.effect != AgentAuthMethodEffect::RequiresProviderProfile
+                        && method.kind != AgentAuthMethodKind::Environment
+                })
+            })
+        });
+
+        let methods: Vec<AgentAuthMethodView> = catalog
+            .map(|cat| {
+                cat.methods
+                    .iter()
+                    .filter(|method| agent_auth_method_is_visible(method))
+                    .map(|method| {
+                        let method_authenticated = native_authenticated
+                            && authenticated_method_id == Some(method.id.as_str());
+                        let method_locked =
+                            native_authenticated && !reauthenticating && !method_authenticated;
+                        let method_op = active_auth_operation
+                            .as_ref()
+                            .filter(|op| op.method_id == method.id);
+                        let terminal_running = self.agent_auth_terminal_state
+                            == Some(AgentAuthTerminalState::Running)
+                            && self
+                                .agent_auth_terminal
+                                .as_ref()
+                                .is_some_and(|t| t.id == method.id);
+                        let drivable = agent_auth_method_is_drivable(
+                            &cat.agent_id,
+                            cat.supports_logout,
+                            method,
+                        );
+                        let environment = method
+                            .environment
+                            .iter()
+                            .map(|var| {
+                                let input_key = agent_auth_input_key(&method.id, &var.name);
+                                let clearing = self.agent_auth_clear_values.contains(&input_key);
+                                AgentAuthEnvVarView {
+                                    input_key,
+                                    name: var.name.clone(),
+                                    label: var.label.clone(),
+                                    secret: var.secret,
+                                    optional: var.optional,
+                                    configured: var.configured,
+                                    clearing,
+                                }
+                            })
+                            .collect();
+
+                        AgentAuthMethodView {
+                            id: method.id.clone(),
+                            name: method.name.clone(),
+                            description: method.description.clone(),
+                            kind: method.kind,
+                            authenticated: method_authenticated,
+                            locked: method_locked,
+                            drivable,
+                            active_operation_id: method_op
+                                .map(|op| op.operation_id.as_str().to_string()),
+                            cancelling: method_op
+                                .is_some_and(|op| op.phase == AgentAuthOperationPhase::Cancelling),
+                            terminal_running,
+                            credential_link: method.credential_link.clone(),
+                            environment,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let browser_handoff =
+            self.agent_auth_browser_handoff
+                .as_ref()
+                .map(|handoff| AgentAuthBrowserHandoffView {
+                    url: handoff.url.clone(),
+                    callback_port: handoff.callback_port,
+                    bridge_port: self.agent_auth_callback_bridge.as_ref().map(|b| b.port()),
+                    bridge_error: self.agent_auth_callback_bridge_error.clone(),
+                    submit_error: self.agent_auth_callback_submit_error.clone(),
+                    submitting: self.agent_auth_callback_submitting,
+                    nonce: self.nsh.auth_callback_handoff_nonce,
+                });
+
+        let terminal = self.agent_auth_terminal.as_ref().map(|_| {
+            let status = match self.agent_auth_terminal_state {
+                Some(AgentAuthTerminalState::Running) => AgentAuthTerminalStatus::Running,
+                Some(AgentAuthTerminalState::Succeeded) => AgentAuthTerminalStatus::Succeeded,
+                Some(AgentAuthTerminalState::Failed) => AgentAuthTerminalStatus::Failed,
+                None => AgentAuthTerminalStatus::Ready,
+            };
+            AgentAuthTerminalView {
+                status,
+                modal_open: self.nsh.auth_terminal_modal_open,
+            }
+        });
+
+        AgentAuthView {
+            available: auth_available,
+            loading: self.agent_auth_loading,
+            pending,
+            status_label: status_label.to_string(),
+            status_tone,
+            account_summary: context.and_then(|ctx| ctx.display_account_summary()),
+            native_authenticated,
+            authenticated_method_visible,
+            supports_logout,
+            supports_reauthentication,
+            reauthenticating,
+            externally_managed_credentials,
+            logout_loading,
+            verify_loading,
+            models_loading,
+            logout_preview_affected_count: self
+                .agent_auth_logout_preview
+                .as_ref()
+                .map(|p| p.affected_session_ids.len()),
+            model_catalog_count: self
+                .agent_auth_model_catalog
+                .as_ref()
+                .map(|m| m.models.len()),
+            has_context: context.is_some(),
+            has_catalog: catalog.is_some(),
+            methods,
+            browser_handoff,
+            terminal,
+            error: self.agent_auth_error.clone(),
+        }
+    }
+
+    fn build_agent_default_source_view(
+        &self,
+        agent_id: &str,
+        locale: NshLocale,
+    ) -> AgentDefaultSourceView {
+        let source = self.resolved_agent_default_source(agent_id);
+        let (effective_summary, effective_kind_badge) = match source {
+            Some(ref src) => {
+                let kind_badge = match src {
+                    vibex_core::AgentModelSourceRef::RouteGroup(_) => {
+                        Some(locale.tr("Route group", "路由组", "路由組").to_string())
+                    }
+                    vibex_core::AgentModelSourceRef::Provider(_) => {
+                        Some(locale.tr("Provider", "供应商", "供應商").to_string())
+                    }
+                };
+                (self.agent_model_source_display(src), kind_badge)
+            }
+            None => (
+                locale
+                    .tr(
+                        "No default model source",
+                        "尚未设置默认模型源",
+                        "尚未設定預設模型來源",
+                    )
+                    .to_string(),
+                None,
+            ),
+        };
+        let stale = self.explicit_default_source_is_stale(agent_id);
+        let stale_warning = stale.then(|| {
+            locale
+                .tr(
+                    "The saved default source is unavailable; the fallback shown above is what a new session uses.",
+                    "已保存的默认模型源不可用；上方显示的回退项才是新会话实际使用的来源。",
+                    "已儲存的預設模型來源不可用；上方顯示的回退項才是新工作階段實際使用的來源。",
+                )
+                .to_string()
+        });
+
+        AgentDefaultSourceView {
+            effective_summary,
+            effective_kind_badge,
+            stale_warning,
+            can_clear_stale: stale,
+        }
+    }
+
+    fn build_agent_route_groups_view(&self, agent_id: &str) -> Vec<AgentRouteGroupItem> {
+        let default_route_id = self
+            .agent_model_route_bindings
+            .iter()
+            .find(|binding| {
+                binding.agent_id.as_str() == agent_id
+                    && binding.deleted_at_ms.is_none()
+                    && binding.is_default
+            })
+            .map(|binding| binding.model_route_id.clone());
+
+        self.ordered_agent_route_groups(agent_id)
+            .into_iter()
+            .map(|route| {
+                let models = management_route_group_models(&route, &self.providers);
+                let provider_names = management_route_group_provider_names(&route, &self.providers);
+                let shared_agent_names: Vec<String> = self
+                    .agent_model_route_bindings
+                    .iter()
+                    .filter(|binding| {
+                        binding.model_route_id == route.id
+                            && binding.deleted_at_ms.is_none()
+                            && binding.agent_id.as_str() != agent_id
+                    })
+                    .map(|binding| binding.agent_id.as_str().to_string())
+                    .collect();
+                let model_summary = if models.is_empty() {
+                    management_locale_text(
+                        "This group names no model Agents can ask for.",
+                        "这个路由组没有 Agent 可请求的模型名。",
+                        "這個路由組沒有 Agent 可請求的模型名。",
+                    )
+                    .to_string()
+                } else {
+                    models.join(" · ")
+                };
+                let model_tooltip =
+                    (!provider_names.is_empty()).then(|| provider_names.join(" → "));
+
+                AgentRouteGroupItem {
+                    id: route.id.as_str().to_string(),
+                    display_name: route.display_name.clone(),
+                    enabled: route.status == vibex_core::RouteStatus::Enabled,
+                    is_default: default_route_id.as_ref() == Some(&route.id),
+                    model_summary,
+                    model_tooltip,
+                    shared_agent_names,
+                    member_count: route.members.len(),
+                }
+            })
+            .collect()
+    }
+
+    fn build_agent_provider_profiles_view(&self, agent_id: &str) -> Vec<AgentProviderProfileItem> {
+        let profiles = self.visible_provider_profiles_for_agent(agent_id);
+        profiles
+            .into_iter()
+            .map(|profile| {
+                let id = profile.id.clone();
+                let shared_provider_id = self
+                    .provider_bindings
+                    .iter()
+                    .find(|binding| {
+                        binding
+                            .legacy_provider_profile_id
+                            .as_ref()
+                            .is_some_and(|legacy| legacy.as_str() == id)
+                    })
+                    .and_then(|binding| binding.model_provider_profile_id.as_ref())
+                    .map(|mid| mid.as_str().to_string());
+                let is_default = self
+                    .agent_profile_states
+                    .iter()
+                    .find(|state| state.agent_id == agent_id && state.profile_id == id)
+                    .is_some_and(|state| state.is_default);
+                let endpoint_summary = profile
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(management_unconfigured_label);
+                let testing = matches!(
+                    &self.mutation,
+                    Some(ManagementMutation::ProviderProbe(active_id)) if active_id == &id
+                );
+
+                AgentProviderProfileItem {
+                    id,
+                    shared_provider_id,
+                    brand_identity: format!("{} {}", profile.kind, profile.display_name),
+                    display_name: profile.display_name,
+                    kind: profile.kind,
+                    is_default,
+                    endpoint_summary,
+                    model_count: profile.configured_model_count,
+                    primary_model: profile.default_model,
+                    testing,
+                    test_status: None,
+                }
+            })
+            .collect()
     }
 
     fn build_mcp_editor_draft_init(&self, cx: &Context<Self>) -> McpEditorDraftInit {
@@ -510,12 +1311,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase_one_routes_mcp_skills_and_prompts_to_nsh() {
+    fn phase_two_routes_agents_mcp_skills_and_prompts_to_nsh() {
+        assert!(section_uses_nsh(ManagementSection::Agents));
         assert!(section_uses_nsh(ManagementSection::Mcp));
         assert!(section_uses_nsh(ManagementSection::Skills));
         assert!(section_uses_nsh(ManagementSection::PromptsHooks));
 
-        assert!(!section_uses_nsh(ManagementSection::Agents));
         assert!(!section_uses_nsh(ManagementSection::Providers));
         assert!(!section_uses_nsh(ManagementSection::Advanced));
     }
