@@ -512,6 +512,8 @@ pub struct AcpRuntimeCommand {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpRuntimeSessionProbe {
     pub models: Vec<String>,
+    /// The model id the Agent reported as active on `session/new`, when any.
+    pub current_model: Option<String>,
     /// The names the Agent published for those ids, keyed by id.
     ///
     /// An id alone does not say which account a Model belongs to when one Agent
@@ -717,6 +719,7 @@ pub trait AcpClient: Send + Sync {
     ) -> VibexResult<AcpRuntimeSessionProbe> {
         Ok(AcpRuntimeSessionProbe {
             models: self.list_runtime_models(provider_profile_id).await?,
+            current_model: None,
             model_labels: BTreeMap::new(),
             modes: Vec::new(),
             reasoning_efforts: Vec::new(),

@@ -752,6 +752,53 @@ fn none_mode_ships_tracked_clean_files_without_git_and_honours_limits() {
     );
 }
 
+/// A compute job ships exactly the session's checkout: packing from a
+/// worktree with `single_root` yields that worktree alone, as the primary
+/// root, and none of the other checkouts' files.
+#[test]
+fn single_root_packs_only_the_checkout_it_is_pointed_at() {
+    let fx = fixture();
+    let snapshot_dir = fx.base.join("snapshot-single");
+    let mut options = pack_options(&fx, SnapshotGitMode::None);
+    options.single_root = true;
+    let packed = pack_workspace_snapshot(&fx.managed_wt, &snapshot_dir, &options).expect("pack");
+    assert_eq!(packed.manifest.source.roots.len(), 1);
+    let root = &packed.manifest.source.roots[0];
+    assert_eq!(root.root_id, "primary");
+    assert_eq!(root.kind, SnapshotRootKind::Primary);
+    let files = packed.manifest.root_files("primary").unwrap();
+    let paths = files
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect::<Vec<_>>();
+    assert!(paths.contains(&"wt-untracked.txt"), "{paths:?}");
+    assert!(paths.contains(&"src/a.rs"), "{paths:?}");
+    assert!(
+        !paths.contains(&"notes/todo.md"),
+        "primary's files stay home: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"hotfix.txt"),
+        "other worktrees stay home: {paths:?}"
+    );
+
+    let target = fx.base.parent().unwrap().join("single-job").join("ws");
+    let report = restore_workspace_snapshot(&snapshot_dir, &RestoreOptions::new(&target))
+        .expect("restore single root");
+    assert!(report.verified, "{:?}", report.verify_failures);
+    assert_eq!(
+        fs::read(target.join("src/a.rs")).unwrap(),
+        b"pub const A: u8 = 42;\n"
+    );
+
+    let mut with_history = pack_options(&fx, SnapshotGitMode::Head);
+    with_history.single_root = true;
+    let error = pack_workspace_snapshot(&fx.managed_wt, &fx.base.join("snapshot-x"), &with_history)
+        .expect_err("a lone worktree carries no history");
+    assert_eq!(error.code, "snapshot_selection_invalid");
+}
+
 #[test]
 fn head_mode_bundles_only_head_and_restores_the_branch() {
     let fx = fixture();

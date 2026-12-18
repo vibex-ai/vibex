@@ -249,6 +249,9 @@ async fn run_runtime_steward_hooks(
                         "draftIds": outcome.staged_draft_ids,
                     }),
                     accepted: false,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 };
                 let _ = bots.record_offer(&binding.bot_id, card);
             }

@@ -145,6 +145,10 @@ pub enum VibexUseResourceKind {
     Catalog,
     Resource,
     UiSurface,
+    /// A compute-worker job started by `vibex_remote_exec`.
+    Job,
+    /// A paired compute worker.
+    Worker,
 }
 
 impl VibexUseResourceKind {
@@ -160,6 +164,8 @@ impl VibexUseResourceKind {
             Self::Catalog => "catalog",
             Self::Resource => "resource",
             Self::UiSurface => "ui",
+            Self::Job => "job",
+            Self::Worker => "worker",
         }
     }
 
@@ -175,6 +181,8 @@ impl VibexUseResourceKind {
             "catalog" => Self::Catalog,
             "resource" => Self::Resource,
             "ui" => Self::UiSurface,
+            "job" => Self::Job,
+            "worker" => Self::Worker,
             _ => return None,
         })
     }
@@ -873,6 +881,14 @@ pub struct VibexUseCapabilitySnapshot {
     /// may invoke `vibex_forge_*` read/draft/write tools.
     #[serde(default)]
     pub forge_tools_available: bool,
+    /// Whether at least one compute worker a human enabled for agents is
+    /// connected and runs jobs. When false `vibex_remote_exec` is omitted.
+    #[serde(default)]
+    pub remote_exec_available: bool,
+    /// Whether `vibex_remote_job`/`vibex_remote_job_cancel` have anything to
+    /// act on: a worker is available or this session already started a job.
+    #[serde(default)]
+    pub remote_jobs_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -988,10 +1004,13 @@ pub enum VibexUseTool {
     ForgeListCheckAnnotations,
     ForgeTriageCiRun,
     ForgeCreateReleaseDraft,
+    RemoteExec,
+    RemoteJob,
+    RemoteJobCancel,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 76] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1065,6 +1084,9 @@ impl VibexUseTool {
         Self::ForgeListCheckAnnotations,
         Self::ForgeTriageCiRun,
         Self::ForgeCreateReleaseDraft,
+        Self::RemoteExec,
+        Self::RemoteJob,
+        Self::RemoteJobCancel,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1142,6 +1164,9 @@ impl VibexUseTool {
             Self::ForgeListCheckAnnotations => "vibex_forge_list_check_annotations",
             Self::ForgeTriageCiRun => "vibex_forge_triage_ci_run",
             Self::ForgeCreateReleaseDraft => "vibex_forge_create_release_draft",
+            Self::RemoteExec => "vibex_remote_exec",
+            Self::RemoteJob => "vibex_remote_job",
+            Self::RemoteJobCancel => "vibex_remote_job_cancel",
         }
     }
 
@@ -1247,6 +1272,7 @@ impl VibexUseTool {
                 | Self::ForgeDraftPrDescription
                 | Self::ForgeListWorkflows
                 | Self::ForgeListCheckAnnotations
+                | Self::RemoteJob
         )
     }
 
@@ -1369,6 +1395,15 @@ pub fn vibex_use_tool_definitions(
             }
             if matches!(tool, VibexUseTool::Delegate | VibexUseTool::CreateSession) {
                 return capability.can_delegate;
+            }
+            if matches!(tool, VibexUseTool::RemoteExec) {
+                return capability.remote_exec_available;
+            }
+            if matches!(
+                tool,
+                VibexUseTool::RemoteJob | VibexUseTool::RemoteJobCancel
+            ) {
+                return capability.remote_exec_available || capability.remote_jobs_available;
             }
             true
         })
@@ -1713,6 +1748,24 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         VibexUseTool::ForgeCreateReleaseDraft => {
             "Create a draft GitHub release (always draft=true for automated bots) with release notes. \
              Subject to Bot repository write policy."
+        }
+        VibexUseTool::RemoteExec => {
+            "Run a command on a paired compute worker. The session's workspace (tracked and \
+             untracked files, no .git, no ignored files) is shipped to a private directory on the \
+             worker, the command runs there with a scrubbed environment, and the directory is \
+             wiped afterwards with a receipt. A human must approve each run unless they allowed \
+             this worker for the session. Returns a jobRef at once; if the job finishes within \
+             waitMs the result is complete, otherwise poll vibex_remote_job."
+        }
+        VibexUseTool::RemoteJob => {
+            "Read the state and output of a job started by vibex_remote_exec in this session. \
+             Pass afterOffset (the previous nextOffset) to page through output; waitMs blocks \
+             until new output or a state change. A finished job includes its exit code and wipe \
+             receipt."
+        }
+        VibexUseTool::RemoteJobCancel => {
+            "Cancel a job started by vibex_remote_exec in this session: the worker kills the \
+             whole process tree, wipes the job directory and returns the wipe receipt."
         }
     }
 }
@@ -2740,6 +2793,40 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "idempotencyKey": string("Optional deterministic idempotency key.")
             },
             "required": ["repo", "tagName", "title", "notes"]
+        }),
+        VibexUseTool::RemoteExec => json!({
+            "type": "object",
+            "required": ["idempotencyKey"],
+            "properties": {
+                "idempotencyKey": { "type": "string", "maxLength": 160, "description": "Retrying with the same key and arguments returns the same job." },
+                "command": string("Shell command, run with `sh -c` (or `shell`) in cwd. Set exactly one of command and argv."),
+                "argv": { "type": "array", "items": { "type": "string" }, "maxItems": 1024, "description": "Program and arguments, run without a shell." },
+                "shell": { "type": "string", "enum": ["sh", "bash", "zsh"], "description": "Shell for command; default sh." },
+                "workerRef": string("vibex://worker/<deviceId>; default is the first enabled, connected worker."),
+                "cwd": string("Directory relative to the session workspace root; default the root."),
+                "env": { "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 64, "description": "Extra environment variables; names must be on the worker's allowlist." },
+                "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 14400000, "description": "Wall-clock limit; the process tree is killed when it passes. Default 30 minutes." },
+                "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 67108864, "description": "Output kept on the worker (the most recent bytes). Default 4 MiB." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 25000, "description": "Wait this long for the job to finish before returning." }
+            }
+        }),
+        VibexUseTool::RemoteJob => json!({
+            "type": "object",
+            "required": ["jobRef"],
+            "properties": {
+                "jobRef": string("vibex://job/<id> returned by vibex_remote_exec."),
+                "afterOffset": { "type": "integer", "minimum": 0, "description": "Return output after this byte offset (the previous nextOffset)." },
+                "maxChars": { "type": "integer", "minimum": 1, "maximum": 64000, "description": "Most output characters to return; default 16000." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 25000, "description": "Wait for new output or a state change." }
+            }
+        }),
+        VibexUseTool::RemoteJobCancel => json!({
+            "type": "object",
+            "required": ["jobRef"],
+            "properties": {
+                "jobRef": string("vibex://job/<id> returned by vibex_remote_exec."),
+                "reason": { "type": "string", "maxLength": 200, "description": "Why the job is cancelled; recorded in the audit log." }
+            }
         }),
     }
 }
@@ -4335,6 +4422,8 @@ mod tests {
             bot_tools_available: false,
             bot_home_tools_available: false,
             forge_tools_available: false,
+            remote_exec_available: false,
+            remote_jobs_available: false,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -4358,6 +4447,46 @@ mod tests {
         assert!(!names.contains(&"vibex_forge_post_comment"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
+        // No enabled compute worker: none of the remote tools is offered.
+        for tool in [
+            "vibex_remote_exec",
+            "vibex_remote_job",
+            "vibex_remote_job_cancel",
+        ] {
+            assert!(!names.contains(&tool), "{tool}");
+        }
+        let names_with = |capability: &VibexUseCapabilitySnapshot| {
+            vibex_use_tool_definitions(capability)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+        let mut worker_on = capability.clone();
+        worker_on.remote_exec_available = true;
+        let worker_names = names_with(&worker_on);
+        for tool in [
+            "vibex_remote_exec",
+            "vibex_remote_job",
+            "vibex_remote_job_cancel",
+        ] {
+            assert!(worker_names.iter().any(|name| name == tool), "{tool}");
+        }
+        // A session with jobs keeps reading and cancelling them while its
+        // worker is away, but cannot start a new one.
+        let mut jobs_only = capability.clone();
+        jobs_only.remote_jobs_available = true;
+        let job_names = names_with(&jobs_only);
+        assert!(!job_names.iter().any(|name| name == "vibex_remote_exec"));
+        assert!(job_names.iter().any(|name| name == "vibex_remote_job"));
+        assert!(
+            job_names
+                .iter()
+                .any(|name| name == "vibex_remote_job_cancel")
+        );
+        // Only reading a job is read-only; starting and cancelling one are not.
+        assert!(VibexUseTool::RemoteJob.is_read_only());
+        assert!(!VibexUseTool::RemoteExec.is_read_only());
+        assert!(!VibexUseTool::RemoteJobCancel.is_read_only());
 
         // Side-topic or group Bot sessions have `bot_tools_available = true`
         // but `bot_home_tools_available = false`: direct-topic management tools

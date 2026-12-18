@@ -48,7 +48,8 @@ RelayPlaintextEnvelope { room_id, session_id, sender_peer_id, recipient_peer_id,
 RelayHeartbeat { room_id, peer_id, connection_id, sequence, sent_at_ms }
 RelayHeartbeatAck { room_id, peer_id, connection_id, sequence,
   acknowledged_at_ms }
-RelayError { code, message, correlation_id, retryable, created_at_ms }
+RelayError { code, message, correlation_id, retryable, created_at_ms,
+  retry_after_ms?, banned_until_ms? }
 RelayControlMessage =
   hello | ready | encrypted | heartbeat | heartbeat_ack | error
 ```
@@ -263,6 +264,58 @@ RelayBridgeMessage {
 - Wildcard non-credentialed CORS (`*`, `GET, POST, OPTIONS`) applies to Relay
   routes because the Relay carries only E2EE payloads and uses no cookies or
   ambient credentials.
+- Address violations and the penalty box (`ip_penalty_threshold` violations
+  within `ip_penalty_window_ms` → escalating ban):
+  - A WebSocket connection's violations (refused frames, invalid frames,
+    per-address bandwidth or daily limits) count against its address at most
+    once per second (`CONNECTION_VIOLATION_INTERVAL_MS`), shared by the
+    connection's reader and writer. HTTP bridge requests are not
+    deduplicated.
+  - Running out of a room's daily allowance
+    (`max_traffic_bytes_per_room_per_day`) is never an address violation: the
+    allowance is spent by every peer in the room, and counting each refused
+    retry turned one used-up allowance into a ban for the whole network. An
+    address's own daily allowance (`max_traffic_bytes_per_ip_per_day`) still
+    counts.
+  - A frame refused on its route (the receiver's queue is full, or a room or
+    route bandwidth limit) counts against the **sender's** connection, never
+    the receiver's address: otherwise a sender could flood a room and get an
+    innocent receiver's network banned. The slow receiver keeps
+    connection-level handling only: frames to it are refused once its queue
+    (`max_queue_bytes_per_connection`, 128 frames) is full, and a socket that
+    cannot take a write for 15 s is closed. (Bytes the Relay does deliver
+    still count towards the receiving address's own per-address token bucket,
+    when one is configured.)
+- Refused frames are reported to the sender:
+  - PC → device: the frame is dropped and, if the PC's registration `Hello`
+    advertised `sender_feedback_v1` (`RELAY_CAPABILITY_SENDER_FEEDBACK_V1`),
+    the Relay sends it a peer message from that device carrying
+    `Error { code: queue_limit | bandwidth_limit, retryable: true,
+    retry_after_ms }`, at most once per second per connection
+    (`SENDER_FEEDBACK_INTERVAL_MS`). The PC connection stays open. PCs that
+    do not advertise the capability get no notice (as before): desktops
+    before 0.1.14 answered any peer `Error` with an `InvalidFrame` error to
+    that device, and a device ends its session on any `Error` frame.
+  - Device → PC: unchanged, the device gets the `Error` (now with
+    `retry_after_ms`) and its connection is closed.
+  - `retry_after_ms` is the time left in the bandwidth window, the time for
+    the room or address token bucket to refill the frame, or 1 s for a full
+    queue, capped at 60 s.
+- Ban and daily-allowance refusals carry retry hints. HTTP 429 responses send
+  `Retry-After` (whole seconds, rounded up) and the JSON body's
+  `retryAfterMs`; bans also send `bannedUntilMs` (Relay clock). A WebSocket
+  `Error` frame (for example a room over its daily allowance refused at
+  hello, after the 101) carries the same body fields. Daily allowances reset
+  at 00:00 UTC, so `retryAfterMs` there is the time to the next UTC day. Both
+  fields are optional: older Relays omit them and older clients ignore them.
+  HTTP bridge bandwidth/queue 429s and per-address connection-attempt and
+  room-creation 429s also carry `retryAfterMs` + `Retry-After` (bucket
+  refill, 1 s, or the rest of the rate window). A room's daily-allowance
+  refusal is logged at `warn` once, when the allowance runs out, and at
+  `debug` for each retry after that.
+- Clients treat a zero wait (`retryAfterMs: 0`, or a `bannedUntilMs` that is
+  not in the future by their own clock) as no hint and fall back to
+  `Retry-After`, then their own defaults.
 
 ### 4. Validation & Error Matrix
 
@@ -316,6 +369,13 @@ RelayBridgeMessage {
   cleanup tests.
 - Zero-knowledge regression proving forwarded command JSON and structured
   errors do not contain business payload plaintext.
+- Violation and feedback policy:
+  `room_daily_allowance_refusals_are_not_address_violations`,
+  `ban_and_daily_allowance_429s_carry_retry_hints`,
+  `refused_pc_frames_are_reported_and_counted_at_most_once_per_second`
+  (one notice and one violation per connection per second; no notice without
+  `sender_feedback_v1`), `queue_overflow_never_charges_the_receiver_address`,
+  and `interval_gate_lets_one_event_through_per_interval`.
 
 ### 7. Wrong vs Correct
 
@@ -453,17 +513,21 @@ RelayClientStatus {
 - A Relay refusal at one of its limits is not a dropped link. The PC client
   classifies it with `RelayError::refusal`, both when the WebSocket upgrade is
   refused and when an `Error` frame arrives after the upgrade (a room over its
-  daily allowance is refused at hello, after a successful 101). Every refused
-  room hello also counts as a violation charged to the desktop's address, so
-  fast retries are what turn one limit hit into an address ban:
+  daily allowance is refused at hello, after a successful 101). Older Relays
+  also count every refused room hello as a violation charged to the
+  desktop's address, so fast retries are what turn one limit hit into an
+  address ban. The wait is the body's `retryAfterMs` (else the time to
+  `bannedUntilMs`) when sent, then `Retry-After`, then the defaults below,
+  capped at 24 h:
   - `NetworkBlocked` (429 `rate_limit`, "client address is temporarily
-    banned…"): wait `Retry-After` when sent, otherwise 10 min, then ×6 per
+    banned…"): the Relay's hint when sent, otherwise 10 min, then ×6 per
     repeat, capped at 1 h. Attempts against a banned address cost no
     violation, so the cap keeps the desktop from staying offline long after a
     short ban lifts. Status: `retrying` with `last_error_code =
     relay_network_blocked`.
   - `DailyAllowanceExhausted` (`bandwidth_limit`, room or address daily
-    traffic): wait until 00:00 UTC. Status code
+    traffic): the Relay's hint when sent, otherwise wait until 00:00 UTC.
+    Status code
     `relay_daily_allowance_exhausted`.
   - `Limited` (other rate, bandwidth, queue or connection limits): ordinary
     backoff, but never sooner than 60 s, and never the 1 s reconnect a link
@@ -476,6 +540,94 @@ RelayClientStatus {
     method's `error_code`. The desktop shows "Blocked by the Relay" / "Daily
     limit reached", and `wait_for_relay_connected` returns the code at once
     instead of timing out.
+- The PC registration `Hello` advertises `sender_feedback_v1`. The Relay's
+  refused-frame notice arrives as a peer `Error` from the device
+  (`queue_limit` / `bandwidth_limit` / `rate_limit`). The refused frame was
+  dropped, and the device opens encrypted frames strictly in counter order,
+  so that session can carry no further frame and will never acknowledge the
+  lost one. The desktop therefore ends every session it holds with that
+  peer and sends the device a plaintext peer `Error`
+  (`relay_frame_out_of_order`, retryable); the device ends its side on any
+  `Error` and reconnects with a fresh session, counter space and flow
+  window, and catches up. A `bandwidth_limit` notice also holds the shared
+  bucket (below) for its `retry_after_ms` (1 s when absent, clamped to
+  100 ms–60 s, the Relay's own cap), because the room and address budgets
+  it counts are shared by every peer.
+- **Relay writer pacing** (`crates/desktop-runtime/src/relay_pacer.rs`). The
+  Relay gives a sender no backpressure: a frame it cannot queue or afford is
+  dropped and charged to the desktop's address, and a dropped encrypted frame
+  also breaks the device's strict counter order. Every encrypted frame for a
+  Relay peer therefore waits unsealed in that peer's lanes and is sealed only
+  when three gates let it go, so frame counters always leave in order:
+  - *Token bucket* from `/api/info.limits` (read at each connect, with
+    `phoneLivePreview`): rate = 0.75 × min(`sustainedBytesPerSecPerRoom`,
+    `sustainedBytesPerSecPerIp`), burst = 0.5 × min(`burstBytesPerRoom`,
+    `burstBytesPerIp`, `maxQueueBytesPerConnection`). Official Relay:
+    384 KiB/s and 3 MiB. Not advertised (older or self-hosted Relay, or
+    `/api/info` unreachable): 256 KiB/s and 2 MiB (never deeper than half the
+    advertised queue). Zero means "not configured". One bucket is shared by
+    every Relay connection in the process that reaches the same Relay URL,
+    because the room and address limits count all of them. Heartbeats, pongs
+    and plaintext replies are charged to it but never wait, and neither do
+    lane-1 (control) frames. A frame larger than the bucket goes when the
+    bucket is full and leaves a debt.
+  - *Flow window* per peer that advertised `flow_ack_v1` in its Relay hello:
+    unacknowledged bytes ≤ 0.5 × `maxQueueBytesPerConnection` (3 MiB
+    official, 2 MiB when unknown) and unacknowledged frames ≤ 64 (half the
+    Relay's 128-frame queue). A frame larger than the window goes alone.
+    `RemoteControlMessageV2::FlowAck { receivedCounter }` releases every frame
+    up to that Relay frame counter; it is consumed by the writer and never
+    reaches the gateway. Lane-1 (control) frames count toward the window but
+    never wait for it, so a pong or `Close` always goes out. A window that
+    stays full for 60 s with nothing acknowledged (a frame lost without a
+    notice, as an older Relay drops silently) resets the peer's sessions the
+    same way a refusal notice does; the writer wakes at that deadline rather
+    than waiting without end. A peer that did not advertise `flow_ack_v1`
+    has no window and gets its own bucket at 0.5× the shared rate and depth.
+  - *Priority lanes* per peer: (1) control (pong, close, subscribe/attach
+    answers), (2) responses to requests whose `RemoteRpcRequestV2::is_priority`
+    was true (and the desktop's device RPC requests, and unrecorded
+    responses), (3) live events (`agent_session`, `runtime`,
+    `agent_notification`, other non-invalidation channels) and
+    `ResyncRequired`, (4) other RPC responses and binary streams, (5)
+    projection invalidations (`sidebar`, `file`, `git`, `provider`, `device`,
+    `scheduled`, `automation`). The most urgent lane goes first; peers on the
+    same lane take turns.
+  - Under pressure nothing is dropped without the device being told. Past
+    256 frames or 2 MiB (above `REMOTE_REPLAY_MAX_ITEMS`, 128, so a whole
+    event replay never trips it; a compile-time assertion next to
+    `LIVE_COLLAPSE_FRAMES` keeps it above), lane 3 collapses in one linear pass:
+    `agent_session` events into one marker event per session (channel
+    `agent_session`, the outer `sequence` of the last event it replaces,
+    payload `{"relayBehind": RemoteRelayBehindV1 { sessionId, afterSequence,
+    skippedEvents }}`); `ResyncRequired` to the latest per domain;
+    `agent_notification` to the newest 16; any other channel (`runtime`,
+    `terminal`, ...) to its latest event, without payload when it stands for
+    more than one (a payload-less live event reads as a lag on that domain,
+    which the device answers by refetching it). If the markers alone would
+    still be over half the threshold, they fold into one marker naming no
+    session (a full timeline refetch). The device's cursor sees each gap and
+    does what it does on any gap (`Lagged`, refetch); a marker's payload only
+    names the session and where to catch up from. Past 32 frames or
+    256 KiB, lane 5 collapses each run of events on one channel to its
+    latest, without payload when it stands for more than one; `sidebar`
+    keeps the latest catalogue revision with `overflow: true`; a `device`
+    rename (`RemoteRuntimeRenamed` / `RemoteDeviceRenamed`) is kept with its
+    payload and ends the run before it, so no gap lands on it (only if the
+    lane is still over half its threshold are renames folded too). Each lane
+    collapses next only once it is twice what its last collapse left (and
+    never below its threshold), so collapsing is amortised constant work per
+    event. Control and responses never collapse.
+  - Bulk traffic has its own channel: the gateway sends a Relay session's
+    background RPC responses (requests that are not `is_priority`) and
+    binary streams on the channel the desktop set with
+    `RelayAttachmentTasks::set_bulk_outbound`. The desktop's forwarder
+    always reads the session outbound (interactive responses, events,
+    keepalives, `Close`), and reads the bulk channel only while the peer's
+    queued bulk frames weigh under 4 MiB, counting each one before handing
+    it on. Past that, the bulk producers wait on their channel (a background
+    RPC keeps its pending slot meanwhile); nothing urgent ever waits behind
+    bulk traffic.
 - Client transports map the same refusals to `relay_network_blocked` /
   `relay_daily_allowance_exhausted`, and every other limit to "the Relay
   rejected the connection at one of its limits". The copy never says
@@ -550,6 +702,37 @@ RelayClientStatus {
   `refusal_message_names_the_jittered_delay`,
   `relay_refusals_are_classified_for_retry` (core), and
   `relay_limit_errors_name_the_relay_and_recognise_bans` (client).
+- Refusal hint tests: `relay_error_retry_hints_round_trip_and_stay_optional`
+  (core), `refusal_body_hints_are_read_and_bounded`,
+  `relay_ban_body_hint_sets_the_wait`,
+  `relay_ban_past_body_hint_falls_back_to_retry_after`, and
+  `relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback`.
+- Pacer tests (`relay_pacer`): `pacing_comes_from_the_relay_limits_with_conservative_fallbacks`,
+  `bucket_holds_the_rate_and_lets_an_oversized_frame_go_alone`,
+  `window_blocks_at_its_byte_and_frame_limits_and_resumes_on_ack`,
+  `control_frames_never_wait_for_the_window_or_a_bucket`,
+  `a_window_full_with_nothing_acknowledged_stalls`,
+  `a_bandwidth_notice_holds_the_shared_bucket`,
+  `a_peer_without_acknowledgements_runs_at_half_rate`,
+  `lanes_release_control_then_interactive_then_live_then_background`,
+  `background_invalidations_collapse_to_one_per_channel`,
+  `background_collapse_keeps_device_rename_payloads`,
+  `live_events_collapse_into_per_session_behind_markers`,
+  `a_live_flood_on_any_channel_stays_bounded_and_collapses_in_linear_time`,
+  `live_events_for_too_many_sessions_fold_into_one_domain_marker`,
+  `intake_waits_while_bulk_frames_back_up`, and
+  `a_slow_device_never_overflows_the_relay_queue` (a minute of simulated
+  traffic at the official limits: no queue or bandwidth violation).
+- Writer tests (`relay`): `paced_writer_never_overflows_a_slow_devices_relay_queue`
+  (the real writer loop against a stand-in Relay enforcing a per-device queue
+  in front of a slow, acknowledging device: no refused frame, every frame in
+  order), `without_acknowledgements_a_slower_device_can_still_overflow`
+  (the same device without `flow_ack_v1`),
+  `sender_feedback_resets_only_the_refused_peers_session`, and
+  `bulk_backlog_never_holds_back_the_session_outbound`. Gateway:
+  `relay_rpc_executes_asynchronously_without_blocking_device_rpc_and_enforces_slots`
+  (with a bulk outbound set, background responses go there and interactive
+  ones stay on the session outbound).
 
 ### 7. Wrong vs Correct
 

@@ -157,12 +157,14 @@ const GIT_HISTORY_PAGE: u32 = 40;
 
 /// Where the per-session composer drafts are kept.
 const DRAFTS_KEY: &str = "vibex.mobile.drafts.v1";
-/// Where the newest transcript window of the last few sessions is kept.
-const TIMELINE_CACHE_KEY: &str = "vibex.mobile.timeline.v1";
+/// Where the newest transcript window of the last few sessions was kept
+/// before the per-runtime file cache (`remote_cache`) replaced it. It is
+/// removed on start, which also gives its share of the storage quota back.
+const LEGACY_TIMELINE_CACHE_KEY: &str = "vibex.mobile.timeline.v1";
 /// Where the sessions the reader pinned are kept.
 const PINS_KEY: &str = "vibex.mobile.pins.v1";
-/// At most this many conversations are cached on disk.
-const TIMELINE_CACHE_SESSIONS: usize = 12;
+/// How long the open transcript's live growth waits before it is kept on disk.
+const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
 
 /// Maximum sessions kept warm in memory across session switches.
 const SESSION_MEMORY_CACHE_LIMIT: usize = 24;
@@ -816,6 +818,22 @@ pub struct SessionService {
     /// Last persisted disk-cache fingerprint `(last_seq, len, has_older)` per
     /// cache key so unchanged incremental syncs avoid redundant disk writes.
     disk_timeline_fingerprints: Rc<RefCell<BTreeMap<String, TimelineCacheFingerprint>>>,
+    /// What this phone keeps of the runtime between runs: the committed
+    /// catalogue and recent transcript windows. `None` when the app keeps no
+    /// files (tests).
+    remote_cache: Option<Arc<crate::remote_cache::RemoteCache>>,
+    /// The Bot overview was asked for at least once this run. A catalogue
+    /// restored from disk can sync without a change that would ask for it.
+    bots_overview_requested: Rc<Cell<bool>>,
+    /// The handshake replayed the open transcript (`event_replay_v1`) instead
+    /// of this phone reading it, so a timeline resync from that handshake is
+    /// a replay the runtime could not answer, not one a read already covered.
+    connect_replayed_timeline: Rc<Cell<bool>>,
+    /// The open session came from the kept catalogue on a cold start and has
+    /// not read its per-open metadata (the desktop draft) yet.
+    opened_from_cache: Rc<Cell<bool>>,
+    /// A save of the open transcript's live growth is waiting.
+    live_timeline_save_scheduled: Rc<Cell<bool>>,
     /// The composer draft of each session this phone has seen.
     drafts: Rc<RefCell<BTreeMap<String, String>>>,
     attachment_drafts: Rc<RefCell<BTreeMap<String, Vec<AttachmentItem>>>>,
@@ -947,6 +965,7 @@ impl SessionService {
         )?;
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         crate::phone_control::attach_transport(Arc::clone(service.web.transport()));
+        service.restore_persisted_catalog();
         service.start_connection();
         service.start_draft_saver();
         service.start_screen_policy();
@@ -977,6 +996,10 @@ impl SessionService {
         let runtime_prefs = RuntimePreferences::load_for_host(&host_id);
         let sidebar_collapsed = sidebar::LocalSidebarCollapseState::load_for_host(&host_id);
         let sidebar_session_sort = sidebar::load_sidebar_session_sort_for_host(&host_id);
+        let remote_cache = crate::remote_cache::RemoteCache::for_host(&host_id).map(Arc::new);
+        if remote_cache.is_some() {
+            Storage::remove_item(LEGACY_TIMELINE_CACHE_KEY);
+        }
         let workspace_records = signal(Vec::new());
         let session_records = signal(Vec::new());
         let unread = signal(Vec::new());
@@ -1213,6 +1236,11 @@ impl SessionService {
             git_branches_stale: Rc::new(Cell::new(true)),
             git_history_stale: Rc::new(Cell::new(true)),
             disk_timeline_fingerprints: Rc::new(RefCell::new(BTreeMap::new())),
+            remote_cache,
+            bots_overview_requested: Rc::new(Cell::new(false)),
+            connect_replayed_timeline: Rc::new(Cell::new(false)),
+            opened_from_cache: Rc::new(Cell::new(false)),
+            live_timeline_save_scheduled: Rc::new(Cell::new(false)),
             drafts: Rc::new(RefCell::new(load_drafts())),
             attachment_drafts: Rc::new(RefCell::new(BTreeMap::new())),
             drafts_snapshot: Rc::new(RefCell::new(String::new())),
@@ -2604,6 +2632,13 @@ impl SessionService {
             }
             self.probe_now.set(false);
             self.connection.set(ConnectionState::Connecting);
+            // Name where the open transcript stopped, so a runtime that
+            // replays (`event_replay_v1`) sends what it missed with the
+            // handshake instead of answering with a resync.
+            let replay_cursor = self.timeline_replay_cursor();
+            self.web
+                .transport()
+                .set_replay_timelines(replay_cursor.iter().cloned().collect());
             // The transport's operations reuse a selected route; only
             // `connect` opens one. Without it the first session list asks for a
             // route that was never selected and comes back
@@ -2650,9 +2685,13 @@ impl SessionService {
                     (self.on_runtime_renamed)(name);
                 }
             }
+            // The position was for this handshake only; a reconnect the
+            // transport makes on its own resyncs as before.
+            self.web.transport().set_replay_timelines(Vec::new());
             let connect_failure = match &connected {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => {
+                    self.forget_kept_runtime_if_revoked();
                     self.connection.set(ConnectionState::Offline);
                     self.connection_error.set(Some(error_text(error)));
                     Some(crate::refresh_policy::reconnect_directive(
@@ -2711,9 +2750,16 @@ impl SessionService {
             let had_active = self.active.get_untracked();
             let is_reconnect = self.workspace_records.with_untracked(|w| !w.is_empty());
             let mut kicked_active_reload = false;
+            // The handshake already replayed the open transcript: no read.
+            let replayed = self.web.supports_event_replay()
+                && replay_cursor.as_ref().is_some_and(|cursor| {
+                    had_active.as_deref() == Some(cursor.session_id.as_str())
+                });
+            self.connect_replayed_timeline.set(replayed);
             if let Some(active) = had_active.as_deref() {
                 self.mark_caches_stale_after_reconnect();
-                if !self.has_pending_unknown_session_create(active)
+                if !replayed
+                    && !self.has_pending_unknown_session_create(active)
                     && let Ok(session_id) = VibexSessionId::parse(active)
                 {
                     // Start catching up the open conversation in parallel with
@@ -2814,10 +2860,23 @@ impl SessionService {
                 // Narrow the handshake's all-sessions subscription to what is
                 // on screen.
                 self.sync_live_subscription();
+                // A session opened from the kept catalogue reads the metadata
+                // an ordinary open would have, and clears its unread flag.
+                if self.opened_from_cache.replace(false)
+                    && let Some(active) = self.active.get_untracked()
+                    && let Ok(session_id) = VibexSessionId::parse(&active)
+                {
+                    self.mark_read(&active);
+                    self.refresh_composer_draft(&session_id);
+                    if !self.is_bot_session(&active) {
+                        self.refresh_token_usage(&session_id);
+                    }
+                }
                 // On reconnect, incrementally catch up the open session if it
                 // remained active across the disconnect and was not already
                 // queued above.
                 if !kicked_active_reload
+                    && !replayed
                     && let Some(active) = had_active
                     && self.active.get_untracked().as_deref() == Some(active.as_str())
                     && !self.has_pending_unknown_session_create(&active)
@@ -3213,9 +3272,13 @@ impl SessionService {
                 }
                 if let Some(token) = catalog_commit {
                     self.backend.commit_session_catalog(token);
+                    self.persist_catalog();
                 }
                 self.note_catalog_read_succeeded();
-                if refresh_bots {
+                // A catalogue restored from disk can sync without a change
+                // that names the Bots, so the first pass of a run asks anyway.
+                let first_overview = !self.bots_overview_requested.replace(true);
+                if refresh_bots || first_overview {
                     self.bots.refresh_overview(self.active.get_untracked());
                 }
                 let was_online = self.connection.get_untracked() == ConnectionState::Online;
@@ -3241,6 +3304,141 @@ impl SessionService {
                 Err(None)
             }
         }
+    }
+
+    /// Keeps the open transcript's live growth on disk, at most every few
+    /// seconds, so a force-quit does not replay (or re-read) it all again.
+    /// A window with a gap is not kept: its reload will write it whole.
+    fn schedule_live_timeline_save(&self) {
+        if self.remote_cache.is_none() || self.live_timeline_save_scheduled.replace(true) {
+            return;
+        }
+        let service = self.clone();
+        spawn(async move {
+            timer(LIVE_TIMELINE_SAVE_DELAY).await;
+            service.live_timeline_save_scheduled.set(false);
+            if !service.alive.get() || service.model.borrow().needs_authoritative_refetch {
+                return;
+            }
+            if let Some(active) = service.active.get_untracked()
+                && let Ok(session_id) = VibexSessionId::parse(active)
+            {
+                service.save_cached_timeline(&session_id, service.has_older.get_untracked());
+            }
+        });
+    }
+
+    /// A runtime that revoked this phone will not take it back: what the
+    /// phone kept of its sessions (plaintext) goes.
+    fn forget_kept_runtime_if_revoked(&self) {
+        if self.web.transport().state().state == vibex_remote_client::RemoteConnectionState::Revoked
+            && let Some(cache) = self.remote_cache.as_ref()
+        {
+            cache.remove_all();
+        }
+    }
+
+    /// Keeps the committed catalogue for the next cold start, with the
+    /// workspace list and sidebar organisation installed beside it. Called
+    /// only after a commit: the revision on disk never runs ahead of what this
+    /// phone installed.
+    fn persist_catalog(&self) {
+        let Some(cache) = self.remote_cache.as_ref() else {
+            return;
+        };
+        let Some(catalog) = self.backend.committed_session_catalog() else {
+            return;
+        };
+        let persisted = crate::remote_cache::PersistedCatalog::new(
+            catalog,
+            self.workspace_records.get_untracked(),
+            self.sidebar_snapshot.borrow().clone(),
+        );
+        if let Err(error) = cache.save_catalog(&persisted) {
+            log::warn!("the session catalogue could not be kept: {error}");
+        }
+    }
+
+    /// Renders the catalogue kept from the last run before the runtime
+    /// answers, and seeds the backend with its revision, so the first sync is
+    /// a delta. The first session opens from its kept transcript window; the
+    /// connection loop catches it up like a reconnect would.
+    fn restore_persisted_catalog(&self) -> bool {
+        let Some(persisted) = self
+            .remote_cache
+            .as_ref()
+            .and_then(|cache| cache.load_catalog())
+        else {
+            return false;
+        };
+        let sessions = persisted.catalog.sessions.clone();
+        self.backend.seed_session_catalog(persisted.catalog);
+        self.workspaces_stale.set(false);
+        self.workspace_records.set(persisted.workspaces.clone());
+        self.apply_sidebar(persisted.sidebar);
+        self.sessions.set(
+            sessions
+                .iter()
+                .map(|session| summary(session, &persisted.workspaces))
+                .collect(),
+        );
+        *self.session_states.borrow_mut() = sessions
+            .iter()
+            .map(|session| (session.id.as_str().to_owned(), session.state))
+            .collect();
+        self.session_records.set(sessions.clone());
+        self.bots.sync_sessions_and_unread();
+        let excluded = self.bots.excluded_ids().get_untracked();
+        if self.active.get_untracked().is_none()
+            && let Some(first) = sessions
+                .iter()
+                .find(|session| !excluded.is_bot_session(session))
+        {
+            self.open_from_cache(first.id.as_str());
+        }
+        true
+    }
+
+    /// Opens a session from what this phone holds, reading nothing: the
+    /// connection loop catches it up (or has it replayed) once connected.
+    fn open_from_cache(&self, id: &str) {
+        self.open_session_marking(id, false, false);
+        let Ok(session_id) = VibexSessionId::parse(id) else {
+            return;
+        };
+        if self.active.get_untracked().as_deref() != Some(id) || self.is_terminal_session(id) {
+            return;
+        }
+        let restored = self.restore_cached_session(&session_id);
+        self.conversation
+            .set(if self.model.borrow().items.is_empty() {
+                ConversationState::Loading
+            } else {
+                ConversationState::Ready
+            });
+        if !restored {
+            self.publish();
+        }
+        self.opened_from_cache.set(true);
+    }
+
+    /// Where the open transcript continues from, for a handshake to replay
+    /// (`event_replay_v1`). Only a settled window qualifies: one with a turn
+    /// in flight is re-read from its turn boundary, which a replay of what
+    /// came after its last row cannot do.
+    fn timeline_replay_cursor(&self) -> Option<vibex_core::RemoteAgentTimelineCursor> {
+        let active = self.active.get_untracked()?;
+        if self.has_pending_unknown_session_create(&active) || self.is_terminal_session(&active) {
+            return None;
+        }
+        let session_id = VibexSessionId::parse(active).ok()?;
+        let plan = self.timeline_resume_plan_for_active(&session_id)?;
+        plan.verify_first
+            .is_none()
+            .then_some(vibex_core::RemoteAgentTimelineCursor {
+                session_id,
+                after_sequence: plan.after_sequence,
+            })
     }
 
     /// Reads the catalogue from a runtime with `catalog_delta_v1`.
@@ -3552,12 +3750,16 @@ impl SessionService {
                     } else {
                         let was_flagged = model.needs_authoritative_refetch;
                         let changed = model.apply_live(live);
+                        let gapless = !model.needs_authoritative_refetch;
                         if !was_flagged && model.needs_authoritative_refetch {
                             self.active_has_live_gap.set(true);
                         }
                         drop(model);
                         if changed {
                             self.publish();
+                            if gapless {
+                                self.schedule_live_timeline_save();
+                            }
                         }
                     }
                 } else {
@@ -3658,6 +3860,11 @@ impl SessionService {
                 self.session_cache
                     .borrow_mut()
                     .retain(|id, _| !ids.contains(id));
+                if let Some(cache) = self.remote_cache.as_ref() {
+                    for id in &ids {
+                        cache.remove_timeline(id);
+                    }
+                }
                 self.drafts.borrow_mut().retain(|id, _| !ids.contains(id));
                 self.synced_desktop_drafts
                     .borrow_mut()
@@ -3683,7 +3890,13 @@ impl SessionService {
                 observed_live,
                 ..
             } => {
-                let covered = !observed_live && self.connect_resync_covered.get();
+                // A timeline resync from a handshake that replayed the open
+                // transcript is the runtime saying it could not: nothing
+                // read it, so it is not covered.
+                let timeline_replay_refused = self.connect_replayed_timeline.get()
+                    && (stream == vibex_backend::BackendEventStream::Timeline || refetch.timeline);
+                let covered =
+                    !observed_live && self.connect_resync_covered.get() && !timeline_replay_refused;
                 self.lag_plan.borrow_mut().absorb(stream, &refetch, covered);
                 self.schedule_lag_flush();
             }
@@ -4066,6 +4279,12 @@ impl SessionService {
     }
 
     fn open_session(&self, id: &str, fetch_from_backend: bool) {
+        self.open_session_marking(id, fetch_from_backend, true);
+    }
+
+    /// `mark_read: false` leaves the unread flag for later: clearing it is a
+    /// sidebar mutation, which a cold start cannot send before it connects.
+    fn open_session_marking(&self, id: &str, fetch_from_backend: bool, mark_read: bool) {
         let Ok(session_id) = VibexSessionId::parse(id) else {
             self.fail(&BackendError::failed(
                 "session_id_invalid",
@@ -4073,7 +4292,9 @@ impl SessionService {
             ));
             return;
         };
-        self.mark_read(id);
+        if mark_read {
+            self.mark_read(id);
+        }
         // Each session owns its draft; switching saves the one being left
         // behind and brings back what the new one had.
         let previous = self.active.get_untracked();
@@ -7142,6 +7363,12 @@ impl SessionService {
             .map(|session| session.id.as_str())
             .collect::<BTreeSet<_>>();
         cache.retain(|id, _| live_ids.contains(id.as_str()));
+        // The kept windows follow the same listing: a session deleted while
+        // this phone was away leaves no transcript on disk.
+        if let Some(disk) = self.remote_cache.as_ref() {
+            let active = self.active.get_untracked();
+            disk.retain_timelines(|id| live_ids.contains(id) || active.as_deref() == Some(id));
+        }
         for session in sessions {
             if let Some(entry) = cache.get_mut(session.id.as_str()) {
                 let is_live = matches!(
@@ -7310,7 +7537,11 @@ impl SessionService {
     }
 
     fn load_cached_timeline(&self, session_id: &VibexSessionId) {
-        let Some(cached) = load_timeline_cache().remove(&self.cache_key(session_id)) else {
+        let Some(cached) = self
+            .remote_cache
+            .as_ref()
+            .and_then(|cache| cache.load_timeline::<CachedTimeline>(session_id.as_str()))
+        else {
             return;
         };
         if let Some(last_seq) = cached.items.last().map(|item| item.sequence) {
@@ -7346,40 +7577,28 @@ impl SessionService {
         if self.disk_timeline_fingerprints.borrow().get(&key).copied() == Some(fingerprint) {
             return;
         }
-        let mut cache = load_timeline_cache();
-        cache.insert(
-            key.clone(),
-            CachedTimeline {
+        let Some(cache) = self.remote_cache.as_ref() else {
+            return;
+        };
+        let saved = cache.save_timeline(
+            session_id.as_str(),
+            &CachedTimeline {
                 saved_at_ms: unix_timestamp_ms(),
                 has_older,
                 leading_turn_start,
                 items,
             },
         );
-        let keys = cache
-            .iter()
-            .map(|(key, entry)| (key.clone(), entry.saved_at_ms))
-            .collect::<Vec<_>>();
-        let mut sorted = keys;
-        sorted.sort_by_key(|(_, saved_at)| *saved_at);
-        while cache.len() > TIMELINE_CACHE_SESSIONS {
-            if let Some((oldest, _)) = sorted.first()
-                && let Some(removed) = cache.remove(oldest)
-            {
-                let _ = removed;
-                self.disk_timeline_fingerprints.borrow_mut().remove(oldest);
-                sorted.remove(0);
-            } else {
-                break;
+        let Ok(evicted) = saved else {
+            return;
+        };
+        let mut fingerprints = self.disk_timeline_fingerprints.borrow_mut();
+        for evicted in evicted {
+            if let Ok(evicted) = VibexSessionId::parse(evicted) {
+                fingerprints.remove(&self.cache_key(&evicted));
             }
         }
-        if let Ok(text) = serde_json::to_string(&cache)
-            && Storage::set_item(TIMELINE_CACHE_KEY, text).is_ok()
-        {
-            self.disk_timeline_fingerprints
-                .borrow_mut()
-                .insert(key, fingerprint);
-        }
+        fingerprints.insert(key, fingerprint);
     }
 
     /// Reads the session's live token counters when the display toggle is on.
@@ -17110,13 +17329,6 @@ fn queued_views(
         .collect()
 }
 
-/// The cached transcript windows kept on this phone.
-fn load_timeline_cache() -> BTreeMap<String, CachedTimeline> {
-    Storage::get_item(TIMELINE_CACHE_KEY)
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
 /// The per-session composer drafts kept on this phone.
 fn swap_attachment_draft(
     drafts: &mut BTreeMap<String, Vec<AttachmentItem>>,
@@ -17960,6 +18172,9 @@ fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) 
             "已更新 {name} 的形象",
         )
         .replace("{name}", bot_name),
+        vibex_core::BotTimelineEventKind::ContextReset => {
+            copy::text("Context reset", "上下文已重置", "上下文已重設").to_string()
+        }
     }
 }
 
@@ -24631,6 +24846,11 @@ mod background_send_reconciliation_tests {
         catalog_sync_calls: usize,
         catalog_forced: usize,
         catalog_commits: Vec<u64>,
+        /// The rows of the last scripted sync, committed under its token.
+        catalog_last_synced: Vec<AgentSession>,
+        catalog_committed: Option<vibex_backend::SessionCatalogSnapshot>,
+        catalog_seeded: Option<vibex_backend::SessionCatalogSnapshot>,
+        fetch_calls: usize,
     }
 
     #[derive(Clone)]
@@ -24669,13 +24889,29 @@ mod background_send_reconciliation_tests {
                 if guard.catalog_syncs.is_empty() {
                     Err(BackendError::offline("test_offline", "no scripted sync"))
                 } else {
-                    Ok(guard.catalog_syncs.remove(0))
+                    let sync = guard.catalog_syncs.remove(0);
+                    guard.catalog_last_synced = sync.sessions.clone();
+                    Ok(sync)
                 }
             })
         }
 
         fn commit_session_catalog(&self, token: u64) {
-            self.state.lock().unwrap().catalog_commits.push(token);
+            let mut guard = self.state.lock().unwrap();
+            guard.catalog_commits.push(token);
+            guard.catalog_committed = Some(vibex_backend::SessionCatalogSnapshot {
+                catalog_epoch: 1,
+                revision: token,
+                sessions: guard.catalog_last_synced.clone(),
+            });
+        }
+
+        fn committed_session_catalog(&self) -> Option<vibex_backend::SessionCatalogSnapshot> {
+            self.state.lock().unwrap().catalog_committed.clone()
+        }
+
+        fn seed_session_catalog(&self, snapshot: vibex_backend::SessionCatalogSnapshot) {
+            self.state.lock().unwrap().catalog_seeded = Some(snapshot);
         }
 
         fn list_sessions(&self, _include_archived: bool) -> BackendFuture<'_, Vec<AgentSession>> {
@@ -24741,6 +24977,7 @@ mod background_send_reconciliation_tests {
             let state = self.state.clone();
             Box::pin(async move {
                 let mut guard = state.lock().unwrap();
+                guard.fetch_calls += 1;
                 if !guard.fetch_results.is_empty() {
                     guard.fetch_results.remove(0)
                 } else {
@@ -26271,6 +26508,157 @@ mod background_send_reconciliation_tests {
         let mut app =
             Headless::start(EngineConfig::new(Root::of::<CatalogDeltaUncommittedView>())).unwrap();
         app.wait_for("catalog-uncommitted-ok").unwrap();
+    }
+
+    /// A cold start from the kept catalogue renders the session list and the
+    /// open transcript before the runtime answers, then costs two reads: one
+    /// catalogue delta and one transcript delta for the open session (the
+    /// workspace list and sidebar organisation come from disk). The revision
+    /// on disk advances only with a committed pass: one whose flagged sidebar
+    /// read never finished leaves it where it was.
+    #[component]
+    fn CatalogColdStartView() -> impl IntoElement {
+        use crate::remote_cache::{PersistedCatalog, RemoteCache};
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            catalog_delta: true,
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (mut service, session_id, workspace) = build_service_with_session(Arc::new(backend));
+        // A fresh process: nothing in memory.
+        service.active.set(None);
+        service.workspace_records.set(Vec::new());
+        service.session_records.set(Vec::new());
+        service.sessions.set(Vec::new());
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        service.workspace_backend = Arc::new(FakeReconcileWorkspaceBackend {
+            workspaces: Arc::new(Mutex::new(vec![workspace.clone()])),
+            list_calls: list_calls.clone(),
+            temp_root: "/tmp/vibex-temp".to_owned(),
+        });
+        let sidebar_reads = Arc::new(AtomicUsize::new(0));
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        service.sidebar_backend = Arc::new(CountingSidebarBackend {
+            reads: sidebar_reads.clone(),
+            stall: stall.clone(),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Arc::new(RemoteCache::at(directory.path().join("host")));
+        service.remote_cache = Some(cache.clone());
+        let session = make_session(
+            session_id.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        cache
+            .save_catalog(&PersistedCatalog::new(
+                vibex_backend::SessionCatalogSnapshot {
+                    catalog_epoch: 1,
+                    revision: 4,
+                    sessions: vec![session.clone()],
+                },
+                vec![workspace.clone()],
+                RemoteSidebarOrganizationSnapshot::default(),
+            ))
+            .unwrap();
+        let items = (1..=3)
+            .map(|sequence| make_user_timeline_item(&session_id, sequence, "kept"))
+            .collect();
+        cache
+            .save_timeline(
+                session_id.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 1,
+                    has_older: false,
+                    leading_turn_start: None,
+                    items,
+                },
+            )
+            .unwrap();
+        let mut sidebar_changed = scripted_sync(vec![session.clone()], 6, false);
+        sidebar_changed.sidebar_changed = true;
+        backend_state.lock().unwrap().catalog_syncs.extend([
+            scripted_sync(vec![session.clone()], 5, false),
+            sidebar_changed,
+        ]);
+
+        let check = service.clone();
+        spawn(async move {
+            let reads = || {
+                let guard = backend_state.lock().unwrap();
+                (
+                    guard.catalog_sync_calls,
+                    guard.list_sessions_calls,
+                    guard.fetch_calls,
+                    list_calls.load(Ordering::SeqCst),
+                    sidebar_reads.load(Ordering::SeqCst),
+                )
+            };
+            let kept_revision = || cache.load_catalog().map(|kept| kept.catalog.revision);
+            // 1. Rendered from disk; nothing read yet.
+            // The kept files live as long as this check does.
+            let _directory = directory;
+            let rendered = check.restore_persisted_catalog()
+                && check.active.get_untracked().as_deref() == Some(session_id.as_str())
+                && check.sessions.get_untracked().len() == 1
+                && check.model.borrow().items.len() == 3
+                && reads() == (0, 0, 0, 0, 0)
+                && backend_state
+                    .lock()
+                    .unwrap()
+                    .catalog_seeded
+                    .as_ref()
+                    .map(|seeded| seeded.revision)
+                    == Some(4)
+                && check
+                    .timeline_replay_cursor()
+                    .map(|cursor| cursor.after_sequence)
+                    == Some(3);
+            // 2. Connected to a runtime that does not replay: the connection
+            //    loop's transcript catch-up and catalogue pass.
+            check.reload(&session_id);
+            let listed = check
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await;
+            for _ in 0..200 {
+                if check.reload_in_flight.borrow().is_none() {
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let after_connect = reads();
+            let two_reads = listed && after_connect == (1, 0, 1, 0, 0);
+            let committed = kept_revision() == Some(5);
+            // 3. A pass whose flagged sidebar read never finishes is dropped
+            //    uncommitted; the kept revision stays.
+            stall.store(true, Ordering::SeqCst);
+            tokio::select! {
+                _ = check.reload_sessions_with_policy(WorkspaceReloadPolicy::IfStale) => {}
+                () = timer(Duration::from_millis(200)) => {}
+            }
+            let uncommitted_kept = kept_revision() == Some(5);
+            check.shutdown();
+            status.set(if rendered && two_reads && committed && uncommitted_kept {
+                "cold-start-ok".to_owned()
+            } else {
+                format!(
+                    "cold-start-failed {rendered} {two_reads} {committed} {uncommitted_kept} \
+                     {after_connect:?} {:?}",
+                    kept_revision()
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn a_cold_start_renders_from_the_kept_catalogue_and_reads_two_deltas() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<CatalogColdStartView>())).unwrap();
+        app.wait_for("cold-start-ok").unwrap();
     }
 
     #[component]

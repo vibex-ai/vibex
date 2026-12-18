@@ -1476,7 +1476,7 @@ pub fn extract_repo_steward_pending_offers(
 ) -> Vec<StewardPendingOffer> {
     let mut out = Vec::new();
     for card in offers {
-        if card.accepted || !card.kind.starts_with("forge_") {
+        if card.accepted || card.dismissed || !card.kind.starts_with("forge_") {
             continue;
         }
         if !offer_matches_repo_key(card, repo_key) {
@@ -2264,6 +2264,9 @@ mod tests {
                     "expectedHeadSha": "deadbeef"
                 }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             BotOfferCard {
                 offer_id: "forge_approve_pr_merge:github.com/other/repo#1:abc".to_string(),
@@ -2273,6 +2276,9 @@ mod tests {
                 action_label: "Merge".to_string(),
                 payload: serde_json::json!({ "repoKey": "github.com/other/repo", "prNumber": 1 }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             BotOfferCard {
                 offer_id: format!("forge_rerun_ci_flake:{repo_key}:run:999"),
@@ -2282,6 +2288,21 @@ mod tests {
                 action_label: "Rerun".to_string(),
                 payload: serde_json::json!({ "repoKey": repo_key }),
                 accepted: true,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+            BotOfferCard {
+                offer_id: format!("forge_investigate_ci:{repo_key}:run:1000"),
+                kind: "forge_investigate_ci".to_string(),
+                title: "Already dismissed".to_string(),
+                description: "Dismissed by user".to_string(),
+                action_label: "Investigate".to_string(),
+                payload: serde_json::json!({ "repoKey": repo_key }),
+                accepted: false,
+                dismissed: true,
+                created_at_ms: 0,
+                session_id: None,
             },
         ];
         let extracted = extract_repo_steward_pending_offers(&bot_id, &repo_key, &cards);

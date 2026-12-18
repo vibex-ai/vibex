@@ -7,10 +7,17 @@
 //! and answers reverse `device.exec.*` RPCs. It exposes no files, terminals,
 //! or sessions, and the runtime grants it no business action.
 //!
-//! Phase 1 answers `device.exec.status` only; job execution, caches, and the
-//! queue come with the job engine.
+//! On Linux and macOS the worker also runs jobs (`compute_exec.jobs.v1`):
+//! see [`engine`] for the ephemeral job lifecycle, wipe receipts and limits.
+//! A native Windows worker answers status but refuses jobs. Caches, leases and
+//! container isolation are later phases.
 
+mod config;
+mod engine;
+mod jobfs;
+mod output;
 mod platform;
+mod process;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -20,16 +27,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vibex_backend::BackendError;
 use vibex_core::{
-    ComputeExecStatusResponse, ComputeWorkerCapacity, ComputeWorkerQueue, DeviceId, ErrorCategory,
-    REMOTE_CAPABILITY_COMPUTE_EXEC_V1, REMOTE_DEVICE_RPC_EXEC_PREFIX,
-    REMOTE_DEVICE_RPC_EXEC_STATUS, RemoteAuthProof, RemoteClientType, RemoteDeviceRpcRequestV2,
-    RemoteDeviceRpcResponseV2, RemotePairingCodeLink, VibexError, unix_timestamp_ms,
+    ComputeExecJobRequest, ComputeExecMethod, ComputeExecStatusResponse, ComputeExecSubmitRequest,
+    ComputeExecUploadChunkRequest, ComputeWorkerCapacity, ComputeWorkerQueue, DeviceId,
+    ErrorCategory, REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1, REMOTE_CAPABILITY_COMPUTE_EXEC_V1,
+    REMOTE_DEVICE_RPC_EXEC_PREFIX, RemoteAuthProof, RemoteClientType, RemoteDeviceRpcRequestV2,
+    RemoteDeviceRpcResponseV2, RemotePairingCodeLink, VibexError, compute_codes, unix_timestamp_ms,
 };
 use vibex_remote_client::{
     ClientDeviceIdentity, DirectWebSocketTransport, RemoteClientConfig, RemoteConnectionState,
     RemoteTransport, claim_compute_worker_pairing_code,
 };
 
+pub use config::WorkerConfig;
+pub use engine::JobEngine;
 pub use platform::{HostPlatform, WorkerPlatform};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,8 +50,6 @@ const WORKER_STATUS_SCHEMA_VERSION: &str = "vibex-compute-worker-status.v1";
 const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const WORKER_STATE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const WORKER_RECONNECT_MAX: Duration = Duration::from_secs(60);
-/// A Phase 1 worker reports capacity but admits no job.
-const PHASE1_MAX_CONCURRENT_JOBS: u32 = 0;
 
 /// Where `worker pair` points.
 #[derive(Clone, PartialEq, Eq)]
@@ -145,6 +153,8 @@ pub fn print_help() {
         "                                       pair this machine as a compute worker of a runtime"
     );
     println!("  worker run [--home DIR]              serve every paired runtime (device.exec.*)");
+    println!("                                       jobs run on Linux/macOS; limits come from");
+    println!("                                       <worker home>/compute-worker.json");
     println!("  worker status [--json]               print what this worker reports to runtimes");
     println!(
         "  worker runtimes [--home DIR] [--json] list the runtimes this worker is paired with"
@@ -187,7 +197,10 @@ pub async fn run(command: WorkerCommand) -> Result<(), VibexError> {
             serve(store, platform, allow_insecure_loopback).await
         }
         WorkerCommand::Status { json } => {
-            let status = worker_status(platform.as_ref());
+            // What `worker run` would report: the operator's limits on a host
+            // that runs jobs, the refusal reason on one that does not.
+            let config = WorkerConfig::load(&resolve_worker_home(None)?, platform.cpus())?;
+            let status = standalone_worker_status(platform.as_ref(), &config);
             if json {
                 let payload = serde_json::json!({
                     "schemaVersion": WORKER_STATUS_SCHEMA_VERSION,
@@ -241,8 +254,34 @@ pub async fn run(command: WorkerCommand) -> Result<(), VibexError> {
     }
 }
 
-/// What this worker reports in `device.exec.status`.
-pub fn worker_status(platform: &dyn WorkerPlatform) -> ComputeExecStatusResponse {
+/// What this worker reports in `device.exec.status` to runtime `client`.
+/// Without an engine (a platform that cannot run jobs) it accepts nothing and
+/// says why.
+pub fn worker_status(
+    platform: &dyn WorkerPlatform,
+    engine: Option<&JobEngine>,
+    client: &str,
+) -> ComputeExecStatusResponse {
+    let (max_concurrent_jobs, unavailable, limits, env_allowlist, queue) = match engine {
+        Some(engine) => (
+            engine.config().max_concurrent_jobs,
+            engine.unavailable_reason(),
+            Some(engine.config().limits),
+            engine.config().env_allowlist.clone(),
+            engine.queue(client),
+        ),
+        None => (
+            0,
+            Some(
+                platform
+                    .jobs_unsupported_reason()
+                    .unwrap_or_else(|| compute_codes::METHOD_UNSUPPORTED.to_string()),
+            ),
+            None,
+            Vec::new(),
+            ComputeWorkerQueue::default(),
+        ),
+    };
     ComputeExecStatusResponse {
         worker_version: VERSION.to_string(),
         protocol: REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string(),
@@ -251,47 +290,152 @@ pub fn worker_status(platform: &dyn WorkerPlatform) -> ComputeExecStatusResponse
         shells: platform.shells(),
         capacity: ComputeWorkerCapacity {
             cpus: platform.cpus(),
-            max_concurrent_jobs: PHASE1_MAX_CONCURRENT_JOBS,
-            accepting_jobs: false,
+            max_concurrent_jobs,
+            accepting_jobs: unavailable.is_none(),
         },
-        queue: ComputeWorkerQueue::default(),
+        queue,
+        jobs_unavailable_reason: unavailable,
+        limits,
+        env_allowlist,
     }
 }
 
-/// Answers one reverse device RPC from a paired runtime.
+/// The status `worker run` reports before any runtime has asked, for
+/// `worker status`: on a host that runs jobs it accepts them under `config`.
+pub fn standalone_worker_status(
+    platform: &dyn WorkerPlatform,
+    config: &WorkerConfig,
+) -> ComputeExecStatusResponse {
+    let mut status = worker_status(platform, None, "");
+    if platform.jobs_unsupported_reason().is_none() {
+        status.capacity.max_concurrent_jobs = config.max_concurrent_jobs;
+        status.capacity.accepting_jobs = true;
+        status.jobs_unavailable_reason = None;
+        status.limits = Some(config.limits);
+        status.env_allowlist = config.env_allowlist.clone();
+    }
+    status
+}
+
+fn rpc_failure(
+    request: &RemoteDeviceRpcRequestV2,
+    error: &VibexError,
+) -> RemoteDeviceRpcResponseV2 {
+    RemoteDeviceRpcResponseV2::failure(
+        request.request_id.clone(),
+        error.code.clone(),
+        error.message.clone(),
+        engine::error_is_retryable(&error.code),
+    )
+}
+
+fn rpc_result<T: Serialize>(
+    request: &RemoteDeviceRpcRequestV2,
+    result: Result<T, VibexError>,
+) -> RemoteDeviceRpcResponseV2 {
+    match result.and_then(|value| {
+        serde_json::to_value(value).map_err(|_| {
+            VibexError::new(
+                ErrorCategory::Process,
+                "compute_response_encode_failed",
+                "the worker response could not be encoded",
+            )
+        })
+    }) {
+        Ok(value) => {
+            RemoteDeviceRpcResponseV2::success(request.request_id.clone(), Some(value), false)
+        }
+        Err(error) => rpc_failure(request, &error),
+    }
+}
+
+fn decode_params<T: serde::de::DeserializeOwned>(
+    request: &RemoteDeviceRpcRequestV2,
+) -> Result<T, VibexError> {
+    serde_json::from_value(request.params.clone().unwrap_or(serde_json::Value::Null)).map_err(
+        |_| {
+            VibexError::validation(
+                compute_codes::JOB_SPEC_INVALID,
+                "the request parameters could not be decoded",
+            )
+        },
+    )
+}
+
+/// Answers one reverse device RPC from the paired runtime `client` (its
+/// pinned `serverId`).
 ///
 /// Only `device.exec.*` is served; a worker has no phone, files, or terminals,
-/// so anything else is refused rather than silently ignored.
-pub fn handle_device_rpc(
+/// so anything else is refused rather than silently ignored. Job methods need
+/// an engine; without one (native Windows) they fail with
+/// `compute_platform_unsupported`.
+pub async fn handle_device_rpc(
     platform: &dyn WorkerPlatform,
+    engine: Option<&JobEngine>,
+    client: &str,
     request: &RemoteDeviceRpcRequestV2,
 ) -> RemoteDeviceRpcResponseV2 {
-    let request_id = request.request_id.clone();
-    if request.method == REMOTE_DEVICE_RPC_EXEC_STATUS {
-        return match serde_json::to_value(worker_status(platform)) {
-            Ok(result) => RemoteDeviceRpcResponseV2::success(request_id, Some(result), false),
-            Err(_) => RemoteDeviceRpcResponseV2::failure(
-                request_id,
-                "compute_status_encode_failed",
-                "the worker status could not be encoded",
-                false,
-            ),
+    let Some(method) = ComputeExecMethod::parse(&request.method) else {
+        let (code, message) = if request.method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
+            (
+                compute_codes::METHOD_UNSUPPORTED,
+                "this compute worker does not support that device.exec method",
+            )
+        } else {
+            (
+                "remote_device_rpc_method_unsupported",
+                "a compute worker only answers device.exec methods",
+            )
         };
-    }
-    if request.method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
         return RemoteDeviceRpcResponseV2::failure(
-            request_id,
-            "compute_exec_method_unsupported",
-            "this compute worker does not support that device.exec method yet",
+            request.request_id.clone(),
+            code,
+            message,
             false,
         );
+    };
+    if method == ComputeExecMethod::Status {
+        return rpc_result(request, Ok(worker_status(platform, engine, client)));
     }
-    RemoteDeviceRpcResponseV2::failure(
-        request_id,
-        "remote_device_rpc_method_unsupported",
-        "a compute worker only answers device.exec methods",
-        false,
-    )
+    let Some(engine) = engine else {
+        let error = process::platform_unsupported();
+        return rpc_failure(request, &error);
+    };
+    match method {
+        ComputeExecMethod::Status => {
+            rpc_result(request, Ok(worker_status(platform, Some(engine), client)))
+        }
+        ComputeExecMethod::Submit => rpc_result(
+            request,
+            decode_params::<ComputeExecSubmitRequest>(request)
+                .and_then(|params| engine.submit(client, params)),
+        ),
+        ComputeExecMethod::UploadChunk => {
+            let result = match decode_params::<ComputeExecUploadChunkRequest>(request) {
+                Ok(params) => engine.upload_chunk(client, params).await,
+                Err(error) => Err(error),
+            };
+            rpc_result(request, result)
+        }
+        ComputeExecMethod::Read => rpc_result(
+            request,
+            decode_params::<ComputeExecJobRequest>(request)
+                .and_then(|params| engine.read(client, &params)),
+        ),
+        ComputeExecMethod::Cancel => {
+            let result = match decode_params::<ComputeExecJobRequest>(request) {
+                Ok(params) => engine.cancel(client, &params.job_id).await,
+                Err(error) => Err(error),
+            };
+            rpc_result(request, result)
+        }
+        ComputeExecMethod::ListJobs => rpc_result(request, Ok(engine.list_jobs(client))),
+        ComputeExecMethod::Release => rpc_result(
+            request,
+            decode_params::<ComputeExecJobRequest>(request)
+                .and_then(|params| engine.release(client, &params.job_id)),
+        ),
+    }
 }
 
 /// One runtime this worker is paired with. The grant token and identity key
@@ -588,10 +732,12 @@ fn same_runtime_url(left: &str, right: &str) -> bool {
     normalize(left) == normalize(right)
 }
 
-/// The connection config a worker uses for one runtime.
+/// The connection config a worker uses for one runtime. A worker that runs
+/// jobs also advertises `compute_exec.jobs.v1`.
 pub fn worker_client_config(
     record: &WorkerRuntimeRecord,
     allow_insecure_loopback: bool,
+    runs_jobs: bool,
 ) -> Result<RemoteClientConfig, VibexError> {
     let identity = ClientDeviceIdentity::from_private_key_base64(
         record.device_id.clone(),
@@ -610,6 +756,11 @@ pub fn worker_client_config(
     config.app_version = VERSION.to_string();
     config.client_type = RemoteClientType::ComputeWorker;
     config.extra_capabilities = vec![REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string()];
+    if runs_jobs {
+        config
+            .extra_capabilities
+            .push(REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1.to_string());
+    }
     config.allow_insecure_local_dev = allow_insecure_loopback;
     config.expected_server_id = Some(record.server_id.clone());
     config.expected_server_identity_public_key = Some(record.server_identity_public_key.clone());
@@ -618,21 +769,29 @@ pub fn worker_client_config(
     Ok(config)
 }
 
-/// Connects to one paired runtime and starts answering its device RPCs.
+/// Connects to one paired runtime and starts answering its device RPCs. Job
+/// RPCs reach `engine` as that runtime (`record.server_id`), so a runtime
+/// only ever sees and controls its own jobs.
 pub async fn connect_worker(
     record: &WorkerRuntimeRecord,
     platform: Arc<dyn WorkerPlatform>,
+    engine: Option<JobEngine>,
     allow_insecure_loopback: bool,
 ) -> Result<Arc<DirectWebSocketTransport>, VibexError> {
-    let config = worker_client_config(record, allow_insecure_loopback)?;
+    let config = worker_client_config(record, allow_insecure_loopback, engine.is_some())?;
     let transport = Arc::new(DirectWebSocketTransport::new(config).map_err(backend_error)?);
     // The handler lives inside the transport, so it holds the transport
     // weakly to avoid keeping it alive forever.
     let responder = Arc::downgrade(&transport);
+    let client = record.server_id.clone();
     transport.set_device_rpc_handler(Some(Arc::new(move |request: RemoteDeviceRpcRequestV2| {
-        let response = handle_device_rpc(platform.as_ref(), &request);
         let responder = responder.clone();
+        let platform = platform.clone();
+        let engine = engine.clone();
+        let client = client.clone();
         tokio::spawn(async move {
+            let response =
+                handle_device_rpc(platform.as_ref(), engine.as_ref(), &client, &request).await;
             if let Some(transport) = responder.upgrade() {
                 let _ = transport.send_device_rpc_response(response).await;
             }
@@ -656,7 +815,19 @@ async fn serve(
     }
     println!("worker_home={}", store.home.display());
     println!("runtimes={}", runtimes.len());
-    serve_until(runtimes, platform, allow_insecure_loopback, async {
+    let engine = match platform.jobs_unsupported_reason() {
+        None => {
+            let config = WorkerConfig::load(&store.home, platform.cpus())?;
+            let engine = JobEngine::start(&store.home, config, platform.clone())?;
+            println!("jobs=enabled");
+            Some(engine)
+        }
+        Some(reason) => {
+            println!("jobs=disabled reason={reason}");
+            None
+        }
+    };
+    serve_until(runtimes, platform, engine, allow_insecure_loopback, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
@@ -669,6 +840,7 @@ async fn serve(
 async fn serve_until(
     runtimes: Vec<WorkerRuntimeRecord>,
     platform: Arc<dyn WorkerPlatform>,
+    engine: Option<JobEngine>,
     allow_insecure_loopback: bool,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), VibexError> {
@@ -677,6 +849,7 @@ async fn serve_until(
         tasks.spawn(serve_runtime(
             record,
             platform.clone(),
+            engine.clone(),
             allow_insecure_loopback,
         ));
     }
@@ -684,12 +857,20 @@ async fn serve_until(
     loop {
         tokio::select! {
             () = &mut shutdown => {
+                // Every running job is killed and wiped before the worker
+                // exits, so nothing a runtime shipped outlives it.
+                if let Some(engine) = engine.as_ref() {
+                    engine.shutdown().await;
+                }
                 tasks.abort_all();
                 println!("worker=stopped");
                 return Ok(());
             }
             joined = tasks.join_next() => {
                 if joined.is_none() {
+                    if let Some(engine) = engine.as_ref() {
+                        engine.shutdown().await;
+                    }
                     eprintln!("worker=stopped reason=no_runtime_left");
                     return Err(VibexError::new(
                         ErrorCategory::Remote,
@@ -721,20 +902,34 @@ fn connect_error_is_final(code: &str) -> bool {
 }
 
 /// Keeps one runtime connected, reconnecting with backoff. A revoked grant
-/// stops the loop: re-pairing is an operator decision.
+/// stops the loop: re-pairing is an operator decision. The engine learns of
+/// every connect and disconnect, so a runtime that stays away past the grace
+/// period has its jobs cancelled and wiped, and one that revoked this worker
+/// has them cancelled and wiped at once.
 async fn serve_runtime(
     record: WorkerRuntimeRecord,
     platform: Arc<dyn WorkerPlatform>,
+    engine: Option<JobEngine>,
     allow_insecure_loopback: bool,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match connect_worker(&record, platform.clone(), allow_insecure_loopback).await {
+        match connect_worker(
+            &record,
+            platform.clone(),
+            engine.clone(),
+            allow_insecure_loopback,
+        )
+        .await
+        {
             Ok(transport) => {
                 println!(
                     "runtime_connected server_id={} device_id={}",
                     record.server_id, record.device_id
                 );
+                if let Some(engine) = engine.as_ref() {
+                    engine.client_connected(&record.server_id);
+                }
                 backoff = Duration::from_secs(1);
                 let state = hold_connection(&transport).await;
                 let _ = transport.disconnect().await;
@@ -747,7 +942,13 @@ async fn serve_runtime(
                         "runtime_revoked server_id={}; pair this worker again to resume",
                         record.server_id
                     );
+                    if let Some(engine) = engine.as_ref() {
+                        engine.client_revoked(&record.server_id).await;
+                    }
                     return;
+                }
+                if let Some(engine) = engine.as_ref() {
+                    engine.client_disconnected(&record.server_id);
                 }
             }
             Err(error) => {
@@ -760,6 +961,9 @@ async fn serve_runtime(
                         "runtime_stopped server_id={} error_code={}; pair this worker again to resume",
                         record.server_id, error.code
                     );
+                    if let Some(engine) = engine.as_ref() {
+                        engine.client_revoked(&record.server_id).await;
+                    }
                     return;
                 }
             }

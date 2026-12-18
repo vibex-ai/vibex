@@ -260,13 +260,24 @@ fn detect_codex(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccou
     let config_toml = fs::read_to_string(codex_home.join("config.toml")).ok();
     let custom_model_provider = config_toml
         .as_deref()
-        .and_then(|raw| extract_toml_string_key(raw, "model_provider"))
+        .and_then(|raw| extract_toml_section_string_key(raw, None, "model_provider"))
         .filter(|provider| !provider.eq_ignore_ascii_case("openai"));
-    let custom_base_url = non_empty_env(host_env, "OPENAI_BASE_URL").or_else(|| {
-        config_toml
-            .as_deref()
-            .and_then(|raw| extract_toml_string_key(raw, "base_url"))
-    });
+    let provider_section = custom_model_provider
+        .as_deref()
+        .map(|provider| format!("model_providers.{provider}"));
+    let custom_base_url = provider_section
+        .as_deref()
+        .and_then(|section| {
+            config_toml
+                .as_deref()
+                .and_then(|raw| extract_toml_section_string_key(raw, Some(section), "base_url"))
+        })
+        .or_else(|| non_empty_env(host_env, "OPENAI_BASE_URL"))
+        .or_else(|| {
+            config_toml
+                .as_deref()
+                .and_then(|raw| extract_toml_section_string_key(raw, None, "base_url"))
+        });
 
     if let Some(doc) = auth_json.as_ref() {
         let auth_mode = doc
@@ -319,7 +330,20 @@ fn detect_codex(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccou
         }
     }
 
-    if host_env.has_non_empty("OPENAI_API_KEY") || host_env.has_non_empty("CODEX_API_KEY") {
+    let provider_has_credentials = provider_section
+        .as_deref()
+        .zip(config_toml.as_deref())
+        .is_some_and(|(section, raw)| {
+            toml_section_has_non_empty_key(raw, section, "experimental_bearer_token")
+                || toml_section_has_non_empty_key(raw, section, "http_headers")
+                || extract_toml_section_string_key(raw, Some(section), "env_key")
+                    .is_some_and(|env_key| host_env.has_non_empty(&env_key))
+        });
+
+    if provider_has_credentials
+        || host_env.has_non_empty("OPENAI_API_KEY")
+        || host_env.has_non_empty("CODEX_API_KEY")
+    {
         return build_codex_api_detection(
             custom_model_provider.as_deref(),
             custom_base_url.as_deref(),
@@ -1643,7 +1667,7 @@ fn extract_host_label(raw: &str) -> Option<String> {
 
 fn extract_toml_string_key(content: &str, key: &str) -> Option<String> {
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() || line.starts_with('[') {
             continue;
         }
@@ -1654,17 +1678,126 @@ fn extract_toml_string_key(content: &str, key: &str) -> Option<String> {
             continue;
         }
         let value = rhs.trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value)
-            .trim();
+        let unquoted = unquote_toml_string(value);
         if !unquoted.is_empty() {
             return Some(unquoted.to_string());
         }
     }
     None
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote_toml_string(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(value)
+        .trim()
+}
+
+fn normalize_toml_section_header(line: &str) -> Option<String> {
+    let inner = line
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .or_else(|| line.strip_prefix('[').and_then(|s| s.strip_suffix(']')))?
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let normalized = inner
+        .split('.')
+        .map(|segment| unquote_toml_string(segment.trim()))
+        .collect::<Vec<_>>()
+        .join(".");
+    Some(normalized)
+}
+
+fn extract_toml_section_string_key(
+    content: &str,
+    target_section: Option<&str>,
+    key: &str,
+) -> Option<String> {
+    let mut current_section: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            current_section = normalize_toml_section_header(line);
+            continue;
+        }
+        if current_section.as_deref() != target_section {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let unquoted = unquote_toml_string(rhs.trim());
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+fn toml_section_has_non_empty_key(content: &str, target_section: &str, key: &str) -> bool {
+    let subtable = format!("{target_section}.{key}");
+    let mut current_section: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            current_section = normalize_toml_section_header(line);
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let value = rhs.trim();
+        if current_section.as_deref() == Some(subtable.as_str()) {
+            if !unquote_toml_string(value).is_empty() {
+                return true;
+            }
+            continue;
+        }
+        if current_section.as_deref() != Some(target_section) || lhs.trim() != key {
+            continue;
+        }
+        if let Some(inline_table) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+            if !inline_table.trim().is_empty() {
+                return true;
+            }
+        } else if !unquote_toml_string(value).is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_yaml_simple_value(content: &str, key: &str) -> Option<String> {
@@ -1802,6 +1935,73 @@ mod tests {
         assert_eq!(gw.account_kind, Some(AgentAccountKind::Gateway));
         assert_eq!(gw.plan_label.as_deref(), Some("corp_proxy"));
         assert!(!format!("{gw:?}").contains("sk-secret-never-logged"));
+    }
+
+    #[test]
+    fn codex_selects_active_model_provider_section_and_provider_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let codex_dir = home.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        // No auth.json, multiple [model_providers.*] tables; active provider
+        // is `magpie` with experimental_bearer_token.
+        fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+model_provider = "magpie"
+model_catalog_json = "magpie-models.json"
+
+[model_providers.other]
+base_url = "https://wrong.example.com/v1"
+
+[model_providers.magpie]
+base_url = "https://magpie.internal:8443/v1"
+experimental_bearer_token = "tok-super-secret"
+"#,
+        )
+        .unwrap();
+
+        let detected = detect_local_agent_account(&codex, home.path(), &env_with(&[]));
+        assert!(detected.authenticated);
+        assert_eq!(detected.account_kind, Some(AgentAccountKind::Gateway));
+        assert_eq!(detected.plan_label.as_deref(), Some("magpie"));
+        assert_eq!(
+            detected.account_hint.as_deref(),
+            Some("magpie (magpie.internal)")
+        );
+        assert!(!format!("{detected:?}").contains("tok-super-secret"));
+
+        // Active provider authenticating via env_key in host shell env.
+        fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+model_provider = "corp"
+
+[model_providers.other]
+base_url = "https://wrong.example.com/v1"
+
+[model_providers.corp]
+base_url = "https://corp.gateway.local/v1"
+env_key = "CORP_GATEWAY_TOKEN"
+"#,
+        )
+        .unwrap();
+        let unauthed = detect_local_agent_account(&codex, home.path(), &env_with(&[]));
+        assert!(!unauthed.authenticated);
+
+        let authed = detect_local_agent_account(
+            &codex,
+            home.path(),
+            &env_with(&[("CORP_GATEWAY_TOKEN", "secret-token")]),
+        );
+        assert!(authed.authenticated);
+        assert_eq!(authed.account_kind, Some(AgentAccountKind::Gateway));
+        assert_eq!(authed.plan_label.as_deref(), Some("corp"));
+        assert_eq!(
+            authed.account_hint.as_deref(),
+            Some("corp (corp.gateway.local)")
+        );
     }
 
     #[test]

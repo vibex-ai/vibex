@@ -1414,6 +1414,16 @@ impl VibexWorkbench {
             BotSpaceCommand::StopDirectBot { bot_id, session_id } => {
                 self.stop_direct_bot_nsh_generation(bot_id, session_id, true, cx);
             }
+            BotSpaceCommand::RequestDirectContextReset { bot_id, session_id } => {
+                self.request_direct_context_reset_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::CancelDirectContextReset { bot_id, session_id } => {
+                self.cancel_direct_context_reset_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::ShowActionError { message } => {
+                self.bot_shell.action_error = Some(message);
+                cx.notify();
+            }
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
             }
@@ -1629,6 +1639,9 @@ impl VibexWorkbench {
                 grant_project_id,
             } => {
                 self.accept_bot_offer_from_ui(bot_id, offer_id, grant_project_id, cx);
+            }
+            BotSpaceCommand::DismissOffer { bot_id, offer_id } => {
+                self.dismiss_bot_offer_from_ui(bot_id, offer_id, cx);
             }
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
@@ -5344,6 +5357,7 @@ mod tests {
                 unread_count: 0,
                 pending_attention_count: 0,
                 archived_at_ms: None,
+                pending_context_reset_at_ms: None,
             },
             vibex_core::BotHomeSessionSummary {
                 bot_id: bot_a.clone(),
@@ -5358,6 +5372,7 @@ mod tests {
                 unread_count: 0,
                 pending_attention_count: 0,
                 archived_at_ms: None,
+                pending_context_reset_at_ms: None,
             },
             vibex_core::BotHomeSessionSummary {
                 bot_id: bot_b.clone(),
@@ -5372,6 +5387,7 @@ mod tests {
                 unread_count: 0,
                 pending_attention_count: 0,
                 archived_at_ms: None,
+                pending_context_reset_at_ms: None,
             },
         ];
 
@@ -5408,6 +5424,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 vibex_core::BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -5422,6 +5439,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 vibex_core::BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -5436,6 +5454,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: Some(500),
+                    pending_context_reset_at_ms: None,
                 },
             ],
         );

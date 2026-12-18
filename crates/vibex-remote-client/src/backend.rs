@@ -404,6 +404,15 @@ impl WebRemoteBackend {
         })
     }
 
+    /// Whether the connected runtime replays what a resubscription missed.
+    pub fn supports_event_replay(&self) -> bool {
+        self.transport.server_info().is_some_and(|info| {
+            info.capabilities
+                .iter()
+                .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1)
+        })
+    }
+
     pub fn from_direct(transport: DirectWebSocketTransport) -> Self {
         let auth = transport.config().auth.clone();
         Self::new(Arc::new(transport), auth)
@@ -429,7 +438,10 @@ impl WebRemoteBackend {
     /// window. The authority already exposes a bounded catch-up page, so the
     /// client asks from the last sequence it rendered and applies the delta.
     /// `compacted` means the authority no longer holds that range; the caller
-    /// then replaces the projection instead of patching it.
+    /// then replaces the projection instead of patching it. So does a backlog
+    /// longer than eight bounded pages (`agent_timeline_catch_up_truncated`):
+    /// a newest window is cheaper than walking it, and returning what was read
+    /// would look like the whole delta.
     pub async fn catch_up_timeline(
         &self,
         session_id: VibexSessionId,
@@ -438,6 +450,7 @@ impl WebRemoteBackend {
     ) -> BackendResult<Vec<TimelineLiveEvent>> {
         let mut after_sequence = after_sequence.max(0);
         let mut events = Vec::new();
+        let mut complete = false;
         for _ in 0..8 {
             let payload = RemoteAgentRequest::CatchUp(vibex_core::RemoteAgentCatchUpRequest {
                 auth: self.auth(),
@@ -446,6 +459,7 @@ impl WebRemoteBackend {
                     after_sequence,
                 }],
                 limit: Some(limit),
+                max_bytes: Some(vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES),
             });
             let value = self
                 .rpc(
@@ -481,10 +495,24 @@ impl WebRemoteBackend {
                 .first()
                 .map(|cursor| cursor.after_sequence)
                 .unwrap_or(after_sequence);
-            if next <= after_sequence || page_len < limit as usize {
+            // A runtime that bounds the answer by bytes says whether more is
+            // due; an older one only clamps each page, so a short page is not
+            // proof of the end and only an empty one is.
+            let more = response.has_more.unwrap_or(page_len > 0);
+            if !more {
+                complete = true;
+                break;
+            }
+            if next <= after_sequence {
                 break;
             }
             after_sequence = next;
+        }
+        if !complete {
+            return Err(BackendError::conflict(
+                "agent_timeline_catch_up_truncated",
+                "the missed timeline is longer than one catch-up reads",
+            ));
         }
         Ok(events)
     }
@@ -506,6 +534,7 @@ impl WebRemoteBackend {
                 topics,
                 session_ids,
                 cursors: Vec::new(),
+                replay: None,
             })
             .await?;
         Ok(())
@@ -1123,7 +1152,10 @@ impl BackendEventSubscription for RemoteEventSubscription {
                             if let Some(projection) = projection_for_domain(&domain) {
                                 return Ok(Some(BackendEvent::ProjectionInvalidated(projection)));
                             }
-                            return Ok(Some(lagged_for_domain(&domain, 0, true)));
+                            return Ok(Some(name_relay_behind_session(
+                                lagged_for_domain(&domain, 0, true),
+                                &event.event,
+                            )));
                         }
                     },
                     Some(RemoteTransportEvent::Control(
@@ -1155,7 +1187,46 @@ impl BackendEventSubscription for RemoteEventSubscription {
     }
 }
 
+/// Names the session a Relay `relayBehind` marker stands for, so the refetch
+/// that answers the lag can start with that session's timeline. Any other
+/// event leaves the lag as it was.
+fn name_relay_behind_session(
+    lagged: BackendEvent,
+    event: &vibex_core::RemoteEventV2,
+) -> BackendEvent {
+    let BackendEvent::Lagged {
+        stream,
+        skipped,
+        mut refetch,
+        observed_live,
+    } = lagged
+    else {
+        return lagged;
+    };
+    if event.channel == "agent_session"
+        && let Some(behind) = vibex_core::RemoteRelayBehindV1::from_payload(event.payload.as_ref())
+    {
+        refetch.session_id = behind.session_id;
+        return BackendEvent::Lagged {
+            stream,
+            skipped: skipped.max(behind.skipped_events),
+            refetch,
+            observed_live,
+        };
+    }
+    BackendEvent::Lagged {
+        stream,
+        skipped,
+        refetch,
+        observed_live,
+    }
+}
+
 fn map_remote_event(event: RemoteInboundEvent) -> BackendEvent {
+    if vibex_core::RemoteRelayBehindV1::from_payload(event.event.payload.as_ref()).is_some() {
+        let lagged = lagged_for_domain(&event.event.channel, 0, true);
+        return name_relay_behind_session(lagged, &event.event);
+    }
     let channel = event.event.channel.as_str();
     if let Some(payload) = event.event.payload {
         if channel == "agent_session"
@@ -1624,6 +1695,14 @@ impl AgentBackend for WebRemoteBackend {
 
     fn reset_session_catalog(&self) {
         self.session_catalog.reset();
+    }
+
+    fn committed_session_catalog(&self) -> Option<vibex_backend::SessionCatalogSnapshot> {
+        self.session_catalog.committed_snapshot()
+    }
+
+    fn seed_session_catalog(&self, snapshot: vibex_backend::SessionCatalogSnapshot) {
+        self.session_catalog.seed(snapshot);
     }
 
     fn session_catalog_delta(&self) -> bool {
@@ -9783,6 +9862,22 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         })
     }
 
+    fn request_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RequestDirectContextReset { bot_id, session_id })
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelDirectContextReset { bot_id, session_id })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -9911,6 +10006,14 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             offer_key,
             grant_project_id,
         })
+    }
+
+    fn dismiss_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DismissOffer { bot_id, offer_key })
     }
 
     fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
@@ -11039,6 +11142,61 @@ mod tests {
         });
 
         assert_eq!(mapped, BackendEvent::Notification(notification));
+    }
+
+    /// The desktop's Relay writer collapses a backlog of live timeline events
+    /// into one marker per session. Whether the marker lands contiguously or
+    /// after the gap it left, it is a timeline lag that names its session.
+    #[test]
+    fn relay_behind_marker_is_a_timeline_lag_naming_its_session() {
+        let session_id = vibex_core::VibexSessionId::new();
+        let marker = RemoteEventV2 {
+            event_id: EventId::new(),
+            channel: "agent_session".to_string(),
+            generation: 1,
+            sequence: 9,
+            correlation_id: None,
+            payload: Some(
+                vibex_core::RemoteRelayBehindV1 {
+                    session_id: Some(session_id.clone()),
+                    after_sequence: Some(41),
+                    skipped_events: 5,
+                }
+                .to_payload(),
+            ),
+            emitted_at_ms: unix_timestamp_ms(),
+        };
+        let expected = BackendEvent::Lagged {
+            stream: BackendEventStream::Timeline,
+            skipped: 5,
+            refetch: BackendRefetch {
+                session_id: Some(session_id),
+                timeline: true,
+                runtime: false,
+                runtime_selection: false,
+                projection: None,
+            },
+            observed_live: true,
+        };
+        let applied = map_remote_event(RemoteInboundEvent {
+            event: marker.clone(),
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(applied, expected);
+        let after_gap =
+            name_relay_behind_session(lagged_for_domain("agent_session", 0, true), &marker);
+        assert_eq!(after_gap, expected);
+        // An ordinary gap names nothing.
+        let ordinary = RemoteEventV2 {
+            payload: None,
+            ..marker
+        };
+        let BackendEvent::Lagged { refetch, .. } =
+            name_relay_behind_session(lagged_for_domain("agent_session", 0, true), &ordinary)
+        else {
+            panic!("a gap is a lag");
+        };
+        assert_eq!(refetch.session_id, None);
     }
 
     #[test]

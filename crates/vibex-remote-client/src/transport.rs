@@ -55,6 +55,13 @@ const REMOTE_V2_SUBPROTOCOL: &str = "vibex-v2";
 const REMOTE_V2_TICKET_PREFIX: &str = "vibex-ticket.";
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
+// A reconnect's whole replay lands before the client starts draining: it must
+// leave room for the handshake's resync notices and the live events after it.
+const _: () = assert!(
+    vibex_core::REMOTE_REPLAY_MAX_ITEMS as usize * 2 <= DEFAULT_EVENT_QUEUE_CAPACITY,
+    "the replay cap must stay well below the client's event queue"
+);
+
 /// How long one heartbeat may wait for its pong.
 ///
 /// A heartbeat shares the transport with RPC traffic, and an RPC that reaches
@@ -1509,6 +1516,15 @@ pub trait RemoteTransport: BackendBound {
     fn apply_lifecycle_signal(&self, signal: RemoteLifecycleSignal);
     fn cursors(&self) -> Vec<RemoteStreamCursor>;
     fn seed_cursors(&self, _cursors: Vec<RemoteStreamCursor>) {}
+    /// The timeline positions the next handshake asks a server with
+    /// `event_replay_v1` to replay from, instead of resyncing the
+    /// `agent_session` topic. A caller sets the sessions it holds windows of
+    /// (usually the open one) before a reconnect; an empty list asks for no
+    /// timeline replay. Transports without a handshake ignore it.
+    fn set_replay_timelines(&self, _cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {}
+    /// Hands a route transport the replay request of the transport that owns
+    /// it (Auto), catalogue position included, for its next handshake only.
+    fn seed_replay(&self, _replay: vibex_core::RemoteReplayCursors) {}
     fn clear_unknown_mutation(&self, _request_id: &RequestId) {}
     fn acknowledge_domain_resync(&self, _domain: &str, _generation: u64, _sequence: u64) {}
     fn set_device_rpc_handler(&self, _handler: Option<DeviceRpcHandler>) {}
@@ -1748,6 +1764,44 @@ struct TransportInner {
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
     session_catalog: Arc<crate::SessionCatalogMirror>,
+    /// What the next handshake asks to replay (`event_replay_v1`). The
+    /// catalogue position is set only by an owner that seeds it (Auto); this
+    /// transport's own mirror answers otherwise.
+    replay: Shared<Mutex<vibex_core::RemoteReplayCursors>>,
+}
+
+impl TransportInner {
+    /// The `replay` field of a handshake subscription, or `None` for a server
+    /// that does not replay: it would resync regardless, and an older one
+    /// must never be sent a field it does not know.
+    fn replay_request(&self, info: &RemoteServerInfoV2) -> Option<vibex_core::RemoteReplayCursors> {
+        if !info
+            .capabilities
+            .iter()
+            .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1)
+        {
+            return None;
+        }
+        let mut stored = self.replay.lock().ok()?;
+        let catalog = stored
+            .catalog
+            .take()
+            .or_else(|| match self.session_catalog.cursor() {
+                (Some(catalog_epoch), Some(revision)) => Some(vibex_core::RemoteCatalogCursor {
+                    catalog_epoch,
+                    revision,
+                }),
+                _ => None,
+            });
+        // Naming nothing asks for nothing: the server then resyncs exactly
+        // as it does for a client without the capability.
+        (!stored.timelines.is_empty() || catalog.is_some()).then(|| {
+            vibex_core::RemoteReplayCursors {
+                timelines: stored.timelines.clone(),
+                catalog,
+            }
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -1837,6 +1891,7 @@ impl TransportInner {
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: Arc::new(RemoteRpcGate::default()),
             session_catalog: Arc::default(),
+            replay: Shared::new(Mutex::new(Default::default())),
         }
     }
 }
@@ -2440,6 +2495,7 @@ impl DirectWebSocketTransport {
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
         }
+        let replay = self.inner.replay_request(&server_info);
         let subscription = self
             .subscribe(RemoteSubscribeRequestV2 {
                 subscription_id: format!("subscription_{}", self.config.client_id),
@@ -2458,6 +2514,7 @@ impl DirectWebSocketTransport {
                 ],
                 session_ids: None,
                 cursors,
+                replay,
             })
             .await;
         let subscription = match subscription {
@@ -3024,6 +3081,9 @@ impl RelayE2eeTransport {
             "remote_binary".to_string(),
             RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1.to_string(),
             RELAY_CAPABILITY_WS_PING_V1.to_string(),
+            // This device acknowledges what it reads, so the desktop may
+            // window its sends instead of pacing them at half rate.
+            vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string(),
         ];
         hello.crypto_suite = Some(RELAY_CRYPTO_SUITE_V2.to_string());
         hello.remote_device_id = Some(identity.device_id().clone());
@@ -3196,6 +3256,7 @@ impl RelayE2eeTransport {
             local_peer_id: session_peer_id.clone(),
             remote_peer_id: self.config.pc_peer_id.clone(),
             session: session.clone(),
+            flow: RelayFlowAck::new(self.inner.writer.clone(), session.clone()),
         };
         let client_ephemeral = ephemeral_secret()?;
         let client_ephemeral_public =
@@ -3285,7 +3346,11 @@ impl RelayE2eeTransport {
         {
             sync.reset_for_session_epoch();
         }
+        let flow = relay_reader.flow.clone();
         install_socket(&self.inner, writer, relay_reader).await;
+        // After the writer is installed, so the first acknowledgement has a
+        // socket to go out on.
+        flow.enable(&server_info.capabilities);
         if let Ok(mut stored) = self.inner.server_info.lock() {
             *stored = Some(server_info.clone());
         }
@@ -3301,6 +3366,7 @@ impl RelayE2eeTransport {
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
         }
+        let replay = self.inner.replay_request(&server_info);
         let subscription = self
             .subscribe(RemoteSubscribeRequestV2 {
                 subscription_id: format!("subscription_{}", self.config.remote.client_id),
@@ -3319,6 +3385,7 @@ impl RelayE2eeTransport {
                 ],
                 session_ids: None,
                 cursors,
+                replay,
             })
             .await;
         let subscription = match subscription {
@@ -3724,6 +3791,18 @@ impl RemoteTransport for DirectWebSocketTransport {
         }
     }
 
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            replay.timelines = cursors;
+        }
+    }
+
+    fn seed_replay(&self, seeded: vibex_core::RemoteReplayCursors) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            *replay = seeded;
+        }
+    }
+
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
         if let Ok(mut pending) = self.inner.pending_mutations.lock() {
             pending.remove(request_id.as_str());
@@ -4097,6 +4176,18 @@ impl RemoteTransport for RelayE2eeTransport {
     fn seed_cursors(&self, cursors: Vec<RemoteStreamCursor>) {
         if let Ok(mut sync) = self.inner.sync.lock() {
             sync.seed_cursors(&cursors);
+        }
+    }
+
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            replay.timelines = cursors;
+        }
+    }
+
+    fn seed_replay(&self, seeded: vibex_core::RemoteReplayCursors) {
+        if let Ok(mut replay) = self.inner.replay.lock() {
+            *replay = seeded;
         }
     }
 
@@ -4652,6 +4743,199 @@ struct RelayReader<R> {
     local_peer_id: RelayPeerId,
     remote_peer_id: RelayPeerId,
     session: Shared<AsyncMutex<RelaySession>>,
+    flow: Shared<RelayFlowAck>,
+}
+
+impl<R> Drop for RelayReader<R> {
+    fn drop(&mut self) {
+        self.flow.close();
+    }
+}
+
+/// Milliseconds on a clock that never goes backwards, for the
+/// acknowledgement timer: a deadline measured on the wall clock would hold
+/// acknowledgements (and the desktop's flow window with them) for as long as
+/// a backwards step (NTP, a laptop waking) lasted.
+#[cfg(not(target_family = "wasm"))]
+fn monotonic_ms() -> i64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    i64::try_from(origin.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+/// `Instant` is unavailable on wasm: the wall clock's forward steps are
+/// accumulated and its backward steps ignored, which keeps the clock from
+/// ever going back (a forward jump only acknowledges early).
+#[cfg(target_family = "wasm")]
+fn monotonic_ms() -> i64 {
+    static CLOCK: Mutex<(i64, i64)> = Mutex::new((0, 0));
+    let wall = unix_timestamp_ms();
+    let Ok(mut clock) = CLOCK.lock() else {
+        return wall;
+    };
+    let (last_wall, elapsed) = &mut *clock;
+    if *last_wall != 0 && wall > *last_wall {
+        *elapsed = elapsed.saturating_add(wall - *last_wall);
+    }
+    *last_wall = wall;
+    *elapsed
+}
+
+/// The receiver side of `flow_ack_v1` on one Relay session.
+///
+/// Every frame opened on the session is counted from the first one, but
+/// acknowledgements go out only once the desktop's `ServerInfo` advertised
+/// `flow_ack_v1`: an older desktop rejects the control frame, and a rejected
+/// frame ends the session. The first acknowledgement then covers the
+/// handshake too. An acknowledgement is sealed and sent on the writer only
+/// while that writer still belongs to this session; a reconnect starts a new
+/// counter space and a new tracker.
+struct RelayFlowAck {
+    state: Mutex<RelayFlowAckState>,
+    writer: Shared<AsyncMutex<Option<TransportSocketWriter>>>,
+    session: Shared<AsyncMutex<RelaySession>>,
+}
+
+#[derive(Default)]
+struct RelayFlowAckState {
+    tracker: vibex_core::RemoteFlowAckTracker,
+    enabled: bool,
+    closed: bool,
+    timer_armed: bool,
+}
+
+impl RelayFlowAck {
+    fn new(
+        writer: Shared<AsyncMutex<Option<TransportSocketWriter>>>,
+        session: Shared<AsyncMutex<RelaySession>>,
+    ) -> Shared<Self> {
+        Shared::new(Self {
+            state: Mutex::new(RelayFlowAckState::default()),
+            writer,
+            session,
+        })
+    }
+
+    /// Turns acknowledgements on when the desktop advertised `flow_ack_v1`.
+    fn enable(self: &Shared<Self>, server_capabilities: &[String]) {
+        let supported = server_capabilities
+            .iter()
+            .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1);
+        if !supported {
+            return;
+        }
+        let (ack, arm) = match self.state.lock() {
+            Ok(mut state) => {
+                state.enabled = true;
+                // The handshake's frames may already be owed one.
+                let ack = state.tracker.due(monotonic_ms());
+                let arm = state.tracker.deadline_ms().is_some()
+                    && !std::mem::replace(&mut state.timer_armed, true);
+                (ack, arm)
+            }
+            Err(_) => return,
+        };
+        if let Some(ack) = ack {
+            self.spawn_send(ack);
+        }
+        if arm {
+            self.spawn_timer();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+    }
+
+    /// Records one opened frame and sends whatever acknowledgement is due.
+    fn on_frame(self: &Shared<Self>, counter: u64, bytes: usize) {
+        let now_ms = monotonic_ms();
+        let (ack, arm) = match self.state.lock() {
+            Ok(mut state) => {
+                state
+                    .tracker
+                    .observe(counter, u64::try_from(bytes).unwrap_or(u64::MAX), now_ms);
+                if !state.enabled {
+                    // Held until the desktop says it understands them.
+                    return;
+                }
+                let ack = state.tracker.due(now_ms);
+                let arm = ack.is_none() && !std::mem::replace(&mut state.timer_armed, true);
+                (ack, arm)
+            }
+            Err(_) => return,
+        };
+        if let Some(ack) = ack {
+            self.spawn_send(ack);
+        }
+        if arm {
+            self.spawn_timer();
+        }
+    }
+
+    /// Sends the time-based acknowledgement for frames that arrived too
+    /// slowly to cross a threshold, so a sender waiting on its window is
+    /// never left holding the last few frames.
+    fn spawn_timer(self: &Shared<Self>) {
+        let flow = self.clone();
+        spawn_background(async move {
+            loop {
+                let wait_ms = {
+                    let Ok(mut state) = flow.state.lock() else {
+                        return;
+                    };
+                    let deadline = state.tracker.deadline_ms();
+                    let Some(deadline) = deadline.filter(|_| !state.closed) else {
+                        state.timer_armed = false;
+                        return;
+                    };
+                    deadline.saturating_sub(monotonic_ms())
+                };
+                if wait_ms > 0 {
+                    sleep_for(Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))).await;
+                    continue;
+                }
+                let ack = flow
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut state| state.tracker.due(monotonic_ms()));
+                if let Some(ack) = ack {
+                    flow.send(ack).await;
+                }
+            }
+        });
+    }
+
+    fn spawn_send(self: &Shared<Self>, ack: vibex_core::RemoteFlowAckV1) {
+        let flow = self.clone();
+        spawn_background(async move { flow.send(ack).await });
+    }
+
+    async fn send(&self, ack: vibex_core::RemoteFlowAckV1) {
+        if self.state.lock().map(|state| state.closed).unwrap_or(true) {
+            return;
+        }
+        let mut writer = self.writer.lock().await;
+        let Some(writer) = writer.as_mut() else {
+            return;
+        };
+        let same_session = match &*writer {
+            TransportSocketWriter::Relay { session, .. } => Shared::ptr_eq(session, &self.session),
+            TransportSocketWriter::Direct(_) => false,
+        };
+        if !same_session {
+            return;
+        }
+        // A failed send surfaces on the reader as a closed socket.
+        let _ = send_transport_json(
+            writer,
+            &RemoteJsonMessageV2::Control(RemoteControlMessageV2::FlowAck(ack)),
+        )
+        .await;
+    }
 }
 
 impl<R> WireReader for RelayReader<R>
@@ -4697,6 +4981,7 @@ where
                                     .await
                                     .open_json(&frame)
                                     .map_err(BackendError::from)?;
+                                self.flow.on_frame(frame.counter, text.len());
                                 if let Some(bytes) =
                                     decode_relay_binary(&plaintext.business_payload_json)?
                                 {
@@ -5762,9 +6047,20 @@ fn push_domain_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent
                 if let Ok(mut sync) = inner.sync.lock() {
                     sync.pause_domain(&inbound.event.channel);
                 }
+                // Projection invalidations and the resync notices already
+                // queued (a handshake's, say) survive: dropping a notice
+                // would leave its domain looking current.
                 let projections = queue
                     .iter()
-                    .filter(|queued| projection_invalidation_channel(queued).is_some())
+                    .filter(|queued| {
+                        projection_invalidation_channel(queued).is_some()
+                            || matches!(
+                                queued,
+                                RemoteTransportEvent::Control(
+                                    RemoteControlMessageV2::ResyncRequired(_)
+                                )
+                            )
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 queue.clear();
@@ -6265,6 +6561,9 @@ pub struct AutoRemoteTransport {
     #[cfg(not(target_family = "wasm"))]
     rpc_gate: Arc<RemoteRpcGate>,
     session_catalog: Arc<crate::SessionCatalogMirror>,
+    /// Handed to each route's handshake, with this transport's catalogue
+    /// position (`event_replay_v1`).
+    replay_timelines: Shared<Mutex<Vec<vibex_core::RemoteAgentTimelineCursor>>>,
 }
 
 impl fmt::Debug for AutoRemoteTransport {
@@ -6314,7 +6613,28 @@ impl AutoRemoteTransport {
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: Arc::new(RemoteRpcGate::default()),
             session_catalog: Arc::default(),
+            replay_timelines: Shared::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// What a route's handshake asks to replay: the timelines the caller set
+    /// and the catalogue position of the mirror the backends on this
+    /// transport share (each route has a mirror of its own nobody reads).
+    fn route_replay(&self) -> vibex_core::RemoteReplayCursors {
+        vibex_core::RemoteReplayCursors {
+            timelines: self
+                .replay_timelines
+                .lock()
+                .map(|timelines| timelines.clone())
+                .unwrap_or_default(),
+            catalog: match self.session_catalog.cursor() {
+                (Some(catalog_epoch), Some(revision)) => Some(vibex_core::RemoteCatalogCursor {
+                    catalog_epoch,
+                    revision,
+                }),
+                _ => None,
+            },
+        }
     }
 
     pub fn active_route(&self) -> ActiveRemoteRoute {
@@ -6518,6 +6838,7 @@ impl AutoRemoteTransport {
         direct.seed_gateway_info(candidate.info);
         let transport = Shared::new(direct) as Shared<dyn RemoteTransport>;
         transport.seed_cursors(handoff_cursors);
+        transport.seed_replay(self.route_replay());
         let mut cancel_guard = PendingRouteDisconnectGuard::new(transport.clone());
         let info = transport.connect().await?;
         cancel_guard.disarm();
@@ -6531,6 +6852,7 @@ impl AutoRemoteTransport {
     ) -> BackendResult<(Shared<dyn RemoteTransport>, RemoteServerInfoV2)> {
         let transport = Shared::new(RelayE2eeTransport::new(relay)?) as Shared<dyn RemoteTransport>;
         transport.seed_cursors(handoff_cursors);
+        transport.seed_replay(self.route_replay());
         let mut cancel_guard = PendingRouteDisconnectGuard::new(transport.clone());
         let info = transport.connect().await?;
         cancel_guard.disarm();
@@ -7244,6 +7566,12 @@ impl RemoteTransport for AutoRemoteTransport {
         }
     }
 
+    fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
+        if let Ok(mut stored) = self.replay_timelines.lock() {
+            *stored = cursors;
+        }
+    }
+
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
         let transport = self.clone();
         let request_id = request_id.clone();
@@ -7338,6 +7666,99 @@ mod tests {
                 auth_token: "token".to_string(),
             },
         )
+    }
+
+    fn replay_server_info(capabilities: &[&str]) -> RemoteServerInfoV2 {
+        RemoteServerInfoV2 {
+            server_id: "srv-test".to_string(),
+            server_identity_public_key: "pub-test".to_string(),
+            desktop_version: "0.1.16".to_string(),
+            protocol_range: vibex_core::RemoteProtocolVersionRange::v2(),
+            selected_protocol: vibex_core::RemoteProtocolVersion::foundation(),
+            server_ephemeral_public_key: "eph-test".to_string(),
+            session_key_confirmation: "conf-test".to_string(),
+            capabilities: capabilities.iter().map(|value| value.to_string()).collect(),
+            enabled_features: Vec::new(),
+            device_permissions: Vec::new(),
+            server_kind: vibex_core::RemoteServerKind::Desktop,
+            server_display_name: "Test Server".to_string(),
+            device_display_name: "Test Device".to_string(),
+            session_epoch: 1,
+            connection_id: vibex_core::RequestId::new(),
+            server_time_ms: 0,
+        }
+    }
+
+    /// A handshake names what it holds only to a server that replays; an
+    /// older one is sent the subscription it always was, without the field.
+    #[test]
+    fn a_handshake_asks_for_replay_only_from_a_server_that_replays() {
+        let config = test_config("http://127.0.0.1:1");
+        let transport = DirectWebSocketTransport {
+            inner: Shared::new(TransportInner::new(&config)),
+            config,
+        };
+        let session = vibex_core::VibexSessionId::new();
+        let cursor = vibex_core::RemoteAgentTimelineCursor {
+            session_id: session,
+            after_sequence: 41,
+        };
+        // A transport that holds nothing asks for nothing, so the server keeps
+        // every handoff resync.
+        let replaying = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1]);
+        assert_eq!(transport.inner.replay_request(&replaying), None);
+        transport.set_replay_timelines(vec![cursor.clone()]);
+
+        let old_server = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_CATALOG_DELTA_V1]);
+        assert_eq!(transport.inner.replay_request(&old_server), None);
+        let request = RemoteSubscribeRequestV2 {
+            subscription_id: "s".to_string(),
+            topics: Vec::new(),
+            session_ids: None,
+            cursors: Vec::new(),
+            replay: transport.inner.replay_request(&old_server),
+        };
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("replay")
+                .is_none()
+        );
+
+        let new_server = replay_server_info(&[vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1]);
+        let replay = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(replay.timelines, vec![cursor.clone()]);
+        assert_eq!(replay.catalog, None, "no committed catalogue yet");
+
+        transport
+            .session_catalog()
+            .unwrap()
+            .seed(vibex_backend::SessionCatalogSnapshot {
+                catalog_epoch: 9,
+                revision: 12,
+                sessions: Vec::new(),
+            });
+        let replay = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(
+            replay.catalog,
+            Some(vibex_core::RemoteCatalogCursor {
+                catalog_epoch: 9,
+                revision: 12
+            })
+        );
+
+        // An owner's seed (Auto) names the catalogue for one handshake only.
+        transport.seed_replay(vibex_core::RemoteReplayCursors {
+            timelines: vec![cursor],
+            catalog: Some(vibex_core::RemoteCatalogCursor {
+                catalog_epoch: 3,
+                revision: 4,
+            }),
+        });
+        let seeded = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(seeded.catalog.map(|catalog| catalog.revision), Some(4));
+        let next = transport.inner.replay_request(&new_server).unwrap();
+        assert_eq!(next.catalog.map(|catalog| catalog.revision), Some(12));
     }
 
     #[test]
@@ -7737,6 +8158,56 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A replay that overflows the queue before the app drains it must not
+    /// take the handshake's resync notices with it.
+    #[test]
+    fn domain_queue_overflow_keeps_queued_resync_notices() {
+        let mut config = test_config("https://desktop.example");
+        config.event_queue_capacity = 2;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        push_event(
+            &transport.inner,
+            RemoteTransportEvent::Control(RemoteControlMessageV2::ResyncRequired(
+                vibex_core::RemoteResyncRequired {
+                    domain: "git".to_string(),
+                    generation: 1,
+                    reason: "route handoff".to_string(),
+                    authoritative_operation: "git".to_string(),
+                },
+            )),
+        );
+        for sequence in 1..=3 {
+            push_event(
+                &transport.inner,
+                RemoteTransportEvent::Event(RemoteInboundEvent {
+                    event: RemoteEventV2 {
+                        event_id: vibex_core::EventId::new(),
+                        channel: "agent_session".to_string(),
+                        generation: 1,
+                        sequence,
+                        correlation_id: None,
+                        payload: None,
+                        emitted_at_ms: 0,
+                    },
+                    decision: SyncDecision::Apply,
+                }),
+            );
+        }
+        let queued = transport.inner.events.lock().unwrap();
+        assert!(queued.iter().any(|event| matches!(
+            event,
+            RemoteTransportEvent::Control(RemoteControlMessageV2::ResyncRequired(resync))
+                if resync.domain == "git"
+        )));
+        assert!(queued.iter().any(|event| matches!(
+            event,
+            RemoteTransportEvent::Event(RemoteInboundEvent {
+                decision: SyncDecision::Resync { .. },
+                ..
+            })
+        )));
     }
 
     #[test]
@@ -8372,6 +8843,7 @@ mod tests {
                         topics: vec!["agent_session".to_string()],
                         session_ids: None,
                         cursors: Vec::new(),
+                        replay: None,
                     },
                 )),
                 Duration::from_millis(80),

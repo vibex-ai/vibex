@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use vibex_core::{
@@ -26,6 +27,16 @@ use vibex_relay::{
     verify_relay_handshake_authentication_tag,
 };
 use vibex_remote::{RelayAttachmentTasks, RelayRemoteOutbound, RemoteDispatcher};
+
+use crate::relay_pacer::{self, PeerPacing, RelayAdvertisedLimits, RelayPacing, TokenBucket};
+
+/// Most frames the writer hands the socket before it looks at the reader
+/// and the timers again.
+const RELAY_SEND_BATCH: usize = 16;
+/// Bulk frames (background RPC responses, binary streams) the gateway may
+/// have waiting for a session's forwarder; past them its producers wait. See
+/// `relay_pacer::PeerIntake`.
+const RELAY_BULK_CHANNEL_CAPACITY: usize = 4;
 
 const RELAY_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -215,6 +226,12 @@ struct RelayClientRuntimeInner {
     task: Mutex<Option<JoinHandle<()>>>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     refusal_backoff: RelayRefusalBackoff,
+    /// What the Relay's advertised limits allow; see `relay_pacer`.
+    pacing: std::sync::Mutex<RelayPacing>,
+    /// Test-only source of bulk frames for a session paired without a
+    /// gateway, standing in for the gateway's bulk outbound.
+    #[cfg(test)]
+    test_outbound: std::sync::Mutex<Option<mpsc::Receiver<RelayRemoteOutbound>>>,
 }
 
 struct ActiveRelaySession {
@@ -226,6 +243,10 @@ struct ActiveRelaySession {
     attachment_tasks: RelayAttachmentTasks,
     outbound_sender: Option<mpsc::Sender<RelayRemoteOutbound>>,
     outbound: Option<mpsc::Receiver<RelayRemoteOutbound>>,
+    /// The session's bulk traffic (background RPC responses and binary
+    /// streams), which the gateway sends apart from `outbound` so that it can
+    /// be throttled without holding anything else back.
+    bulk_outbound: Option<mpsc::Receiver<RelayRemoteOutbound>>,
     /// Owns the agent event pumps feeding this device.
     ///
     /// Held so the pumps stop when the session is dropped. `relay_outbound`
@@ -240,6 +261,9 @@ struct ActiveRelaySession {
     /// stopped: while it lives, the gateway's outbound pump keeps finding a
     /// receiver to hand frames to and never observes the session going away.
     forwarder: Option<tokio::task::JoinHandle<()>>,
+    /// Lanes and flow window for everything sent to this peer.
+    /// Frames wait here unsealed and are sealed only as they go out.
+    pacing: PeerPacing,
 }
 
 impl Drop for ActiveRelaySession {
@@ -260,14 +284,17 @@ impl Drop for ActiveRelaySession {
         // `event_tasks` aborts its pumps through its own `Drop`.
         self.event_tasks.take();
         self.outbound.take();
+        self.bulk_outbound.take();
         self.outbound_sender.take();
     }
 }
 
 struct SessionOutbound {
     session_id: RelaySessionId,
-    recipient_peer_id: RelayPeerId,
     message: RelayRemoteOutbound,
+    /// `Some` for a frame from the bulk outbound: what the forwarder counted
+    /// for it in the peer's intake.
+    bulk_bytes: Option<usize>,
 }
 
 impl RelayClientRuntime {
@@ -299,8 +326,29 @@ impl RelayClientRuntime {
                 task: Mutex::new(None),
                 stop_tx: Mutex::new(None),
                 refusal_backoff: RelayRefusalBackoff::default(),
+                pacing: std::sync::Mutex::new(RelayPacing::default()),
+                #[cfg(test)]
+                test_outbound: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    fn current_pacing(&self) -> RelayPacing {
+        *self
+            .inner
+            .pacing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    fn set_pacing_for_test(&self, pacing: RelayPacing) {
+        *self.inner.pacing.lock().unwrap() = pacing;
+    }
+
+    #[cfg(test)]
+    fn set_test_outbound(&self, receiver: mpsc::Receiver<RelayRemoteOutbound>) {
+        *self.inner.test_outbound.lock().unwrap() = Some(receiver);
     }
 
     #[cfg(test)]
@@ -617,7 +665,9 @@ impl RelayClientRuntime {
         }
     }
 
-    async fn refresh_server_live_preview_policy(
+    /// Reads the Relay's `/api/info`: whether phone live preview is allowed,
+    /// and the limits the writer paces itself by.
+    async fn refresh_relay_policy(
         &self,
         relay_url: &str,
         stop_rx: &mut oneshot::Receiver<()>,
@@ -635,11 +685,19 @@ impl RelayClientRuntime {
             return true;
         };
         let probe_result = tokio::select! {
-            result = fetch_relay_phone_live_preview_policy(&client, &info_url) => result,
+            result = fetch_relay_policy(&client, &info_url) => result,
             _ = &mut *stop_rx => return false,
         };
-        if let Some(allowed) = probe_result {
-            gateway.set_relay_server_live_preview(allowed);
+        // A Relay that cannot be asked keeps the previous limits (or the
+        // conservative fallbacks), never "unlimited".
+        if let Some(policy) = probe_result {
+            gateway.set_relay_server_live_preview(policy.features.phone_live_preview);
+            let pacing = RelayPacing::from_limits(&policy.limits);
+            *self
+                .inner
+                .pacing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = pacing;
         }
         true
     }
@@ -651,9 +709,7 @@ impl RelayClientRuntime {
         stop_rx: &mut oneshot::Receiver<()>,
     ) -> RelayLoopExit {
         if let Some(relay_url) = settings.relay_url.as_deref()
-            && !self
-                .refresh_server_live_preview_policy(relay_url, stop_rx)
-                .await
+            && !self.refresh_relay_policy(relay_url, stop_rx).await
         {
             return RelayLoopExit::Stopped;
         }
@@ -674,7 +730,11 @@ impl RelayClientRuntime {
                     let refusal = relay_error.refusal();
                     if refusal != RelayRefusal::Other {
                         return RelayLoopExit::Refused(RefusedExit {
-                            retry_after: ws_handshake_retry_after(&err),
+                            // The body's millisecond hint is more precise than
+                            // the header's whole seconds; older Relays send
+                            // neither.
+                            retry_after: relay_error_retry_after(&relay_error)
+                                .or_else(|| ws_handshake_retry_after(&err)),
                             error: relay_error,
                             refusal,
                             reset_backoff: false,
@@ -707,6 +767,9 @@ impl RelayClientRuntime {
                     "websocket_frames".to_string(),
                     "opaque_peer_routing".to_string(),
                     "http_bridge".to_string(),
+                    // Ask to be told when the Relay refuses a frame at a
+                    // queue or bandwidth limit; see `handle_peer_message`.
+                    vibex_core::RELAY_CAPABILITY_SENDER_FEEDBACK_V1.to_string(),
                 ];
                 hello.crypto_suite = Some(RELAY_CRYPTO_SUITE_V2.to_string());
                 RelayControlMessage::Hello(hello)
@@ -746,9 +809,57 @@ impl RelayClientRuntime {
         let mut received_heartbeat_ack = false;
         let mut sessions = HashMap::new();
         let (session_outbound_tx, mut session_outbound_rx) = mpsc::channel::<SessionOutbound>(128);
+        let bucket = relay_pacer::shared_bucket(ws_url, &self.current_pacing(), Instant::now());
+        let mut served = 0_u64;
 
         loop {
+            // Hand the socket what the pacer releases now; a long backlog
+            // yields to the reader and the timers every few frames.
+            let mut sent = 0;
+            let wake = loop {
+                if sent >= RELAY_SEND_BATCH {
+                    break Some(Instant::now());
+                }
+                match next_paced_frame(&settings, &mut sessions, &bucket, &mut served) {
+                    PacedFrame::Send(text) => {
+                        if !send_ws_message(&mut writer, Message::Text(text.into())).await {
+                            return RelayLoopExit::disconnected(
+                                "Relay session frame could not be sent",
+                                received_heartbeat_ack,
+                            );
+                        }
+                        sent += 1;
+                    }
+                    PacedFrame::Reset(peer_id) => {
+                        // A peer that will never acknowledge again: end its
+                        // session and tell the device, so it reconnects now
+                        // instead of waiting on frames that cannot come.
+                        if let Some(reset) = reset_peer_sessions(
+                            &settings,
+                            &mut sessions,
+                            &settings.room_id,
+                            &peer_id,
+                            RELAY_WINDOW_STALLED_MESSAGE,
+                        ) && !send_plaintext(&mut writer, &bucket, &reset).await
+                        {
+                            return RelayLoopExit::disconnected(
+                                "Relay session reset could not be sent",
+                                received_heartbeat_ack,
+                            );
+                        }
+                        sent += 1;
+                    }
+                    PacedFrame::Wait(wake) => break wake,
+                }
+            };
+            let paced = async move {
+                match wake {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
+                () = paced => {}
                 _ = &mut *stop_rx => {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(500),
@@ -779,6 +890,7 @@ impl RelayClientRuntime {
                             received_heartbeat_ack,
                         );
                     };
+                    charge(&bucket, encoded.len());
                     if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
                         return RelayLoopExit::disconnected(
                             "Relay heartbeat could not be sent",
@@ -787,23 +899,15 @@ impl RelayClientRuntime {
                     }
                 }
                 Some(outbound) = session_outbound_rx.recv() => {
-                    let Some(peer) = self
-                        .seal_session_outbound(outbound, &mut sessions)
-                        .await
-                    else {
-                        continue;
-                    };
-                    let Ok(encoded) = serde_json::to_string(&peer) else {
-                        return RelayLoopExit::disconnected(
-                            "Relay session frame could not be encoded",
-                            received_heartbeat_ack,
-                        );
-                    };
-                    if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
-                        return RelayLoopExit::disconnected(
-                            "Relay session frame could not be sent",
-                            received_heartbeat_ack,
-                        );
+                    // Queued unsealed; `next_paced_frame` seals it when its
+                    // lane, the peer's window and the bucket let it go.
+                    if let Some(session) = sessions.get_mut(&outbound.session_id) {
+                        match outbound.bulk_bytes {
+                            Some(bytes) => session.pacing.enqueue_bulk(outbound.message, bytes),
+                            None => {
+                                session.pacing.enqueue(outbound.message);
+                            }
+                        }
                     }
                 }
                 message = reader.next() => {
@@ -822,6 +926,7 @@ impl RelayClientRuntime {
                             );
                         }
                         Ok(Message::Ping(payload)) => {
+                            charge(&bucket, payload.len());
                             if !send_ws_message(&mut writer, Message::Pong(payload)).await {
                                 return RelayLoopExit::disconnected(
                                     "Relay WebSocket pong could not be sent",
@@ -839,7 +944,29 @@ impl RelayClientRuntime {
                         }
                     };
                     if let Ok(peer) = serde_json::from_str::<RelayPeerMessage>(&message) {
-                        let responses = self.handle_peer_message(peer, &mut sessions).await;
+                        // The Relay refused a frame at a bandwidth limit: the
+                        // room and address budgets it counts are shared by
+                        // every peer, so all of them hold for the wait it
+                        // named, not only the refused one. Only a notice
+                        // about a peer with a session counts (the notice
+                        // ends that session), so a device cannot keep the
+                        // others held by sending such errors itself.
+                        if let RelayControlMessage::Error(error) = &peer.message
+                            && error.code == RelayErrorCode::BandwidthLimit
+                            && sessions.values().any(|session| {
+                                session.crypto.remote_peer_id() == &peer.sender_peer_id
+                            })
+                            && let Ok(mut bucket) = bucket.lock()
+                        {
+                            bucket.hold_until(
+                                Instant::now() + relay_pacer::feedback_hold(error.retry_after_ms),
+                            );
+                        }
+                        // Encrypted answers are queued on the peer's lanes;
+                        // what comes back here is plaintext (pairing, peer
+                        // errors), which the Relay carries on its control
+                        // queue, outside the flow window.
+                        let responses = self.handle_peer_inbound(peer, &mut sessions).await;
                         for response in responses {
                             let Ok(encoded) = serde_json::to_string(&response) else {
                                 return RelayLoopExit::disconnected(
@@ -847,6 +974,7 @@ impl RelayClientRuntime {
                                     received_heartbeat_ack,
                                 );
                             };
+                            charge(&bucket, encoded.len());
                             if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
                                 return RelayLoopExit::disconnected(
                                     "Relay peer response could not be sent",
@@ -868,6 +996,7 @@ impl RelayClientRuntime {
                                 received_heartbeat_ack,
                             );
                         };
+                        charge(&bucket, encoded.len());
                         if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
                             return RelayLoopExit::disconnected(
                                 "Relay bridge response could not be sent",
@@ -901,9 +1030,9 @@ impl RelayClientRuntime {
                         {
                             let refusal = err.refusal();
                             return RelayLoopExit::Refused(RefusedExit {
+                                retry_after: relay_error_retry_after(&err),
                                 error: err,
                                 refusal,
-                                retry_after: None,
                                 reset_backoff: received_heartbeat_ack,
                             });
                         }
@@ -1171,7 +1300,33 @@ impl RelayClientRuntime {
         }
     }
 
+    /// Seals and returns everything the peers' lanes hold, ignoring the
+    /// pacer, the way the writer would eventually send it.
+    #[cfg(test)]
     async fn handle_peer_message(
+        &self,
+        peer: RelayPeerMessage,
+        sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
+    ) -> Vec<RelayPeerMessage> {
+        let mut responses = self.handle_peer_inbound(peer, sessions).await;
+        let settings = self.get_settings().await;
+        for session in sessions.values_mut() {
+            let recipient = session.crypto.remote_peer_id().clone();
+            while let Some((_, message)) = session.pacing.pop_next() {
+                if let Ok(sealed) =
+                    seal_peer_outbound(&settings, &recipient, &settings.room_id, session, message)
+                {
+                    responses.push(sealed);
+                }
+            }
+        }
+        responses
+    }
+
+    /// Handles one frame a peer sent through the Relay. Encrypted answers go
+    /// onto the session's lanes; the plaintext replies returned here are sent
+    /// at once.
+    async fn handle_peer_inbound(
         &self,
         peer: RelayPeerMessage,
         sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
@@ -1191,12 +1346,45 @@ impl RelayClientRuntime {
                         "evicted disconnected relay peer session"
                     );
                 }
+            } else if matches!(
+                error.code,
+                RelayErrorCode::QueueLimit
+                    | RelayErrorCode::BandwidthLimit
+                    | RelayErrorCode::RateLimit
+            ) {
+                // The Relay's notice that it refused (dropped) one of our
+                // frames to this peer at a limit (`sender_feedback_v1`).
+                // The device opens frames strictly in counter order, so the
+                // session cannot carry another encrypted frame: the next one
+                // would fail `FrameOutOfOrder` on the device, and the lost
+                // frame would never be acknowledged, leaving the window full
+                // for good. End the session here and tell the device, which
+                // ends its side on any `Error` frame and reconnects with a
+                // fresh session, counter space and window, and catches up.
+                // The shared bucket already holds for a bandwidth limit.
+                tracing::info!(
+                    room_id = peer.room_id.as_str(),
+                    peer_id = peer.sender_peer_id.as_str(),
+                    code = error.code.as_str(),
+                    retry_after_ms = error.retry_after_ms,
+                    "relay dropped a frame to this peer; resetting its session"
+                );
+                return reset_peer_sessions(
+                    &self.get_settings().await,
+                    sessions,
+                    &peer.room_id,
+                    &peer.sender_peer_id,
+                    RELAY_FRAME_DROPPED_MESSAGE,
+                )
+                .into_iter()
+                .collect();
             } else {
                 tracing::debug!(
                     room_id = peer.room_id.as_str(),
                     peer_id = peer.sender_peer_id.as_str(),
                     code = error.code.as_str(),
                     reason = error.message.as_str(),
+                    retry_after_ms = error.retry_after_ms,
                     "ignored inbound relay peer error"
                 );
             }
@@ -1260,6 +1448,24 @@ impl RelayClientRuntime {
                 )];
             }
         };
+        let json_message =
+            serde_json::from_value::<RemoteJsonMessageV2>(plaintext.business_payload_json.clone())
+                .ok();
+        match &json_message {
+            // The device read up to this frame: release it from the window.
+            // It concerns this writer only, so the gateway never sees it.
+            Some(RemoteJsonMessageV2::Control(vibex_core::RemoteControlMessageV2::FlowAck(
+                ack,
+            ))) => {
+                session.pacing.on_ack(ack.received_counter, Instant::now());
+                return Vec::new();
+            }
+            // Remember whether the answer is one a person is waiting on.
+            Some(RemoteJsonMessageV2::RpcRequest(request)) => {
+                session.pacing.note_request(request);
+            }
+            _ => {}
+        }
         let (Some(gateway), Some(context)) = (
             self.inner.remote_gateway.as_ref(),
             session.remote_context.as_ref(),
@@ -1272,9 +1478,7 @@ impl RelayClientRuntime {
                 "Relay v2 session is not attached to RemoteGateway",
             )];
         };
-        let (result, authenticated_device_id) = if let Ok(message) =
-            serde_json::from_value::<RemoteJsonMessageV2>(plaintext.business_payload_json.clone())
-        {
+        let (result, authenticated_device_id) = if let Some(message) = json_message {
             let hello_auth = match &message {
                 RemoteJsonMessageV2::Control(vibex_core::RemoteControlMessageV2::Hello(hello)) => {
                     hello.relay_auth.clone()
@@ -1354,19 +1558,12 @@ impl RelayClientRuntime {
                 )];
             }
         };
-        outbound
-            .into_iter()
-            .filter_map(|message| {
-                seal_peer_outbound(
-                    &settings,
-                    &recipient_peer_id,
-                    &bridge.room_id,
-                    sessions.get_mut(&session_id)?,
-                    message,
-                )
-                .ok()
-            })
-            .collect()
+        if let Some(session) = sessions.get_mut(&session_id) {
+            for message in outbound {
+                session.pacing.enqueue(message);
+            }
+        }
+        Vec::new()
     }
 
     fn install_session_outbound_forwarders(
@@ -1375,51 +1572,25 @@ impl RelayClientRuntime {
         sender: &mpsc::Sender<SessionOutbound>,
     ) {
         for (session_id, session) in sessions.iter_mut() {
-            let Some(mut receiver) = session.outbound.take() else {
+            let priority = session.outbound.take();
+            let bulk = session.bulk_outbound.take();
+            if priority.is_none() && bulk.is_none() {
                 continue;
-            };
-            let session_id = session_id.clone();
-            let recipient_peer_id = session.crypto.remote_peer_id().clone();
-            let sender = sender.clone();
+            }
             // Replacing a forwarder aborts the previous one: it was still
-            // holding the old receiver, and two forwarders for one session
+            // holding the old receivers, and two forwarders for one session
             // would duplicate every frame.
             if let Some(previous) = session.forwarder.take() {
                 previous.abort();
             }
-            session.forwarder = Some(tokio::spawn(async move {
-                while let Some(message) = receiver.recv().await {
-                    if sender
-                        .send(SessionOutbound {
-                            session_id: session_id.clone(),
-                            recipient_peer_id: recipient_peer_id.clone(),
-                            message,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+            session.forwarder = Some(tokio::spawn(forward_session_outbound(
+                session_id.clone(),
+                priority,
+                bulk,
+                session.pacing.intake(),
+                sender.clone(),
+            )));
         }
-    }
-
-    async fn seal_session_outbound(
-        &self,
-        outbound: SessionOutbound,
-        sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
-    ) -> Option<RelayPeerMessage> {
-        let settings = self.get_settings().await;
-        let session = sessions.get_mut(&outbound.session_id)?;
-        seal_peer_outbound(
-            &settings,
-            &outbound.recipient_peer_id,
-            &settings.room_id,
-            session,
-            outbound.message,
-        )
-        .ok()
     }
 
     async fn handle_pair(
@@ -1536,6 +1707,21 @@ impl RelayClientRuntime {
             .iter()
             .any(|capability| capability == RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1);
         session.set_compress_outbound(supports_deflate);
+        // A device that acknowledges what it reads gets a flow window; any
+        // other is paced at half rate.
+        let acknowledges = hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1);
+        #[cfg(test)]
+        let test_outbound = self
+            .inner
+            .test_outbound
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        #[cfg(not(test))]
+        let test_outbound = None;
         sessions.insert(
             session_id.clone(),
             ActiveRelaySession {
@@ -1549,8 +1735,10 @@ impl RelayClientRuntime {
                 attachment_tasks: RelayAttachmentTasks::default(),
                 outbound_sender: None,
                 outbound: None,
+                bulk_outbound: test_outbound,
                 event_tasks: None,
                 forwarder: None,
+                pacing: PeerPacing::new(acknowledges, &self.current_pacing(), Instant::now()),
             },
         );
         let mut ready = RelayHandshakeReady::new(
@@ -1579,8 +1767,12 @@ impl RelayClientRuntime {
                         if let Ok((sender, receiver, event_tasks)) =
                             gateway.relay_outbound(&context, session.subscriptions.clone())
                         {
+                            let (bulk_sender, bulk_receiver) =
+                                mpsc::channel(RELAY_BULK_CHANNEL_CAPACITY);
+                            session.attachment_tasks.set_bulk_outbound(bulk_sender);
                             session.outbound_sender = Some(sender);
                             session.outbound = Some(receiver);
+                            session.bulk_outbound = Some(bulk_receiver);
                             session.event_tasks = Some(event_tasks);
                         }
                     }
@@ -1809,6 +2001,246 @@ fn plan_refusal_retry(
     }
 }
 
+/// Moves one session's gateway frames to the Relay writer.
+///
+/// `priority` (interactive responses, events, keepalives, `Close`) is always
+/// read. `bulk` (background responses, binary streams) is read only while
+/// the peer's queued bulk frames are under `PeerIntake`'s limit, and each
+/// bulk frame is counted there before it is handed on, so a burst cannot
+/// slip past the limit while it is in transit. Nothing on `priority` ever
+/// waits behind bulk traffic.
+async fn forward_session_outbound(
+    session_id: RelaySessionId,
+    mut priority: Option<mpsc::Receiver<RelayRemoteOutbound>>,
+    mut bulk: Option<mpsc::Receiver<RelayRemoteOutbound>>,
+    intake: Arc<relay_pacer::PeerIntake>,
+    sender: mpsc::Sender<SessionOutbound>,
+) {
+    async fn next(
+        receiver: Option<&mut mpsc::Receiver<RelayRemoteOutbound>>,
+    ) -> Option<RelayRemoteOutbound> {
+        match receiver {
+            Some(receiver) => receiver.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+    let has_priority = priority.is_some();
+    let has_bulk = bulk.is_some();
+    loop {
+        let outbound = tokio::select! {
+            biased;
+            message = next(priority.as_mut()), if has_priority => {
+                let Some(message) = message else {
+                    break;
+                };
+                SessionOutbound {
+                    session_id: session_id.clone(),
+                    message,
+                    bulk_bytes: None,
+                }
+            }
+            message = async {
+                intake.admit().await;
+                next(bulk.as_mut()).await
+            }, if has_bulk => {
+                let Some(message) = message else {
+                    break;
+                };
+                let bytes = relay_pacer::estimate_sealed_bytes(&message);
+                intake.reserve(bytes);
+                SessionOutbound {
+                    session_id: session_id.clone(),
+                    message,
+                    bulk_bytes: Some(bytes),
+                }
+            }
+            else => break,
+        };
+        if sender.send(outbound).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// What the pacer lets the writer do next.
+enum PacedFrame {
+    /// Send this sealed frame now.
+    Send(String),
+    /// Nothing may go now; look again at this time (`None`: when something
+    /// arrives).
+    Wait(Option<Instant>),
+    /// This peer's window stalled; its sessions must be reset.
+    Reset(RelayPeerId),
+}
+
+/// Picks, seals and accounts the next frame for the Relay.
+///
+/// Among the peers whose window (or, without acknowledgements, own bucket)
+/// lets their next frame go, the most urgent lane goes first, and peers on the same lane take turns. The
+/// frame is sealed only once the peer's window and the shared bucket both let
+/// it go, so Relay frame counters leave in order and nothing sealed ever
+/// waits.
+fn next_paced_frame(
+    settings: &RelayClientSettings,
+    sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
+    bucket: &std::sync::Mutex<TokenBucket>,
+    served: &mut u64,
+) -> PacedFrame {
+    let now = Instant::now();
+    let mut wake: Option<Instant> = None;
+    let mut wake_at = |at: Instant| {
+        wake = Some(wake.map_or(at, |held: Instant| held.min(at)));
+    };
+    let mut candidates: Vec<(relay_pacer::Lane, u64, RelaySessionId)> = Vec::new();
+    for (session_id, session) in sessions.iter_mut() {
+        let Some((lane, bytes)) = session.pacing.peek_next() else {
+            continue;
+        };
+        match session.pacing.fits(lane, bytes, now) {
+            Ok(()) => candidates.push((lane, session.pacing.last_served(), session_id.clone())),
+            Err(relay_pacer::Blocked::Until(at)) => wake_at(at),
+            // An acknowledgement arrives as an inbound frame, which wakes
+            // the loop; without one, look again when the window would stall.
+            Err(relay_pacer::Blocked::Window { stall_at }) => wake_at(stall_at),
+            Err(relay_pacer::Blocked::Stalled) => {
+                return PacedFrame::Reset(session.crypto.remote_peer_id().clone());
+            }
+        }
+    }
+    candidates.sort();
+    for (_, _, session_id) in candidates {
+        let Some(session) = sessions.get_mut(&session_id) else {
+            continue;
+        };
+        let Some((lane, bytes)) = session.pacing.peek_next() else {
+            continue;
+        };
+        // Control frames are charged but never wait (`Lane::Control`).
+        let shared_wait = if lane == relay_pacer::Lane::Control {
+            Duration::ZERO
+        } else {
+            bucket
+                .lock()
+                .map(|mut bucket| bucket.wait_for(bytes, now))
+                .unwrap_or_default()
+        };
+        if !shared_wait.is_zero() {
+            wake_at(now + shared_wait);
+            return PacedFrame::Wait(wake);
+        }
+        let Some((_, message)) = session.pacing.pop_next() else {
+            continue;
+        };
+        let recipient = session.crypto.remote_peer_id().clone();
+        let sealed = seal_peer_outbound(settings, &recipient, &settings.room_id, session, message)
+            .and_then(|peer| {
+                let counter = match &peer.message {
+                    RelayControlMessage::Encrypted(frame) => Some(frame.counter),
+                    _ => None,
+                };
+                serde_json::to_string(&peer)
+                    .map(|text| (text, counter))
+                    .map_err(|_| {
+                        VibexError::validation(
+                            "remote_relay_frame_encode_failed",
+                            "Relay session frame could not be encoded",
+                        )
+                    })
+            });
+        match sealed {
+            Ok((text, counter)) => {
+                *served = served.saturating_add(1);
+                session.pacing.on_sent(counter, text.len(), now, *served);
+                charge(bucket, text.len());
+                return PacedFrame::Send(text);
+            }
+            Err(error) => {
+                // The frame cannot be sent at all; the writer has always
+                // dropped such a frame.
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "relay pacer could not seal an outbound frame"
+                );
+                return PacedFrame::Wait(Some(now));
+            }
+        }
+    }
+    PacedFrame::Wait(wake)
+}
+
+/// Spends `bytes` from the shared bucket for a frame sent outside the lanes
+/// (heartbeats, pongs, pairing and bridge replies): small, but the Relay
+/// counts them.
+fn charge(bucket: &std::sync::Mutex<TokenBucket>, bytes: usize) {
+    if let Ok(mut bucket) = bucket.lock() {
+        bucket.take(bytes, Instant::now());
+    }
+}
+
+/// Sends a plaintext peer message at once, charged to the shared bucket.
+async fn send_plaintext<S>(
+    writer: &mut S,
+    bucket: &std::sync::Mutex<TokenBucket>,
+    message: &RelayPeerMessage,
+) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let Ok(encoded) = serde_json::to_string(message) else {
+        return false;
+    };
+    charge(bucket, encoded.len());
+    send_ws_message(writer, Message::Text(encoded.into())).await
+}
+
+/// Why the desktop ended a device's session after the Relay dropped a frame
+/// to it.
+const RELAY_FRAME_DROPPED_MESSAGE: &str =
+    "the Relay dropped a frame to this device; reconnect to resume";
+/// Why the desktop ended a device's session whose flow window stalled.
+const RELAY_WINDOW_STALLED_MESSAGE: &str =
+    "this device acknowledged nothing for too long; reconnect to resume";
+
+/// Ends every session with `peer_id` whose encrypted frame order can no
+/// longer hold (a frame to it was lost), and returns the plaintext `Error`
+/// that tells the device so; `None` when there was no such session.
+///
+/// The device ends its side on any `Error` frame and reconnects with a fresh
+/// Relay session, which starts a new counter space and flow window, and
+/// catches up on what it missed. Dropping the sessions stops their gateway
+/// pumps and frees whatever waited in their lanes. Should the `Error` itself
+/// be lost, the device's next encrypted frame reaches no session and is
+/// answered with an `Error` anyway.
+fn reset_peer_sessions(
+    settings: &RelayClientSettings,
+    sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
+    room_id: &RelayRoomId,
+    peer_id: &RelayPeerId,
+    reason: &'static str,
+) -> Option<RelayPeerMessage> {
+    let before = sessions.len();
+    sessions.retain(|_, session| session.crypto.remote_peer_id() != peer_id);
+    let reset = before.saturating_sub(sessions.len());
+    if reset == 0 {
+        return None;
+    }
+    tracing::info!(
+        room_id = room_id.as_str(),
+        peer_id = peer_id.as_str(),
+        reset,
+        reason,
+        "reset relay peer session"
+    );
+    Some(RelayPeerMessage {
+        room_id: room_id.clone(),
+        sender_peer_id: settings.pc_peer_id.clone(),
+        recipient_peer_id: peer_id.clone(),
+        message: RelayControlMessage::Error(
+            RelayError::new(RelayErrorCode::FrameOutOfOrder, reason).retryable(true),
+        ),
+    })
+}
+
 async fn send_ws_message<S>(writer: &mut S, message: Message) -> bool
 where
     S: SinkExt<Message> + Unpin,
@@ -1827,6 +2259,17 @@ fn parse_ws_handshake_relay_error(
     };
     let body = response.body().as_ref()?;
     serde_json::from_slice::<RelayError>(body).ok()
+}
+
+/// The wait a refusal's body asks for (`retryAfterMs`, else `bannedUntilMs`),
+/// when the Relay sent one. Relays before these fields send neither. A zero
+/// wait (a `bannedUntilMs` already past by this clock, or `retryAfterMs: 0`)
+/// is no hint, so the caller still falls back to `Retry-After`.
+fn relay_error_retry_after(error: &RelayError) -> Option<Duration> {
+    error
+        .retry_after(unix_timestamp_ms())
+        .filter(|wait| !wait.is_zero())
+        .map(|wait| wait.min(RELAY_MAX_RETRY_AFTER))
 }
 
 /// `Retry-After` (in seconds) on a refused WebSocket upgrade, when present.
@@ -1935,6 +2378,8 @@ fn default_true() -> bool {
 struct RelayPolicyInfoProbe {
     #[serde(default)]
     features: RelayPolicyFeaturesProbe,
+    #[serde(default)]
+    limits: RelayAdvertisedLimits,
 }
 
 #[derive(Deserialize)]
@@ -1952,16 +2397,15 @@ impl Default for RelayPolicyFeaturesProbe {
     }
 }
 
-async fn fetch_relay_phone_live_preview_policy(
+async fn fetch_relay_policy(
     client: &reqwest::Client,
     info_url: &str,
-) -> Option<bool> {
+) -> Option<RelayPolicyInfoProbe> {
     let response = client.get(info_url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let parsed = response.json::<RelayPolicyInfoProbe>().await.ok()?;
-    Some(parsed.features.phone_live_preview)
+    response.json::<RelayPolicyInfoProbe>().await.ok()
 }
 
 fn reconnect_delay_ms(settings: &RelayClientSettings, attempt: u32) -> u64 {
@@ -3152,6 +3596,189 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refusal_body_hints_are_read_and_bounded() {
+        let legacy = RelayError::new(
+            RelayErrorCode::RateLimit,
+            vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+        );
+        assert_eq!(relay_error_retry_after(&legacy), None);
+        let hinted = legacy.clone().with_retry_after_ms(Some(90_000));
+        assert_eq!(
+            relay_error_retry_after(&hinted),
+            Some(Duration::from_secs(90))
+        );
+        let until_only = legacy
+            .clone()
+            .with_banned_until_ms(Some(unix_timestamp_ms() + 120_000));
+        let wait = relay_error_retry_after(&until_only).unwrap();
+        assert!(wait > Duration::from_secs(110) && wait <= Duration::from_secs(120));
+        let absurd = legacy.clone().with_retry_after_ms(Some(u64::MAX));
+        assert_eq!(
+            relay_error_retry_after(&absurd),
+            Some(RELAY_MAX_RETRY_AFTER)
+        );
+        // Zero waits are no hint, so the `Retry-After` fallback still runs.
+        let zero = legacy.clone().with_retry_after_ms(Some(0));
+        assert_eq!(relay_error_retry_after(&zero), None);
+        let skewed = legacy.with_banned_until_ms(Some(unix_timestamp_ms() - 5_000));
+        assert_eq!(relay_error_retry_after(&skewed), None);
+    }
+
+    /// Regression: with this desktop's clock ahead of the Relay's, the body's
+    /// `bannedUntilMs` is already past here. That must not count as "retry
+    /// now" and hide the clock-free `Retry-After` header.
+    #[tokio::test]
+    async fn relay_ban_past_body_hint_falls_back_to_retry_after() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::to_string(
+                &RelayError::new(
+                    RelayErrorCode::RateLimit,
+                    vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+                )
+                .with_retry_after_ms(Some(0))
+                .with_banned_until_ms(Some(unix_timestamp_ms() - 5_000)),
+            )
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            drop(stream);
+            let refused_at = std::time::Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let waited = tokio::time::timeout(Duration::from_secs(6), server)
+            .await
+            .expect("the client must reconnect after the Retry-After wait")
+            .unwrap();
+        let _ = runtime.stop().await;
+        // A zero hint would have retried after the ~400 ms test floor.
+        assert!(
+            waited >= Duration::from_millis(1_900),
+            "the reconnect came after {waited:?}, before Retry-After"
+        );
+    }
+
+    /// A Relay that names when a ban lifts in the 429 body (and sends no
+    /// `Retry-After`) is believed: the desktop waits that long rather than
+    /// its own first-strike guess.
+    #[tokio::test]
+    async fn relay_ban_body_hint_sets_the_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::to_string(
+                &RelayError::new(
+                    RelayErrorCode::RateLimit,
+                    vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+                )
+                .with_retry_after_ms(Some(1_200))
+                .with_banned_until_ms(Some(unix_timestamp_ms() + 1_200)),
+            )
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            drop(stream);
+            let refused_at = std::time::Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the client must reconnect once the hinted ban has lifted")
+            .unwrap();
+        let _ = runtime.stop().await;
+        // Without the hint the quick test backoff would retry after ~400 ms.
+        assert!(
+            waited >= Duration::from_millis(1_150),
+            "the reconnect came after {waited:?}, inside the hinted ban"
+        );
+    }
+
+    /// A daily-allowance refusal at hello that names its reset is believed
+    /// instead of the local 00:00 UTC computation, and the desktop's hello
+    /// asks for the Relay's refused-frame notices.
+    #[tokio::test]
+    async fn relay_hello_refusal_hint_sets_the_wait_and_hello_asks_for_feedback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(hello))) = socket.next().await else {
+                panic!("PC hello expected");
+            };
+            let RelayControlMessage::Hello(hello) = serde_json::from_str(&hello).unwrap() else {
+                panic!("PC hello expected");
+            };
+            assert!(
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == vibex_core::RELAY_CAPABILITY_SENDER_FEEDBACK_V1)
+            );
+            let refusal = RelayControlMessage::Error(
+                RelayError::new(
+                    RelayErrorCode::BandwidthLimit,
+                    vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+                )
+                .with_retry_after_ms(Some(900)),
+            );
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&refusal).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            let _ = socket.close(None).await;
+            let refused_at = std::time::Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused_at.elapsed();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = socket.next().await;
+            waited
+        });
+
+        let runtime = start_test_relay_client(addr).await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the client must come back when the Relay said the allowance resets")
+            .unwrap();
+        let _ = runtime.stop().await;
+        assert!(
+            waited >= Duration::from_millis(850),
+            "the reconnect came after {waited:?}, before the hinted reset"
+        );
+    }
+
     #[tokio::test]
     async fn authenticated_reconnect_with_new_peer_id_evicts_superseded_device_session() {
         let pc_key = RelayKeypair::generate();
@@ -3189,8 +3816,10 @@ mod tests {
                         attachment_tasks: RelayAttachmentTasks::default(),
                         outbound_sender: None,
                         outbound: None,
+                        bulk_outbound: None,
                         event_tasks: None,
                         forwarder,
+                        pacing: PeerPacing::new(false, &RelayPacing::default(), Instant::now()),
                     },
                 )
             };
@@ -3437,8 +4066,10 @@ mod tests {
                         attachment_tasks: RelayAttachmentTasks::default(),
                         outbound_sender: None,
                         outbound: None,
+                        bulk_outbound: None,
                         event_tasks: None,
                         forwarder,
+                        pacing: PeerPacing::new(false, &RelayPacing::default(), Instant::now()),
                     },
                 )
             };
@@ -3457,7 +4088,8 @@ mod tests {
         sessions.insert(offline_session_id.clone(), offline_session);
         sessions.insert(live_session_id.clone(), live_session);
 
-        // Non-PeerNotFound errors must not evict sessions or echo a reply.
+        // Other peer errors (here one the device itself sent) neither evict
+        // a session nor get a reply.
         let non_evict_responses = runtime
             .handle_peer_message(
                 RelayPeerMessage {
@@ -3465,8 +4097,8 @@ mod tests {
                     sender_peer_id: offline_peer_id.clone(),
                     recipient_peer_id: pc_peer_id.clone(),
                     message: RelayControlMessage::Error(RelayError::new(
-                        RelayErrorCode::QueueLimit,
-                        "backpressure",
+                        RelayErrorCode::InvalidFrame,
+                        "relay frame was invalid",
                     )),
                 },
                 &mut sessions,
@@ -3502,6 +4134,475 @@ mod tests {
             .await
             .expect("evicted peer forwarder should be aborted promptly")
             .expect_err("aborted forwarder drops its oneshot sender");
+    }
+
+    /// The Relay's notice that it dropped a frame to a peer
+    /// (`sender_feedback_v1`) ends that peer's sessions, since its device can
+    /// open no further frame and will never acknowledge the lost one, and
+    /// tells the device with a plaintext `Error` so it reconnects at once.
+    /// Other peers keep their sessions.
+    #[tokio::test]
+    async fn sender_feedback_resets_only_the_refused_peers_session() {
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        let settings = runtime.get_settings().await;
+        let room_id = settings.room_id.clone();
+        let pc_peer_id = settings.pc_peer_id.clone();
+        let pc_key = RelayKeypair::generate();
+        let make_session = |remote_peer_id: RelayPeerId| {
+            let device_key = RelayKeypair::generate();
+            let session_id = RelaySessionId::new();
+            let crypto = RelaySession::establish_with_suite(
+                &pc_key,
+                &device_key.public_key_base64(),
+                RelaySessionConfig {
+                    room_id: room_id.clone(),
+                    session_id: session_id.clone(),
+                    local_peer_id: pc_peer_id.clone(),
+                    remote_peer_id,
+                },
+                RelayCryptoSuite::DirectionalV2,
+                Some("https://relay.example.com"),
+            )
+            .unwrap();
+            let mut pacing = PeerPacing::new(true, &RelayPacing::default(), Instant::now());
+            pacing.enqueue(RelayRemoteOutbound::Binary(vec![0; 16]));
+            (
+                session_id,
+                ActiveRelaySession {
+                    crypto,
+                    remote_context: None,
+                    remote_auth: None,
+                    subscriptions: Arc::new(std::sync::Mutex::new(
+                        vibex_remote::GatewaySubscriptions::default(),
+                    )),
+                    binary_sequences: HashMap::new(),
+                    attachment_tasks: RelayAttachmentTasks::default(),
+                    outbound_sender: None,
+                    outbound: None,
+                    bulk_outbound: None,
+                    event_tasks: None,
+                    forwarder: None,
+                    pacing,
+                },
+            )
+        };
+        let refused_peer_id = RelayPeerId::new();
+        let other_peer_id = RelayPeerId::new();
+        let (refused_session_id, refused_session) = make_session(refused_peer_id.clone());
+        let (other_session_id, other_session) = make_session(other_peer_id.clone());
+        let mut sessions = HashMap::new();
+        sessions.insert(refused_session_id.clone(), refused_session);
+        sessions.insert(other_session_id.clone(), other_session);
+
+        for code in [
+            RelayErrorCode::QueueLimit,
+            RelayErrorCode::BandwidthLimit,
+            RelayErrorCode::RateLimit,
+        ] {
+            let (session_id, session) = make_session(refused_peer_id.clone());
+            sessions.insert(session_id, session);
+            let responses = runtime
+                .handle_peer_inbound(
+                    RelayPeerMessage {
+                        room_id: room_id.clone(),
+                        sender_peer_id: refused_peer_id.clone(),
+                        recipient_peer_id: pc_peer_id.clone(),
+                        message: RelayControlMessage::Error(
+                            RelayError::new(code, "relay device queue is full")
+                                .retryable(true)
+                                .with_retry_after_ms(Some(1_000)),
+                        ),
+                    },
+                    &mut sessions,
+                )
+                .await;
+            assert!(!sessions.contains_key(&refused_session_id));
+            assert!(
+                sessions
+                    .values()
+                    .all(|session| session.crypto.remote_peer_id() != &refused_peer_id),
+                "every session of the refused peer ends ({code:?})"
+            );
+            assert!(sessions.contains_key(&other_session_id));
+            assert_eq!(responses.len(), 1, "{code:?}");
+            assert_eq!(responses[0].recipient_peer_id, refused_peer_id);
+            assert_eq!(responses[0].sender_peer_id, pc_peer_id);
+            let RelayControlMessage::Error(error) = &responses[0].message else {
+                panic!("the device is told with a plaintext Error");
+            };
+            assert_eq!(error.code, RelayErrorCode::FrameOutOfOrder);
+        }
+
+        // A notice for a peer with no session left changes nothing.
+        let responses = runtime
+            .handle_peer_inbound(
+                RelayPeerMessage {
+                    room_id: room_id.clone(),
+                    sender_peer_id: refused_peer_id.clone(),
+                    recipient_peer_id: pc_peer_id.clone(),
+                    message: RelayControlMessage::Error(RelayError::new(
+                        RelayErrorCode::QueueLimit,
+                        "relay device queue is full",
+                    )),
+                },
+                &mut sessions,
+            )
+            .await;
+        assert!(responses.is_empty());
+        assert_eq!(sessions.len(), 1);
+    }
+
+    /// The bulk outbound stops being read while the peer's bulk frames back
+    /// up, and its producers wait; the session outbound is read regardless,
+    /// so a pong (or an interactive response, or `Close`) never waits behind
+    /// them. A bulk frame is counted in the intake before it is handed on.
+    #[tokio::test]
+    async fn bulk_backlog_never_holds_back_the_session_outbound() {
+        let (priority_tx, priority_rx) = mpsc::channel(8);
+        let (bulk_tx, bulk_rx) = mpsc::channel(2);
+        let (sender, mut received) = mpsc::channel(8);
+        let mut pacing = PeerPacing::new(true, &RelayPacing::default(), Instant::now());
+        let intake = pacing.intake();
+        // The lanes already hold the limit's worth of bulk frames.
+        let backlog = RelayRemoteOutbound::Binary(vec![0; relay_pacer::PEER_INTAKE_LIMIT_BYTES]);
+        let backlog_bytes = relay_pacer::estimate_sealed_bytes(&backlog);
+        intake.reserve(backlog_bytes);
+        pacing.enqueue_bulk(backlog, backlog_bytes);
+        let forwarder = tokio::spawn(forward_session_outbound(
+            RelaySessionId::new(),
+            Some(priority_rx),
+            Some(bulk_rx),
+            intake.clone(),
+            sender,
+        ));
+        for _ in 0..2 {
+            bulk_tx
+                .send(RelayRemoteOutbound::Binary(vec![1; 1024]))
+                .await
+                .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                bulk_tx.send(RelayRemoteOutbound::Binary(vec![1; 1024]))
+            )
+            .await
+            .is_err(),
+            "the bulk producer waits while the backlog stands"
+        );
+        priority_tx
+            .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                vibex_core::RemoteControlMessageV2::Pong(vibex_core::RemotePing {
+                    nonce: 1,
+                    sent_at_ms: 0,
+                }),
+            )))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), received.recv())
+            .await
+            .expect("the pong is forwarded past the bulk backlog")
+            .unwrap();
+        assert!(first.bulk_bytes.is_none());
+        assert!(matches!(
+            first.message,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                vibex_core::RemoteControlMessageV2::Pong(_)
+            ))
+        ));
+        assert!(
+            received.try_recv().is_err(),
+            "no bulk frame went past the limit"
+        );
+
+        // The backlog leaves: bulk frames flow again, each counted first.
+        pacing.pop_next();
+        let bulk = tokio::time::timeout(Duration::from_secs(1), received.recv())
+            .await
+            .expect("bulk frames resume once the backlog drains")
+            .unwrap();
+        let bytes = bulk
+            .bulk_bytes
+            .expect("a bulk frame carries its intake count");
+        assert_eq!(
+            bytes,
+            relay_pacer::estimate_sealed_bytes(&RelayRemoteOutbound::Binary(vec![1; 1024]))
+        );
+        assert!(intake.buffered() >= bytes);
+        forwarder.abort();
+    }
+
+    struct SlowDeviceRun {
+        refused: usize,
+        delivered: usize,
+        max_queued_bytes: usize,
+        elapsed: Duration,
+    }
+
+    /// Drives the real writer loop against a stand-in Relay that enforces a
+    /// per-device queue like the Relay server does (refusing, and in the
+    /// real Relay charging the desktop, any frame that would overflow it),
+    /// in front of a device that reads `read_bytes_per_sec` and, when it
+    /// `acknowledges`, sends `flow_ack_v1` with the shipped receiver policy.
+    async fn run_slow_device(acknowledges: bool) -> SlowDeviceRun {
+        use vibex_core::{RemoteControlMessageV2, RemoteFlowAckTracker};
+
+        const QUEUE_BYTES: usize = 512 * 1024;
+        const QUEUE_FRAMES: usize = 128;
+        const READ_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
+        const FRAMES: usize = 200;
+        const FRAME_BYTES: usize = 8 * 1024;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        // A fast Relay budget, so the device's reading is what limits.
+        runtime.set_pacing_for_test(RelayPacing {
+            rate_bytes_per_sec: 8 * 1024 * 1024,
+            burst_bytes: 1024 * 1024,
+            window_bytes: (QUEUE_BYTES / 2) as u64,
+            window_frames: 64,
+        });
+        let (outbound_tx, outbound_rx) = mpsc::channel(FRAMES);
+        runtime.set_test_outbound(outbound_rx);
+        let (paired_tx, paired_rx) = oneshot::channel::<()>();
+
+        let relay = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(hello))) = socket.next().await else {
+                panic!("PC hello expected");
+            };
+            let RelayControlMessage::Hello(pc_hello) = serde_json::from_str(&hello).unwrap() else {
+                panic!("PC hello expected");
+            };
+            let room_id = pc_hello.room_id.clone();
+            let pc_peer_id = pc_hello.peer_id.clone();
+            let device_key = RelayKeypair::generate();
+            let device_peer_id = RelayPeerId::new();
+            let mut device_hello = RelayHandshakeHello::new(
+                room_id.clone(),
+                device_peer_id.clone(),
+                device_key.public_key_base64(),
+            );
+            device_hello.role = RelayPeerRole::Device;
+            if acknowledges {
+                device_hello.capabilities =
+                    vec![vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string()];
+            }
+            let peer_hello = RelayPeerMessage {
+                room_id: room_id.clone(),
+                sender_peer_id: device_peer_id.clone(),
+                recipient_peer_id: pc_peer_id.clone(),
+                message: RelayControlMessage::Hello(device_hello),
+            };
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&peer_hello).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            let ready = loop {
+                let Some(Ok(Message::Text(text))) = socket.next().await else {
+                    panic!("PC Ready expected");
+                };
+                if let Ok(RelayPeerMessage {
+                    message: RelayControlMessage::Ready(ready),
+                    ..
+                }) = serde_json::from_str::<RelayPeerMessage>(&text)
+                {
+                    break ready;
+                }
+            };
+            let mut device = RelaySession::establish(
+                &device_key,
+                &ready.public_key,
+                RelaySessionConfig {
+                    room_id: room_id.clone(),
+                    session_id: ready.session_id,
+                    local_peer_id: device_peer_id.clone(),
+                    remote_peer_id: pc_peer_id.clone(),
+                },
+            )
+            .unwrap();
+            let _ = paired_tx.send(());
+
+            let started = std::time::Instant::now();
+            let mut queue: std::collections::VecDeque<(String, usize)> = Default::default();
+            let mut queued_bytes = 0_usize;
+            let mut max_queued_bytes = 0_usize;
+            let mut refused = 0_usize;
+            let mut delivered = 0_usize;
+            let mut read_credit = 0.0_f64;
+            let mut tracker = RemoteFlowAckTracker::default();
+            let mut read_tick = tokio::time::interval(Duration::from_millis(10));
+            let deadline = tokio::time::sleep(Duration::from_secs(15));
+            tokio::pin!(deadline);
+            while delivered < FRAMES && refused == 0 {
+                let mut acks = Vec::new();
+                tokio::select! {
+                    () = &mut deadline => break,
+                    message = socket.next() => {
+                        let Some(Ok(Message::Text(text))) = message else {
+                            break;
+                        };
+                        let Ok(peer) = serde_json::from_str::<RelayPeerMessage>(&text) else {
+                            continue;
+                        };
+                        if peer.recipient_peer_id != device_peer_id
+                            || !matches!(peer.message, RelayControlMessage::Encrypted(_))
+                        {
+                            continue;
+                        }
+                        // The Relay server's check: the frame must fit the
+                        // device's queue, in bytes and in frames.
+                        let size = text.len();
+                        if queued_bytes + size > QUEUE_BYTES || queue.len() >= QUEUE_FRAMES {
+                            refused += 1;
+                            continue;
+                        }
+                        queued_bytes += size;
+                        max_queued_bytes = max_queued_bytes.max(queued_bytes);
+                        queue.push_back((text.to_string(), size));
+                    }
+                    _ = read_tick.tick() => {
+                        read_credit += READ_BYTES_PER_SEC / 100.0;
+                        while let Some((_, size)) = queue.front() {
+                            if read_credit < *size as f64 {
+                                break;
+                            }
+                            let (text, size) = queue.pop_front().unwrap();
+                            read_credit -= size as f64;
+                            queued_bytes -= size;
+                            let peer: RelayPeerMessage = serde_json::from_str(&text).unwrap();
+                            let RelayControlMessage::Encrypted(frame) = peer.message else {
+                                unreachable!();
+                            };
+                            // Opens strictly in order, or the session is over.
+                            let opened = device.open_json(&frame).unwrap();
+                            let bytes = decode_remote_binary_payload(&opened.business_payload_json)
+                                .unwrap();
+                            assert_eq!(bytes.len(), FRAME_BYTES);
+                            delivered += 1;
+                            if acknowledges
+                                && let Some(ack) = tracker.on_frame(
+                                    frame.counter,
+                                    size as u64,
+                                    unix_timestamp_ms(),
+                                )
+                            {
+                                acks.push(ack);
+                            }
+                        }
+                        if queue.is_empty() {
+                            read_credit = read_credit.min(64.0 * 1024.0);
+                        }
+                        if acknowledges && let Some(ack) = tracker.due(unix_timestamp_ms()) {
+                            acks.push(ack);
+                        }
+                    }
+                }
+                for ack in acks {
+                    let frame = device
+                        .seal_json(
+                            RelayFrameKind::Command,
+                            None,
+                            serde_json::to_value(RemoteJsonMessageV2::Control(
+                                RemoteControlMessageV2::FlowAck(ack),
+                            ))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    let peer = RelayPeerMessage {
+                        room_id: room_id.clone(),
+                        sender_peer_id: device_peer_id.clone(),
+                        recipient_peer_id: pc_peer_id.clone(),
+                        message: RelayControlMessage::Encrypted(frame),
+                    };
+                    socket
+                        .send(Message::Text(serde_json::to_string(&peer).unwrap().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+            SlowDeviceRun {
+                refused,
+                delivered,
+                max_queued_bytes,
+                elapsed: started.elapsed(),
+            }
+        });
+
+        let runtime_handle = start_runtime_against(&runtime, addr).await;
+        tokio::time::timeout(Duration::from_secs(5), paired_rx)
+            .await
+            .expect("the device pairs through the stand-in Relay")
+            .unwrap();
+        // The gateway's worth of traffic, produced far faster than it reads.
+        for index in 0..FRAMES {
+            outbound_tx
+                .send(RelayRemoteOutbound::Binary(vec![index as u8; FRAME_BYTES]))
+                .await
+                .unwrap();
+        }
+        let run = tokio::time::timeout(Duration::from_secs(20), relay)
+            .await
+            .expect("the stand-in Relay finishes")
+            .unwrap();
+        let _ = runtime_handle.stop().await;
+        run
+    }
+
+    async fn start_runtime_against(
+        runtime: &RelayClientRuntime,
+        addr: std::net::SocketAddr,
+    ) -> RelayClientRuntime {
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some(format!("http://{addr}"))),
+                heartbeat_interval_ms: Some(60_000),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+        runtime.clone()
+    }
+
+    /// The key property of the pacer: a device that reads slower than the
+    /// desktop produces never has a frame refused at the Relay's queue (the
+    /// refusal the Relay charges to the desktop's address), every frame
+    /// reaches it in order, and the desktop goes exactly as fast as it reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paced_writer_never_overflows_a_slow_devices_relay_queue() {
+        let run = run_slow_device(true).await;
+        assert_eq!(run.refused, 0, "the Relay refused a frame to the device");
+        assert_eq!(run.delivered, 200);
+        assert!(
+            run.max_queued_bytes <= 256 * 1024 + 32 * 1024,
+            "{} bytes waited at the Relay, past the window",
+            run.max_queued_bytes
+        );
+        // About 3 MB sealed at 1 MiB/s: the reader set the pace.
+        assert!(
+            run.elapsed >= Duration::from_millis(2_000),
+            "{:?}",
+            run.elapsed
+        );
+    }
+
+    /// Without acknowledgements the same device is paced at half the
+    /// desktop's rate, which this device cannot keep up with: the window is
+    /// what keeps the queue bounded, so the run above is not vacuous.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_acknowledgements_a_slower_device_can_still_overflow() {
+        let run = run_slow_device(false).await;
+        assert!(run.refused > 0, "half rate still outran a 1 MiB/s reader");
     }
 
     fn cleanup_db(path: std::path::PathBuf) {

@@ -1391,3 +1391,106 @@ fn a_round_finished_before_the_stop_keeps_its_result() {
     );
     assert_eq!(replay.stop_reason, settled.stop_reason);
 }
+
+#[test]
+fn activity_slides_task_deadlines_forward_for_active_work_and_ancestors_only() {
+    let fixture = Fixture::new();
+    let policy = VibexUseBudgetPolicy {
+        task_timeout_ms: 3_600_000,
+        ..VibexUseBudgetPolicy::default()
+    };
+    let mut conn = fixture.open();
+    VibexUseBudgetRepository::set_policy(&conn, &policy).unwrap();
+
+    let root = fixture.session("Root", "codex");
+    let lead = fixture.session("Lead worker", "codex");
+    let leaf = fixture.session("Leaf worker", "codex");
+    fixture.own(&root, &lead);
+    fixture.own(&lead, &leaf);
+
+    let parent_task = fixture.task(&root, &lead, "long-parent");
+    fixture.reserve(&parent_task).unwrap();
+    let child_task = fixture.task(&lead, &leaf, "long-child");
+    fixture.reserve(&child_task).unwrap();
+
+    let created_at = parent_task.created_at_ms;
+    let initial_parent_deadline = VibexUseBudgetRepository::task_deadline(&conn, &parent_task.id)
+        .unwrap()
+        .unwrap();
+    let initial_child_deadline = VibexUseBudgetRepository::task_deadline(&conn, &child_task.id)
+        .unwrap()
+        .unwrap();
+
+    // Activity at 50 minutes slides both the leaf task and its ancestor task
+    // past the original 60-minute wall-clock deadline.
+    let activity_at = created_at + 3_000_000;
+    let renewed =
+        VibexUseBudgetRepository::renew_session_task_deadlines(&conn, &leaf.id, activity_at)
+            .unwrap();
+    assert_eq!(renewed, 1);
+
+    let extended_child = VibexUseBudgetRepository::task_deadline(&conn, &child_task.id)
+        .unwrap()
+        .unwrap();
+    let extended_parent = VibexUseBudgetRepository::task_deadline(&conn, &parent_task.id)
+        .unwrap()
+        .unwrap();
+    let timeout_ms = i64::try_from(policy.task_timeout_ms).unwrap();
+    assert_eq!(extended_child, activity_at + timeout_ms);
+    assert_eq!(extended_parent, activity_at + timeout_ms);
+    assert!(extended_child > initial_child_deadline);
+    assert!(extended_parent > initial_parent_deadline);
+
+    // At 60m + 10s (past the original wall-clock creation deadline), neither
+    // task is expired because the leaf was recently active.
+    let past_original_60m = created_at + 3_610_000;
+    assert!(
+        VibexUseBudgetRepository::expired_tasks(&conn, past_original_60m)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Out-of-order older activity timestamps must never shrink the deadline.
+    assert!(
+        !VibexUseBudgetRepository::renew_task_deadline_on_activity(
+            &conn,
+            &child_task.id,
+            created_at + 1_000,
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        VibexUseBudgetRepository::task_deadline(&conn, &child_task.id)
+            .unwrap()
+            .unwrap(),
+        extended_child
+    );
+
+    // Once genuinely inactive past the renewed deadline, both tasks expire.
+    let genuinely_stale = extended_child + 1;
+    let expired_ids: std::collections::BTreeSet<_> =
+        VibexUseBudgetRepository::expired_tasks(&conn, genuinely_stale)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+    assert!(expired_ids.contains(&child_task.id));
+    assert!(expired_ids.contains(&parent_task.id));
+
+    // A cancelling task must NOT have its deadline slid forward.
+    request_delegation_tree_cancellation(&mut conn, &child_task.id, false).unwrap();
+    assert!(
+        !VibexUseBudgetRepository::renew_task_deadline_on_activity(
+            &conn,
+            &child_task.id,
+            genuinely_stale + 60_000,
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        VibexUseBudgetRepository::task_deadline(&conn, &child_task.id)
+            .unwrap()
+            .unwrap(),
+        extended_child
+    );
+}

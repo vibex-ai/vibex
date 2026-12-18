@@ -704,6 +704,7 @@ fn an_unsent_message_can_be_recovered_or_discarded(cx: &mut TestAppContext) {
                     submitted_at_ms: unix_timestamp_ms(),
                     text: text.to_string(),
                     attachments: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 });
             };
 
@@ -820,6 +821,7 @@ fn a_second_send_keeps_the_refused_message_it_follows(cx: &mut TestAppContext) {
                     submitted_at_ms: at,
                     text: text.to_string(),
                     attachments: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 });
             };
             install(workbench, "submission-refused", "the draft I typed", 10);
@@ -1263,6 +1265,7 @@ fn team_worker_revision_rearms_its_queue_and_keeps_its_lifecycle_state(cx: &mut 
             AutoContinueTurnStatus {
                 session_updated_at_ms: 1,
                 ended_normally: Some(true),
+                explicitly_cancelled: false,
             },
         );
         let mut worker = session(1);
@@ -1436,6 +1439,7 @@ async fn auto_continue_does_not_settle_a_revision_without_a_verdict(cx: &mut Tes
             AutoContinueTurnStatus {
                 session_updated_at_ms: unfinished.updated_at_ms,
                 ended_normally: None,
+                explicitly_cancelled: false,
             },
         );
         workbench.sync_auto_continue_for_session(&unfinished.id, cx);
@@ -3747,6 +3751,7 @@ fn an_authoritative_overview_read_wakes_a_waiting_auto_send(cx: &mut TestAppCont
                 AutoContinueTurnStatus {
                     session_updated_at_ms: session(0).updated_at_ms,
                     ended_normally: Some(false),
+                    explicitly_cancelled: false,
                 },
             );
             workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
@@ -4277,6 +4282,150 @@ fn a_stopped_turn_stays_stopped_across_a_relaunch(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn auto_continue_skips_explicitly_cancelled_turns_while_preserving_manual_continue(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+
+    cx.update(|_window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_auto_continue_enabled(session_id.clone(), true, cx);
+
+            let mut cancelled_idle = session(0);
+            cancelled_idle.state = AgentSessionState::Idle;
+            cancelled_idle.updated_at_ms = 70;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(cancelled_idle), cx);
+
+            // Simulate an external interrupt whose timeline ended with
+            // `ACP turn stopped: cancelled` without any local UI Stop click.
+            workbench.cache_auto_continue_turn_status_with_cancellation(
+                &session_id,
+                70,
+                Some(false),
+                true,
+                cx,
+            );
+            workbench.sync_auto_continue_for_session(&session_id, cx);
+
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&session_id),
+                None,
+                "explicitly cancelled turns must never start an auto-continue countdown"
+            );
+            let cached = workbench
+                .cached_auto_continue_turn_status(&session_id, 70)
+                .expect("turn status should be cached");
+            assert!(
+                agent_session_turn_requires_continuation(
+                    AgentSessionState::Idle,
+                    cached.ended_normally
+                ),
+                "manual Continue must remain available for an explicitly cancelled turn"
+            );
+
+            // A subsequent turn that stops abnormally (not explicitly cancelled)
+            // still starts auto-continue normally.
+            let mut abnormal_idle = session(0);
+            abnormal_idle.state = AgentSessionState::Idle;
+            abnormal_idle.updated_at_ms = 90;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(abnormal_idle), cx);
+            workbench.cache_auto_continue_turn_status_with_cancellation(
+                &session_id,
+                90,
+                Some(false),
+                false,
+                cx,
+            );
+            workbench.sync_auto_continue_for_session(&session_id, cx);
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&session_id),
+                Some(AUTO_CONTINUE_COUNTDOWN_SECONDS),
+                "abnormal stops on later turns should still auto-continue"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn auto_continue_does_not_inherit_project_default_or_run_for_delegated_child_sessions(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 2);
+    let root = session(0);
+    let child = session(1);
+
+    cx.update(|_window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.delegated_tree.insert(
+                child.id.to_string(),
+                vibex_core::SessionTreeNode {
+                    session_ref: vibex_core::VibexUseRef::session(&child.id),
+                    parent_session_ref: Some(vibex_core::VibexUseRef::session(&root.id)),
+                    title: child.title.clone(),
+                    agent_id: None,
+                    agent_label: None,
+                    task_ref: None,
+                    task_title: None,
+                    task_phase: Some(vibex_core::DelegationTaskPhase::Active),
+                    completion_policy: None,
+                    child_count: 0,
+                    has_more_children: false,
+                    blocked_on: None,
+                    active_descendants: 0,
+                    blocked_descendants: 0,
+                    current_task_ref: None,
+                    updated_at_ms: child.updated_at_ms,
+                },
+            );
+
+            workbench.set_project_auto_continue_enabled(root.project_id.clone(), true, cx);
+            assert!(
+                workbench.auto_continue_enabled(&root.id),
+                "root sessions should inherit project auto-continue defaults"
+            );
+            assert!(
+                !workbench.auto_continue_enabled(&child.id),
+                "delegated child sessions must not inherit project auto-continue defaults"
+            );
+
+            // Snapshot updates for a delegated child must not re-enable it via project default.
+            let mut child_idle = child.clone();
+            child_idle.state = AgentSessionState::Idle;
+            child_idle.updated_at_ms = 80;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(child_idle.clone()), cx);
+            assert!(!workbench.auto_continue_enabled(&child.id));
+
+            // Even if the child id were present in auto_continue_session_ids without an
+            // explicit per-session override, the delegation guard blocks auto-continue.
+            workbench
+                .auto_continue_session_ids
+                .insert(child.id.as_str().to_string());
+            workbench.cache_auto_continue_turn_status(&child.id, 80, Some(false), cx);
+            workbench.sync_auto_continue_for_session(&child.id, cx);
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&child.id),
+                None,
+                "delegated child sessions without explicit override must not auto-continue"
+            );
+
+            // Even with an explicit per-session override, a cancelled delegated task
+            // must never auto-continue.
+            workbench.set_auto_continue_enabled(child.id.clone(), true, cx);
+            if let Some(node) = workbench.delegated_tree.get_mut(child.id.as_str()) {
+                node.task_phase = Some(vibex_core::DelegationTaskPhase::Cancelled);
+            }
+            workbench.sync_auto_continue_for_session(&child.id, cx);
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&child.id),
+                None,
+                "cancelled delegated child sessions must never auto-continue"
+            );
+        });
+    });
+}
+
+#[gpui::test]
 fn remote_pending_message_submission_projects_optimistically_and_hides_initializing_label(
     cx: &mut TestAppContext,
 ) {
@@ -4301,6 +4450,7 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
         text: "Investigate mobile startup flash".to_string(),
         attachments: Vec::new(),
         mentions: Vec::new(),
+        provenance: vibex_core::MessageProvenance::HumanInput,
     };
 
     assert_eq!(
@@ -4364,6 +4514,7 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                 text: "Local draft".to_string(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             let local_duplicate = PendingMessageSubmission {
                 submission_id: MessageSubmissionId::new(),
@@ -4374,6 +4525,7 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                 text: "Remote copy".to_string(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             };
             assert!(!workbench.apply_desktop_event(
                 DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
@@ -4414,6 +4566,241 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                     .is_none()
             );
             assert!(!workbench.session_turn_pending(&remote_session_id));
+        });
+    });
+}
+
+#[gpui::test]
+fn delegated_followup_preserves_bot_proxy_style_and_queued_turns_stay_out_of_active_timeline(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let parent_session_id = session(0).id.clone();
+    let child_session_id = VibexSessionId::new();
+    let bot_id = vibex_core::BotId::new();
+
+    let mut child_session = session(0);
+    child_session.id = child_session_id.clone();
+    child_session.title = "Child delegated session".to_string();
+    child_session.state = AgentSessionState::Running;
+
+    let delegated_provenance =
+        |op_tag: &str, actor_bot_id: Option<vibex_core::BotId>, actor_bot_name: Option<&str>| {
+            vibex_core::MessageProvenance::DelegatedInput {
+                actor_session_ref: vibex_core::VibexUseRef::session(&parent_session_id),
+                task_ref: None,
+                operation_ref: vibex_core::VibexUseRef::operation(
+                    &vibex_core::VibexOperationId::parse(op_tag).unwrap(),
+                ),
+                actor_bot_id,
+                actor_bot_name: actor_bot_name.map(str::to_string),
+            }
+        };
+
+    // Pure attribution contract: bot_id or non-empty bot_name triggers delegated bot proxy style;
+    // non-Bot subagent delegation (both None) keeps plain user bubble.
+    let full_bot_prov =
+        delegated_provenance("operation_attr_1", Some(bot_id.clone()), Some("方方"));
+    assert_eq!(
+        bot_wiring::bot_delegated_input_attribution(Some(&full_bot_prov)),
+        Some((Some(&bot_id), Some("方方")))
+    );
+    let name_only_bot_prov = delegated_provenance("operation_attr_2", None, Some("方方"));
+    assert_eq!(
+        bot_wiring::bot_delegated_input_attribution(Some(&name_only_bot_prov)),
+        Some((None, Some("方方")))
+    );
+    let non_bot_subagent_prov = delegated_provenance("operation_attr_3", None, None);
+    assert_eq!(
+        bot_wiring::bot_delegated_input_attribution(Some(&non_bot_subagent_prov)),
+        None
+    );
+
+    let turn1_provenance =
+        delegated_provenance("operation_turn_1", Some(bot_id.clone()), Some("方方"));
+    let turn2_provenance =
+        delegated_provenance("operation_turn_2", Some(bot_id.clone()), Some("方方"));
+
+    let turn1_user_item = TimelineItem {
+        id: TimelineItemId::new(),
+        session_id: child_session_id.clone(),
+        sequence: 1,
+        timestamp_ms: 1_000,
+        source: TimelineSource::User,
+        kind: vibex_core::TimelineItemKind::UserMessage,
+        correlation_id: None,
+        provider_correlation_id: None,
+        redaction_state: TimelineRedactionState::None,
+        execution_attribution: None,
+        payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+            text: "Initial delegated task".to_string(),
+            provenance: turn1_provenance.clone(),
+            ..Default::default()
+        }),
+    };
+    let turn1_reply_item = TimelineItem {
+        id: TimelineItemId::new(),
+        session_id: child_session_id.clone(),
+        sequence: 2,
+        timestamp_ms: 2_000,
+        source: TimelineSource::Agent,
+        kind: vibex_core::TimelineItemKind::AgentMessage,
+        correlation_id: None,
+        provider_correlation_id: None,
+        redaction_state: TimelineRedactionState::None,
+        execution_attribution: None,
+        payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: "Done with turn 1".to_string(),
+            is_final: true,
+        }),
+    };
+
+    cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(child_session.clone()), cx);
+            workbench.selected_session_id = Some(child_session_id.clone());
+            workbench.view_session_id = Some(child_session_id.clone());
+            workbench
+                .timeline
+                .replace_authoritative(child_session_id.clone(), vec![turn1_user_item.clone()]);
+            workbench.rebuild_timeline_sizes();
+
+            // Bug 2: While Turn 1 is still Running, a queued Turn 2 pending submission
+            // must NOT be installed into optimistic_user_messages or projected at the bottom
+            // of the timeline with an empty Preparing / running timer block.
+            let queued_turn2 = PendingMessageSubmission {
+                submission_id: MessageSubmissionId::new(),
+                session_id: child_session_id.clone(),
+                message_idempotency_key: "vibex-use:op_turn_2".to_string(),
+                after_sequence: 1,
+                submitted_at_ms: 1_500,
+                text: "Follow-up delegated prompt".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                provenance: turn2_provenance.clone(),
+            };
+            assert!(
+                !workbench.apply_desktop_event(
+                    DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
+                        queued_turn2.clone()
+                    )),
+                    cx
+                ),
+                "queued follow-up turn must be rejected while Turn 1 is still Running"
+            );
+            assert!(
+                workbench
+                    .optimistic_user_message_for_submission(
+                        &child_session_id,
+                        "vibex-use:op_turn_2"
+                    )
+                    .is_none()
+            );
+            let turns_during_turn1 = workbench.conversation_turns_cached();
+            assert_eq!(turns_during_turn1.len(), 1);
+            assert!(
+                !turns_during_turn1[0].superseded,
+                "active Turn 1 must stay live and not be superseded by a queued Turn 2"
+            );
+
+            // Once Turn 1 finishes (assistant reply + Idle), promoted Turn 2 enters the active
+            // timeline and preserves its DelegatedInput provenance on the optimistic row.
+            workbench.timeline.replace_authoritative(
+                child_session_id.clone(),
+                vec![turn1_user_item.clone(), turn1_reply_item.clone()],
+            );
+            let mut idle_child = child_session.clone();
+            idle_child.state = AgentSessionState::Idle;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(idle_child.clone()), cx);
+            let promoted_turn2 = PendingMessageSubmission {
+                after_sequence: 2,
+                submitted_at_ms: 2_500,
+                ..queued_turn2
+            };
+            assert!(
+                workbench.apply_desktop_event(
+                    DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
+                        promoted_turn2
+                    )),
+                    cx
+                ),
+                "promoted Turn 2 must install optimistically once Turn 1 is idle"
+            );
+            workbench.rebuild_timeline_sizes();
+
+            let turns_after_promotion = workbench.conversation_turns_cached();
+            assert_eq!(turns_after_promotion.len(), 2);
+            assert!(turns_after_promotion[0].complete);
+            let turn2_row = turns_after_promotion[1]
+                .user_row
+                .as_ref()
+                .expect("promoted Turn 2 must render its user row");
+            assert_eq!(turn2_row.body, "Follow-up delegated prompt");
+
+            // Bug 1 (optimistic follow-up in main pane): resolve_user_message_row_metadata
+            // must recover DelegatedInput provenance from the optimistic row instead of None.
+            let (_, _, _, resolved_turn2_provenance) =
+                workbench.resolve_user_message_row_metadata(turn2_row);
+            assert_eq!(
+                bot_wiring::bot_delegated_input_attribution(resolved_turn2_provenance.as_ref()),
+                Some((Some(&bot_id), Some("方方"))),
+                "optimistic vibex_send_message follow-up must resolve bot delegated attribution"
+            );
+
+            // Bug 1 (Child Agent Rail): persisted Turn 1 and Turn 2 in child_agent_timelines
+            // must also resolve DelegatedInput provenance instead of degrading to beige bubbles.
+            let turn2_persisted_item = TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: child_session_id.clone(),
+                sequence: 3,
+                timestamp_ms: 2_600,
+                source: TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Follow-up delegated prompt".to_string(),
+                    provenance: turn2_provenance.clone(),
+                    ..Default::default()
+                }),
+            };
+            let mut child_timeline = TimelineModel::default();
+            child_timeline.replace_authoritative(
+                child_session_id.clone(),
+                vec![turn1_user_item, turn1_reply_item, turn2_persisted_item],
+            );
+            let child_turns =
+                child_timeline.conversation_turns(Some(AgentSessionState::Idle), false);
+            workbench.child_agent_timelines.insert(
+                child_session_id.as_str().to_string(),
+                ChildAgentTimelineState {
+                    session: Some(idle_child),
+                    timeline: child_timeline,
+                    loaded: true,
+                    loading: false,
+                    error: None,
+                    load_generation: 1,
+                    projection: ChildAgentProjection::default(),
+                },
+            );
+            workbench.child_agent_render_session = Some(child_session_id.clone());
+            let child_turn2_row = child_turns[1]
+                .user_row
+                .as_ref()
+                .expect("child timeline Turn 2 user row");
+            let (_, _, _, child_resolved_provenance) =
+                workbench.resolve_user_message_row_metadata(child_turn2_row);
+            assert_eq!(
+                bot_wiring::bot_delegated_input_attribution(child_resolved_provenance.as_ref()),
+                Some((Some(&bot_id), Some("方方"))),
+                "Child Agent Rail must resolve bot delegated attribution for follow-up messages"
+            );
+            workbench.child_agent_render_session = None;
         });
     });
 }
@@ -6034,4 +6421,340 @@ fn title_bar_group_merge_button_stops_mouse_down_propagation() {
         merge_section.contains("cx.stop_propagation()"),
         "title-session-group-merge wrapper must call cx.stop_propagation()"
     );
+}
+
+/// Transitioning the sidebar, right rail, or preview panel between docked and
+/// floating/overlay hosts while exit animations are active must never mount
+/// the same view twice in one frame (which panics in debug builds with
+/// `Duplicate a11y node id` when accessibility is active).
+#[gpui::test]
+fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        gpui_tokio::init(cx);
+        crate::hint_layer::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let (sender, _receiver) = sync_mpsc::channel();
+    let agent = Arc::new(TeamAgent {
+        sessions: (0..2)
+            .map(|index| {
+                let session = session(index);
+                (session.id.to_string(), session)
+            })
+            .collect(),
+        observed: sender,
+        received: Mutex::new(Vec::new()),
+    });
+    let offline = Arc::new(DisconnectedBackend);
+    let facade = BackendFacade::new(
+        BackendCapabilitySnapshot::disconnected_v1(),
+        agent,
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline.clone(),
+        offline,
+    );
+    let mut workbench = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = VibexWorkbench::with_initial_state(
+                None,
+                DesktopUiStateV1::default(),
+                None,
+                window,
+                cx,
+            );
+            view.backend = Some(facade);
+            view.startup_loading = false;
+            view.onboarding.open = false;
+            view.runtime_status = RuntimeStatus::Ready;
+            view.sessions = vec![session(0)];
+            view.sessions_loaded = true;
+            view.selected_session_id = Some(session(0).id);
+            view.workspaces = vec![(
+                ProjectRecord {
+                    id: session(0).project_id,
+                    name: "Team project".into(),
+                    root_path: "/team-test".into(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                WorkspaceRecord {
+                    id: session(0).workspace_id,
+                    project_id: session(0).project_id,
+                    root_path: "/team-test".into(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            )];
+            view.delegated_sessions
+                .insert(session(1).id.to_string(), session(1));
+            view.borrow_session_view(&session(0).id);
+            view.runtime_selection = Some(selection_state("root-model"));
+            view
+        });
+        workbench = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workbench = workbench.unwrap();
+    let window_handle = cx.update(|window, _| window.window_handle());
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    };
+
+    // Let `with_initial_state`'s deferred `begin_runtime_start` settle before
+    // pinning the test workbench to `RuntimeStatus::Ready` so `render_shell`
+    // (not `render_runtime_failure`) actually renders.
+    cx.run_until_parked();
+    cx.simulate_window_resize(window_handle, gpui::size(px(1_440.0), px(900.0)));
+
+    // 1. Initial full workbench draw with motion enabled.
+    workbench.update(cx, |workbench, cx| {
+        workbench.startup_loading = false;
+        workbench.onboarding.open = false;
+        workbench.runtime_status = RuntimeStatus::Ready;
+        workbench.ui_state.appearance.reduced_motion = false;
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.ui_state.workbench.preview_visible = true;
+        workbench.ui_state.workbench.right_rail_visible = true;
+        workbench.right_rail_mode = RightRailMode::Files;
+        cx.notify();
+    });
+    draw(cx);
+    if std::env::var("GPUI_A11Y_ACTIVE").is_ok_and(|v| v == "1") {
+        cx.update(|window, _| {
+            assert!(
+                window.is_a11y_active(),
+                "expected GPUI_A11Y_ACTIVE=1 to activate window a11y"
+            );
+        });
+    }
+
+    // 2. Collapse inline sidebar AND immediately open hover preview before the
+    //    inline exit animation finishes.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = false;
+        workbench.sidebar_hover_preview_open = true;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 3. Re-dock inline sidebar immediately while floating hover preview is
+    //    still open/closing.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.sidebar_hover_preview_open = false;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 4. Narrow the window so docked right rail and docked preview transition
+    //    to floating/overlay while their docked exit animations are active.
+    cx.simulate_window_resize(window_handle, gpui::size(px(860.0), px(760.0)));
+    workbench.update(cx, |workbench, cx| {
+        workbench.preview_overlay_open = true;
+        workbench.right_rail_overlay_open = true;
+        workbench.sidebar_overlay_open = true;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 5. Widen back so floating/overlay panels re-dock cleanly.
+    cx.simulate_window_resize(window_handle, gpui::size(px(1_440.0), px(900.0)));
+    workbench.update(cx, |workbench, cx| {
+        workbench.preview_overlay_open = false;
+        workbench.right_rail_overlay_open = false;
+        workbench.sidebar_overlay_open = false;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 6. Render an ad-hoc two-pane split with both sessions mounted.
+    workbench.update(cx, |workbench, cx| {
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let mut layout = PaneLayout::single_pane(main, &[session(0).id.to_string()]);
+        layout.split_with_new_session(
+            main,
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            "pane-right",
+            "split-root",
+        );
+        workbench.ad_hoc_pane_layout = Some(layout);
+        cx.notify();
+    });
+    draw(cx);
+
+    // 7. Enter Bot mode (mounts nsh-platform-gpui BotSidebarRoot & BotMainRoot)
+    //    and transition the sidebar between inline and floating hover preview
+    //    while exit animations are still active.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ad_hoc_pane_layout = None;
+        workbench.ui_state.developer.vibex_bot_beta = true;
+        workbench.enter_bot_mode(cx);
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.sidebar_hover_preview_open = false;
+        cx.notify();
+    });
+    for _ in 0..4 {
+        draw(cx);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let baseline_nsh_surfaces = cx.update(|window, cx| {
+        assert!(
+            workbench.read(cx).bot_shell.nsh_host.is_some(),
+            "Bot mode should initialize the NSH sidebar/main host"
+        );
+        window
+            .debug_a11y_tree_json()
+            .map(|tree| str::matches(tree.as_str(), "nsh-surface").count())
+    });
+
+    // Collapse inline sidebar AND immediately open hover preview in the very
+    // next frame (before any exit animation timer can fire). Single-host
+    // exclusivity must keep BotSidebarRoot mounted once.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = false;
+        workbench.sidebar_hover_preview_open = true;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    if let Some(expected) = baseline_nsh_surfaces {
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap_or_default();
+            assert_eq!(
+                str::matches(tree.as_str(), "nsh-surface").count(),
+                expected,
+                "inline-to-floating sidebar handoff must not double-mount NSH surfaces"
+            );
+        });
+    }
+
+    // Re-dock inline sidebar immediately in the very next frame while hover
+    // preview was open.
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.sidebar_visible = true;
+        workbench.sidebar_hover_preview_open = false;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    if let Some(expected) = baseline_nsh_surfaces {
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap_or_default();
+            assert_eq!(
+                str::matches(tree.as_str(), "nsh-surface").count(),
+                expected,
+                "floating-to-inline sidebar handoff must not double-mount NSH surfaces"
+            );
+        });
+    }
+    draw(cx);
+
+    // 8. Exercise pending permission actions with duplicate option labels,
+    //    plus NewSession (with folder menu open), Management, Usage, and Forge tabs.
+    workbench.update(cx, |workbench, cx| {
+        workbench.bot_shell.bot_mode = false;
+        workbench.ui_state.workbench.active_tab = "agent".to_string();
+        workbench.new_session_open = false;
+        let sid = session(0).id;
+        workbench.timeline.session_id = Some(sid.clone());
+        let permission_payload =
+            TimelinePayload::PermissionRequest(vibex_core::PermissionRequest {
+                id: vibex_core::RequestId::new(),
+                session_id: sid.clone(),
+                project_id: Some(session(0).project_id),
+                workspace_id: Some(session(0).workspace_id),
+                provider_request_id: None,
+                risk_category: vibex_core::PermissionRiskCategory::Command,
+                title: "Run check".into(),
+                details: Vec::new(),
+                allowed_responses: vec![
+                    vibex_core::PermissionResponseKind::Approve,
+                    vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                    vibex_core::PermissionResponseKind::Deny,
+                ],
+                response_options: vec![
+                    vibex_core::PermissionResponseOption {
+                        option_id: "allow-once".into(),
+                        label: "Allow".into(),
+                        response: vibex_core::PermissionResponseKind::Approve,
+                    },
+                    vibex_core::PermissionResponseOption {
+                        option_id: "allow-session".into(),
+                        label: "Allow".into(),
+                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                    },
+                    vibex_core::PermissionResponseOption {
+                        option_id: "deny".into(),
+                        label: "Deny".into(),
+                        response: vibex_core::PermissionResponseKind::Deny,
+                    },
+                ],
+                status: vibex_core::PermissionRequestStatus::Pending,
+                requested_at_ms: 1,
+                expires_at_ms: None,
+            });
+        let event = TimelineLiveEvent {
+            session_id: sid.clone(),
+            sequence: 1,
+            item: TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: sid.clone(),
+                sequence: 1,
+                timestamp_ms: 1,
+                source: TimelineSource::Agent,
+                kind: permission_payload.kind(),
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: permission_payload,
+            },
+        };
+        if workbench.borrow_session_view_unweighed(&sid) {
+            let _ = workbench.apply_timeline_events_to_borrowed_view(&sid, vec![event], cx);
+            workbench.release_session_view_unweighed();
+        }
+        cx.notify();
+    });
+    draw(cx);
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.new_session_open = true;
+        workbench.new_session_folder_menu_open = true;
+        cx.notify();
+    });
+    draw(cx);
+
+    for tab in ["management", "usage", "forge"] {
+        workbench.update(cx, |workbench, cx| {
+            workbench.new_session_open = false;
+            workbench.ui_state.developer.repo_hub_beta = true;
+            workbench.ui_state.workbench.active_tab = tab.to_string();
+            cx.notify();
+        });
+        draw(cx);
+    }
 }

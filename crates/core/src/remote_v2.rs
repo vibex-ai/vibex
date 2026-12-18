@@ -50,6 +50,12 @@ pub const REMOTE_DISPLAY_NAME_MAX_CHARS: usize = 64;
 /// screens of history.
 pub const REMOTE_TIMELINE_PAGE_MAX_BYTES: u32 = 256 * 1024;
 
+/// The most timeline bytes one `ListSessions` answer spends on its per-session
+/// previews, together. Each preview is still one page at most; a session past
+/// the shared budget gets the explicitly omitted preview `timeline_limit: 0`
+/// asks for. Current clients ask for no previews at all.
+pub const REMOTE_SESSION_LIST_PREVIEW_MAX_BYTES: u32 = 4 * REMOTE_TIMELINE_PAGE_MAX_BYTES;
+
 /// Normalizes an operator-supplied runtime or device name.
 ///
 /// A name is trimmed and bounded; an empty result, an over-long one, or one
@@ -479,6 +485,38 @@ pub struct RemoteSubscribeRequestV2 {
     pub session_ids: Option<Vec<VibexSessionId>>,
     #[serde(default)]
     pub cursors: Vec<RemoteStreamCursor>,
+    /// What the client already holds, for a server with
+    /// [`REMOTE_CAPABILITY_EVENT_REPLAY_V1`] to replay from instead of
+    /// answering `ResyncRequired`. A client sends it only to a server that
+    /// advertises the capability; an older server ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<RemoteReplayCursors>,
+}
+
+/// The positions a (re)subscribing client holds (`event_replay_v1`).
+///
+/// With it, the server answers the `agent_session` topic by replaying the
+/// timeline items each named session gained after its cursor, as ordinary
+/// live events, and the `sidebar` topic by checking the catalogue revision.
+/// Only a position the server can no longer answer within
+/// [`REMOTE_REPLAY_MAX_BYTES`] / [`REMOTE_REPLAY_MAX_ITEMS`] (or a revision
+/// outside its change log) still gets a `ResyncRequired`, with
+/// [`REMOTE_REPLAY_OUT_OF_RANGE`] as its reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteReplayCursors {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<crate::RemoteAgentTimelineCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<RemoteCatalogCursor>,
+}
+
+/// A catalogue position, as `ListSessionsSince` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCatalogCursor {
+    pub catalog_epoch: u64,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +602,160 @@ pub struct RemotePhoneFrameAckV2 {
     pub sequence: u64,
 }
 
+/// What a Relay receiver has read from one encrypted Relay session
+/// ([`REMOTE_CAPABILITY_FLOW_ACK_V1`]).
+///
+/// The connection-wide generalisation of [`RemotePhoneFrameAckV2`]: instead of
+/// acknowledging one live-preview stream frame by frame, the receiver names the
+/// last Relay frame counter it opened, which releases every frame up to it from
+/// the sender's flow window. The cumulative counts are diagnostic; the sender
+/// accounts bytes from what it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFlowAckV1 {
+    /// Highest `RelayEncryptedFrame::counter` opened on this Relay session.
+    pub received_counter: u64,
+    /// Encrypted frames received on this Relay session so far.
+    #[serde(default)]
+    pub received_frames: u64,
+    /// Bytes of those frames as they arrived from the Relay.
+    #[serde(default)]
+    pub received_bytes: u64,
+}
+
+/// A receiver acknowledges after this many unacknowledged bytes...
+pub const REMOTE_FLOW_ACK_EVERY_BYTES: u64 = 256 * 1024;
+/// ...or this many unacknowledged frames...
+pub const REMOTE_FLOW_ACK_EVERY_FRAMES: u64 = 16;
+/// ...and never holds an acknowledgement for longer than this.
+pub const REMOTE_FLOW_ACK_EVERY_MS: i64 = 250;
+
+/// The receiver half of `flow_ack_v1`: decides when the frames read so far
+/// are worth acknowledging. Plain state over an explicit clock, so the same
+/// policy drives the phone, the desktop client and the desktop's tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteFlowAckTracker {
+    last_counter: u64,
+    frames: u64,
+    bytes: u64,
+    acked_counter: u64,
+    unacked_frames: u64,
+    unacked_bytes: u64,
+    /// When the oldest unacknowledged frame arrived.
+    unacked_since_ms: Option<i64>,
+}
+
+impl RemoteFlowAckTracker {
+    /// Records one opened frame. Returns the acknowledgement to send now, if
+    /// the frame crossed the byte or frame threshold.
+    pub fn on_frame(&mut self, counter: u64, bytes: u64, now_ms: i64) -> Option<RemoteFlowAckV1> {
+        self.observe(counter, bytes, now_ms);
+        self.due(now_ms)
+    }
+
+    /// Records one opened frame without deciding anything, for a receiver
+    /// that may not acknowledge yet.
+    ///
+    /// A frame at or below the counter already acknowledged (a caller that
+    /// replays one) is counted, but owes nothing: it never starts the
+    /// acknowledgement clock, so [`Self::deadline_ms`] cannot name a deadline
+    /// that [`Self::due`] would then refuse to answer.
+    ///
+    /// `now_ms` should come from a monotonic clock: a deadline measured on a
+    /// wall clock that steps backwards would hold the acknowledgement until
+    /// the clock catches up.
+    pub fn observe(&mut self, counter: u64, bytes: u64, now_ms: i64) {
+        self.last_counter = self.last_counter.max(counter);
+        self.frames = self.frames.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.last_counter <= self.acked_counter {
+            return;
+        }
+        self.unacked_frames = self.unacked_frames.saturating_add(1);
+        self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
+        self.unacked_since_ms.get_or_insert(now_ms);
+    }
+
+    /// The acknowledgement owed now: the unacknowledged frames crossed the
+    /// byte or frame threshold, or the oldest of them has waited
+    /// [`REMOTE_FLOW_ACK_EVERY_MS`].
+    pub fn due(&mut self, now_ms: i64) -> Option<RemoteFlowAckV1> {
+        let since = self.unacked_since_ms?;
+        if self.unacked_bytes >= REMOTE_FLOW_ACK_EVERY_BYTES
+            || self.unacked_frames >= REMOTE_FLOW_ACK_EVERY_FRAMES
+            || now_ms.saturating_sub(since) >= REMOTE_FLOW_ACK_EVERY_MS
+        {
+            return self.take();
+        }
+        None
+    }
+
+    /// When [`Self::due`] will next return an acknowledgement, if any is owed.
+    pub fn deadline_ms(&self) -> Option<i64> {
+        self.unacked_since_ms
+            .map(|since| since.saturating_add(REMOTE_FLOW_ACK_EVERY_MS))
+    }
+
+    /// Everything read so far, acknowledged now regardless of thresholds.
+    /// With nothing new to acknowledge it returns `None` and owes nothing
+    /// afterwards either.
+    pub fn take(&mut self) -> Option<RemoteFlowAckV1> {
+        self.unacked_frames = 0;
+        self.unacked_bytes = 0;
+        self.unacked_since_ms = None;
+        if self.last_counter <= self.acked_counter {
+            return None;
+        }
+        self.acked_counter = self.last_counter;
+        Some(RemoteFlowAckV1 {
+            received_counter: self.last_counter,
+            received_frames: self.frames,
+            received_bytes: self.bytes,
+        })
+    }
+}
+
+/// Key of the object an `agent_session` event carries in its payload when it
+/// stands for live events the desktop's Relay writer collapsed under pressure.
+pub const REMOTE_RELAY_BEHIND_PAYLOAD_KEY: &str = "relayBehind";
+
+/// What a collapsed run of live `agent_session` events said: one session is
+/// behind and must catch up from its timeline.
+///
+/// The marker event takes the outer `sequence` of the last event it replaces,
+/// so a client's cursor sees the gap the dropped events left and asks for the
+/// catch-up it always asks for on a gap (`Lagged`, timeline refetch); this
+/// payload only lets it name the session. It parses as no timeline event, so
+/// a client that does not know it still treats the frame as a lag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRelayBehindV1 {
+    pub session_id: Option<VibexSessionId>,
+    /// The session's last timeline sequence the device was sent before the
+    /// collapsed run; it catches up from after this one.
+    pub after_sequence: Option<u64>,
+    /// Live events the marker replaces.
+    pub skipped_events: u64,
+}
+
+impl RemoteRelayBehindV1 {
+    pub fn to_payload(&self) -> JsonValue {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            REMOTE_RELAY_BEHIND_PAYLOAD_KEY.to_string(),
+            serde_json::to_value(self).unwrap_or(JsonValue::Null),
+        );
+        JsonValue::Object(object)
+    }
+
+    /// The marker an event payload carries, if it is one.
+    pub fn from_payload(payload: Option<&JsonValue>) -> Option<Self> {
+        payload?
+            .get(REMOTE_RELAY_BEHIND_PAYLOAD_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteControlMessageV2 {
@@ -580,6 +772,9 @@ pub enum RemoteControlMessageV2 {
     ResyncRequired(RemoteResyncRequired),
     Close(RemoteCloseReason),
     FrameAck(RemotePhoneFrameAckV2),
+    /// Sent by a Relay receiver only to a server that advertised
+    /// [`REMOTE_CAPABILITY_FLOW_ACK_V1`]; an older server rejects it.
+    FlowAck(RemoteFlowAckV1),
     Unknown,
 }
 
@@ -619,6 +814,7 @@ impl<'de> Deserialize<'de> for RemoteControlMessageV2 {
             "resync_required" => decode!(RemoteResyncRequired, ResyncRequired),
             "close" => decode!(RemoteCloseReason, Close),
             "frame_ack" => decode!(RemotePhoneFrameAckV2, FrameAck),
+            "flow_ack" => decode!(RemoteFlowAckV1, FlowAck),
             _ => Ok(Self::Unknown),
         }
     }
@@ -766,6 +962,15 @@ pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1: &str = "android_vscreen.ocr.
 /// older builds see zero wire changes.
 pub const REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1: &str = "phone_frame_ack.v1";
 
+/// Relay flow control for everything the desktop sends a Relay peer, the
+/// generalisation of [`REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1`]. A Relay device
+/// advertises it in its Relay hello to say it will send
+/// [`RemoteControlMessageV2::FlowAck`]; the desktop advertises it in the Relay
+/// `ServerInfo` to say it accepts them. A device acknowledges only a desktop
+/// that advertised it, and a desktop windows only a device that advertised it
+/// (any other device is paced at half rate instead).
+pub const REMOTE_CAPABILITY_FLOW_ACK_V1: &str = "flow_ack_v1";
+
 /// The runtime keeps a revision of its root-session catalogue and answers
 /// `RemoteAgentRequest::ListSessionsSince`. Advertised by the server; a client
 /// never sends that request to a runtime without it.
@@ -776,6 +981,29 @@ pub const REMOTE_CAPABILITY_CATALOG_DELTA_V1: &str = "catalog_delta_v1";
 /// gateway strips the payload for every connection that did not ask, so an
 /// older client sees exactly the payload-less invalidation it always did.
 pub const REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1: &str = "sidebar_event_payload_v1";
+
+/// The server replays missed live events to a subscription that carries
+/// [`RemoteReplayCursors`]. Advertised by the server; a client never sends
+/// `replay` to a server without it.
+pub const REMOTE_CAPABILITY_EVENT_REPLAY_V1: &str = "event_replay_v1";
+
+/// Most timeline bytes one subscription's replay sends, across its sessions.
+/// A backlog that does not fit (even a single item larger than this) is
+/// answered with a resync instead.
+pub const REMOTE_REPLAY_MAX_BYTES: u32 = REMOTE_TIMELINE_PAGE_MAX_BYTES;
+
+/// Most timeline items one subscription's replay sends, across its sessions.
+///
+/// Half the client's 256-event queue: the replay lands before the client
+/// starts draining (it reads the catalogue first), and the rest of the queue
+/// is left for the handshake's resync notices and the live events that follow.
+pub const REMOTE_REPLAY_MAX_ITEMS: u32 = 128;
+
+/// Most sessions one subscription asks to replay; the rest are out of range.
+pub const REMOTE_REPLAY_MAX_SESSIONS: usize = 16;
+
+/// The `ResyncRequired` reason for a replay the server cannot answer.
+pub const REMOTE_REPLAY_OUT_OF_RANGE: &str = "replay_out_of_range";
 
 /// Most session ids one `sidebar` event names in each of its lists. A
 /// coalescing window that saw more sets `overflow` instead.
@@ -826,6 +1054,12 @@ pub const REMOTE_DEVICE_RPC_EXEC_PREFIX: &str = "device.exec.";
 /// Worker identity, platform and capacity; see `ComputeExecStatusResponse`.
 pub const REMOTE_DEVICE_RPC_EXEC_STATUS: &str = "device.exec.status";
 
+/// The worker runs jobs (`device.exec.submit` and the rest of the job
+/// methods). A Phase 1 worker advertises only `compute_exec.v1` and is never
+/// sent a job method; a worker that cannot run jobs on its platform (native
+/// Windows, for now) does not advertise it either.
+pub const REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1: &str = "compute_exec.jobs.v1";
+
 /// How strongly a device RPC method needs a capability on the connection that
 /// carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -843,8 +1077,16 @@ pub fn remote_device_rpc_capability_requirement(
     method: &str,
 ) -> Option<RemoteDeviceRpcCapabilityRequirement> {
     if method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
+        // Job methods need a worker that says it runs jobs; status and any
+        // method a newer runtime adds need only the base capability.
+        let jobs = crate::compute_exec::ComputeExecMethod::parse(method)
+            .is_some_and(crate::compute_exec::ComputeExecMethod::needs_jobs_capability);
         Some(RemoteDeviceRpcCapabilityRequirement {
-            capability: REMOTE_CAPABILITY_COMPUTE_EXEC_V1,
+            capability: if jobs {
+                REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1
+            } else {
+                REMOTE_CAPABILITY_COMPUTE_EXEC_V1
+            },
             required: true,
         })
     } else if method.starts_with(REMOTE_DEVICE_RPC_PHONE_PREFIX) {
@@ -2477,6 +2719,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flow_ack_round_trips_and_older_peers_see_unknown() {
+        let ack = RemoteControlMessageV2::FlowAck(RemoteFlowAckV1 {
+            received_counter: 7,
+            received_frames: 7,
+            received_bytes: 4096,
+        });
+        let text = serde_json::to_string(&ack).unwrap();
+        assert_eq!(
+            text,
+            r#"{"type":"flow_ack","data":{"receivedCounter":7,"receivedFrames":7,"receivedBytes":4096}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteControlMessageV2>(&text).unwrap(),
+            ack
+        );
+        // Only the counter is required on the wire.
+        assert_eq!(
+            serde_json::from_str::<RemoteControlMessageV2>(
+                r#"{"type":"flow_ack","data":{"receivedCounter":3}}"#
+            )
+            .unwrap(),
+            RemoteControlMessageV2::FlowAck(RemoteFlowAckV1 {
+                received_counter: 3,
+                received_frames: 0,
+                received_bytes: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn flow_ack_tracker_acks_by_bytes_frames_and_time() {
+        let mut tracker = RemoteFlowAckTracker::default();
+        assert_eq!(tracker.deadline_ms(), None);
+        assert_eq!(tracker.on_frame(1, 1_000, 0), None);
+        assert_eq!(tracker.deadline_ms(), Some(REMOTE_FLOW_ACK_EVERY_MS));
+        assert_eq!(tracker.due(REMOTE_FLOW_ACK_EVERY_MS - 1), None);
+        let timed = tracker.due(REMOTE_FLOW_ACK_EVERY_MS).unwrap();
+        assert_eq!(timed.received_counter, 1);
+        assert_eq!(tracker.due(10_000), None, "nothing new to acknowledge");
+
+        // Bytes: a frame that crosses 256 KiB is acknowledged at once.
+        assert_eq!(tracker.on_frame(2, 200 * 1024, 1_000), None);
+        let by_bytes = tracker.on_frame(3, 100 * 1024, 1_001).unwrap();
+        assert_eq!(by_bytes.received_counter, 3);
+        assert_eq!(by_bytes.received_frames, 3);
+        assert_eq!(by_bytes.received_bytes, 1_000 + 300 * 1024);
+
+        // Frames: sixteen small frames are acknowledged together.
+        let mut acked = None;
+        for counter in 4..4 + REMOTE_FLOW_ACK_EVERY_FRAMES {
+            acked = tracker.on_frame(counter, 10, 2_000);
+        }
+        assert_eq!(
+            acked.unwrap().received_counter,
+            3 + REMOTE_FLOW_ACK_EVERY_FRAMES
+        );
+        assert_eq!(tracker.take(), None);
+    }
+
+    /// A frame that advances nothing owes no acknowledgement, so a timer
+    /// driven by `deadline_ms` / `due` can never be left with a deadline that
+    /// has passed and nothing to send (it would spin).
+    #[test]
+    fn flow_ack_tracker_owes_nothing_for_a_counter_it_already_acknowledged() {
+        let mut tracker = RemoteFlowAckTracker::default();
+        assert_eq!(
+            tracker.on_frame(5, 100, 0).map(|ack| ack.received_counter),
+            None
+        );
+        assert_eq!(
+            tracker
+                .due(REMOTE_FLOW_ACK_EVERY_MS)
+                .map(|ack| ack.received_counter),
+            Some(5)
+        );
+        // A repeated or older counter: counted, but no deadline.
+        tracker.observe(5, 100, 1_000);
+        tracker.observe(3, 100, 1_000);
+        assert_eq!(tracker.deadline_ms(), None);
+        assert_eq!(tracker.due(i64::MAX), None);
+        // Whatever `take` finds, it leaves nothing owed.
+        assert_eq!(tracker.take(), None);
+        assert_eq!(tracker.deadline_ms(), None);
+        // The next new frame starts the clock again.
+        tracker.observe(6, 100, 2_000);
+        assert_eq!(
+            tracker.deadline_ms(),
+            Some(2_000 + REMOTE_FLOW_ACK_EVERY_MS)
+        );
+        let ack = tracker.due(2_000 + REMOTE_FLOW_ACK_EVERY_MS).unwrap();
+        assert_eq!(ack.received_counter, 6);
+        assert_eq!(ack.received_frames, 4);
+    }
+
+    #[test]
     fn catalogue_and_interactive_rpcs_are_priority() {
         let read = |operation, kind: &str| {
             RemoteRpcRequestV2::new(
@@ -3503,6 +3840,41 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    /// Job methods reach only a worker that says it runs jobs, so a Phase 1
+    /// worker (status only) is never sent one; status and unknown future
+    /// exec methods need only the base capability. A client advertising the
+    /// jobs capability has it stripped like every compute capability.
+    #[test]
+    fn job_methods_need_the_jobs_capability() {
+        for method in crate::ComputeExecMethod::ALL {
+            let requirement = remote_device_rpc_capability_requirement(method.name()).unwrap();
+            assert!(requirement.required, "{}", method.name());
+            assert_eq!(
+                requirement.capability,
+                if method == crate::ComputeExecMethod::Status {
+                    REMOTE_CAPABILITY_COMPUTE_EXEC_V1
+                } else {
+                    REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1
+                },
+                "{}",
+                method.name()
+            );
+        }
+        assert_eq!(
+            remote_device_rpc_capability_requirement("device.exec.lease_open")
+                .unwrap()
+                .capability,
+            REMOTE_CAPABILITY_COMPUTE_EXEC_V1
+        );
+        assert!(
+            remote_device_capabilities_for_role(
+                RemoteDeviceRole::Client,
+                vec![REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1.to_string()]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

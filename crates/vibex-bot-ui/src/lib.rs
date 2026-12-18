@@ -23,6 +23,7 @@ pub mod theme;
 use std::{collections::HashMap, sync::Arc};
 
 use futures_util::StreamExt as _;
+use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{BotId, BotRoomReplyMode};
 
@@ -566,8 +567,11 @@ pub fn BotMainRoot() -> impl IntoElement {
                             move || {
                                 let b_i = b_inspector.clone();
                                 let bid = bid_inspector.clone();
+                                let inspector_snap_memo = computed(move || {
+                                    snapshot.with(BotSpaceSnapshot::inspector_projection)
+                                });
                                 dynamic(move || {
-                                    let snap = snapshot.get();
+                                    let snap = inspector_snap_memo.get();
                                     let theme = SpaceTheme::from_snapshot(&snap);
                                     if let Some(doc) =
                                         snap.doc_editor.as_ref().filter(|d| d.bot_id == bid)
@@ -608,7 +612,6 @@ pub fn BotMainRoot() -> impl IntoElement {
                                             theme,
                                             b_i.clone(),
                                             inspector_signals,
-                                            inspector_open,
                                             avatar_clock,
                                         )
                                         .into_element()
@@ -649,8 +652,11 @@ pub fn BotMainRoot() -> impl IntoElement {
                             move || {
                                 let b_i = b_inspector.clone();
                                 let rid = rid_inspector.clone();
+                                let inspector_snap_memo = computed(move || {
+                                    snapshot.with(BotSpaceSnapshot::inspector_projection)
+                                });
                                 dynamic(move || {
-                                    let snap = snapshot.get();
+                                    let snap = inspector_snap_memo.get();
                                     let theme = SpaceTheme::from_snapshot(&snap);
                                     if let Some(preview) = snap.file_preview.as_ref() {
                                         let room_title = snap
@@ -676,7 +682,6 @@ pub fn BotMainRoot() -> impl IntoElement {
                                             theme,
                                             b_i.clone(),
                                             inspector_signals,
-                                            inspector_open,
                                         )
                                         .into_element()
                                     } else {
@@ -1001,6 +1006,41 @@ where
         .child(when(
             move || inspector_open.get(),
             move || {
+                let close_hovered = signal(false);
+                button()
+                    .on_press(move || inspector_open.set(false))
+                    .on_mouse_enter(move |_ev: &MouseEvent| close_hovered.set(true))
+                    .on_mouse_leave(move |_ev: &MouseEvent| close_hovered.set(false))
+                    .absolute()
+                    .top(px(10.0))
+                    .right(px(10.0))
+                    .z_index(15)
+                    .size(px(26.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(move || {
+                        if close_hovered.get() {
+                            theme_memo.get().surface_hover
+                        } else {
+                            Hsla::transparent_black()
+                        }
+                    })
+                    .transition_all()
+                    .duration(140.0)
+                    .ease_out()
+                    .active(|s| s.scale(0.92).opacity(0.8))
+                    .child(
+                        svg(icons::x_mark())
+                            .size(px(13.5))
+                            .text_color(move || theme_memo.get().fg_muted),
+                    )
+            },
+        ))
+        .child(when(
+            move || inspector_open.get(),
+            move || {
                 let handle_hovered = signal(false);
                 let drag_start = stored(Option::<(f32, f32)>::None);
                 let last_tap_ms = stored(Option::<f64>::None);
@@ -1091,4 +1131,187 @@ where
                     }))
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_drawer_close_button_persists_across_streaming_updates() {
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+
+        use std::cell::RefCell;
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        type DrawerSetup = (
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+            Arc<Mutex<Option<BotSpaceSnapshot>>>,
+            Arc<AtomicBool>,
+        );
+        thread_local! {
+            static DRAWER_SETUP: RefCell<Option<DrawerSetup>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn DrawerHarness() -> impl IntoElement {
+            let (initial_snap, bridge, pending_snap, open_mirror) = DRAWER_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("drawer setup populated");
+            let snapshot = signal(initial_snap);
+            let inspector_open = signal(true);
+            effect(move || {
+                open_mirror.store(inspector_open.get(), Ordering::SeqCst);
+            });
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let inspector_width = signal(DEFAULT_BOT_INSPECTOR_WIDTH);
+            let inspector_resizing = signal(false);
+            let main_stage_size = signal((900.0f32, 680.0f32));
+            let inspector_snapshot =
+                computed(move || snapshot.with(BotSpaceSnapshot::inspector_projection));
+
+            view()
+                .size_full()
+                .on_press(move || {
+                    if let Some(next) = pending_snap.lock().unwrap().take() {
+                        snapshot.set(next);
+                    }
+                })
+                .child(render_inspector_drawer(
+                    inspector_open,
+                    inspector_width,
+                    inspector_resizing,
+                    main_stage_size,
+                    theme_memo,
+                    bridge,
+                    move || {
+                        let _proj = inspector_snapshot.get();
+                        view().w_full().h_full().into_element()
+                    },
+                ))
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(900.0),
+                height: Points(680.0),
+            },
+        );
+
+        let initial_snap = BotSpaceSnapshot::default();
+        let (bridge, _rx) = BotSpaceBridge::new(initial_snap.clone());
+        let pending_snap: Arc<Mutex<Option<BotSpaceSnapshot>>> = Arc::new(Mutex::new(None));
+        let open_mirror = Arc::new(AtomicBool::new(true));
+
+        DRAWER_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((
+                initial_snap.clone(),
+                bridge,
+                pending_snap.clone(),
+                open_mirror.clone(),
+            ));
+        });
+        let root = Root::new::<DrawerHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut button_ids: Vec<NodeId> = Vec::new();
+        for _ in 0..4 {
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Create {
+                        id,
+                        kind: nsh_core::ViewKind::View,
+                    } = item
+                    {
+                        button_ids.push(id);
+                    }
+                }
+            }
+        }
+        let trigger_id = button_ids[0];
+
+        // Push a streaming delta snapshot while the drawer is open and verify
+        // zero nodes are destroyed/recreated inside the drawer.
+        let mut streaming_snap = initial_snap;
+        streaming_snap.revision = 42;
+        streaming_snap
+            .direct_timeline
+            .push(vibex_core::TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: vibex_core::VibexSessionId::new(),
+                sequence: 1,
+                timestamp_ms: 1000,
+                source: vibex_core::TimelineSource::Agent,
+                kind: vibex_core::TimelineItemKind::AgentMessageDelta,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+                payload: vibex_core::TimelinePayload::AgentMessageDelta(
+                    vibex_core::AgentMessageDeltaPayload {
+                        text_delta: "streaming token".to_string(),
+                        chunk_index: 0,
+                        phase: Some(vibex_core::AgentMessagePhase::FinalAnswer),
+                    },
+                ),
+            });
+        *pending_snap.lock().unwrap() = Some(streaming_snap);
+        core.component_event(trigger_id, EventKind::Press, &EventPayload::None);
+
+        let mut removed_during_stream = 0usize;
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                if matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
+                    removed_during_stream += 1;
+                }
+            }
+        }
+        assert_eq!(
+            removed_during_stream, 0,
+            "streaming deltas must not unmount inspector drawer or its close button"
+        );
+
+        // Dispatch Press across the mounted view nodes — the persistent close
+        // button must flip `inspector_open` to false immediately.
+        for id in button_ids.into_iter().skip(1) {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            let _ = core.commit();
+            if !open_mirror.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        assert!(
+            !open_mirror.load(Ordering::SeqCst),
+            "clicking the persistent inspector close button mid-stream must close the right sidebar"
+        );
+    }
 }

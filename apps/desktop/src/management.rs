@@ -43264,6 +43264,7 @@ fn management_locked_field(
     cx: &mut Context<ManagementCenter>,
 ) -> AnyElement {
     let label: SharedString = label.into();
+    let help_id: SharedString = format!("management-locked-field-help:{label}").into();
     let value: SharedString = value.into();
     let help: SharedString = help.into();
     Form::new()
@@ -43293,7 +43294,7 @@ fn management_locked_field(
                     )
                     .child(
                         div()
-                            .id("management-locked-field-help")
+                            .id(help_id)
                             .flex_none()
                             .p_1()
                             .cursor_default()

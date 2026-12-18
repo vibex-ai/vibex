@@ -533,6 +533,7 @@ mod tests {
             created_at_ms: 1000,
             updated_at_ms: 2000,
             archived_at_ms: None,
+            pending_context_reset_at_ms: None,
         };
         // Generic "{bot_name} Home" title is hidden in favor of message preview.
         assert_eq!(

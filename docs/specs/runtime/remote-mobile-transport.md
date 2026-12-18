@@ -167,6 +167,31 @@ CredentialStore / ClientIdentityStore
   sequence separately and must never copy a session timeline sequence into it;
   otherwise an established session whose next item is greater than one, or two
   interleaved sessions, creates a false domain gap and repeated mobile refetches.
+- Relay flow acknowledgements (`flow_ack_v1`, the connection-wide
+  generalisation of `phone_frame_ack.v1`). `RelayE2eeTransport` advertises
+  `flow_ack_v1` in its Relay hello, so the desktop windows what it sends this
+  device (see `remote-relay.md`, "Relay writer pacing"). The transport's Relay
+  reader counts every frame it opens (`RemoteFlowAckTracker`) and, only after
+  the desktop's `ServerInfo` advertised `flow_ack_v1`, sends
+  `RemoteControlMessageV2::FlowAck { receivedCounter, receivedFrames,
+  receivedBytes }` once 256 KiB or 16 frames are unacknowledged, or 250 ms
+  after the oldest unacknowledged frame arrived (a timer on a monotonic
+  clock, so the last few frames before a pause are acknowledged too, and a
+  wall clock stepped backwards cannot hold them). A frame at or below the
+  counter already acknowledged owes nothing. The first acknowledgement after
+  `ServerInfo` covers the handshake. An acknowledgement goes out only on the
+  writer that shares the reader's Relay session; a reconnect starts a new
+  counter space. A desktop that did not advertise `flow_ack_v1` never
+  receives one (it would reject the unknown control frame and end the
+  session), and a Direct connection never sends one. Because every Relay
+  client in this repo (phone, desktop-as-client, TUI) uses this transport,
+  each of them acknowledges.
+- An `agent_session` event whose payload is `{"relayBehind": {sessionId,
+  afterSequence, skippedEvents}}` stands for live events the desktop's Relay
+  writer collapsed under pressure. It carries the outer sequence of the last
+  event it replaces, so it arrives as a gap (or, when exactly one event was
+  collapsed, as the next event) and maps to a timeline `Lagged` whose
+  `refetch.session_id` names that session.
 - Domain and binary consumers use separate bounded queues. Binary consumers may
   select a stream id so Terminal frames cannot be stolen by another transfer.
   A domain queue overflow publishes one explicit resync marker instead of
@@ -212,6 +237,35 @@ CredentialStore / ClientIdentityStore
   handshake queues ahead of every other event are answered by the reconnect's
   own catalog and transcript reads, not re-read again. A lag never flips the
   connection banner to connecting.
+- Against a runtime with `event_replay_v1`, a reconnect names the open
+  session's position in the handshake (`set_replay_timelines`, only for a
+  settled window: one with a turn in flight is re-read from its turn boundary
+  as before). The runtime replays what it missed as live events, so the
+  reconnect reads no transcript: it costs one `ListSessionsSince`. A
+  `replay_out_of_range` resync from that handshake is not covered by the
+  reconnect's reads and re-reads the open transcript.
+- Mobile keeps a cache per paired runtime in files under the app's data
+  directory (`remote-cache/<host>/`; the key-value storage is capped at 5 MB
+  for everything the app keeps):
+  - `catalog.json`: the committed catalogue (`SessionCatalogSnapshot`: epoch,
+    revision, rows), the workspace list and the sidebar organisation. It is
+    written only after a catalogue pass commits, so the revision on disk never
+    runs ahead of what the phone installed; a pass dropped or left
+    uncommitted leaves the previous file.
+  - `timeline/`: the newest transcript window of up to 30 sessions, at most
+    20 MB together, evicted least recently used first (opening a window counts
+    as a use), indexed by `timeline-index.json` beside the directory. The
+    single `vibex.mobile.timeline.v1` storage entry it replaces is removed on
+    start. The open window's live growth is written back at most every 5 s.
+  - A catalogue pass drops the windows of sessions its listing no longer has
+    (deleted while the phone was away). Removing a paired runtime, or the
+    runtime revoking the phone, deletes its whole directory.
+  - A cold start renders the list, the workspace list, the sidebar and the
+    first session's window from this cache before the runtime answers, and
+    seeds the backend's mirror with the kept revision. The connection loop
+    then treats it like a reconnect: one `ListSessionsSince` delta and one
+    transcript delta (or replay) for the open session. The open session's
+    desktop draft and token usage are read once connected, as an open would.
 - Resume, screen-on, and user-present wakes dedup the socket probe and the
   foreground catalog read in separate 5 s windows: a background screen-on
   `ProbeOnly` wake does not suppress an unlock 1–4 s later (`RefreshOnly` when
@@ -347,6 +401,12 @@ CredentialStore / ClientIdentityStore
 - `cargo test -p vibex-remote timeline_live_events_use_a_connection_scoped_domain_sequence
   --locked` must prove interleaved session payload sequences remain unchanged
   while their outer domain sequences are contiguous.
+- Flow acknowledgements: `flow_ack_tracker_acks_by_bytes_frames_and_time`,
+  `flow_ack_tracker_owes_nothing_for_a_counter_it_already_acknowledged` and
+  `flow_ack_round_trips_and_older_peers_see_unknown` (core),
+  `relay_behind_marker_is_a_timeline_lag_naming_its_session` (client), and the
+  Relay smoke's 160 heartbeats after the handshake, which only complete when
+  the device's acknowledgements open the desktop's 64-frame window.
 - `cargo test -p vibex-mobile` covers the refresh policy: invalidation bursts
   (one read, `sidebar_invalidation_burst_costs_one_catalog_read`), pacing under
   continuous invalidations, retry backoff caps and jitter, resume merging, lag
