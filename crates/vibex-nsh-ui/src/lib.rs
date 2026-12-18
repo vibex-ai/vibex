@@ -1,0 +1,234 @@
+//! Shared Native Shell (`nsh`) design system and UI component library for Vibex
+//! surfaces (`vibex-nsh-ui`).
+//!
+//! # Architectural Boundaries
+//! - Zero GPUI, zero `nsh-platform-gpui`, zero `vibex-desktop-runtime`, and
+//!   zero desktop-only OS dependencies so both desktop embedded NSH surfaces and
+//!   future native mobile NSH screens can share this foundation cleanly.
+//! - 100% borderless tonal color-block design (`无边框色块设计`): zero
+//!   `.border*` calls or 1px hairline dividers anywhere in this crate.
+
+pub mod bridge;
+pub mod controls;
+pub mod format;
+pub mod icons;
+pub mod locale;
+pub mod motion;
+pub mod theme;
+
+pub use bridge::{NshBridge, use_bridge_snapshot};
+pub use controls::{
+    DropdownOption, FilterChipItem, SegmentItem, SortDirection, TableColumn, UnderlineTabItem,
+    agent_capsule, anchored_menu_overlay, attach_one_shot_reveal, begin_page_render,
+    bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner, card_block,
+    danger_btn, empty_state, filter_chip_bar, ghost_btn, icon_btn, inline_confirm_strip, keycap,
+    kv_row, markdown_view, modal_dialog, multi_select_chips, multiline_field, muted_pill,
+    nav_rail_item, number_stepper, pagination_bar, primary_btn, reorder_controls, search_bar,
+    secondary_btn, secret_field, section_card, segmented_control, select_dropdown, setting_row,
+    side_drawer, skeleton_bar, slider_control, sortable_table_header, spinning_icon_btn,
+    status_badge, status_pill, text_field, text_field_interactive, toggle_switch, tonal_card,
+    tonal_tile, tonal_tooltip, underline_tabs,
+};
+pub use format::{
+    format_bytes, format_compact_number, format_duration_ms, format_latency_ms,
+    format_relative_time,
+};
+pub use locale::NshLocale;
+pub use motion::{
+    bottom_sheet_enter_motion_spec, modal_card_motion_spec, modal_scrim_motion_spec,
+    page_enter_motion_spec, popover_enter_motion_spec, side_drawer_enter_motion_spec,
+};
+pub use theme::{
+    NshTheme, NshThemePalette, NshUiAppearance, ThemeRgba, apply_ui_font, contrast_fg, mix_hsla,
+    to_hsla, with_alpha,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::prelude::{Rgba, rgb};
+
+    #[test]
+    fn borderless_tonal_design_forbids_all_border_calls() {
+        let forbidden = [
+            ".border(",
+            ".border_1(",
+            ".border_2(",
+            ".border_t(",
+            ".border_b(",
+            ".border_l(",
+            ".border_r(",
+            ".border_color(",
+        ];
+        let sources: &[(&str, &str)] = &[
+            ("theme.rs", include_str!("theme.rs")),
+            ("controls/mod.rs", include_str!("controls/mod.rs")),
+            ("controls/buttons.rs", include_str!("controls/buttons.rs")),
+            ("controls/surfaces.rs", include_str!("controls/surfaces.rs")),
+            ("controls/badges.rs", include_str!("controls/badges.rs")),
+            ("controls/inputs.rs", include_str!("controls/inputs.rs")),
+            ("controls/tabs.rs", include_str!("controls/tabs.rs")),
+            ("controls/overlays.rs", include_str!("controls/overlays.rs")),
+            ("controls/data.rs", include_str!("controls/data.rs")),
+            ("controls/markdown.rs", include_str!("controls/markdown.rs")),
+        ];
+        for (name, source) in sources {
+            for pat in forbidden {
+                assert!(
+                    !source.contains(pat),
+                    "vibex-nsh-ui module `{name}` violates borderless tonal design: found `{pat}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locale_covers_all_ten_shipped_languages() {
+        assert_eq!(NshLocale::ALL.len(), 10);
+        for loc in NshLocale::ALL {
+            assert_eq!(NshLocale::from_shared(loc.shared()), loc);
+            assert!(!loc.bcp47().is_empty());
+            assert!(loc.to_nsh_locale().is_some());
+            assert!(!loc.tr("Cancel", "取消", "取消").is_empty());
+        }
+        assert_eq!(
+            NshLocale::En.tr_fmt(
+                "Page {cur} / {total}",
+                "第 {cur} / {total} 页",
+                "第 {cur} / {total} 頁",
+                &[("cur", "2".into()), ("total", "5".into())],
+            ),
+            "Page 2 / 5"
+        );
+        assert_eq!(
+            NshLocale::ZhCn.tr_fmt(
+                "Page {cur} / {total}",
+                "第 {cur} / {total} 页",
+                "第 {cur} / {total} 頁",
+                &[("cur", "2".into()), ("total", "5".into())],
+            ),
+            "第 2 / 5 页"
+        );
+    }
+
+    #[test]
+    fn theme_rgba_packing_and_srgb_math_are_consistent() {
+        let packed = ThemeRgba::from_rgba8(0x25, 0x63, 0xEB, 0xCC);
+        assert_eq!(packed.0, 0x2563_EBCC);
+        assert_eq!(
+            (packed.r(), packed.g(), packed.b(), packed.a()),
+            (0x25, 0x63, 0xEB, 0xCC)
+        );
+
+        let black = rgb(0x000000).into();
+        let white = rgb(0xFFFFFF).into();
+        let mid: Rgba = mix_hsla(black, white, 0.5).into();
+        assert!((mid.r - 0.5).abs() < 0.02);
+        assert!((mid.g - 0.5).abs() < 0.02);
+        assert!((mid.b - 0.5).abs() < 0.02);
+
+        let on_dark: Rgba = contrast_fg(black).into();
+        let on_light: Rgba = contrast_fg(white).into();
+        assert!(on_dark.r > 0.9);
+        assert!(on_light.r < 0.1);
+
+        let dark_theme = NshTheme::for_mode(true);
+        let light_theme = NshTheme::for_mode(false);
+        assert!(dark_theme.dark);
+        assert!(!light_theme.dark);
+        assert_eq!(dark_theme.chart_color(0), dark_theme.chart_color(6));
+    }
+
+    #[test]
+    fn appearance_clamps_scales_and_trims_font_families() {
+        let mut ap = NshUiAppearance {
+            interface_font_size_px: 28,
+            window_scale_percent: 250,
+            ui_font_family: Some("  Inter  ".to_string()),
+            code_font_family: Some("   ".to_string()),
+            ..NshUiAppearance::default()
+        };
+        assert!((ap.ui_scale() - 2.0).abs() < 1e-4);
+        assert!((ap.font_scale() - (22.0 / 14.0)).abs() < 1e-4);
+        assert_eq!(ap.ui_font_shared().as_deref(), Some("Inter"));
+        assert_eq!(ap.code_font_shared(), None);
+
+        ap.window_scale_percent = 50;
+        ap.interface_font_size_px = 6;
+        assert!((ap.ui_scale() - 0.75).abs() < 1e-4);
+        assert!((ap.font_scale() - (11.0 / 14.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn generic_nsh_bridge_dirty_gates_snapshots_and_routes_commands() {
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct DummySnap {
+            rev: u64,
+            title: String,
+        }
+
+        let initial = DummySnap {
+            rev: 1,
+            title: "init".into(),
+        };
+        let (bridge, mut cmd_rx) = NshBridge::<DummySnap, &'static str>::new(initial.clone());
+        assert_eq!(bridge.latest_snapshot(), initial);
+        assert!(!bridge.has_subscribers());
+
+        let mut sub_rx = bridge.subscribe_snapshots();
+        assert!(bridge.has_subscribers());
+
+        // Identical snapshot must be dirty-gated out.
+        assert!(!bridge.push_snapshot_if_changed(initial.clone()));
+        assert!(sub_rx.try_recv().is_err());
+
+        // Distinct snapshot broadcasts and updates latest.
+        let updated = DummySnap {
+            rev: 2,
+            title: "next".into(),
+        };
+        assert!(bridge.push_snapshot_if_changed(updated.clone()));
+        assert_eq!(bridge.latest_snapshot(), updated);
+        assert_eq!(sub_rx.try_recv().ok(), Some(updated));
+
+        // Reduced motion flag toggles atomically.
+        assert!(!bridge.reduced_motion());
+        bridge.set_reduced_motion(true);
+        assert!(bridge.reduced_motion());
+
+        // Commands flow through unbounded channel.
+        bridge.send("save");
+        assert_eq!(cmd_rx.try_recv().ok(), Some("save"));
+    }
+
+    #[test]
+    fn formatting_helpers_cover_boundaries() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+
+        assert_eq!(format_duration_ms(45), "45 ms");
+        assert_eq!(format_duration_ms(1_500), "1.5 s");
+        assert_eq!(format_duration_ms(125_000), "2m 05s");
+        assert_eq!(format_duration_ms(3_900_000), "1h 05m");
+
+        assert_eq!(format_latency_ms(0), "< 1 ms");
+        assert_eq!(format_latency_ms(42), "42 ms");
+        assert_eq!(format_latency_ms(1_250), "1.25 s");
+
+        assert_eq!(format_relative_time(10, NshLocale::En), "just now");
+        assert_eq!(format_relative_time(120, NshLocale::En), "2m ago");
+        assert_eq!(format_relative_time(7_200, NshLocale::ZhCn), "2 小时前");
+
+        assert_eq!(format_compact_number(950), "950");
+        assert_eq!(format_compact_number(1_250), "1.2K");
+        assert_eq!(format_compact_number(2_500_000), "2.5M");
+    }
+
+    #[test]
+    fn sort_direction_toggles_cleanly() {
+        assert_eq!(SortDirection::Asc.toggle(), SortDirection::Desc);
+        assert_eq!(SortDirection::Desc.toggle(), SortDirection::Asc);
+    }
+}

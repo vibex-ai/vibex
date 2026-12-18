@@ -1,0 +1,127 @@
+//! Shared 100%-borderless tonal UI primitives for Vibex Native Shell (`nsh`)
+//! surfaces.
+//!
+//! Strictly enforces the borderless tonal color-block design system: zero
+//! `.border*` calls or 1px hairline rules anywhere. Visual hierarchy is
+//! expressed purely through opaque tonal surface steps, spacing rhythm,
+//! generous radii, and soft elevation shadows on floating overlays.
+
+pub mod badges;
+pub mod buttons;
+pub mod data;
+pub mod inputs;
+pub mod markdown;
+pub mod overlays;
+pub mod surfaces;
+pub mod tabs;
+
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nsh_core::{RevealOptions, ScrollAlignment, geometry::Points, prelude::*};
+
+pub use badges::{agent_capsule, brand_mark_slot, keycap, muted_pill, status_badge, status_pill};
+pub use buttons::{danger_btn, ghost_btn, icon_btn, primary_btn, secondary_btn, spinning_icon_btn};
+pub use data::{
+    FilterChipItem, SortDirection, TableColumn, filter_chip_bar, pagination_bar, reorder_controls,
+    sortable_table_header,
+};
+pub use inputs::{
+    multiline_field, number_stepper, search_bar, secret_field, slider_control, text_field,
+    text_field_interactive, toggle_switch,
+};
+pub use markdown::markdown_view;
+pub use overlays::{
+    DropdownOption, anchored_menu_overlay, bottom_sheet_drawer, inline_confirm_strip, modal_dialog,
+    multi_select_chips, select_dropdown, side_drawer, tonal_tooltip,
+};
+pub use surfaces::{
+    callout_banner, card_block, empty_state, kv_row, section_card, setting_row, skeleton_bar,
+    tonal_card, tonal_tile,
+};
+pub use tabs::{
+    SegmentItem, UnderlineTabItem, breadcrumb_header, nav_rail_item, segmented_control,
+    underline_tabs,
+};
+
+// ---------------------------------------------------------------------------
+// Per-page deterministic animation keys & search-target reveal
+// ---------------------------------------------------------------------------
+
+const SWITCH_SLIDE_WINDOW: Duration = Duration::from_millis(500);
+
+thread_local! {
+    static CONTROL_KEY_SCOPE: Cell<u32> = const { Cell::new(0) };
+    static CONTROL_KEY_SEQ: Cell<u32> = const { Cell::new(0) };
+    static PENDING_HIGHLIGHT_REVEAL: Cell<bool> = const { Cell::new(false) };
+    static LAST_TOGGLED_SWITCH: RefCell<Option<(Arc<str>, bool, Instant)>> = const { RefCell::new(None) };
+}
+
+/// Resets deterministic control key generation for a page render and
+/// optionally arms one-shot auto-scroll for the highlighted row.
+pub fn begin_page_render(section_scope: u32, reveal_highlighted: bool) {
+    let prev_scope = CONTROL_KEY_SCOPE.with(|s| s.replace(section_scope));
+    if prev_scope != section_scope {
+        LAST_TOGGLED_SWITCH.with(|slot| *slot.borrow_mut() = None);
+    }
+    CONTROL_KEY_SEQ.with(|n| n.set(0));
+    PENDING_HIGHLIGHT_REVEAL.with(|r| r.set(reveal_highlighted));
+}
+
+pub(crate) fn next_control_key(prefix: &str, suffix: &str) -> Arc<str> {
+    let scope = CONTROL_KEY_SCOPE.with(Cell::get);
+    let seq = CONTROL_KEY_SEQ.with(|n| {
+        let cur = n.get();
+        n.set(cur.wrapping_add(1));
+        cur
+    });
+    if suffix.is_empty() {
+        Arc::from(format!("nsh:s{scope}:{prefix}:{seq}"))
+    } else {
+        Arc::from(format!("nsh:s{scope}:{prefix}:{seq}:{suffix}"))
+    }
+}
+
+pub(crate) fn record_switch_toggle(key: Arc<str>, prev_checked: bool) {
+    LAST_TOGGLED_SWITCH.with(|slot| {
+        *slot.borrow_mut() = Some((key, prev_checked, Instant::now()));
+    });
+}
+
+pub(crate) fn take_switch_slide_delta(key: &str, checked: bool) -> Option<f32> {
+    LAST_TOGGLED_SWITCH.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let (recorded_key, prev_checked, at) = guard.as_ref()?;
+        if at.elapsed() > SWITCH_SLIDE_WINDOW {
+            *guard = None;
+            return None;
+        }
+        if recorded_key.as_ref() == key && *prev_checked != checked {
+            *guard = None;
+            return Some(if checked { -14.0 } else { 14.0 });
+        }
+        None
+    })
+}
+
+pub(crate) fn take_pending_reveal() -> bool {
+    PENDING_HIGHLIGHT_REVEAL.with(|r| r.replace(false))
+}
+
+/// Attach a one-shot smooth scroll-into-view trigger when `el` lays out.
+pub fn attach_one_shot_reveal(el: View) -> View {
+    let row_ref = element_ref();
+    let revealed = Cell::new(false);
+    let r_cb = row_ref;
+    el.element_ref(&row_ref)
+        .on_layout(move |_: &Bounds<Points>| {
+            if !revealed.replace(true) {
+                r_cb.reveal(
+                    RevealOptions::default()
+                        .vertical(ScrollAlignment::Center)
+                        .animated(!reduce_motion()),
+                );
+            }
+        })
+}

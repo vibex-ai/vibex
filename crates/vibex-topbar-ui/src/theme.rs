@@ -3,158 +3,13 @@
 //! and Mobile Device Pairing).
 
 use nsh_core::prelude::*;
-
-/// Packed `0xRRGGBBAA` color mirrored across the GPUI → NSH bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ThemeRgba(pub u32);
+pub use vibex_nsh_ui::{ThemeRgba, apply_ui_font, contrast_fg, mix_hsla, to_hsla, with_alpha};
 
 /// Locale mirrored from the host desktop application across all 10 shipped languages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TopbarLocale {
-    #[default]
-    En,
-    ZhCn,
-    ZhTw,
-    Ja,
-    Ko,
-    De,
-    Fr,
-    Es,
-    PtBr,
-    Ru,
-}
-
-impl TopbarLocale {
-    pub const fn from_shared(locale: vibex_ui::locale::Locale) -> Self {
-        match locale {
-            vibex_ui::locale::Locale::En => Self::En,
-            vibex_ui::locale::Locale::ZhCn => Self::ZhCn,
-            vibex_ui::locale::Locale::ZhTw => Self::ZhTw,
-            vibex_ui::locale::Locale::Ja => Self::Ja,
-            vibex_ui::locale::Locale::Ko => Self::Ko,
-            vibex_ui::locale::Locale::De => Self::De,
-            vibex_ui::locale::Locale::Fr => Self::Fr,
-            vibex_ui::locale::Locale::Es => Self::Es,
-            vibex_ui::locale::Locale::PtBr => Self::PtBr,
-            vibex_ui::locale::Locale::Ru => Self::Ru,
-        }
-    }
-
-    pub const fn shared(self) -> vibex_ui::locale::Locale {
-        match self {
-            Self::En => vibex_ui::locale::Locale::En,
-            Self::ZhCn => vibex_ui::locale::Locale::ZhCn,
-            Self::ZhTw => vibex_ui::locale::Locale::ZhTw,
-            Self::Ja => vibex_ui::locale::Locale::Ja,
-            Self::Ko => vibex_ui::locale::Locale::Ko,
-            Self::De => vibex_ui::locale::Locale::De,
-            Self::Fr => vibex_ui::locale::Locale::Fr,
-            Self::Es => vibex_ui::locale::Locale::Es,
-            Self::PtBr => vibex_ui::locale::Locale::PtBr,
-            Self::Ru => vibex_ui::locale::Locale::Ru,
-        }
-    }
-
-    /// Translate product copy for the active locale, falling back through the
-    /// shared `vibex-locale` table for non-EN/ZH languages.
-    pub fn tr(self, en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
-        match self {
-            Self::En => en,
-            Self::ZhCn => zh_cn,
-            Self::ZhTw => zh_tw,
-            other => {
-                let shared = vibex_ui::locale_copy::localized(other.shared(), en);
-                if shared.is_empty() { en } else { shared }
-            }
-        }
-    }
-
-    pub fn tr_fmt(
-        self,
-        en: &'static str,
-        zh_cn: &'static str,
-        zh_tw: &'static str,
-        args: &[(&str, String)],
-    ) -> String {
-        let mut rendered = self.tr(en, zh_cn, zh_tw).to_string();
-        for (key, value) in args {
-            rendered = rendered.replace(&format!("{{{key}}}"), value);
-        }
-        rendered
-    }
-
-    pub const fn bcp47(self) -> &'static str {
-        match self {
-            Self::En => "en-US",
-            Self::ZhCn => "zh-CN",
-            Self::ZhTw => "zh-TW",
-            Self::Ja => "ja-JP",
-            Self::Ko => "ko-KR",
-            Self::De => "de-DE",
-            Self::Fr => "fr-FR",
-            Self::Es => "es-ES",
-            Self::PtBr => "pt-BR",
-            Self::Ru => "ru-RU",
-        }
-    }
-}
+pub type TopbarLocale = vibex_nsh_ui::NshLocale;
 
 /// Active typography and motion appearance pushed from the desktop host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopbarAppearance {
-    pub interface_font_size_px: u16,
-    pub code_font_size_px: u16,
-    pub window_scale_percent: u16,
-    pub ui_font_family: Option<String>,
-    pub code_font_family: Option<String>,
-    pub reduced_motion: bool,
-}
-
-impl Default for TopbarAppearance {
-    fn default() -> Self {
-        Self {
-            interface_font_size_px: 14,
-            code_font_size_px: 13,
-            window_scale_percent: 100,
-            ui_font_family: None,
-            code_font_family: None,
-            reduced_motion: false,
-        }
-    }
-}
-
-impl TopbarAppearance {
-    pub fn ui_font_scale(&self) -> f32 {
-        self.font_scale() * self.ui_scale()
-    }
-
-    /// Proportional interface zoom factor for `nsh_platform_gpui::AppView::set_ui_scale`.
-    pub fn ui_scale(&self) -> f32 {
-        (self.window_scale_percent.clamp(75, 200) as f32) / 100.0
-    }
-
-    /// Relative typography scale for `nsh_platform_gpui::AppView::set_font_scale`
-    /// when paired with [`Self::ui_scale`].
-    pub fn font_scale(&self) -> f32 {
-        (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0
-    }
-
-    pub fn ui_font_shared(&self) -> Option<SharedString> {
-        self.ui_font_family
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .map(|f| SharedString::from(f.to_string()))
-    }
-
-    pub fn code_font_shared(&self) -> Option<SharedString> {
-        self.code_font_family
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .map(|f| SharedString::from(f.to_string()))
-    }
-}
+pub type TopbarAppearance = vibex_nsh_ui::NshUiAppearance;
 
 /// Active theme palette pushed from `cx.theme()` so embedded NSH topbar
 /// surfaces match every bundled & custom Vibex desktop theme seamlessly.
@@ -181,45 +36,30 @@ pub struct TopbarThemePalette {
     pub danger: ThemeRgba,
 }
 
-#[inline]
-pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    Hsla {
-        a: alpha.clamp(0.0, 1.0),
-        ..color
+impl From<vibex_nsh_ui::NshThemePalette> for TopbarThemePalette {
+    fn from(p: vibex_nsh_ui::NshThemePalette) -> Self {
+        Self {
+            dark: p.dark,
+            canvas_bg: p.canvas_bg,
+            surface_card: p.surface_card,
+            surface_tile: p.surface_tile,
+            surface_elevated: p.surface_elevated,
+            surface_subtle: p.surface_subtle,
+            surface_hover: p.surface_hover,
+            surface_active: p.surface_active,
+            pill_track: p.pill_track,
+            input_bg: p.input_bg,
+            fg: p.fg,
+            fg_secondary: p.fg_secondary,
+            fg_muted: p.fg_muted,
+            primary: p.primary,
+            primary_fg: p.primary_fg,
+            info: p.info,
+            success: p.success,
+            warning: p.warning,
+            danger: p.danger,
+        }
     }
-}
-
-/// Linearly interpolate between two `Hsla` colors in sRGB space so tonal
-/// surfaces stay opaque and consistent across all bundled light/dark themes.
-#[inline]
-pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    let ra: Rgba = a.into();
-    let rb: Rgba = b.into();
-    Rgba {
-        r: ra.r + (rb.r - ra.r) * t,
-        g: ra.g + (rb.g - ra.g) * t,
-        b: ra.b + (rb.b - ra.b) * t,
-        a: ra.a + (rb.a - ra.a) * t,
-    }
-    .into()
-}
-
-/// Pick crisp high-contrast foreground text on a solid accent fill.
-#[inline]
-pub fn contrast_fg(bg: Hsla) -> Hsla {
-    let rgba: Rgba = bg.into();
-    let lum = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
-    if lum > 0.56 {
-        rgb(0x0B0C0F).into()
-    } else {
-        rgb(0xFFFFFF).into()
-    }
-}
-
-#[inline]
-fn to_hsla(c: ThemeRgba) -> Hsla {
-    rgba(c.0).into()
 }
 
 /// Resolved semantic color tokens for borderless tonal color-block rendering.
@@ -435,12 +275,4 @@ impl TopbarTheme {
             mix_hsla(self.shell_bg(), self.fg, 0.045)
         }
     }
-}
-
-/// Apply the user's configured UI font family onto a root NSH `View` if set.
-pub fn apply_ui_font(mut el: View, appearance: &TopbarAppearance) -> View {
-    if let Some(family) = appearance.ui_font_shared() {
-        el = el.font_family(family);
-    }
-    el
 }

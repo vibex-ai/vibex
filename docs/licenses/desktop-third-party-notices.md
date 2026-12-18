@@ -965,6 +965,7 @@ This inventory records source and license provenance. The corresponding license 
 | vibex-locale | 0.1.17 | path:crates/vibex-locale | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
 | vibex-model-catalog | 0.1.17 | path:crates/model-catalog | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
 | vibex-model-gateway | 0.1.17 | path:crates/model-gateway | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
+| vibex-nsh-ui | 0.1.17 | path:crates/vibex-nsh-ui | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
 | vibex-operator | 0.1.17 | path:crates/operator | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
 | vibex-phone | 0.1.17 | path:crates/phone | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
 | vibex-relay | 0.1.17 | path:crates/relay | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |

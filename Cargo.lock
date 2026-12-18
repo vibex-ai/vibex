@@ -10845,6 +10845,7 @@ dependencies = [
  "vibex-desktop-model",
  "vibex-desktop-runtime",
  "vibex-forge-ui",
+ "vibex-nsh-ui",
  "vibex-phone",
  "vibex-relay-server",
  "vibex-remote",
@@ -11142,6 +11143,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibex-nsh-ui"
+version = "0.1.17"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "nsh-base",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "vibex-brands",
+ "vibex-ui",
+]
+
+[[package]]
 name = "vibex-operator"
 version = "0.1.17"
 dependencies = [
@@ -11374,6 +11389,7 @@ dependencies = [
  "serde_json",
  "vibex-brands",
  "vibex-core",
+ "vibex-nsh-ui",
  "vibex-ui",
 ]
 
