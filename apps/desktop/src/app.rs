@@ -71061,140 +71061,482 @@ impl VibexWorkbench {
         }
     }
 
-    fn render_new_session_readiness_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_new_session_readiness_indicator(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent_id = self.new_session_agent_id.as_ref()?;
         let agent = self.agent_snapshot(agent_id)?;
         let auth_context = self.agent_auth_contexts.get(agent_id.as_str());
         let quota = self.agent_subscription_quotas.get(agent_id.as_str());
         let summary = vibex_ui::project_agent_readiness_summary(&agent, auth_context, quota);
-        let locale = locale::current_locale().shared();
-        let origin_label = summary.origin_badge.label(locale);
-        let remaining_label = summary.remaining_label(locale);
-        let reset_hint = summary.reset_hint(unix_timestamp_ms(), locale);
-        let tone_color = match summary.quota_tone {
-            vibex_ui::AgentQuotaTone::Healthy => cx.theme().success,
-            vibex_ui::AgentQuotaTone::Warning => cx.theme().warning,
-            vibex_ui::AgentQuotaTone::Critical => cx.theme().danger,
-            vibex_ui::AgentQuotaTone::Unknown => cx.theme().muted_foreground,
-        };
-        let remaining_text_color = match summary.quota_tone {
-            vibex_ui::AgentQuotaTone::Warning => cx.theme().warning,
-            vibex_ui::AgentQuotaTone::Critical => cx.theme().danger,
-            vibex_ui::AgentQuotaTone::Healthy | vibex_ui::AgentQuotaTone::Unknown => {
-                cx.theme().muted_foreground
-            }
-        };
-        let sign_in_agent_id = agent_id.clone();
+        let resolved_locale = locale::current_locale();
+        let locale = resolved_locale.shared();
+        let click_agent_id = agent_id.clone();
 
-        Some(
-            h_flex()
-                .id("new-session-readiness-strip")
-                .w_full()
-                .min_w_0()
-                .px_3()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_xs()
+        let (trigger_button, aria_label) = if summary.needs_sign_in {
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .outline()
+                .h(px(28.0))
+                .px_2()
                 .child(
                     h_flex()
-                        .min_w_0()
-                        .flex_1()
                         .items_center()
                         .gap_1p5()
-                        .flex_wrap()
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().warning))
                         .child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(cx.theme().secondary.opacity(0.75))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(origin_label),
-                        )
-                        .when_some(summary.plan_capsule.clone(), |this, plan| {
-                            this.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.72))
-                                    .text_color(cx.theme().foreground)
-                                    .font_medium()
-                                    .child(plan),
-                            )
-                        })
-                        .when_some(summary.account_label.clone(), |this, account| {
-                            this.child(
-                                div()
-                                    .min_w_0()
-                                    .max_w(px(220.0))
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(account),
-                            )
-                        }),
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().warning)
+                                .child(locale.text("Sign in", "去登录", "前往登入")),
+                        ),
                 )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Sign in to Agent account",
+                    "登录 Agent 账号",
+                    "登入 Agent 帳號",
+                ),
+            )
+        } else if let Some(remaining) = summary.tightest_remaining_percent {
+            let pct = remaining.round().clamp(0.0, 100.0) as u8;
+            let (ring_color, text_color, emphasized) = match summary.quota_tone {
+                vibex_ui::AgentQuotaTone::Critical => (cx.theme().danger, cx.theme().danger, true),
+                vibex_ui::AgentQuotaTone::Warning => (cx.theme().warning, cx.theme().warning, true),
+                vibex_ui::AgentQuotaTone::Healthy | vibex_ui::AgentQuotaTone::Unknown => (
+                    cx.theme().muted_foreground,
+                    cx.theme().muted_foreground,
+                    false,
+                ),
+            };
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .ghost()
+                .h(px(28.0))
+                .px_2()
                 .child(
                     h_flex()
-                        .flex_none()
                         .items_center()
+                        .gap_1p5()
+                        .child(
+                            ProgressCircle::new("new-session-readiness-ring")
+                                .size(px(COMPOSER_FOOTER_RING_SIZE / PROGRESS_CIRCLE_DRAWN_SCALE))
+                                .value(remaining.clamp(0.0, 100.0) as f32)
+                                .color(ring_color),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .when(emphasized, |this| this.font_medium())
+                                .text_color(text_color)
+                                .child(format!("{pct}%")),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Agent account and quota details",
+                    "查看 Agent 账号与额度详情",
+                    "檢視 Agent 帳號與額度詳情",
+                ),
+            )
+        } else {
+            let dot_color = if summary.is_ready {
+                cx.theme().success.opacity(0.75)
+            } else {
+                cx.theme().muted_foreground.opacity(0.6)
+            };
+            let quiet_label = summary
+                .plan_capsule
+                .clone()
+                .unwrap_or_else(|| summary.origin_badge.label(locale).to_string());
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .ghost()
+                .h(px(28.0))
+                .px_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .max_w(px(110.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(quiet_label),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Agent account and runtime details",
+                    "查看 Agent 账号与来源详情",
+                    "檢視 Agent 帳號與來源詳情",
+                ),
+            )
+        };
+
+        let trigger = button_with_aria_label(trigger_button, aria_label);
+        let app_weak = cx.entity().downgrade();
+        let app_weak_open = app_weak.clone();
+        let open_agent_id = agent_id.as_str().to_string();
+        let hover_agent_id = agent_id.clone();
+
+        Some(
+            HoverCard::new("new-session-readiness-hover-card")
+                .anchor(Anchor::BottomRight)
+                .open_delay(Duration::from_millis(160))
+                .close_delay(Duration::from_millis(260))
+                .p_0()
+                .trigger(trigger)
+                .on_open_change(move |open, _, cx| {
+                    if *open {
+                        let aid = open_agent_id.clone();
+                        let _ = app_weak_open.update(cx, |this, cx| {
+                            this.request_agent_subscription_quota(&aid, false, cx);
+                        });
+                    }
+                })
+                .content(move |_, _, cx| {
+                    let hover_entity = cx.entity().downgrade();
+                    let snapshot = app_weak.upgrade().and_then(|app| {
+                        let state = app.read(cx);
+                        let agent = state.agent_snapshot(&hover_agent_id)?;
+                        let auth_context = state
+                            .agent_auth_contexts
+                            .get(hover_agent_id.as_str())
+                            .cloned();
+                        let quota = state
+                            .agent_subscription_quotas
+                            .get(hover_agent_id.as_str())
+                            .cloned();
+                        let quota_loading =
+                            state.agent_quota_loading.contains(hover_agent_id.as_str());
+                        Some((agent, auth_context, quota, quota_loading))
+                    });
+
+                    let Some((agent, auth_context, quota, quota_loading)) = snapshot else {
+                        return div().into_any_element();
+                    };
+
+                    let resolved_locale = locale::current_locale();
+                    let locale = resolved_locale.shared();
+                    let summary = vibex_ui::project_agent_readiness_summary(
+                        &agent,
+                        auth_context.as_ref(),
+                        quota.as_ref(),
+                    );
+                    let origin_label = summary.origin_badge.label(locale);
+                    let remaining_label = summary.remaining_label(locale);
+                    let reset_hint = summary.reset_hint(unix_timestamp_ms(), locale);
+                    let has_detailed_windows =
+                        quota.as_ref().is_some_and(|q| !q.windows.is_empty());
+
+                    let refresh_app = app_weak.clone();
+                    let refresh_hover = hover_entity.clone();
+                    let refresh_agent_raw = hover_agent_id.as_str().to_string();
+
+                    let manage_app = app_weak.clone();
+                    let manage_agent_id = hover_agent_id.clone();
+
+                    let theme = cx.theme();
+                    let bar_color = match summary.quota_tone {
+                        vibex_ui::AgentQuotaTone::Healthy => theme.success,
+                        vibex_ui::AgentQuotaTone::Warning => theme.warning,
+                        vibex_ui::AgentQuotaTone::Critical => theme.danger,
+                        vibex_ui::AgentQuotaTone::Unknown => theme.muted_foreground,
+                    };
+
+                    let header = h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
                         .gap_2()
-                        .when(summary.needs_sign_in, |this| {
-                            this.child(div().text_color(cx.theme().warning).child(locale.text(
-                                "Sign in required",
-                                "需要登录",
-                                "需要登入",
-                            )))
-                            .child(
-                                Button::new("new-session-readiness-sign-in")
-                                    .xsmall()
-                                    .outline()
-                                    .label(locale.text("Sign in", "去登录", "前往登入"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_agent_auth_management(
-                                            sign_in_agent_id.clone(),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(!summary.needs_sign_in, |this| {
-                            this.when_some(summary.tightest_remaining_percent, |this, remaining| {
-                                let fill_width =
-                                    px((48.0 * (remaining / 100.0).clamp(0.0, 1.0)) as f32);
-                                this.child(
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_semibold()
+                                .text_size(px(12.5))
+                                .child(agent.label.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .child(
                                     div()
-                                        .w(px(48.0))
-                                        .h(px(4.0))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.secondary.opacity(0.75))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(origin_label),
+                                )
+                                .child(
+                                    Button::new("new-session-readiness-refresh")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(crate::theme::refresh_icon())
+                                        .disabled(quota_loading)
+                                        .tooltip(locale.text(
+                                            "Refresh account quota",
+                                            "刷新订阅额度",
+                                            "重新整理訂閱額度",
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            let aid = refresh_agent_raw.clone();
+                                            let _ = refresh_app.update(cx, |this, cx| {
+                                                this.request_agent_subscription_quota(
+                                                    &aid, true, cx,
+                                                );
+                                            });
+                                            let _ = refresh_hover.update(cx, |_, cx| cx.notify());
+                                        }),
+                                ),
+                        );
+
+                    let identity =
+                        if summary.plan_capsule.is_some() || summary.account_label.is_some() {
+                            Some(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(11.5))
+                                    .when_some(summary.plan_capsule.clone(), |this, plan| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .font_medium()
+                                                .text_color(theme.popover_foreground)
+                                                .child(plan),
+                                        )
+                                    })
+                                    .when(
+                                        summary.plan_capsule.is_some()
+                                            && summary.account_label.is_some(),
+                                        |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(theme.muted_foreground.opacity(0.6))
+                                                    .child("·"),
+                                            )
+                                        },
+                                    )
+                                    .when_some(summary.account_label.clone(), |this, account| {
+                                        this.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(theme.muted_foreground)
+                                                .child(account),
+                                        )
+                                    }),
+                            )
+                        } else {
+                            None
+                        };
+
+                    let body = if summary.needs_sign_in {
+                        Some(
+                            div()
+                                .w_full()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(theme.warning.opacity(0.10))
+                                .border_1()
+                                .border_color(theme.warning.opacity(0.28))
+                                .text_size(px(11.5))
+                                .text_color(theme.warning)
+                                .child(locale.text(
+                                    "Sign in to this Agent before starting a session.",
+                                    "当前未检测到有效登录态，请先完成账号认证。",
+                                    "目前未偵測到有效登入狀態，請先完成帳號認證。",
+                                ))
+                                .into_any_element(),
+                        )
+                    } else if let Some(quota_data) =
+                        quota.as_ref().filter(|q| !q.windows.is_empty())
+                    {
+                        let mut box_col = v_flex()
+                            .w_full()
+                            .gap_2()
+                            .p_2p5()
+                            .rounded(px(8.0))
+                            .bg(theme.muted.opacity(0.28))
+                            .border_1()
+                            .border_color(theme.border.opacity(0.55));
+                        for window in &quota_data.windows {
+                            box_col =
+                                box_col.child(crate::usage_hover::render_compact_quota_bar_row(
+                                    window,
+                                    resolved_locale,
+                                    cx,
+                                ));
+                        }
+                        Some(box_col.into_any_element())
+                    } else if let Some(remaining) = summary.tightest_remaining_percent {
+                        let fill_ratio = (remaining / 100.0).clamp(0.0, 1.0) as f32;
+                        Some(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(theme.muted.opacity(0.28))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .text_size(px(11.5))
+                                        .child(div().text_color(theme.muted_foreground).child(
+                                            locale.text(
+                                                "Remaining quota",
+                                                "当前周期余量",
+                                                "目前週期餘量",
+                                            ),
+                                        ))
+                                        .when_some(remaining_label.clone(), |this, label| {
+                                            this.child(
+                                                div()
+                                                    .font_semibold()
+                                                    .text_color(bar_color)
+                                                    .child(label),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.0))
                                         .rounded_full()
+                                        .bg(theme.border.opacity(0.5))
                                         .overflow_hidden()
-                                        .bg(cx.theme().muted)
                                         .child(
                                             div()
                                                 .h_full()
-                                                .w(fill_width)
+                                                .w(relative(fill_ratio))
                                                 .rounded_full()
-                                                .bg(tone_color),
+                                                .bg(bar_color),
                                         ),
                                 )
-                                .when_some(remaining_label.clone(), |this, label| {
-                                    this.child(div().text_color(remaining_text_color).child(label))
-                                })
-                                .when_some(
-                                    reset_hint.clone(),
-                                    |this, hint| {
-                                        this.child(
-                                            div()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(hint),
-                                        )
-                                    },
+                                .into_any_element(),
+                        )
+                    } else if quota_loading {
+                        Some(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child(locale.text(
+                                    "Checking account quota",
+                                    "正在读取账户额度",
+                                    "正在讀取帳戶額度",
+                                ))
+                                .into_any_element(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let footer_note = if summary.needs_sign_in {
+                        locale
+                            .text("Authentication required", "需要认证", "需要認證")
+                            .to_string()
+                    } else if !has_detailed_windows && let Some(hint) = reset_hint {
+                        hint
+                    } else if summary.is_ready {
+                        locale
+                            .text("Ready to start", "已就绪", "已就緒")
+                            .to_string()
+                    } else {
+                        origin_label.to_string()
+                    };
+
+                    let manage_button = {
+                        let base = Button::new("new-session-readiness-manage").xsmall();
+                        let styled = if summary.needs_sign_in {
+                            base.outline()
+                                .label(locale.text("Sign in", "去登录", "前往登入"))
+                        } else {
+                            base.ghost().compact().label(locale.text(
+                                "Account & runtime",
+                                "账号与来源",
+                                "帳號與來源",
+                            ))
+                        };
+                        styled.on_click(move |_, _, cx| {
+                            let agent_id = manage_agent_id.clone();
+                            let _ = manage_app.update(cx, |this, cx| {
+                                this.open_agent_auth_management(agent_id, cx);
+                            });
+                        })
+                    };
+
+                    v_flex()
+                        .id("new-session-readiness-hover-surface")
+                        .w(px(300.0))
+                        .max_w(px(320.0))
+                        .gap_2p5()
+                        .p_3()
+                        .text_xs()
+                        .text_color(theme.popover_foreground)
+                        .child(header)
+                        .when_some(identity, |this, row| this.child(row))
+                        .when_some(body, |this, section| this.child(section))
+                        .when_some(summary.upgrade_command.clone(), |this, cmd| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(cmd),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border.opacity(0.45))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(footer_note),
                                 )
-                            })
-                        }),
-                )
+                                .child(manage_button),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element(),
         )
     }
@@ -89779,12 +90121,6 @@ impl VibexWorkbench {
                                         this.child(agent_sort_control)
                                     }),
                             )
-                            .when_some(
-                                has_agent_choices
-                                    .then(|| self.render_new_session_readiness_strip(cx))
-                                    .flatten(),
-                                |this, strip| this.child(strip),
-                            )
                             .when(!has_agent_choices, |this| {
                                 this.child(self.render_zero_agent_onboarding(
                                     strings.new_session_no_agents,
@@ -90217,6 +90553,15 @@ impl VibexWorkbench {
                                                                         )),
                                                                 )
                                                             },
+                                                        )
+                                                        .when_some(
+                                                            delegation_subject
+                                                                .is_none()
+                                                                .then(|| {
+                                                                    self.render_new_session_readiness_indicator(cx)
+                                                                })
+                                                                .flatten(),
+                                                            |row, indicator| row.child(indicator),
                                                         )
                                                         .child(runtime_controls_cascade),
                                                 )
