@@ -5214,17 +5214,41 @@ impl VibexWorkbench {
                 .into_any_element(),
         )
     }
+}
 
+pub(super) fn bot_delegated_input_attribution(
+    provenance: Option<&vibex_core::MessageProvenance>,
+) -> Option<(Option<&BotId>, Option<&str>)> {
+    let vibex_core::MessageProvenance::DelegatedInput {
+        actor_bot_id,
+        actor_bot_name,
+        ..
+    } = provenance?
+    else {
+        return None;
+    };
+    let trimmed_name = actor_bot_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if actor_bot_id.is_some() || trimmed_name.is_some() {
+        Some((actor_bot_id.as_ref(), trimmed_name))
+    } else {
+        None
+    }
+}
+
+impl VibexWorkbench {
     pub(super) fn render_bot_delegated_user_message(
         &self,
         row_id: &str,
-        bot_id: &BotId,
+        bot_id: Option<&BotId>,
         bot_name: Option<&str>,
         body: AnyElement,
         edge_reactions: Option<BubbleReactions>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bot_record = self.bot_record_by_id(bot_id);
+        let bot_record = bot_id.and_then(|bot_id| self.bot_record_by_id(bot_id));
         let display_name = bot_record
             .map(|bot| bot.name.clone())
             .or_else(|| {
@@ -5257,7 +5281,6 @@ impl VibexWorkbench {
             "由 @{bot} 代發",
             &[("bot", display_name)],
         );
-        let click_bot_id = bot_id.clone();
 
         let eyebrow = h_flex()
             .id(format!("bot-delegated-eyebrow-{row_id}"))
@@ -5266,11 +5289,13 @@ impl VibexWorkbench {
             .px(px(6.0))
             .py(px(1.5))
             .rounded_full()
-            .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().muted))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_bot_by_id(click_bot_id.clone(), cx);
-            }))
+            .when_some(bot_id.cloned(), |this, click_bot_id| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_bot_by_id(click_bot_id.clone(), cx);
+                    }))
+            })
             .child(avatar_el)
             .child(
                 div()

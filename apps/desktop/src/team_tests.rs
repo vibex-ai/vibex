@@ -704,6 +704,7 @@ fn an_unsent_message_can_be_recovered_or_discarded(cx: &mut TestAppContext) {
                     submitted_at_ms: unix_timestamp_ms(),
                     text: text.to_string(),
                     attachments: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 });
             };
 
@@ -820,6 +821,7 @@ fn a_second_send_keeps_the_refused_message_it_follows(cx: &mut TestAppContext) {
                     submitted_at_ms: at,
                     text: text.to_string(),
                     attachments: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 });
             };
             install(workbench, "submission-refused", "the draft I typed", 10);
@@ -4301,6 +4303,7 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
         text: "Investigate mobile startup flash".to_string(),
         attachments: Vec::new(),
         mentions: Vec::new(),
+        provenance: vibex_core::MessageProvenance::HumanInput,
     };
 
     assert_eq!(
@@ -4364,6 +4367,7 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                 text: "Local draft".to_string(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             let local_duplicate = PendingMessageSubmission {
                 submission_id: MessageSubmissionId::new(),
@@ -4374,6 +4378,7 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                 text: "Remote copy".to_string(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             };
             assert!(!workbench.apply_desktop_event(
                 DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
@@ -4414,6 +4419,241 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                     .is_none()
             );
             assert!(!workbench.session_turn_pending(&remote_session_id));
+        });
+    });
+}
+
+#[gpui::test]
+fn delegated_followup_preserves_bot_proxy_style_and_queued_turns_stay_out_of_active_timeline(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let parent_session_id = session(0).id.clone();
+    let child_session_id = VibexSessionId::new();
+    let bot_id = vibex_core::BotId::new();
+
+    let mut child_session = session(0);
+    child_session.id = child_session_id.clone();
+    child_session.title = "Child delegated session".to_string();
+    child_session.state = AgentSessionState::Running;
+
+    let delegated_provenance =
+        |op_tag: &str, actor_bot_id: Option<vibex_core::BotId>, actor_bot_name: Option<&str>| {
+            vibex_core::MessageProvenance::DelegatedInput {
+                actor_session_ref: vibex_core::VibexUseRef::session(&parent_session_id),
+                task_ref: None,
+                operation_ref: vibex_core::VibexUseRef::operation(
+                    &vibex_core::VibexOperationId::parse(op_tag).unwrap(),
+                ),
+                actor_bot_id,
+                actor_bot_name: actor_bot_name.map(str::to_string),
+            }
+        };
+
+    // Pure attribution contract: bot_id or non-empty bot_name triggers delegated bot proxy style;
+    // non-Bot subagent delegation (both None) keeps plain user bubble.
+    let full_bot_prov =
+        delegated_provenance("operation_attr_1", Some(bot_id.clone()), Some("方方"));
+    assert_eq!(
+        bot_wiring::bot_delegated_input_attribution(Some(&full_bot_prov)),
+        Some((Some(&bot_id), Some("方方")))
+    );
+    let name_only_bot_prov = delegated_provenance("operation_attr_2", None, Some("方方"));
+    assert_eq!(
+        bot_wiring::bot_delegated_input_attribution(Some(&name_only_bot_prov)),
+        Some((None, Some("方方")))
+    );
+    let non_bot_subagent_prov = delegated_provenance("operation_attr_3", None, None);
+    assert_eq!(
+        bot_wiring::bot_delegated_input_attribution(Some(&non_bot_subagent_prov)),
+        None
+    );
+
+    let turn1_provenance =
+        delegated_provenance("operation_turn_1", Some(bot_id.clone()), Some("方方"));
+    let turn2_provenance =
+        delegated_provenance("operation_turn_2", Some(bot_id.clone()), Some("方方"));
+
+    let turn1_user_item = TimelineItem {
+        id: TimelineItemId::new(),
+        session_id: child_session_id.clone(),
+        sequence: 1,
+        timestamp_ms: 1_000,
+        source: TimelineSource::User,
+        kind: vibex_core::TimelineItemKind::UserMessage,
+        correlation_id: None,
+        provider_correlation_id: None,
+        redaction_state: TimelineRedactionState::None,
+        execution_attribution: None,
+        payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+            text: "Initial delegated task".to_string(),
+            provenance: turn1_provenance.clone(),
+            ..Default::default()
+        }),
+    };
+    let turn1_reply_item = TimelineItem {
+        id: TimelineItemId::new(),
+        session_id: child_session_id.clone(),
+        sequence: 2,
+        timestamp_ms: 2_000,
+        source: TimelineSource::Agent,
+        kind: vibex_core::TimelineItemKind::AgentMessage,
+        correlation_id: None,
+        provider_correlation_id: None,
+        redaction_state: TimelineRedactionState::None,
+        execution_attribution: None,
+        payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: "Done with turn 1".to_string(),
+            is_final: true,
+        }),
+    };
+
+    cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(child_session.clone()), cx);
+            workbench.selected_session_id = Some(child_session_id.clone());
+            workbench.view_session_id = Some(child_session_id.clone());
+            workbench
+                .timeline
+                .replace_authoritative(child_session_id.clone(), vec![turn1_user_item.clone()]);
+            workbench.rebuild_timeline_sizes();
+
+            // Bug 2: While Turn 1 is still Running, a queued Turn 2 pending submission
+            // must NOT be installed into optimistic_user_messages or projected at the bottom
+            // of the timeline with an empty Preparing / running timer block.
+            let queued_turn2 = PendingMessageSubmission {
+                submission_id: MessageSubmissionId::new(),
+                session_id: child_session_id.clone(),
+                message_idempotency_key: "vibex-use:op_turn_2".to_string(),
+                after_sequence: 1,
+                submitted_at_ms: 1_500,
+                text: "Follow-up delegated prompt".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                provenance: turn2_provenance.clone(),
+            };
+            assert!(
+                !workbench.apply_desktop_event(
+                    DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
+                        queued_turn2.clone()
+                    )),
+                    cx
+                ),
+                "queued follow-up turn must be rejected while Turn 1 is still Running"
+            );
+            assert!(
+                workbench
+                    .optimistic_user_message_for_submission(
+                        &child_session_id,
+                        "vibex-use:op_turn_2"
+                    )
+                    .is_none()
+            );
+            let turns_during_turn1 = workbench.conversation_turns_cached();
+            assert_eq!(turns_during_turn1.len(), 1);
+            assert!(
+                !turns_during_turn1[0].superseded,
+                "active Turn 1 must stay live and not be superseded by a queued Turn 2"
+            );
+
+            // Once Turn 1 finishes (assistant reply + Idle), promoted Turn 2 enters the active
+            // timeline and preserves its DelegatedInput provenance on the optimistic row.
+            workbench.timeline.replace_authoritative(
+                child_session_id.clone(),
+                vec![turn1_user_item.clone(), turn1_reply_item.clone()],
+            );
+            let mut idle_child = child_session.clone();
+            idle_child.state = AgentSessionState::Idle;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(idle_child.clone()), cx);
+            let promoted_turn2 = PendingMessageSubmission {
+                after_sequence: 2,
+                submitted_at_ms: 2_500,
+                ..queued_turn2
+            };
+            assert!(
+                workbench.apply_desktop_event(
+                    DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
+                        promoted_turn2
+                    )),
+                    cx
+                ),
+                "promoted Turn 2 must install optimistically once Turn 1 is idle"
+            );
+            workbench.rebuild_timeline_sizes();
+
+            let turns_after_promotion = workbench.conversation_turns_cached();
+            assert_eq!(turns_after_promotion.len(), 2);
+            assert!(turns_after_promotion[0].complete);
+            let turn2_row = turns_after_promotion[1]
+                .user_row
+                .as_ref()
+                .expect("promoted Turn 2 must render its user row");
+            assert_eq!(turn2_row.body, "Follow-up delegated prompt");
+
+            // Bug 1 (optimistic follow-up in main pane): resolve_user_message_row_metadata
+            // must recover DelegatedInput provenance from the optimistic row instead of None.
+            let (_, _, _, resolved_turn2_provenance) =
+                workbench.resolve_user_message_row_metadata(turn2_row);
+            assert_eq!(
+                bot_wiring::bot_delegated_input_attribution(resolved_turn2_provenance.as_ref()),
+                Some((Some(&bot_id), Some("方方"))),
+                "optimistic vibex_send_message follow-up must resolve bot delegated attribution"
+            );
+
+            // Bug 1 (Child Agent Rail): persisted Turn 1 and Turn 2 in child_agent_timelines
+            // must also resolve DelegatedInput provenance instead of degrading to beige bubbles.
+            let turn2_persisted_item = TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: child_session_id.clone(),
+                sequence: 3,
+                timestamp_ms: 2_600,
+                source: TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Follow-up delegated prompt".to_string(),
+                    provenance: turn2_provenance.clone(),
+                    ..Default::default()
+                }),
+            };
+            let mut child_timeline = TimelineModel::default();
+            child_timeline.replace_authoritative(
+                child_session_id.clone(),
+                vec![turn1_user_item, turn1_reply_item, turn2_persisted_item],
+            );
+            let child_turns =
+                child_timeline.conversation_turns(Some(AgentSessionState::Idle), false);
+            workbench.child_agent_timelines.insert(
+                child_session_id.as_str().to_string(),
+                ChildAgentTimelineState {
+                    session: Some(idle_child),
+                    timeline: child_timeline,
+                    loaded: true,
+                    loading: false,
+                    error: None,
+                    load_generation: 1,
+                    projection: ChildAgentProjection::default(),
+                },
+            );
+            workbench.child_agent_render_session = Some(child_session_id.clone());
+            let child_turn2_row = child_turns[1]
+                .user_row
+                .as_ref()
+                .expect("child timeline Turn 2 user row");
+            let (_, _, _, child_resolved_provenance) =
+                workbench.resolve_user_message_row_metadata(child_turn2_row);
+            assert_eq!(
+                bot_wiring::bot_delegated_input_attribution(child_resolved_provenance.as_ref()),
+                Some((Some(&bot_id), Some("方方"))),
+                "Child Agent Rail must resolve bot delegated attribution for follow-up messages"
+            );
+            workbench.child_agent_render_session = None;
         });
     });
 }

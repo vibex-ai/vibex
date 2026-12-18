@@ -10425,6 +10425,7 @@ struct OptimisticUserMessage {
     text: String,
     attachments: Vec<MessageAttachment>,
     mentions: Vec<VibexUseMention>,
+    provenance: vibex_core::MessageProvenance,
 }
 
 impl OptimisticUserMessage {
@@ -10442,6 +10443,7 @@ impl OptimisticUserMessage {
             text: self.text.clone(),
             attachments: self.attachments.clone(),
             mentions: self.mentions.clone(),
+            provenance: self.provenance.clone(),
             ..Default::default()
         });
         TimelineItem {
@@ -46390,24 +46392,20 @@ impl VibexWorkbench {
             })
     }
 
-    fn optimistic_user_message_attachments_for_row(
-        &self,
-        row: &TimelineRow,
-    ) -> Option<Vec<MessageAttachment>> {
+    fn optimistic_user_message_for_row(&self, row: &TimelineRow) -> Option<&OptimisticUserMessage> {
         let session_id = self
-            .timeline
+            .active_timeline()
             .session_id
             .as_ref()
+            .or(self.child_agent_render_session.as_ref())
             .or(self.view_session_id.as_ref())
             .or(self.selected_session_id.as_ref())?;
         let rows = self.optimistic_user_messages.get(session_id.as_str())?;
-        rows.iter()
-            .find(|message| {
-                row.item_ids
-                    .iter()
-                    .any(|item_id| item_id == message.item_id.as_str())
-            })
-            .map(|message| message.attachments.clone())
+        rows.iter().find(|message| {
+            row.item_ids
+                .iter()
+                .any(|item_id| item_id == message.item_id.as_str())
+        })
     }
 
     /// Every unsent row the borrowed view still projects, oldest first.
@@ -46444,7 +46442,10 @@ impl VibexWorkbench {
     /// title, and running posture as a locally initiated new session.
     ///
     /// Submissions this workbench already installed locally are skipped so
-    /// local failed-send retry/recovery state remains untouched.
+    /// local failed-send retry/recovery state remains untouched. Queued
+    /// follow-up turns arriving while an earlier turn is still executing or
+    /// pending on the same session are also skipped until they become the
+    /// active head turn.
     fn apply_remote_pending_message_submission(
         &mut self,
         pending: vibex_core::PendingMessageSubmission,
@@ -46459,6 +46460,17 @@ impl VibexWorkbench {
             return false;
         }
         let session_id = pending.session_id.clone();
+        if self
+            .registered_session(session_id.as_str())
+            .is_some_and(|session| session.state == AgentSessionState::Running)
+            || self.session_turn_pending(&session_id)
+            || self
+                .remote_pending_submission_keys
+                .values()
+                .any(|existing_session_id| existing_session_id == &session_id)
+        {
+            return false;
+        }
         let session_key = session_id.as_str().to_string();
         let key = pending.message_idempotency_key.clone();
         let candidate = OptimisticUserMessage {
@@ -46470,6 +46482,7 @@ impl VibexWorkbench {
             text: pending.text,
             attachments: pending.attachments,
             mentions: pending.mentions,
+            provenance: pending.provenance,
         };
         if self.session_view_has_paginated_past(&session_id, pending.after_sequence)
             || self
@@ -53634,6 +53647,7 @@ impl VibexWorkbench {
             submitted_at_ms: unix_timestamp_ms(),
             text: text.clone(),
             attachments: attachments.clone(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
         let turn_generation = self.begin_session_turn_generation(&session_id);
@@ -54021,6 +54035,7 @@ impl VibexWorkbench {
             submitted_at_ms: unix_timestamp_ms(),
             text: text.clone(),
             attachments: attachments.clone(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
         let turn_generation = self.begin_session_turn_generation(&session_id);
@@ -59756,6 +59771,7 @@ impl VibexWorkbench {
             submitted_at_ms: unix_timestamp_ms(),
             text: message.text.clone(),
             attachments: message.attachments.clone(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         });
         let is_selected = self.selected_session_id.as_ref() == Some(&session_id);
         let took_action_lock = is_selected && !self.agent_action_pending;
@@ -62542,6 +62558,7 @@ impl VibexWorkbench {
                     submitted_at_ms: optimistic_submitted_at_ms,
                     text: text.clone(),
                     attachments: attachments.clone(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 });
         self.new_session_workspace.begin_submission();
         self.new_session_error = None;
@@ -100159,19 +100176,30 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_user_message_row(
-        &mut self,
+    fn resolve_user_message_row_metadata(
+        &self,
         row: &TimelineRow,
-        turn_id: Option<&str>,
-        turn: UserMessageTurnState,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.rendering_child_agent_timeline() {
-            return self.render_child_agent_user_message_row(row, cx);
-        }
-        self.sync_timeline_item_index();
-        let (attachments, delivery, mentions, provenance) = {
+    ) -> (
+        Vec<MessageAttachment>,
+        UserMessageDelivery,
+        Vec<VibexUseMention>,
+        Option<vibex_core::MessageProvenance>,
+    ) {
+        let (attachments, delivery, mentions, provenance) = if self.rendering_child_agent_timeline()
+        {
+            self.timeline_row_latest_item(row)
+                .and_then(|item| match &item.payload {
+                    vibex_core::TimelinePayload::UserMessage(message) => Some((
+                        message.attachments.clone(),
+                        message.delivery,
+                        message.mentions.clone(),
+                        Some(message.provenance.clone()),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            self.sync_timeline_item_index();
             let timeline_item_index = self.timeline_item_index.borrow();
             row.item_ids
                 .iter()
@@ -100188,12 +100216,39 @@ impl VibexWorkbench {
                 })
                 .unwrap_or_default()
         };
+        let optimistic = self.optimistic_user_message_for_row(row);
         let attachments = if attachments.is_empty() {
-            self.optimistic_user_message_attachments_for_row(row)
+            optimistic
+                .map(|message| message.attachments.clone())
                 .unwrap_or(attachments)
         } else {
             attachments
         };
+        let mentions = if mentions.is_empty() {
+            optimistic
+                .map(|message| message.mentions.clone())
+                .unwrap_or(mentions)
+        } else {
+            mentions
+        };
+        let provenance =
+            provenance.or_else(|| optimistic.map(|message| message.provenance.clone()));
+        (attachments, delivery, mentions, provenance)
+    }
+
+    fn render_user_message_row(
+        &mut self,
+        row: &TimelineRow,
+        turn_id: Option<&str>,
+        turn: UserMessageTurnState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.rendering_child_agent_timeline() {
+            return self.render_child_agent_user_message_row(row, cx);
+        }
+        let (attachments, delivery, mentions, provenance) =
+            self.resolve_user_message_row_metadata(row);
         let copy_item =
             user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
         let edit_attachments = attachments.clone();
@@ -100282,16 +100337,13 @@ impl VibexWorkbench {
             timestamp,
         };
         let user_bubble: AnyElement = if !editing
-            && let Some(vibex_core::MessageProvenance::DelegatedInput {
-                actor_bot_id: Some(actor_bot_id),
-                actor_bot_name,
-                ..
-            }) = provenance.as_ref()
+            && let Some((actor_bot_id, actor_bot_name)) =
+                bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
         {
             self.render_bot_delegated_user_message(
                 &row.id,
                 actor_bot_id,
-                actor_bot_name.as_deref(),
+                actor_bot_name,
                 inline_content,
                 edge_reactions,
                 cx,
@@ -100418,15 +100470,7 @@ impl VibexWorkbench {
         row: &TimelineRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (attachments, mentions) = self
-            .timeline_row_latest_item(row)
-            .and_then(|item| match &item.payload {
-                vibex_core::TimelinePayload::UserMessage(message) => {
-                    Some((message.attachments.clone(), message.mentions.clone()))
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
+        let (attachments, _, mentions, provenance) = self.resolve_user_message_row_metadata(row);
         let copy_item =
             user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
         let timestamp = self.timeline_row_timestamp(row);
@@ -100467,6 +100511,27 @@ impl VibexWorkbench {
             mentions,
             timestamp,
         };
+        let user_bubble: AnyElement = if let Some((actor_bot_id, actor_bot_name)) =
+            bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
+        {
+            self.render_bot_delegated_user_message(
+                &row.id,
+                actor_bot_id,
+                actor_bot_name,
+                inline_content,
+                None,
+                cx,
+            )
+        } else {
+            render_user_message_bubble(
+                inline_content,
+                None,
+                cx.theme().muted,
+                cx.theme().foreground,
+                false,
+            )
+            .into_any_element()
+        };
         let forge_chips = self.render_user_message_forge_chips(&row.id, &row.body, cx);
         let content = v_flex()
             .id(row.id.clone())
@@ -100475,13 +100540,7 @@ impl VibexWorkbench {
             .items_end()
             .gap_1()
             .when_some(attachment_strip, |this, strip| this.child(strip))
-            .child(render_user_message_bubble(
-                inline_content,
-                None,
-                cx.theme().muted,
-                cx.theme().foreground,
-                false,
-            ))
+            .child(user_bubble)
             .when_some(forge_chips, |this, chips| this.child(chips));
         div()
             .flex()
@@ -162609,6 +162668,7 @@ Intro paragraph.
             submitted_at_ms: 20,
             text: "  first prompt  ".into(),
             attachments: vec![attachment.clone()],
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
         let timeline = TimelineModel::default();
         let projected = optimistic.projected_items(&timeline).unwrap();
@@ -162678,6 +162738,7 @@ Intro paragraph.
                 submitted_at_ms,
                 text: "hi".into(),
                 attachments: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             }],
         )]);
         // The borrowed view has no authoritative timeline yet: this is the
@@ -162729,6 +162790,7 @@ Intro paragraph.
             submitted_at_ms,
             text: text.to_string(),
             attachments: Vec::new(),
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
         let mut messages = BTreeMap::<String, Vec<OptimisticUserMessage>>::new();
         let install = |messages: &mut BTreeMap<String, Vec<OptimisticUserMessage>>,
@@ -173497,6 +173559,7 @@ mod route_picker_tests {
             submitted_at_ms: 100,
             text: "请帮我看下这个问题".into(),
             attachments: vec![local_attachment.clone()],
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
 
         // Live event carries the `data:image/...` URI produced by
@@ -173637,6 +173700,7 @@ mod route_picker_tests {
                 submitted_at_ms: 500,
                 text: "看下这张图".into(),
                 attachments: vec![local_img.clone()],
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             assert_eq!(
                 this.optimistic_user_messages
@@ -173689,6 +173753,7 @@ mod route_picker_tests {
                     text: "看下这张图".into(),
                     attachments: vec![remote_data_img.clone()],
                     mentions: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 },
             );
             assert!(
@@ -173956,6 +174021,7 @@ mod route_picker_tests {
                 text: "刚刚发送的乐观消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             this.set_session_turn_pending(&session_id, true);
             this.pending_new_session_titles
@@ -174102,6 +174168,7 @@ mod route_picker_tests {
                 text: "后台完成的乐观消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             this.set_session_turn_pending(&session_id, true);
             this.reset_authority_state(cx);
@@ -174207,6 +174274,7 @@ mod route_picker_tests {
                 text: "切走再切回不能消失".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             this.rebuild_timeline_sizes();
             let generation_before_switch = this.session_generation;
@@ -174387,6 +174455,7 @@ mod route_picker_tests {
                 text: "移动端发送的队列消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
             // Also keep an unsettled (e.g. refused) optimistic row to verify it is not dropped.
             let unsettled_item_id = TimelineItemId::new();
@@ -174399,6 +174468,7 @@ mod route_picker_tests {
                 text: "发送失败保留的消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
 
             // Completed settlement marks the local optimistic row settled without flickering it
@@ -174471,6 +174541,7 @@ mod route_picker_tests {
                     text: "早已被分页越过的远端待发送消息".into(),
                     attachments: Vec::new(),
                     mentions: Vec::new(),
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 }
             ));
 
@@ -174488,6 +174559,7 @@ mod route_picker_tests {
                 text: "刚发出去的消息".into(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::HumanInput,
             });
 
             let stale_updates = this.begin_timeline_load();
