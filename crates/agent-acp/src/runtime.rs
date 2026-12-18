@@ -8119,6 +8119,9 @@ impl AcpProcess {
                         .flatten()
                     })
                 });
+                if failure.code == "acp_process_exited" && latest_stream_error.is_none() {
+                    return Err(self.process_exited_error(method).await);
+                }
                 let rpc_message = bounded_session_content(
                     latest_stream_error
                         .as_deref()
@@ -8253,38 +8256,7 @@ impl AcpProcess {
                     .with_diagnostic("stderrSummary", stderr_summary))
                 }
             }
-            RequestOutcome::Answered(Err(_)) => {
-                let stderr_summary = self.wait_for_stderr_summary().await.unwrap_or_default();
-                if credential_shape_failure(&stderr_summary) {
-                    Err(provider_credential_shape_error(method, ""))
-                } else if acp_authentication_required_text(&stderr_summary) {
-                    Err(provider_authentication_required_error(
-                        method,
-                        "",
-                        &stderr_summary,
-                    ))
-                } else {
-                    let exit_diag =
-                        crate::exit_diagnostics::summarize_process_exit_stderr(&stderr_summary);
-                    let mut err = VibexError::process(
-                        "acp_process_exited",
-                        "ACP agent process exited before returning a JSON-RPC response",
-                    )
-                    .with_diagnostic("method", method)
-                    .with_diagnostic("command", self.command_display.clone())
-                    .with_diagnostic("stderrSummary", stderr_summary);
-                    if !exit_diag.excerpt.is_empty() {
-                        err = err.with_diagnostic("stderrExcerpt", exit_diag.excerpt);
-                    }
-                    if exit_diag.kind != crate::exit_diagnostics::ProcessExitFailureKind::Generic {
-                        err = err.with_diagnostic("exitFailureKind", exit_diag.kind.as_str());
-                    }
-                    if let Some(hint) = exit_diag.recovery_hint {
-                        err = err.with_recovery_hint(hint);
-                    }
-                    Err(err)
-                }
-            }
+            RequestOutcome::Answered(Err(_)) => Err(self.process_exited_error(method).await),
             RequestOutcome::TimedOut => Err(VibexError::process(
                 "acp_request_timeout",
                 "ACP agent did not answer the JSON-RPC request in time",
@@ -8302,6 +8274,34 @@ impl AcpProcess {
                 .to_string(),
             )
             .with_diagnostic("stderrSummary", self.stderr_summary().unwrap_or_default())),
+        }
+    }
+
+    async fn process_exited_error(&self, method: &str) -> VibexError {
+        let stderr_summary = self.wait_for_stderr_summary().await.unwrap_or_default();
+        if credential_shape_failure(&stderr_summary) {
+            provider_credential_shape_error(method, "")
+        } else if acp_authentication_required_text(&stderr_summary) {
+            provider_authentication_required_error(method, "", &stderr_summary)
+        } else {
+            let exit_diag = crate::exit_diagnostics::summarize_process_exit_stderr(&stderr_summary);
+            let mut err = VibexError::process(
+                "acp_process_exited",
+                "ACP agent process exited before returning a JSON-RPC response",
+            )
+            .with_diagnostic("method", method)
+            .with_diagnostic("command", self.command_display.clone())
+            .with_diagnostic("stderrSummary", stderr_summary);
+            if !exit_diag.excerpt.is_empty() {
+                err = err.with_diagnostic("stderrExcerpt", exit_diag.excerpt);
+            }
+            if exit_diag.kind != crate::exit_diagnostics::ProcessExitFailureKind::Generic {
+                err = err.with_diagnostic("exitFailureKind", exit_diag.kind.as_str());
+            }
+            if let Some(hint) = exit_diag.recovery_hint {
+                err = err.with_recovery_hint(hint);
+            }
+            err
         }
     }
 
@@ -20790,18 +20790,12 @@ pub(super) fn effective_acp_process_args(
         args.push("--print-logs".to_string());
     }
 
-    let has_log_level = args
-        .iter()
-        .any(|arg| arg == "--log-level" || arg.starts_with("--log-level="));
-    if !has_log_level {
-        args.push("--log-level".to_string());
-        // OpenCode parses this value case-sensitively and accepts only the
-        // lowercase names (`all|trace|debug|info|warn|warning|error|fatal|
-        // none`). `ERROR` is rejected by its CLI parser before the ACP server
-        // starts, so the process exits without answering `initialize` and the
-        // picker reports a bare `acp_rpc_error` instead of the CLI message.
-        args.push("error".to_string());
-    }
+    // Do not inject `--log-level` automatically: OpenCode 1.x (yargs) only
+    // accepts uppercase levels (`DEBUG|INFO|WARN|ERROR`) while OpenCode 2.x
+    // (Effect CLI) only accepts lowercase levels (`error`, `info`, ...). Any
+    // hard-coded spelling causes the other major version to exit 1 before
+    // starting ACP; `--print-logs` alone works across both and still emits the
+    // structured `message="stream error"` lines on stderr.
     args
 }
 
@@ -29980,11 +29974,12 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
         };
 
         assert_eq!(effective_acp_process_args(&config, "cline"), config.args);
-        // OpenCode's CLI parser is case-sensitive: the lowercase level is the
-        // only spelling that reaches its ACP server.
+        // OpenCode 1.x (yargs, uppercase levels) and 2.x (Effect CLI, lowercase
+        // levels) disagree on `--log-level` casing, so only `--print-logs` is
+        // injected automatically.
         assert_eq!(
             effective_acp_process_args(&config, OPENCODE_AGENT_ID),
-            vec!["acp", "--print-logs", "--log-level", "error"]
+            vec!["acp", "--print-logs"]
         );
 
         config.args = vec![
@@ -29995,6 +29990,63 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
         assert_eq!(
             effective_acp_process_args(&config, OPENCODE_AGENT_ID),
             config.args
+        );
+    }
+
+    #[tokio::test]
+    async fn request_classifies_early_process_exit_with_stderr_diagnostics() {
+        let (outbound, mut outbound_rx) = mpsc::unbounded_channel();
+        let process = test_process(
+            AcpProcessInstanceId::new(),
+            None,
+            Some(outbound),
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+
+        let responder_process = Arc::clone(&process);
+        let exit_task = tokio::spawn(async move {
+            let _request_line = outbound_rx
+                .recv()
+                .await
+                .expect("initialize request should be written before exit");
+            responder_process.handle_stderr_line(
+                "Invalid values: Argument: log-level, Given: \"error\", Choices: \"DEBUG\", \"INFO\", \"WARN\", \"ERROR\"",
+            );
+            responder_process.cleanup_closed_state();
+        });
+
+        let error = process
+            .request(
+                AcpOperation::Initialize.method(),
+                json!({ "protocolVersion": 1 }),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        exit_task.await.unwrap();
+
+        assert_eq!(error.code, "acp_process_exited");
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "method" && diagnostic.value == AcpOperation::Initialize.method()
+        }));
+        assert!(
+            error.diagnostics.iter().any(|diagnostic| {
+                diagnostic.key == "stderrSummary"
+                    && diagnostic.value.contains("Argument: log-level")
+            }),
+            "expected stderrSummary diagnostic, got {:?}",
+            error.diagnostics
+        );
+        assert!(
+            error.diagnostics.iter().any(|diagnostic| {
+                diagnostic.key == "stderrExcerpt"
+                    && diagnostic.value.contains("Argument: log-level")
+            }),
+            "expected stderrExcerpt diagnostic, got {:?}",
+            error.diagnostics
         );
     }
 
