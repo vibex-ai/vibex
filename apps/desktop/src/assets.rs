@@ -2856,8 +2856,8 @@ mod tests {
             ("code_workbench.rs", include_str!("code_workbench.rs")),
             ("management.rs", include_str!("management.rs")),
             (
-                "management/provider_workspace/sidebar.rs",
-                include_str!("management/provider_workspace/sidebar.rs"),
+                "management/nsh_bridge_providers.rs",
+                include_str!("management/nsh_bridge_providers.rs"),
             ),
             ("usage.rs", include_str!("usage.rs")),
         ] {

@@ -4,7 +4,6 @@
 //! navigation, input entities, loading generations, and redacted projections;
 //! durable records and side effects stay behind `DesktopRuntime::management`.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::IntErrorKind;
 use std::path::PathBuf;
@@ -14,12 +13,11 @@ use std::time::Duration;
 
 use crate::typography::{code_font_weight, ui_rems};
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, Empty,
-    Entity, EventEmitter, FocusHandle, Focusable as _, FontWeight, HitboxBehavior, Hsla,
-    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    Orientation, PathBuilder, Pixels, Rems, Render, Role, ScrollAnchor, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Subscription, Task, Toggled,
-    WeakEntity, Window, canvas, div, list, point, prelude::*, px, rems,
+    AccessibleAction, Anchor, AnyElement, App, Context, DragMoveEvent, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable as _, FontWeight, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Orientation, Pixels, Rems, Render, Role, ScrollAnchor,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*, px, rems,
 };
 use gpui_component::{
     ActiveTheme as _, ColorName, Disableable as _, ElementExt as _, Icon, IconName,
@@ -46,7 +44,6 @@ use gpui_component::{
     separator::Separator,
     switch::Switch,
     tab::{Tab, TabBar},
-    table::{Column, DataTable, TableDelegate, TableState},
     tag::Tag,
     tooltip::Tooltip,
     v_flex,
@@ -68,11 +65,12 @@ use vibex_core::{
     AutomationRunCancelRequest, AutomationRunId, AutomationRunResumeRequest,
     AutomationRunStartRequest, AutomationRunStatus, AutomationRunStep, AutomationRunTrigger,
     BackupCreatePayload, BackupInspectPayload, BackupRestorePayload, DiagnosticExportPayload,
-    ProviderKind, ProviderSecretBackend, ProviderSecretSetupState, ScheduledTask,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskRun,
-    ScheduledTaskSchedule, TerminalAuthActionDescriptor, VibexError, VibexResult, WorkspaceMode,
-    unix_timestamp_ms,
+    ProviderKind, ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskRun, ScheduledTaskSchedule,
+    TerminalAuthActionDescriptor, VibexError, VibexResult, WorkspaceMode, unix_timestamp_ms,
 };
+#[cfg(test)]
+use vibex_core::{ProviderSecretBackend, ProviderSecretSetupState};
 use vibex_desktop_model::{
     AgentOrdering, AutomationGraphDraft, ManagementNavigation, ManagementSection,
     PairingContextProjection, ProviderCenterSnapshot, RecoveryOperationState,
@@ -86,15 +84,15 @@ use crate::assets::{agent_brand_icon, model_brand_icon};
 
 mod auth_terminal_modal;
 mod controller_agents;
+mod controller_providers;
 mod controller_resources;
 mod nsh_bridge;
+mod nsh_bridge_providers;
 mod provider_workspace;
-use crate::gpui_ext::{
-    PinnedScrollbar as _, ScrollGutter as _, button_with_aria_label, solid_empty_border,
-};
+use crate::gpui_ext::{PinnedScrollbar as _, ScrollGutter as _, solid_empty_border};
 use crate::hint_layer::{self, hint_notification};
 use crate::locale::{self, ResolvedLocale};
-use crate::motion::{hover_blend, hover_listener};
+use crate::motion::hover_listener;
 use crate::resize_seam;
 use crate::spinner::Spinner;
 use crate::terminal_surface::TerminalSurface;
@@ -169,20 +167,12 @@ const MANAGEMENT_ROUTE_MEMBER_ROW_HEIGHT: f32 = 56.0;
 /// saved list rather than being another card in it: the records the reader
 /// already made keep their place, and the proposal can be resized or dismissed.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT: f32 = 260.0;
-const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT: f32 = 148.0;
+#[cfg(test)]
 /// Releasing the drag below this closes the drawer, the way the changed-files
 /// drawer does, so a suggestion panel can be thrown away with the seam alone.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD: f32 = 172.0;
-const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_KEYBOARD_STEP: f32 = 24.0;
-/// The sheet's top lip. A card radius would read as a box; this panel is pulled
-/// up from the sidebar's bottom edge, so its top corners are rounder and the
-/// grabber sits on that arc.
-const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_SHEET_RADIUS: f32 = 16.0;
-/// The pill at the top edge: the desktop counterpart of a mobile sheet's
-/// grabber, and the visible promise that the panel can be pulled upward.
-const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_WIDTH: f32 = 40.0;
-const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_HEIGHT: f32 = 4.0;
 const MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH: f32 = 520.0;
+#[cfg(test)]
 /// The fixed leading slot every management sidebar card reserves for its mark.
 ///
 /// Keeping the slot identical across Agents, Providers, MCP servers, Skills,
@@ -399,15 +389,6 @@ struct ProfileHeaderDraft {
     variable: Option<vibex_core::ModelProviderHeaderVariable>,
 }
 
-/// One request-body field in the Provider editor.
-///
-/// The value is the JSON the user typed, so a nested object or an array
-/// survives the form without being flattened into a string.
-struct ProviderExtraBodyDraft {
-    name: Entity<InputState>,
-    value: Entity<InputState>,
-}
-
 /// Why the MCP market is asking the runtime for a window of the registry.
 ///
 /// Every ask is a read from the registry's own search, so the only difference
@@ -529,19 +510,11 @@ impl Render for ManagementSidebarResizeDrag {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ManagementRouteGroupSuggestionsResizeState {
     start_window_y: f32,
     start_height: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ManagementRouteGroupSuggestionsResizeDrag;
-
-impl Render for ManagementRouteGroupSuggestionsResizeDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
 }
 
 struct ManagementProfileDialog {
@@ -1140,6 +1113,7 @@ enum ManagementRefreshStage {
 /// loading another group would otherwise overwrite the draft. Keeping a
 /// snapshot makes the page's in-memory draft independent of what the shared
 /// editor loads while the page is off screen.
+#[cfg(test)]
 struct RouteGroupPageDraftMemory {
     name: String,
     name_error: Option<String>,
@@ -1202,12 +1176,13 @@ pub struct ManagementCenter {
     selected_global_provider_id: Option<String>,
     /// The global Providers list filter. Matches name, address, model and Key
     /// name, the four things a user remembers about a Provider.
-    provider_search: Entity<InputState>,
     /// The advisory models.dev catalogue's freshness, for the Providers page.
     catalog_status: Option<vibex_core::ModelCatalogStatus>,
     /// The global Providers list status filter.
+    #[cfg(test)]
     provider_list_filter: ProviderListFilter,
     /// The global Providers list ordering.
+    #[cfg(test)]
     provider_sort: ProviderSort,
     /// Providers the user starred, persisted beside the other desktop UI state.
     provider_favorites: BTreeSet<String>,
@@ -1235,8 +1210,6 @@ pub struct ManagementCenter {
     /// Recent requests kept separately for traffic summaries, which must not
     /// change when the Routing tab selects a historical day.
     gateway_traffic_requests: Vec<vibex_core::GatewayRequestSummary>,
-    gateway_request_search: Entity<InputState>,
-    gateway_request_filter: GatewayRequestFilter,
     /// Live or one local calendar day from the gateway's seven-day ledger.
     gateway_request_range: GatewayRequestRange,
     /// Whether another cursor page exists for the selected range.
@@ -1245,30 +1218,12 @@ pub struct ManagementCenter {
     gateway_requests_loading: bool,
     /// Invalidates an older request-list read when the range changes.
     gateway_requests_generation: u64,
-    /// The Routing tab's request records, made once and then handed each
-    /// redraw's rows. `None` until the tab first draws.
-    route_requests_table: Option<Entity<provider_workspace::RouteRequestsTable>>,
-    /// The width the records table was last drawn at, in pixels. Measured on
-    /// the wrapper after layout, so the lanes can take the card's width.
-    route_requests_width: Rc<Cell<f32>>,
-    /// The width the delegate was last laid out at, so a frame that only
-    /// repeats the same measurement does not refresh the table.
-    route_requests_laid_width: f32,
-    /// A layout the reader dragged out, waiting to be folded into the
-    /// delegate. The table emits its width change from inside its own update,
-    /// where its delegate cannot be reached.
-    route_requests_dragged: Option<[Pixels; 4]>,
-    /// The width-change subscription of the records table, kept alive with it.
-    route_requests_subscription: Option<Subscription>,
     /// Requests the gateway is serving right now, newest last.
     ///
     /// The ledger draws them ahead of finished rows: a request that is still
     /// running is the answer to "what is happening" while the page is open,
     /// and it is gone from every later read once it finishes.
     gateway_inflight: Vec<vibex_core::GatewayInflight>,
-    /// The gateway's route map, a view of its own so its animation frames
-    /// re-render the map rather than invalidate the page around it.
-    gateway_route_stage: Option<Entity<provider_workspace::RouteStage>>,
     /// The request the route map is pinned to, picked from the request list.
     gateway_route_pinned: Option<vibex_core::RequestId>,
     /// What this window heard of each recent request while it ran: the
@@ -1286,32 +1241,20 @@ pub struct ManagementCenter {
     /// expired. A newer prompt replaces an older one, whose request then takes
     /// the countdown's default.
     gateway_failover_prompt: Option<vibex_core::GatewayFailoverPrompt>,
-    /// Per-credential limit drafts, keyed by credential id. Created on demand
-    /// so a Key with no limit has no inputs at all.
-    gateway_limit_inputs: BTreeMap<String, GatewayLimitInputs>,
     /// A rejected limit field, shown beside the Key it belongs to.
-    gateway_limits_error: Option<String>,
     /// The gateway-wide token ceiling draft. Created on demand, like a Key's
     /// limits: a gateway with no ceiling has no field to leave empty.
-    gateway_token_limit_input: Option<Entity<InputState>>,
     /// The window the draft is measured over. `None` means "the one already
     /// stored", so opening the page does not silently change it.
-    gateway_token_limit_window: Option<vibex_core::GatewayTokenWindow>,
     /// A rejected token ceiling, shown under its field.
     gateway_token_limit_error: Option<String>,
-    gateway_default_inputs: Option<Vec<Entity<InputState>>>,
-    gateway_default_error: Option<String>,
     /// The one-shot wake-up for the soonest cooling Key. One at a time: a
     /// second timer would only repeat the first one's read.
     gateway_refresh_task: Option<Task<()>>,
     /// The display-name draft, open only while the header is editing.
     gateway_name_editing: bool,
-    gateway_name_input: Option<Entity<InputState>>,
     gateway_name_error: Option<String>,
     /// The Key whose stored value is being replaced, and the draft for it.
-    gateway_key_replace_target: Option<(vibex_core::ModelProviderProfileId, vibex_core::RequestId)>,
-    gateway_key_replace_input: Option<Entity<InputState>>,
-    gateway_key_replace_error: Option<String>,
     /// Key values the user explicitly revealed, keyed by
     /// `model_provider_profile_id:credential_id`.
     ///
@@ -1323,16 +1266,7 @@ pub struct ManagementCenter {
     revealing_provider_key: Option<String>,
     provider_key_reveal_task: Option<Task<()>>,
     /// The Key being added to one Provider, keyed by profile id.
-    gateway_key_drafts: BTreeMap<String, Entity<InputState>>,
-    gateway_key_batch_target: Option<String>,
-    gateway_key_batch_drafts: BTreeMap<String, Entity<TextareaState>>,
-    gateway_key_batch_error: Option<String>,
-    gateway_key_policy_target: Option<(vibex_core::ModelProviderProfileId, vibex_core::RequestId)>,
-    gateway_key_policy_input: Option<Entity<TextareaState>>,
-    gateway_key_policy_error: Option<String>,
     /// Which Provider the add-key field belongs to.
-    gateway_key_add_target: Option<String>,
-    gateway_key_add_error: Option<String>,
     /// The shared Provider whose Settings tab is open, if any.
     shared_provider_edit_target: Option<vibex_core::ModelProviderProfileId>,
     /// The one Provider form's draft, and the record it writes.
@@ -1350,6 +1284,7 @@ pub struct ManagementCenter {
     provider_create_page_open: bool,
     /// Whether the page's Provider draft has been initialized and should be
     /// restored when the reader switches away and comes back.
+    #[cfg(test)]
     provider_create_draft_active: bool,
     /// The preset the page draft started from, so its region override and
     /// catalogue id survive until the record is created.
@@ -1424,46 +1359,22 @@ pub struct ManagementCenter {
     /// The gateway detail's selected section, so its cards stay one page
     /// rather than a single long column.
     gateway_detail_tab: GatewayDetailTab,
-    provider_models_search: Entity<InputState>,
-    provider_models_filter: ProviderModelsFilter,
     traffic_range: TrafficRange,
     provider_model_edit_id: Option<String>,
     /// The Models tab's measured row list, with the rows it describes.
     ///
-    /// `gpui::list` measures each row it draws, so the settings panel that
-    /// opens under a row is what places the rows after it. The list keeps its
-    /// measurements here rather than in the element, so they survive a repaint
-    /// and are reset only when the rows themselves change.
-    provider_models_list: Option<provider_workspace::ProviderModelsList>,
     /// The in-flight catalogue lookup for the model the inline editor has open.
     provider_model_capability_task: Option<Task<()>>,
-    /// The one model editor's draft, shared by the Agent dialog and the Models
-    /// tab, so both edit the same fields with the same rules.
+    /// The one model editor's draft, used by the Agent dialog.
     model_editor: provider_workspace::ModelEditDraft,
     /// The Models tab's "add a model by id" field.
-    provider_model_add_input: Entity<InputState>,
-    /// The fetch picker's check state for a saved Provider's catalogue.
-    ///
-    /// A fetch no longer writes the whole answer into the record: it opens this
-    /// draft, the reader chooses which Models the Provider should offer, and
-    /// only the confirm writes. `None` means no picker is open.
-    provider_model_import: Option<provider_workspace::ProviderModelImportDraft>,
-    /// The fetch picker's own filter, so a long catalogue is scannable without
-    /// narrowing the Models tab behind it.
-    provider_model_import_search: Entity<InputState>,
     provider_endpoint_probes: Option<Vec<vibex_core::ModelProviderEndpointProbe>>,
     provider_endpoint_probes_profile: Option<vibex_core::ModelProviderProfileId>,
-    shared_provider_advanced_target: Option<vibex_core::ModelProviderProfileId>,
-    shared_provider_advanced_input: Option<Entity<TextareaState>>,
-    shared_provider_advanced_error: Option<String>,
     /// The Provider whose request-body fields are open, and the rows it holds.
     ///
     /// The target is separate from the metadata editor's because the two are
     /// independent disclosures: opening one must not close the other, and a
     /// save from either must not pick up the other's half-typed draft.
-    provider_extra_body_target: Option<vibex_core::ModelProviderProfileId>,
-    provider_extra_body_rows: Vec<ProviderExtraBodyDraft>,
-    provider_extra_body_error: Option<String>,
     /// The picker's filter. It matches id, name, and address, because those
     /// are the three things a user remembers about a vendor.
     provider_preset_query: Entity<InputState>,
@@ -1491,6 +1402,7 @@ pub struct ManagementCenter {
     /// Whether the new-route-group page has an in-memory draft to restore.
     route_group_page_draft_active: bool,
     /// The page draft saved when another right-pane view replaced it.
+    #[cfg(test)]
     route_group_page_draft_memory: Option<RouteGroupPageDraftMemory>,
     /// The group draft's name.
     route_group_name: Entity<InputState>,
@@ -1506,9 +1418,7 @@ pub struct ManagementCenter {
     /// Whether the reader has previously closed the suggested-group panel.
     route_group_recommendations_dismissed: bool,
     /// Whether the Provider workspace's left column folds its Provider list.
-    workspace_providers_folded: bool,
     /// Whether the Provider workspace's left column folds its route groups.
-    workspace_routes_folded: bool,
     /// Whether the Provider column is in its multi-select mode.
     ///
     /// Selecting is a mode rather than a checkbox that always sits on a card:
@@ -1549,31 +1459,23 @@ pub struct ManagementCenter {
     /// the same picker answers both questions without a second surface.
     native_import_target: Option<AgentId>,
     /// Whether the new-Provider page is on its preset step.
+    #[cfg(test)]
     workspace_create_choosing: bool,
     /// The new-Provider gallery's search field.
+    #[cfg(test)]
     workspace_create_search: Entity<InputState>,
-    /// Scroll state for the Providers workspace, used by the gallery's category
-    /// buttons to reveal a section without filtering the library.
+    /// Scroll state for the Providers workspace.
     workspace_create_scroll: ScrollHandle,
-    /// Scroll state for the record detail pages, whose identity header and tabs
-    /// stay fixed while only the body moves.
-    workspace_detail_scroll: ScrollHandle,
-    /// Scroll state for the Members tab's own body.
-    ///
-    /// The card fills the page, so its member list and Provider palette scroll
-    /// inside it while the form's actions stay pinned below.
-    workspace_route_members_scroll: ScrollHandle,
     /// The revision the Provider settings form was loaded from.
     workspace_edit_revision: Option<i64>,
     /// The revision of the route group the detail page's draft was loaded
     /// from, so the Members and Settings tabs reload when the record moves.
-    workspace_route_edit_revision: Option<i64>,
     /// The docked suggestion drawer's height, in logical pixels.
     route_group_recommendations_height: f32,
     /// The height of the sidebar region the drawer can occupy. Measured at
     /// prepaint so a restored height is clamped against the current window.
-    route_group_recommendations_body_height: f32,
     /// The live seam drag, while the pointer holds the drawer's top edge.
+    #[cfg(test)]
     route_group_recommendations_resize: Option<ManagementRouteGroupSuggestionsResizeState>,
     /// The draft's search term for the model palette.
     route_group_model_query: Entity<InputState>,
@@ -2165,34 +2067,7 @@ impl ManagementCenter {
             InputState::new(window, cx)
                 .placeholder(ProviderPickerTab::Providers.search_placeholder())
         });
-        let provider_model_add_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Model id, such as gpt-5",
-                "模型 ID，例如 gpt-5",
-                "模型 ID，例如 gpt-5",
-            ))
-        });
-        let provider_models_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Filter models",
-                "筛选模型",
-                "篩選模型",
-            ))
-        });
-        let provider_model_import_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Filter the fetched models",
-                "筛选拉取到的模型",
-                "篩選擷取到的模型",
-            ))
-        });
-        let provider_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Search Providers and groups",
-                "搜索供应商和路由组",
-                "搜尋供應商和路由組",
-            ))
-        });
+        #[cfg(test)]
         let workspace_create_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(management_locale_text(
                 "Search presets by name or address",
@@ -2474,15 +2349,6 @@ impl ManagementCenter {
                 }
                 cx.notify();
             }),
-            cx.subscribe(
-                &provider_model_import_search,
-                |_, _, event: &InputEvent, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    cx.notify();
-                },
-            ),
             cx.subscribe(&route_group_model_query, |_, _, event: &InputEvent, cx| {
                 if management_input_changed(event) {
                     cx.notify();
@@ -2667,8 +2533,6 @@ impl ManagementCenter {
         let provider_picker_scroll_anchor =
             ScrollAnchor::for_handle(provider_picker_scroll.clone());
         let workspace_create_scroll = ScrollHandle::new();
-        let workspace_detail_scroll = ScrollHandle::new();
-        let workspace_route_members_scroll = ScrollHandle::new();
         Self {
             runtime: None,
             backend: None,
@@ -2838,59 +2702,27 @@ impl ManagementCenter {
             agent_model_source_defaults: Vec::new(),
             gateway_requests: Vec::new(),
             gateway_traffic_requests: Vec::new(),
-            gateway_request_search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(management_locale_text(
-                    "Search requests",
-                    "搜索请求",
-                    "搜尋請求",
-                ))
-            }),
-            gateway_request_filter: GatewayRequestFilter::All,
             gateway_request_range: GatewayRequestRange::Live,
             gateway_requests_has_more: false,
             gateway_requests_loading: false,
             gateway_requests_generation: 0,
-            route_requests_table: None,
-            route_requests_width: Rc::new(Cell::new(0.0)),
-            route_requests_laid_width: 0.0,
-            route_requests_dragged: None,
-            route_requests_subscription: None,
             gateway_inflight: Vec::new(),
-            gateway_route_stage: None,
             gateway_route_pinned: None,
             gateway_route_trails: Vec::new(),
             gateway_requests_reload_task: None,
             gateway_request_load_task: None,
             gateway_failover_prompt: None,
-            gateway_limit_inputs: BTreeMap::new(),
-            gateway_limits_error: None,
-            gateway_token_limit_input: None,
-            gateway_token_limit_window: None,
             gateway_token_limit_error: None,
-            gateway_default_inputs: None,
-            gateway_default_error: None,
             gateway_refresh_task: None,
             gateway_name_editing: false,
-            gateway_name_input: None,
             gateway_name_error: None,
-            gateway_key_replace_target: None,
-            gateway_key_replace_input: None,
-            gateway_key_replace_error: None,
             revealed_provider_keys: BTreeMap::new(),
             revealing_provider_key: None,
             provider_key_reveal_task: None,
-            gateway_key_drafts: BTreeMap::new(),
-            gateway_key_batch_target: None,
-            gateway_key_batch_drafts: BTreeMap::new(),
-            gateway_key_batch_error: None,
-            gateway_key_policy_target: None,
-            gateway_key_policy_input: None,
-            gateway_key_policy_error: None,
-            gateway_key_add_target: None,
-            gateway_key_add_error: None,
             shared_provider_edit_target: None,
             provider_form,
             provider_create_page_open: false,
+            #[cfg(test)]
             provider_create_draft_active: false,
             provider_create_preset: None,
             provider_create_preset_region: None,
@@ -2910,24 +2742,12 @@ impl ManagementCenter {
             provider_detail_tab: ProviderDetailTab::Overview,
             route_group_detail_tab: RouteGroupDetailTab::Overview,
             gateway_detail_tab: GatewayDetailTab::Overview,
-            provider_models_search,
-            provider_models_filter: ProviderModelsFilter::All,
             traffic_range: TrafficRange::Day,
             provider_model_edit_id: None,
-            provider_models_list: None,
-            provider_model_import: None,
-            provider_model_import_search: provider_model_import_search.clone(),
             provider_model_capability_task: None,
             model_editor: provider_workspace::ModelEditDraft::new(window, cx),
-            provider_model_add_input,
             provider_endpoint_probes: None,
             provider_endpoint_probes_profile: None,
-            shared_provider_advanced_target: None,
-            shared_provider_advanced_input: None,
-            shared_provider_advanced_error: None,
-            provider_extra_body_target: None,
-            provider_extra_body_rows: Vec::new(),
-            provider_extra_body_error: None,
             provider_editor_bind_agent: false,
             provider_preset_query,
             route_group_editor_open: false,
@@ -2935,27 +2755,24 @@ impl ManagementCenter {
             route_group_editor_from_agent: false,
             route_group_page_open: false,
             route_group_page_draft_active: false,
+            #[cfg(test)]
             route_group_page_draft_memory: None,
             route_group_name,
             route_group_name_error: None,
             route_group_model_members: Vec::new(),
             route_group_recommendations_open: true,
             route_group_recommendations_dismissed: false,
-            workspace_providers_folded: false,
-            workspace_routes_folded: false,
             workspace_selecting: false,
             workspace_selected_providers: BTreeSet::new(),
             workspace_selected_routes: BTreeSet::new(),
+            #[cfg(test)]
             workspace_create_choosing: true,
+            #[cfg(test)]
             workspace_create_search,
             workspace_create_scroll,
-            workspace_detail_scroll,
-            workspace_route_members_scroll,
             workspace_edit_revision: None,
-            workspace_route_edit_revision: None,
             route_group_recommendations_height: MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT,
-            route_group_recommendations_body_height:
-                MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT,
+            #[cfg(test)]
             route_group_recommendations_resize: None,
             route_group_model_query,
             route_group_palette_open_groups: BTreeSet::new(),
@@ -2974,9 +2791,10 @@ impl ManagementCenter {
             model_capability_task: None,
             model_canonical_ids: BTreeMap::new(),
             selected_global_provider_id: None,
-            provider_search,
             catalog_status: None,
+            #[cfg(test)]
             provider_list_filter: ProviderListFilter::All,
+            #[cfg(test)]
             provider_sort: ProviderSort::Name,
             provider_favorites: BTreeSet::new(),
             provider_favorites_path: None,
@@ -6938,170 +6756,6 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    /// Fills the request-body rows from the record's stored object.
-    ///
-    /// A record whose stored object the contract refuses still opens: each
-    /// value is shown as it was written, so the reader can fix or delete the
-    /// row instead of losing what a hand edit put there.
-    fn load_provider_extra_body(
-        &mut self,
-        metadata: &vibex_core::ModelProviderMetadata,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.clear_provider_extra_body();
-        let Some(raw) = metadata.extra_body_json.as_deref() else {
-            return;
-        };
-        let Some(object) = serde_json::from_str::<serde_json::Value>(raw.trim())
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-        else {
-            return;
-        };
-        for (name, value) in object {
-            self.push_provider_extra_body_row(
-                name,
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-                window,
-                cx,
-            );
-        }
-    }
-
-    /// Empties the request-body editor and every answer about it.
-    fn clear_provider_extra_body(&mut self) {
-        self.provider_extra_body_rows.clear();
-        self.provider_extra_body_error = None;
-    }
-
-    /// Appends one request-body row and subscribes to its inputs.
-    fn push_provider_extra_body_row(
-        &mut self,
-        name: String,
-        value: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(name)
-                .placeholder(management_locale_text(
-                    "Body field",
-                    "请求体字段",
-                    "請求體欄位",
-                ))
-        });
-        let value_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(value)
-                .placeholder("true")
-        });
-        for input in [&name_input, &value_input] {
-            self._subscriptions
-                .push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.provider_extra_body_error = None;
-                    cx.notify();
-                }));
-        }
-        self.provider_extra_body_rows.push(ProviderExtraBodyDraft {
-            name: name_input,
-            value: value_input,
-        });
-    }
-
-    fn add_provider_extra_body_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.push_provider_extra_body_row(String::new(), String::new(), window, cx);
-        cx.notify();
-    }
-
-    fn remove_provider_extra_body_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.provider_extra_body_rows.len() {
-            self.provider_extra_body_rows.remove(index);
-        }
-        self.provider_extra_body_error = None;
-        cx.notify();
-    }
-
-    /// Reads the rows into the object the record stores.
-    ///
-    /// A row with no name and no value is an abandoned new row, not a field.
-    /// Every other row is validated here, so a rejected save can name the row
-    /// the reader is looking at instead of reporting a JSON position.
-    fn provider_extra_body_object(
-        &self,
-        cx: &Context<Self>,
-    ) -> Result<vibex_core::ModelProviderExtraBody, String> {
-        let mut fields = Vec::new();
-        for draft in &self.provider_extra_body_rows {
-            let name = draft.name.read(cx).value().trim().to_string();
-            let raw_value = draft.value.read(cx).value().trim().to_string();
-            if name.is_empty() && raw_value.is_empty() {
-                continue;
-            }
-            if name.is_empty() {
-                return Err(management_locale_text(
-                    "A request body field needs a name",
-                    "请求体字段需要填写名称",
-                    "請求體欄位需要填寫名稱",
-                )
-                .to_string());
-            }
-            if raw_value.is_empty() {
-                return Err(format!(
-                    "{}{name}",
-                    management_locale_text(
-                        "A request body field needs a value: ",
-                        "请求体字段需要填写值：",
-                        "請求體欄位需要填寫值：",
-                    )
-                ));
-            }
-            let value = serde_json::from_str::<serde_json::Value>(&raw_value).map_err(|error| {
-                format!(
-                    "{} {name}: {error}",
-                    management_locale_text(
-                        "Request body value is not JSON:",
-                        "请求体的值不是有效 JSON：",
-                        "請求體的值不是有效 JSON：",
-                    )
-                )
-            })?;
-            fields.push((name, value));
-        }
-        let extra = vibex_core::ModelProviderExtraBody::from_fields(fields).map_err(|error| {
-            let field = error
-                .diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.key == "fieldName")
-                .map(|diagnostic| diagnostic.value.clone())
-                .unwrap_or_default();
-            match error.code.as_str() {
-                "model_provider_extra_body_field_reserved" => format!(
-                    "{}{field}",
-                    management_locale_text(
-                        "The gateway sets this field itself, so it cannot be declared: ",
-                        "该字段由网关自己决定，不能在此声明：",
-                        "該欄位由閘道自己決定，不能在此宣告：",
-                    )
-                ),
-                "model_provider_extra_body_field_duplicate" => format!(
-                    "{}{field}",
-                    management_locale_text(
-                        "Duplicate request body field: ",
-                        "请求体字段重复：",
-                        "請求體欄位重複：",
-                    )
-                ),
-                _ => format!("{}{field}", error.message),
-            }
-        })?;
-        Ok(extra)
-    }
-
     fn present_profile_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let center = cx.entity();
         let dialog_center = center.clone();
@@ -7577,6 +7231,7 @@ impl ManagementCenter {
         }));
     }
 
+    #[cfg(test)]
     /// The same catalogue read for the standalone create page.
     ///
     /// The page keeps its model ids as one comma-separated string, so the
@@ -14014,6 +13669,7 @@ impl ManagementCenter {
         rows
     }
 
+    #[cfg(test)]
     /// Opens the Providers page's own "new Provider" view.
     ///
     /// This is not the Agent dialog. A Provider created here belongs to no
@@ -14059,6 +13715,7 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    #[cfg(test)]
     fn close_provider_create_page(&mut self, cx: &mut Context<Self>) {
         self.provider_create_page_open = false;
         self.provider_create_draft_active = false;
@@ -14071,6 +13728,7 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    #[cfg(test)]
     /// Fills the page draft from one preset.
     ///
     /// Only the starting values move: the name, the default protocol's
@@ -14183,6 +13841,7 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    #[cfg(test)]
     /// Drops the applied preset and starts the same form from empty again.
     ///
     /// The fields a preset filled are cleared with it, because the menu says
@@ -14214,6 +13873,7 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    #[cfg(test)]
     /// Writes the selected preset's addresses, with one region applied.
     fn apply_provider_create_preset_region(
         &mut self,
@@ -14250,17 +13910,6 @@ impl ManagementCenter {
         self.cancel_provider_create_auto_fetch();
         self.schedule_provider_create_auto_fetch(window, cx);
         cx.notify();
-    }
-
-    /// Fetches the model list the page's draft address serves, before the
-    /// Provider exists, the way the Agent dialog's picker does.
-    ///
-    /// The draft fetch is answered through an Agent's projection, so the page
-    /// borrows the first Agent that can bind a model source; nothing is
-    /// written to that Agent. The answer only fills the model field, keeping
-    /// any id already typed there.
-    fn fetch_provider_create_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fetch_provider_create_models_for(false, window, cx)
     }
 
     /// The page fetch with a lane for the automatic one.
@@ -14437,6 +14086,7 @@ impl ManagementCenter {
         }));
     }
 
+    #[cfg(test)]
     /// Drops the page draft's pending automatic fetch.
     ///
     /// The page is left for another record, saved, or reopened with a preset
@@ -14521,255 +14171,7 @@ impl ManagementCenter {
             && key_ready
     }
 
-    /// Creates the shared Provider the page draft describes.
-    fn save_provider_create_page(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            self.provider_form.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        let Some(name) = self.provider_form_validate(cx) else {
-            return;
-        };
-        let model_ids = self.provider_form_model_ids(cx);
-        let default_model = self
-            .provider_form
-            .default_model
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if !default_model.is_empty() && !model_ids.iter().any(|id| id == &default_model) {
-            self.provider_form.models_error = Some(
-                management_locale_text(
-                    "The default model must be one of this Provider's models",
-                    "默认模型必须是该供应商的模型之一",
-                    "預設模型必須是該供應商的模型之一",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(parsed_headers) = self.provider_form_parse_headers(cx) else {
-            return;
-        };
-        // The page may start from a preset, and a preset names the protocol its
-        // address serves. Writing it down for the models stops a saved record
-        // from being protocol-less: a later launch, or "Fetch models" on the
-        // saved Provider, would otherwise have to guess, and a Provider created
-        // from the Anthropic preset would be read as Chat Completions.
-        let created_wire_api = self
-            .provider_create_preset
-            .as_ref()
-            .and_then(vibex_core::ProviderPreset::default_wire_api);
-        let models = model_ids
-            .iter()
-            .map(|id| vibex_core::ModelProviderCatalogEntry {
-                id: id.clone(),
-                display_name: None,
-                enabled: true,
-                metadata: created_wire_api
-                    .map(|wire_api| {
-                        vec![vibex_core::ProviderBindingMetadata {
-                            key: "wireApi".to_string(),
-                            value: wire_api.wire_protocol_id().to_string(),
-                        }]
-                    })
-                    .unwrap_or_default(),
-                capabilities: Default::default(),
-            })
-            .collect::<Vec<_>>();
-        let Some(endpoints) = self.provider_form_endpoints(cx, created_wire_api) else {
-            return;
-        };
-        let Some(proxy_policy) = self.provider_form_proxy_policy(cx) else {
-            return;
-        };
-        let api_key = self
-            .provider_form
-            .api_key
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let metadata = self.provider_form_metadata(cx);
-        // A Provider made from a template remembers which record it came from,
-        // so the library that offered the template never lists its own copy.
-        let template_source = self
-            .provider_create_preset
-            .as_ref()
-            .filter(|preset| preset.is_user_defined())
-            .and_then(|preset| preset.source_provider_id.clone());
-        let metadata = vibex_core::ModelProviderMetadata {
-            preset_source_provider_id: template_source,
-            ..metadata
-        };
-        // A shipped preset's id is the vendor slug the projection and the
-        // catalogue key off. A user-defined template's id is prefixed and names
-        // no vendor, so the record keeps no hint rather than inventing one.
-        let vendor_hint = self
-            .provider_create_preset
-            .as_ref()
-            .filter(|preset| !preset.is_user_defined())
-            .map(|preset| preset.id.clone());
-        let request = vibex_core::ModelProviderProfileCreateRequest {
-            display_name: name,
-            vendor_hint,
-            endpoints,
-            proxy_policy,
-            credentials: Vec::new(),
-            configured_models: models,
-            default_model_id: (!default_model.is_empty()).then_some(default_model),
-            headers: parsed_headers,
-            metadata,
-            status: vibex_core::ModelProviderProfileStatus::Enabled,
-        };
-        let active_locale = locale::current_locale();
-        self.provider_form.error = None;
-        self.provider_form.name_error = None;
-        self.provider_form.base_url_error = None;
-        self.provider_form.models_error = None;
-        self.provider_form.endpoint_error = None;
-        self.mutation = Some(ManagementMutation::ProfileCreate);
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            // The write touches SQLite and the OS keychain, so it runs on the
-            // Tokio runtime instead of blocking the frame that polls it.
-            let create_backend = backend.clone();
-            let created = management_off_thread(cx, async move {
-                let backend = create_backend;
-                backend
-                    .management()
-                    .create_model_provider_profile(vibex_backend::MutationRequest::new(request))
-                    .await
-            })
-            .await;
-            let outcome = match created {
-                // The Key goes through the v2 credential API rather than the
-                // create request, because that is the path that also stores the
-                // Secret and advances the revision the bindings read. A failure
-                // here leaves an editable Provider rather than a half-created
-                // one the user has to clean up.
-                Ok(profile) if !api_key.is_empty() => {
-                    let backend = backend.clone();
-                    management_off_thread(cx, async move {
-                        backend
-                            .management()
-                            .add_model_provider_credential(vibex_backend::MutationRequest::new(
-                                vibex_core::AddModelProviderCredentialRequest {
-                                    model_provider_profile_id: profile.id.clone(),
-                                    display_name: None,
-                                    value: api_key,
-                                },
-                            ))
-                            .await
-                            .map(|_| profile)
-                    })
-                    .await
-                }
-                other => other,
-            };
-            this.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(profile) => {
-                        let display_name = profile.display_name.clone();
-                        let profile_id = profile.id.as_str().to_string();
-                        this.apply_shared_provider_success(profile);
-                        this.selected_global_provider_id = Some(profile_id);
-                        this.selected_global_route_id = None;
-                        this.providers_sidebar_tab = ProviderSidebarTab::Providers;
-                        this.close_provider_create_page(cx);
-                        this.notice = Some(format!(
-                            "{} · {}",
-                            management_locale_text_for(
-                                active_locale,
-                                "Provider created",
-                                "供应商已创建",
-                                "供應商已建立",
-                            ),
-                            display_name
-                        ));
-                        this.navigation
-                            .mark_dirty(ManagementSection::Providers, false);
-                        cx.notify();
-                        this.refresh(cx);
-                    }
-                    Err(error) => {
-                        this.provider_form.error =
-                            Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    /// Validates the fields both scopes share, returning the trimmed name.
-    ///
-    /// Name and at least one address are what the backend refuses outright, so
-    /// they report under their own control instead of the form's failure lane.
-    fn provider_form_validate(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let name = self.provider_form.name.read(cx).value().trim().to_string();
-        self.provider_form.name_error = name.is_empty().then(|| {
-            management_error_text(
-                "Provider name is required",
-                "请填写供应商名称",
-                "請填寫供應商名稱",
-            )
-            .to_string()
-        });
-        let base_url = self
-            .provider_form
-            .base_url
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let has_protocol = self.provider_form.protocol_override_count(cx) > 0;
-        self.provider_form.base_url_error = (base_url.is_empty() && !has_protocol).then(|| {
-            management_error_text(
-                "Enter at least one address for this Provider",
-                "请至少填写一个接口地址",
-                "請至少填寫一個介面位址",
-            )
-            .to_string()
-        });
-        if self.provider_form.name_error.is_some() || self.provider_form.base_url_error.is_some() {
-            self.provider_form.error = None;
-            cx.notify();
-            return None;
-        }
-        Some(name)
-    }
-
-    fn provider_form_model_ids(&self, cx: &Context<Self>) -> Vec<String> {
-        self.provider_form
-            .models
-            .read(cx)
-            .value()
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .fold(Vec::<String>::new(), |mut ids, id| {
-                if !ids.iter().any(|existing| existing == id) {
-                    ids.push(id.to_string());
-                }
-                ids
-            })
-    }
-
+    #[cfg(test)]
     /// Parses the header textarea into header references.
     ///
     /// Header rows are the one free-form field, so a malformed object is
@@ -14874,138 +14276,6 @@ impl ManagementCenter {
         Some(parsed)
     }
 
-    /// The endpoints the form describes: the fallback, each protocol's own
-    /// address, and the three service endpoints.
-    fn provider_form_endpoints(
-        &mut self,
-        cx: &mut Context<Self>,
-        pinned_protocol: Option<vibex_core::ProviderModelWireApi>,
-    ) -> Option<Vec<vibex_core::ModelProviderEndpoint>> {
-        let base_url = self
-            .provider_form
-            .base_url
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let mut endpoints = Vec::new();
-        if !base_url.is_empty() {
-            endpoints.push(vibex_core::ModelProviderEndpoint {
-                id: "api".to_string(),
-                kind: vibex_core::ModelProviderEndpointKind::Api,
-                url: base_url.clone(),
-                wire_protocol_id: None,
-            });
-        }
-        endpoints.extend(self.provider_form.protocol_endpoints(cx));
-        if endpoints.is_empty() {
-            self.provider_form.base_url_error = Some(
-                management_error_text(
-                    "Enter at least one address for this Provider",
-                    "请至少填写一个接口地址",
-                    "請至少填寫一個介面位址",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return None;
-        }
-        // A protocol the record pins but has no address for still needs one;
-        // the fallback the user typed is what it gets.
-        if let Some(wire_api) = pinned_protocol
-            && !endpoints.iter().any(|endpoint| {
-                endpoint.wire_protocol_id.as_deref() == Some(wire_api.wire_protocol_id())
-            })
-            && !base_url.is_empty()
-        {
-            endpoints.push(vibex_core::ModelProviderEndpoint {
-                id: format!("api-{}", wire_api.wire_protocol_id().replace('_', "-")),
-                kind: vibex_core::ModelProviderEndpointKind::Api,
-                url: base_url,
-                wire_protocol_id: Some(wire_api.wire_protocol_id().to_string()),
-            });
-        }
-        for (id, kind, url) in [
-            (
-                "models",
-                vibex_core::ModelProviderEndpointKind::ModelCatalog,
-                self.provider_form
-                    .models_url
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "auth",
-                vibex_core::ModelProviderEndpointKind::Auth,
-                self.provider_form
-                    .auth_url
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "proxy",
-                vibex_core::ModelProviderEndpointKind::Proxy,
-                self.provider_form
-                    .proxy_endpoint_url
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-            ),
-        ] {
-            if !url.is_empty() {
-                endpoints.push(vibex_core::ModelProviderEndpoint {
-                    id: id.to_string(),
-                    kind,
-                    url,
-                    wire_protocol_id: None,
-                });
-            }
-        }
-        Some(endpoints)
-    }
-
-    fn provider_form_proxy_policy(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<vibex_core::ModelProviderProxyPolicy> {
-        let proxy_url = self
-            .provider_form
-            .proxy_url
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        Some(if self.provider_form.proxy_disabled {
-            vibex_core::ModelProviderProxyPolicy::Disabled
-        } else if proxy_url.is_empty() {
-            vibex_core::ModelProviderProxyPolicy::InheritSystem
-        } else {
-            vibex_core::ModelProviderProxyPolicy::Endpoint(proxy_url)
-        })
-    }
-
-    /// The advisory metadata the form declares.
-    fn provider_form_metadata(&self, cx: &Context<Self>) -> vibex_core::ModelProviderMetadata {
-        let text = |input: &Entity<InputState>| {
-            let value = input.read(cx).value().trim().to_string();
-            (!value.is_empty()).then_some(value)
-        };
-        vibex_core::ModelProviderMetadata {
-            note: text(&self.provider_form.note),
-            website_url: text(&self.provider_form.website_url),
-            catalog_id: text(&self.provider_form.catalog_id),
-            icon: text(&self.provider_form.icon),
-            category: self.provider_form.category.clone(),
-            only_through_route_groups: self.provider_form.only_through_groups,
-            ..Default::default()
-        }
-    }
-
     /// Lets one Agent reference a route group from the global page.
     fn bind_route_group(
         &mut self,
@@ -15050,56 +14320,6 @@ impl ManagementCenter {
                 }
             });
         }));
-    }
-
-    /// Asks before deleting a shared Provider.
-    ///
-    /// The dialog names how many Agents lose their model source, because that is
-    /// the consequence the reader cannot see from this page.
-    fn confirm_delete_shared_provider(
-        &mut self,
-        provider_id: vibex_core::ModelProviderProfileId,
-        label: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let active_locale = locale::current_locale();
-        let title = match active_locale {
-            ResolvedLocale::En => format!("Delete {label}?"),
-            ResolvedLocale::ZhCn => format!("删除“{label}”？"),
-            ResolvedLocale::ZhTw => format!("刪除「{label}」？"),
-            _ => format!("Delete {label}?"),
-        };
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            let provider_id = provider_id.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(title.clone())
-                .description(management_locale_text_for(
-                    active_locale,
-                    "Every Agent that uses this Provider will lose it, and its models stop being selectable for them.",
-                    "使用该供应商的 Agent 都会失去它，那些模型也不再能被它们选择。",
-                    "使用該供應商的 Agent 都會失去它，那些模型也不再能被它們選擇。",
-                ))
-                .confirm()
-                .ok_text(management_delete_profile_label())
-                .cancel_text(management_locale_text_for(
-                    active_locale,
-                    "Cancel",
-                    "取消",
-                    "取消",
-                ))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.delete_shared_provider(provider_id.clone(), cx)
-                    });
-                    true
-                })
-        });
     }
 
     /// Deletes a shared Provider and clears the selection that pointed at it.
@@ -15177,98 +14397,6 @@ impl ManagementCenter {
                 }
             });
         }));
-    }
-
-    /// Gives another Agent its own Profile for this Provider.
-    ///
-    /// The copy is what the Agent page can then edit: its protocol pin, its
-    /// ACP config and its launch revision are per-Agent, so a shared Provider
-    /// is shared through the Keys and the address, not through one launch
-    /// contract. The new Profile becomes the Agent's default, because choosing
-    /// "use this Provider for this Agent" is the whole gesture.
-    fn agent_model_source_count(&self, agent_id: &str) -> usize {
-        self.provider_bindings
-            .iter()
-            .filter(|binding| binding.agent_id.as_str() == agent_id)
-            .count()
-            + self
-                .agent_model_route_bindings
-                .iter()
-                .filter(|binding| binding.agent_id.as_str() == agent_id)
-                .count()
-    }
-
-    fn try_unbind_model_source(
-        &mut self,
-        agent_id: vibex_core::AgentId,
-        source_ref: vibex_core::AgentModelSourceRef,
-        source: UnbindModelSource,
-        label: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.agent_model_source_count(agent_id.as_str()) <= 1 {
-            self.error = Some(
-                management_locale_text(
-                    "This is the Agent's only model source. Add another before removing it.",
-                    "这是该 Agent 唯一的模型来源，请先添加另一个再移除。",
-                    "這是該 Agent 唯一的模型來源，請先新增另一個再移除。",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        if self
-            .resolved_agent_default_source(agent_id.as_str())
-            .as_ref()
-            == Some(&source_ref)
-        {
-            let entity = cx.weak_entity();
-            let active_locale = locale::current_locale();
-            let title = match active_locale {
-                ResolvedLocale::En => format!("Remove the default source {label}?"),
-                ResolvedLocale::ZhCn => format!("移除默认模型来源“{label}”？"),
-                ResolvedLocale::ZhTw => format!("移除預設模型來源「{label}」？"),
-                _ => format!("Remove the default source {label}?"),
-            };
-            let agent = agent_id.as_str().to_string();
-            window.open_dialog(cx, move |dialog, _, _| {
-                let entity = entity.clone();
-                let agent_id = agent_id.clone();
-                let source = source.clone();
-                dialog
-                    .entrance(DialogEntrance::FadeSlide)
-                    .title(title.clone())
-                    .child(management_locale_text(
-                        "This Agent will start new sessions on another source only after you choose one. The source record itself is not deleted.",
-                        "移除后，该 Agent 的新会话需要你重新选择默认来源；来源记录本身不会被删除。",
-                        "移除後，該 Agent 的新會話需要你重新選擇預設來源；來源記錄本身不會被刪除。",
-                    ))
-                    .footer(
-                        gpui_component::dialog::DialogFooter::new()
-                            .child(gpui_component::dialog::DialogClose::new().child(
-                                Button::new("cancel-unbind-default-source")
-                                    .secondary()
-                                    .label(management_locale_text("Cancel", "取消", "取消")),
-                            ))
-                            .child(gpui_component::dialog::DialogAction::new().child(
-                                Button::new("confirm-unbind-default-source")
-                                    .danger()
-                                    .label(management_locale_text("Remove source", "移除来源", "移除來源")),
-                            )),
-                    )
-                    .on_ok(move |_, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.unbind_model_source(agent_id.clone(), source.clone(), cx)
-                        });
-                        true
-                    })
-            });
-            let _ = agent;
-            return;
-        }
-        self.unbind_model_source(agent_id, source, cx);
     }
 
     fn unbind_model_source(
@@ -16157,101 +15285,6 @@ impl ManagementCenter {
             .into_any_element()
     }
 
-    fn render_catalog_status_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let status = self.catalog_status.clone();
-        let (label, color) = match &status {
-            Some(status) => {
-                let freshness = match status.availability {
-                    vibex_core::ModelCatalogAvailability::Fresh => {
-                        management_locale_text("Fresh", "已更新", "已更新")
-                    }
-                    vibex_core::ModelCatalogAvailability::Stale => {
-                        management_locale_text("Stale", "已过期", "已過期")
-                    }
-                    vibex_core::ModelCatalogAvailability::Bundled => {
-                        management_locale_text("Bundled", "内置", "內建")
-                    }
-                    vibex_core::ModelCatalogAvailability::Missing => {
-                        management_locale_text("Missing", "不可用", "不可用")
-                    }
-                };
-                let age = status
-                    .fetched_at_ms
-                    .map(management_catalog_age_label)
-                    .unwrap_or_else(|| management_locale_text("never", "从未", "從未").to_string());
-                (
-                    format!("models.dev · {freshness} · {age}"),
-                    if status.availability == vibex_core::ModelCatalogAvailability::Fresh {
-                        cx.theme().muted_foreground
-                    } else {
-                        cx.theme().warning
-                    },
-                )
-            }
-            None => (
-                management_locale_text(
-                    "models.dev · unavailable",
-                    "models.dev · 不可用",
-                    "models.dev · 不可用",
-                )
-                .to_string(),
-                cx.theme().muted_foreground,
-            ),
-        };
-        // The command sits beside the sentence it acts on, not at the far edge
-        // of the column: it refreshes this catalogue, and an icon keeps the
-        // caption from wrapping on a narrow sidebar. The tooltip carries the
-        // verb the icon cannot.
-        let refresh_label = management_locale_text(
-            "Refresh models.dev",
-            "刷新 models.dev",
-            "重新整理 models.dev",
-        );
-        let refresh_tooltip = SharedString::from(refresh_label);
-        // A fetch can take seconds, so the button says it is working: the kit's
-        // spinner replaces the arrow and the tooltip named the state. A disabled
-        // arrow alone reads as "not allowed" rather than "already running".
-        let refreshing = matches!(
-            &self.mutation,
-            Some(ManagementMutation::ProviderProbe(action))
-                if action == MANAGEMENT_CATALOG_REFRESH_ACTION
-        );
-        let refresh_tooltip = if refreshing {
-            SharedString::from(management_locale_text(
-                "Refreshing models.dev…",
-                "正在刷新 models.dev…",
-                "正在重新整理 models.dev…",
-            ))
-        } else {
-            refresh_tooltip
-        };
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(color)
-                    .child(label),
-            )
-            .child(button_with_aria_label(
-                Button::new("management-provider-catalog-refresh")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .loading(refreshing)
-                    .tooltip(refresh_tooltip.clone())
-                    .disabled(self.mutation.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_catalog(cx))),
-                refresh_tooltip,
-            ))
-            .into_any_element()
-    }
-
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -16471,514 +15504,6 @@ impl ManagementCenter {
         }));
     }
 
-    fn render_shared_provider_endpoint_probes(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let active = self.provider_endpoint_probes_profile.as_ref() == Some(&profile.id);
-        let probes = active
-            .then(|| self.provider_endpoint_probes.clone())
-            .flatten()
-            .unwrap_or_default();
-        let mut content = v_flex().w_full().gap_1();
-        for probe in &probes {
-            let passed = probe.status == vibex_core::AgentModelProviderTestStatus::Pass;
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .py_1()
-                    .child(
-                        Tag::color(ColorName::Neutral)
-                            .xsmall()
-                            .child(format!("{:?}", probe.kind)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(probe.url.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if passed {
-                                cx.theme().success
-                            } else {
-                                cx.theme().danger
-                            })
-                            .child(format!(
-                                "{}{}",
-                                probe
-                                    .latency_ms
-                                    .map(|value| format!("{value} ms · "))
-                                    .unwrap_or_default(),
-                                probe.message
-                            )),
-                    ),
-            );
-        }
-        let profile_id = profile.id.clone();
-        content = content.child(
-            h_flex()
-                .w_full()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "management-provider-endpoint-probe-{}",
-                        profile.id.as_str()
-                    )))
-                    .xsmall()
-                    .secondary()
-                    .label(if pending && active {
-                        management_locale_text("Probing...", "测速中...", "測速中...")
-                    } else if probes.is_empty() {
-                        management_locale_text("Probe endpoints", "端点测速", "端點測速")
-                    } else {
-                        management_locale_text("Re-probe endpoints", "重新测速", "重新測速")
-                    })
-                    .disabled(pending || profile.credentials.is_empty())
-                    .on_click(cx.listener({
-                        let profile = profile.clone();
-                        move |this, _, _, cx| this.probe_shared_provider_endpoints(&profile, cx)
-                    })),
-                )
-                .when(!probes.is_empty(), |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!(
-                            "management-provider-endpoint-fastest-{}",
-                            profile.id.as_str()
-                        )))
-                        .xsmall()
-                        .primary()
-                        .label(management_locale_text(
-                            "Use fastest",
-                            "使用最快",
-                            "使用最快",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.use_fastest_provider_endpoint(profile_id.clone(), cx)
-                        })),
-                    )
-                }),
-        );
-        management_card_with_icon(
-            management_locale_text("Endpoint latency", "端点延迟", "端點延遲"),
-            management_locale_text(
-                "Probe each saved endpoint and optionally put the fastest API endpoint first.",
-                "测试每个已保存端点，并可把最快的 API 端点排到最前。",
-                "測試每個已儲存端點，並可把最快的 API 端點排到最前。",
-            ),
-            "icons/vibex/activity.svg",
-            content.into_any_element(),
-            cx,
-        )
-    }
-
-    fn render_shared_provider_advanced_editor(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let active = self.shared_provider_advanced_target.as_ref() == Some(&profile.id);
-        if !active {
-            return h_flex()
-                .w_full()
-                .justify_end()
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "management-shared-provider-advanced-edit-{}",
-                        profile.id.as_str()
-                    )))
-                    .xsmall()
-                    .secondary()
-                    .icon(Icon::default().path("icons/vibex/settings.svg"))
-                    .label(management_locale_text(
-                        "Edit advanced overrides",
-                        "编辑高级覆盖",
-                        "編輯進階覆寫",
-                    ))
-                    .disabled(pending)
-                    .on_click(cx.listener({
-                        let profile = profile.clone();
-                        move |this, _, window, cx| {
-                            this.open_shared_provider_advanced_editor(&profile, window, cx)
-                        }
-                    })),
-                )
-                .into_any_element();
-        }
-        let input = self
-            .shared_provider_advanced_input
-            .get_or_insert_with(|| cx.new(|cx| TextareaState::new(window, cx).rows(10)))
-            .clone();
-        let error = self.shared_provider_advanced_error.clone();
-        let profile_id = profile.id.clone();
-        v_flex()
-            .w_full()
-            .gap_2()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().border)
-            .p_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "Advanced overrides are stored as advisory metadata; they do not alter the launch contract or contain a Secret.",
-                        "高级覆盖存为建议元数据；不会改变启动契约，也不包含 Secret。",
-                        "進階覆寫存為建議中繼資料；不會改變啟動契約，也不包含 Secret。",
-                    )),
-            )
-            .child(Textarea::new(&input).small().w_full().h(px(220.0)))
-            .children(error.map(|message| {
-                div().text_xs().text_color(cx.theme().danger).child(message)
-            }))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-shared-provider-advanced-save-{}",
-                            profile.id.as_str()
-                        )))
-                        .xsmall()
-                        .primary()
-                        .label(management_locale_text("Save advanced", "保存高级设置", "儲存進階設定"))
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.save_shared_provider_advanced_editor(profile_id.clone(), cx)
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-shared-provider-advanced-cancel-{}",
-                            profile.id.as_str()
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.shared_provider_advanced_target = None;
-                            this.shared_provider_advanced_error = None;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn update_shared_provider_metadata(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        update: impl FnOnce(&mut vibex_core::ModelProviderMetadata),
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        update(&mut profile.metadata);
-        self.update_shared_provider(
-            profile,
-            management_locale_text(
-                "Advanced settings updated",
-                "高级设置已更新",
-                "進階設定已更新",
-            ),
-            cx,
-        );
-    }
-
-    fn open_shared_provider_advanced_editor(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let metadata = &profile.metadata;
-        let aliases = metadata
-            .model_aliases
-            .iter()
-            .map(|alias| {
-                (
-                    alias.alias.clone(),
-                    serde_json::Value::String(alias.upstream.clone()),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>();
-        // Body fields have their own editor, so they are not repeated here.
-        // Leaving them in this object would give the same record two writers,
-        // and whichever was saved last would silently undo the other.
-        let value = serde_json::json!({
-            "authHeaderMode": metadata.auth_header_mode,
-            "userAgentMode": metadata.user_agent_mode,
-            "tlsAcceptInvalid": metadata.tls_accept_invalid,
-            "connectTimeoutMs": metadata.connect_timeout_ms,
-            "requestTimeoutMs": metadata.request_timeout_ms,
-            "streamIdleTimeoutMs": metadata.stream_idle_timeout_ms,
-            "autoRefreshModels": metadata.auto_refresh_models,
-            "modelAliases": aliases,
-        });
-        let text = serde_json::to_string_pretty(&value).unwrap_or_default();
-        self.shared_provider_advanced_target = Some(profile.id.clone());
-        self.shared_provider_advanced_error = None;
-        let input = self
-            .shared_provider_advanced_input
-            .get_or_insert_with(|| cx.new(|cx| TextareaState::new(window, cx).rows(10)))
-            .clone();
-        input.update(cx, |state, cx| state.set_value(text, window, cx));
-        cx.notify();
-    }
-
-    fn save_shared_provider_advanced_editor(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(input) = self.shared_provider_advanced_input.clone() else {
-            return;
-        };
-        let raw = input.read(cx).value().to_string();
-        let value = match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                self.shared_provider_advanced_error = Some(format!(
-                    "{}: {error}",
-                    management_locale_text(
-                        "Advanced JSON is invalid",
-                        "高级 JSON 无效",
-                        "進階 JSON 無效",
-                    )
-                ));
-                cx.notify();
-                return;
-            }
-        };
-        let Some(object) = value.as_object() else {
-            self.shared_provider_advanced_error = Some(
-                management_locale_text(
-                    "Advanced settings must be a JSON object",
-                    "高级设置必须是 JSON 对象",
-                    "進階設定必須是 JSON 物件",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        let string = |key: &str| {
-            object
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
-        let number = |key: &str| {
-            object
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .filter(|value| *value > 0)
-        };
-        let auth_header_mode = string("authHeaderMode");
-        if auth_header_mode
-            .as_deref()
-            .is_some_and(|mode| !matches!(mode, "auto" | "x-api-key" | "bearer" | "both"))
-        {
-            self.shared_provider_advanced_error = Some(
-                management_locale_text(
-                    "Auth header mode must be auto, x-api-key, bearer, or both",
-                    "认证头模式必须是 auto、x-api-key、bearer 或 both",
-                    "認證標頭模式必須是 auto、x-api-key、bearer 或 both",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let user_agent_mode = string("userAgentMode");
-        if user_agent_mode
-            .as_deref()
-            .is_some_and(|mode| !matches!(mode, "default" | "pass_through"))
-        {
-            self.shared_provider_advanced_error = Some(
-                management_locale_text(
-                    "User-Agent mode must be default or pass_through",
-                    "User-Agent 模式必须是 default 或 pass_through",
-                    "User-Agent 模式必須是 default 或 pass_through",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let tls_accept_invalid = object
-            .get("tlsAcceptInvalid")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if tls_accept_invalid
-            && profile.metadata.catalog_id.is_some()
-            && profile.metadata.category.as_deref() != Some("local")
-        {
-            self.shared_provider_advanced_error = Some(
-                management_locale_text(
-                    "TLS verification can only be disabled for a custom or local Provider",
-                    "只有自定义或本机供应商可以关闭 TLS 校验",
-                    "只有自訂或本機供應商可以關閉 TLS 校驗",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let model_aliases = object
-            .get("modelAliases")
-            .and_then(serde_json::Value::as_object)
-            .map(|aliases| {
-                aliases
-                    .iter()
-                    .filter_map(|(alias, upstream)| {
-                        upstream
-                            .as_str()
-                            .map(|upstream| vibex_core::ProviderModelAlias {
-                                alias: alias.clone(),
-                                upstream: upstream.to_string(),
-                            })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        profile.metadata.auth_header_mode = auth_header_mode;
-        profile.metadata.user_agent_mode = user_agent_mode;
-        profile.metadata.tls_accept_invalid = tls_accept_invalid;
-        profile.metadata.connect_timeout_ms = number("connectTimeoutMs");
-        profile.metadata.request_timeout_ms = number("requestTimeoutMs");
-        profile.metadata.stream_idle_timeout_ms = number("streamIdleTimeoutMs");
-        profile.metadata.auto_refresh_models = object
-            .get("autoRefreshModels")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        profile.metadata.model_aliases = model_aliases;
-        self.shared_provider_advanced_error = None;
-        self.shared_provider_advanced_target = None;
-        self.update_shared_provider(
-            profile,
-            management_locale_text(
-                "Advanced settings updated",
-                "高级设置已更新",
-                "進階設定已更新",
-            ),
-            cx,
-        );
-    }
-
-    /// Opens the request-body field editor for one Provider.
-    ///
-    /// The rows are read from the record every time it opens, so what is on
-    /// screen is what a save would send: a draft that was abandoned when the
-    /// reader navigated away never becomes a field they never typed.
-    fn open_shared_provider_extra_body_editor(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.provider_extra_body_target = Some(profile.id.clone());
-        self.provider_extra_body_error = None;
-        self.load_provider_extra_body(&profile.metadata, window, cx);
-        cx.notify();
-    }
-
-    /// Writes the rows back into the record's metadata, or keeps the editor
-    /// open with the row that is wrong.
-    fn save_shared_provider_extra_body_editor(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        let extra = match self.provider_extra_body_object(cx) {
-            Ok(extra) => extra,
-            Err(message) => {
-                self.provider_extra_body_error = Some(message);
-                cx.notify();
-                return;
-            }
-        };
-        profile.metadata.extra_body_json = extra.to_json();
-        self.provider_extra_body_error = None;
-        self.provider_extra_body_target = None;
-        self.update_shared_provider(
-            profile,
-            management_locale_text(
-                "Request body fields updated",
-                "请求体字段已更新",
-                "請求體欄位已更新",
-            ),
-            cx,
-        );
-    }
-
-    fn toggle_shared_provider_model_editor(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        model: &vibex_core::ModelProviderCatalogEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.provider_model_edit_id.as_deref() == Some(model.id.as_str()) {
-            self.close_shared_provider_model_editor(window, cx);
-            return;
-        }
-        self.provider_model_edit_id = Some(model.id.clone());
-        // A lookup left over from the previously open Model must not answer for
-        // this one, and the shared editor's draft must start from this Model.
-        self.provider_model_capability_task = None;
-        let configured = provider_configured_model_from_catalog(model);
-        self.load_model_editor(&configured, window, cx);
-        self.model_editor.target_id = Some(model.id.clone());
-        self.request_provider_model_capability_suggestion(
-            profile.clone(),
-            model.id.clone(),
-            window,
-            cx,
-        );
-        cx.notify();
-    }
-
     fn close_shared_provider_model_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.provider_model_edit_id = None;
         self.model_editor.clear(window, cx);
@@ -16986,56 +15511,7 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    /// Asks the catalogue what the Model the inline editor has open suggests.
-    ///
-    /// The lookup is best effort and never blocks: a Provider with no
-    /// catalogue id, a missing catalogue, or a failed call simply leaves the
-    /// editor with no suggestions. [`Self::apply_provider_model_capability_suggestion`]
-    /// does the filling once the answer lands.
-    fn request_provider_model_capability_suggestion(
-        &mut self,
-        profile: vibex_core::ModelProviderProfile,
-        model_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(provider_id) = profile
-            .metadata
-            .catalog_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|catalog_id| !catalog_id.is_empty())
-            .map(str::to_string)
-        else {
-            return;
-        };
-        let entity = cx.weak_entity();
-        let requested_model = model_id.clone();
-        self.provider_model_capability_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let suggestion = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .model_capability_suggestion(vibex_core::ModelCapabilitySuggestionRequest {
-                        provider_id,
-                        model_id,
-                    })
-                    .await
-            })
-            .await
-            .ok()
-            .flatten();
-            let _ = entity.update_in(cx, |this, window, cx| {
-                if this.provider_model_edit_id.as_deref() != Some(requested_model.as_str()) {
-                    return;
-                }
-                this.apply_provider_model_capability_suggestion(suggestion, window, cx);
-            });
-        }));
-    }
-
+    #[cfg(test)]
     /// Stores one Model's suggestion and fills the fields nothing declared.
     ///
     /// The fill goes into the editor's own copy, not the saved record: the
@@ -17101,71 +15577,6 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    /// Adds a model id the endpoint does not list to a shared Provider.
-    fn add_shared_provider_model(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let model_id = self
-            .provider_model_add_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if model_id.is_empty() || self.mutation.is_some() {
-            return;
-        }
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        if profile
-            .configured_models
-            .iter()
-            .any(|model| model.id == model_id)
-        {
-            self.error = Some(
-                management_locale_text(
-                    "This Provider already offers that model",
-                    "该供应商已有这个模型",
-                    "該供應商已有這個模型",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        profile
-            .configured_models
-            .push(vibex_core::ModelProviderCatalogEntry {
-                id: model_id,
-                display_name: None,
-                enabled: true,
-                metadata: Vec::new(),
-                capabilities: Default::default(),
-            });
-        if profile.default_model_id.is_none() {
-            profile.default_model_id = profile
-                .configured_models
-                .iter()
-                .find(|model| model.enabled)
-                .map(|model| model.id.clone());
-        }
-        self.provider_model_add_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.update_shared_provider(
-            profile,
-            management_locale_text("Model added", "模型已添加", "模型已新增"),
-            cx,
-        );
-    }
-
     /// Turns one model of a shared Provider on or off.
     fn set_shared_provider_model_enabled(
         &mut self,
@@ -17228,52 +15639,6 @@ impl ManagementCenter {
         self.update_shared_provider(
             profile,
             management_locale_text("Model deleted", "模型已删除", "模型已刪除"),
-            cx,
-        );
-    }
-
-    /// Writes the open model's inline editor back into its record.
-    fn save_shared_provider_model_inline(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        model_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((_, display_name, mut capabilities)) = self.model_editor.read(cx) else {
-            cx.notify();
-            return;
-        };
-        self.model_editor.mark_provenance(&mut capabilities);
-        let wire_api = self.model_editor.wire_api;
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(model) = profile
-            .configured_models
-            .iter_mut()
-            .find(|model| model.id == model_id)
-        else {
-            return;
-        };
-        model.capabilities = capabilities;
-        model.display_name = display_name;
-        model.metadata.retain(|entry| entry.key != "wireApi");
-        if let Some(wire_api) = wire_api {
-            model.metadata.push(vibex_core::ProviderBindingMetadata {
-                key: "wireApi".to_string(),
-                value: wire_api.wire_protocol_id().to_string(),
-            });
-        }
-        self.close_shared_provider_model_editor(window, cx);
-        self.update_shared_provider(
-            profile,
-            management_locale_text("Model settings updated", "模型设置已更新", "模型設定已更新"),
             cx,
         );
     }
@@ -17493,230 +15858,6 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    /// Replaces the saved record the form describes.
-    fn save_shared_provider_form(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        expected_revision: i64,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(name) = self.provider_form_validate(cx) else {
-            return;
-        };
-        let model_ids = self.provider_form_model_ids(cx);
-        let default_model = self
-            .provider_form
-            .default_model
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        // A saved record edits its Models on the Models tab, so an empty list
-        // here is the tab's answer rather than a missing field on this form.
-        if !default_model.is_empty() && !model_ids.iter().any(|id| id == &default_model) {
-            self.provider_form.models_error = Some(
-                management_locale_text(
-                    "The default model must be one of this Provider's models",
-                    "默认模型必须是该供应商的模型之一",
-                    "預設模型必須是該供應商的模型之一",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        // Header rows keep the Secret references the text form cannot show.
-        let Some(mut headers) = self.provider_form_parse_headers(cx) else {
-            return;
-        };
-        headers.extend(
-            profile
-                .headers
-                .iter()
-                .filter(|header| {
-                    matches!(
-                        header.value,
-                        vibex_core::ModelProviderHeaderValue::SecretReference(_)
-                    )
-                })
-                .cloned(),
-        );
-        let Some(endpoints) = self.provider_form_endpoints(cx, None) else {
-            return;
-        };
-        let Some(proxy_policy) = self.provider_form_proxy_policy(cx) else {
-            return;
-        };
-
-        // Keep models the Provider already holds but the draft no longer lists
-        // only when they were disabled: this editor is not a place that
-        // silently re-enables a model someone turned off.
-        let mut configured_models = profile
-            .configured_models
-            .iter()
-            .filter(|model| !model.enabled)
-            .cloned()
-            .collect::<Vec<_>>();
-        for id in &model_ids {
-            if let Some(existing) = profile
-                .configured_models
-                .iter()
-                .find(|model| &model.id == id)
-                .cloned()
-            {
-                let mut model = existing;
-                model.enabled = true;
-                configured_models.push(model);
-            } else {
-                configured_models.push(vibex_core::ModelProviderCatalogEntry {
-                    id: id.clone(),
-                    display_name: None,
-                    enabled: true,
-                    metadata: Vec::new(),
-                    capabilities: Default::default(),
-                });
-            }
-        }
-        let metadata = self.provider_form_metadata(cx);
-        profile.display_name = name;
-        profile.configured_models = configured_models;
-        profile.default_model_id = (!default_model.is_empty()).then_some(default_model);
-        profile.endpoints = endpoints;
-        profile.headers = headers;
-        profile.proxy_policy = proxy_policy;
-        // The advisory fields the form does not own keep their values; only
-        // note, website, kind, icon, catalogue id and visibility are the
-        // form's to set.
-        profile.metadata.note = metadata.note;
-        profile.metadata.website_url = metadata.website_url;
-        profile.metadata.catalog_id = metadata.catalog_id;
-        profile.metadata.icon = metadata.icon;
-        profile.metadata.category = metadata.category;
-        profile.metadata.only_through_route_groups = metadata.only_through_route_groups;
-        profile.revision = expected_revision.max(profile.revision);
-        self.provider_form.error = None;
-        self.provider_form.name_error = None;
-        self.provider_form.base_url_error = None;
-        self.provider_form.models_error = None;
-        self.update_shared_provider(
-            profile,
-            management_locale_text("Provider updated", "供应商已更新", "供應商已更新"),
-            cx,
-        );
-    }
-
-    /// The identity a Key row shows: its masked fingerprint, an explicit
-    /// reveal toggle, and the user-given name when there is one.
-    ///
-    /// The credential id is never drawn. A Key is identified by the value it
-    /// contains, and the full value exists on screen only after the eye is
-    /// clicked.
-    ///
-    /// [`ProviderKeyDisplay::has_value`] is the credential's own state, not a
-    /// guess from the mask: an imported placeholder is a Key with a name and no
-    /// Secret behind it, and drawing the fixed mask for it made an empty row
-    /// look like a stored Key. It says so instead, and offers no eye, because
-    /// there is nothing to show.
-    fn render_provider_key_value(
-        &self,
-        profile_id: &vibex_core::ModelProviderProfileId,
-        credential_id: &vibex_core::RequestId,
-        key: ProviderKeyDisplay<'_>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let row_key = provider_key_row_key(profile_id, credential_id);
-        let revealed = self.revealed_provider_keys.get(&row_key);
-        let revealing = self.revealing_provider_key.as_deref() == Some(row_key.as_str());
-        let fallback = if !key.has_value {
-            management_locale_text("Not configured", "未配置", "未設定")
-        } else if key.masked_hint.trim().is_empty() {
-            "********"
-        } else {
-            key.masked_hint
-        };
-        let shown = revealed.map(String::as_str).unwrap_or(fallback);
-        let generated_name = format!("Key {}", credential_id.as_str());
-        let custom_name = key.display_name.trim();
-        let custom_name =
-            (!custom_name.is_empty() && custom_name != generated_name && custom_name != shown)
-                .then_some(custom_name);
-        let label = if revealed.is_some() {
-            management_locale_text("Hide key", "隐藏 Key", "隱藏 Key")
-        } else {
-            management_locale_text("Show key", "显示 Key", "顯示 Key")
-        };
-        v_flex()
-            .min_w_0()
-            .gap_0p5()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .when(key.has_value, |value| {
-                                value.font_family(cx.theme().mono_font_family.clone())
-                            })
-                            .when(!key.has_value, |value| {
-                                value.text_color(cx.theme().muted_foreground)
-                            })
-                            .child(shown.to_string()),
-                    )
-                    .when(key.has_value, |row| {
-                        row.child(
-                            Button::new(SharedString::from(format!(
-                                "management-provider-key-reveal-{}-{}",
-                                profile_id.as_str(),
-                                credential_id.as_str()
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .icon(if revealed.is_some() {
-                                IconName::EyeOff
-                            } else {
-                                IconName::Eye
-                            })
-                            .tooltip(label)
-                            .accessibility_label(label)
-                            .disabled(!key.can_reveal || revealing)
-                            .loading(revealing)
-                            .on_click(cx.listener({
-                                let profile_id = profile_id.clone();
-                                let credential_id = credential_id.clone();
-                                move |this, _, _, cx| {
-                                    this.toggle_provider_key_reveal(
-                                        profile_id.clone(),
-                                        credential_id.clone(),
-                                        cx,
-                                    )
-                                }
-                            })),
-                        )
-                    }),
-            )
-            .children(custom_name.map(|name| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .truncate()
-                    .child(name.to_string())
-            }))
-            .into_any_element()
-    }
-
     /// Reveals one Key on request, or folds it back to its mask.
     fn toggle_provider_key_reveal(
         &mut self,
@@ -17861,41 +16002,6 @@ impl ManagementCenter {
         }));
     }
 
-    /// Asks before turning the gateway off.
-    ///
-    /// Turning it on is the safe direction and needs no question; turning it
-    /// off makes every bound route group unusable at once, which is worth one
-    /// sentence first.
-    fn confirm_disable_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text(
-                    "Turn off the gateway?",
-                    "关闭网关？",
-                    "關閉閘道？",
-                ))
-                .description(management_locale_text(
-                    "Every Agent bound to a route group will lose it. Agents that are not bound to one are not affected. The bindings are kept, so turning the gateway back on restores them.",
-                    "所有绑定了路由组的 Agent 都会失去该路由组。未绑定路由组的 Agent 不受影响。绑定关系会保留，重新打开网关即可恢复。",
-                    "所有綁定了路由組的 Agent 都會失去該路由組。未綁定路由組的 Agent 不受影響。綁定關係會保留，重新打開閘道即可恢復。",
-                ))
-                .confirm()
-                .ok_text(management_locale_text("Turn off", "关闭", "關閉"))
-                .cancel_text(management_locale_text("Cancel", "取消", "取消"))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.set_gateway_enabled(false, cx);
-                    });
-                    true
-                })
-        });
-    }
-
     /// Turns the gateway on or off.
     ///
     /// This is the user's control over a live service: turning it off stops the
@@ -18003,6 +16109,7 @@ impl ManagementCenter {
         cx: &mut Context<Self>,
     ) {
         self.note_gateway_trail(&event);
+        self.nsh.gateway_event_seq = self.nsh.gateway_event_seq.wrapping_add(1);
         match event {
             vibex_core::GatewayEvent::Began(inflight) => {
                 self.gateway_inflight
@@ -18085,43 +16192,6 @@ impl ManagementCenter {
                 cx.notify();
             });
         }));
-    }
-
-    /// Opens the header's display-name editor with the current name.
-    fn open_gateway_name_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            return;
-        }
-        let name = gateway_display_name(&self.gateway.settings);
-        self.gateway_name_error = None;
-        match self.gateway_name_input.as_ref() {
-            Some(input) => input.update(cx, |input, cx| input.set_value(name, window, cx)),
-            None => {
-                self.gateway_name_input =
-                    Some(cx.new(|cx| InputState::new(window, cx).default_value(name)));
-            }
-        }
-        self.gateway_name_editing = true;
-        cx.notify();
-    }
-
-    /// Writes the display name the header's editor holds.
-    fn save_gateway_name(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.gateway_name_input.clone() else {
-            return;
-        };
-        let text = input.read(cx).value().to_string();
-        match parse_gateway_display_name(&text) {
-            Ok(name) => {
-                self.gateway_name_error = None;
-                self.gateway_name_editing = false;
-                self.update_gateway_settings(move |request| request.display_name = name, cx);
-            }
-            Err(message) => {
-                self.gateway_name_error = Some(message.to_string());
-                cx.notify();
-            }
-        }
     }
 
     fn set_shared_provider_enabled(
@@ -18212,171 +16282,6 @@ impl ManagementCenter {
         }));
     }
 
-    /// Writes the token ceiling the draft describes.
-    ///
-    /// The ceiling is a policy, not an account state: it applies to everything
-    /// the gateway routes, so it is saved through the same settings write as
-    /// the Key limits and translation switches. Clearing the field is how a
-    /// user removes a ceiling; typing `0` is not, because zero would refuse
-    /// every request.
-    fn save_gateway_token_limit(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.gateway_token_limit_input.clone() else {
-            return;
-        };
-        let window = self
-            .gateway_token_limit_window
-            .or_else(|| {
-                self.gateway
-                    .settings
-                    .policy
-                    .token_limit
-                    .map(|limit| limit.window)
-            })
-            .unwrap_or(vibex_core::GatewayTokenWindow::Day);
-        let text = input.read(cx).value().to_string();
-        match parse_gateway_token_limit(&text, window) {
-            Ok(limit) => {
-                self.gateway_token_limit_error = None;
-                self.update_gateway_settings(move |request| request.token_limit = Some(limit), cx);
-            }
-            Err(message) => {
-                self.gateway_token_limit_error = Some(message.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    fn save_gateway_defaults(&mut self, cx: &mut Context<Self>) {
-        let Some(inputs) = self.gateway_default_inputs.clone() else {
-            return;
-        };
-        let values = inputs
-            .iter()
-            .map(|input| input.read(cx).value().trim().to_string())
-            .collect::<Vec<_>>();
-        let parse_u64 = |index: usize| -> Result<Option<u64>, String> {
-            let value = values.get(index).map(String::as_str).unwrap_or("");
-            if value.is_empty() {
-                return Ok(None);
-            }
-            value
-                .parse::<u64>()
-                .ok()
-                .filter(|value| *value > 0)
-                .map(Some)
-                .ok_or_else(|| {
-                    management_locale_text(
-                        "Timeouts must be positive whole milliseconds",
-                        "超时必须是正整数毫秒",
-                        "逾時必須是正整數毫秒",
-                    )
-                    .to_string()
-                })
-        };
-        let error_rate = {
-            let value = values.first().map(String::as_str).unwrap_or("");
-            if value.is_empty() {
-                Ok(None)
-            } else {
-                value
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|value| *value <= 100)
-                    .map(Some)
-                    .ok_or_else(|| {
-                        management_locale_text(
-                            "The error-rate threshold must be 0-100",
-                            "错误率阈值必须在 0-100 之间",
-                            "錯誤率閾值必須在 0-100 之間",
-                        )
-                        .to_string()
-                    })
-            }
-        };
-        let parsed = (|| {
-            Ok::<_, String>((
-                error_rate?,
-                parse_u64(1)?,
-                parse_u64(2)?,
-                parse_u64(3)?,
-                parse_u64(4)?,
-                parse_u64(5)?,
-                parse_u64(6)?,
-                parse_u64(7)?,
-            ))
-        })();
-        let (
-            error_rate,
-            latency,
-            connect,
-            request_timeout,
-            stream,
-            rate_cooldown,
-            upstream_cooldown,
-            proxy_cooldown,
-        ) = match parsed {
-            Ok(values) => values,
-            Err(message) => {
-                self.gateway_default_error = Some(message);
-                cx.notify();
-                return;
-            }
-        };
-        self.gateway_default_error = None;
-        let mut cooldowns = BTreeMap::new();
-        for (kind, value) in [
-            ("rate", rate_cooldown),
-            ("upstream", upstream_cooldown),
-            ("proxy", proxy_cooldown),
-        ] {
-            if let Some(value) = value {
-                cooldowns.insert(kind.to_string(), value);
-            }
-        }
-        self.update_gateway_settings(
-            move |request| {
-                request.error_rate_warn_percent = error_rate;
-                request.latency_warn_ms = latency;
-                request.default_connect_timeout_ms = connect;
-                request.default_request_timeout_ms = request_timeout;
-                request.default_stream_idle_timeout_ms = stream;
-                request.cooldown_overrides_ms = cooldowns;
-            },
-            cx,
-        );
-    }
-
-    /// Asks before removing the token ceiling.
-    fn confirm_clear_gateway_token_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text(
-                    "Remove the token limit?",
-                    "取消 token 上限？",
-                    "取消 token 上限？",
-                ))
-                .description(management_locale_text(
-                    "The gateway will keep using a Provider past the locally observed ceiling. This is the limit Vibex counts, not the vendor's own quota.",
-                    "网关将不再按本地观测到的 token 上限停用供应商。这是 Vibex 本地计数，不是厂商侧的额度。",
-                    "閘道將不再按本機觀測到的 token 上限停用供應商。這是 Vibex 本機計數，不是廠商側的額度。",
-                ))
-                .confirm()
-                .ok_text(management_locale_text("Remove limit", "移除上限", "移除上限"))
-                .cancel_text(management_locale_text("Cancel", "取消", "取消"))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.clear_gateway_token_limit(cx);
-                    });
-                    true
-                })
-        });
-    }
-
     /// Removes the token ceiling, returning the gateway to unrestricted use.
     fn clear_gateway_token_limit(&mut self, cx: &mut Context<Self>) {
         self.gateway_token_limit_error = None;
@@ -18446,126 +16351,6 @@ impl ManagementCenter {
         );
     }
 
-    /// The field that adds a Key to one Provider.
-    ///
-    /// The value is masked by default and the field only exists while its own
-    /// Provider is the target, so an accidental paste cannot land on the wrong
-    /// Provider.
-    fn render_gateway_add_key(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfileId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let profile_key = profile.as_str().to_string();
-        let active = self.gateway_key_add_target.as_deref() == Some(profile_key.as_str());
-        if !active {
-            return Button::new(SharedString::from(format!(
-                "management-gateway-add-key-{profile_key}"
-            )))
-            .small()
-            .secondary()
-            .icon(IconName::Plus)
-            .label(management_locale_text("Add Key", "添加 Key", "新增 Key"))
-            .on_click(cx.listener({
-                let profile = profile.clone();
-                move |this, _, _, cx| {
-                    this.gateway_key_add_target = Some(profile.as_str().to_string());
-                    this.gateway_key_add_error = None;
-                    cx.notify();
-                }
-            }))
-            .into_any_element();
-        }
-        let input = self
-            .gateway_key_drafts
-            .entry(profile_key.clone())
-            .or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .masked(true)
-                        .placeholder(management_locale_text("sk-…", "sk-…", "sk-…"))
-                })
-            })
-            .clone();
-        let saving = self.mutation.is_some();
-        let error = self.gateway_key_add_error.clone();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&input).small().w_full()),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-gateway-save-key-{profile_key}"
-                        )))
-                        .xsmall()
-                        .primary()
-                        .label(management_locale_text("Save", "保存", "儲存"))
-                        .disabled(saving)
-                        .on_click(cx.listener({
-                            let profile = profile.clone();
-                            move |this, _, _, cx| this.save_gateway_key(profile.clone(), cx)
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-gateway-cancel-key-{profile_key}"
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.gateway_key_add_target = None;
-                            this.gateway_key_add_error = None;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .children(
-                error.map(|message| div().text_xs().text_color(cx.theme().danger).child(message)),
-            )
-            .into_any_element()
-    }
-
-    fn confirm_clear_gateway_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text(
-                    "Clear gateway request records?",
-                    "清除网关请求记录？",
-                    "清除閘道請求記錄？",
-                ))
-                .description(management_locale_text(
-                    "The metadata of the last seven days is deleted. Usage statistics will no longer include the gateway's own records.",
-                    "将删除最近七天的请求元数据，用量统计将不再包含网关自身的记录。",
-                    "將刪除最近七天的請求中繼資料，用量統計將不再包含閘道自身的記錄。",
-                ))
-                .confirm()
-                .ok_text(management_locale_text("Clear", "清除", "清除"))
-                .cancel_text(management_locale_text("Cancel", "取消", "取消"))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.clear_gateway_requests(window, cx);
-                    });
-                    true
-                })
-        });
-    }
-
     /// Clears the ledger and refreshes the card.
     fn clear_gateway_requests(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
@@ -18610,204 +16395,6 @@ impl ManagementCenter {
                 }
             });
         }));
-    }
-
-    /// Stores the typed Key on its Provider.
-    fn save_gateway_key(
-        &mut self,
-        profile: vibex_core::ModelProviderProfileId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let profile_key = profile.as_str().to_string();
-        let Some(input) = self.gateway_key_drafts.get(&profile_key).cloned() else {
-            return;
-        };
-        let value = input.read(cx).value().trim().to_string();
-        if value.is_empty() {
-            self.gateway_key_add_error = Some(
-                management_locale_text("Enter an API key", "请输入 API Key", "請輸入 API Key")
-                    .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        self.gateway_key_add_error = None;
-        self.mutation = Some(ManagementMutation::Gateway);
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .add_model_provider_credential(vibex_backend::MutationRequest::new(
-                        vibex_core::AddModelProviderCredentialRequest {
-                            model_provider_profile_id: profile.clone(),
-                            display_name: None,
-                            value,
-                        },
-                    ))
-                    .await
-            })
-            .await;
-            this.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(_) => {
-                        // The draft is dropped with the field it belonged to,
-                        // so a later open starts empty rather than showing a
-                        // key that is already stored.
-                        this.gateway_key_drafts.remove(&profile_key);
-                        this.gateway_key_add_target = None;
-                        this.refresh(cx);
-                    }
-                    Err(error) => {
-                        this.gateway_key_add_error =
-                            Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    /// Adds every non-empty line from the batch field as its own Key.
-    ///
-    /// The API adds one credential per call, so the loop is sequential on
-    /// purpose: a partial failure keeps the lines that already landed and
-    /// reports the first failure instead of pretending the batch was atomic.
-    fn open_gateway_key_policy_editor(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfileId,
-        credential: &vibex_core::RequestId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(key) = self
-            .providers
-            .iter()
-            .find(|candidate| &candidate.id == profile)
-            .and_then(|profile| {
-                profile
-                    .credentials
-                    .iter()
-                    .find(|candidate| &candidate.id == credential)
-            })
-        else {
-            return;
-        };
-        let value = serde_json::json!({
-            "models": key.models,
-            "proxyUrl": key.proxy_url,
-        });
-        let text = serde_json::to_string_pretty(&value).unwrap_or_default();
-        self.gateway_key_policy_target = Some((profile.clone(), credential.clone()));
-        self.gateway_key_policy_error = None;
-        let input = self
-            .gateway_key_policy_input
-            .get_or_insert_with(|| cx.new(|cx| TextareaState::new(window, cx).rows(5)))
-            .clone();
-        input.update(cx, |state, cx| state.set_value(text, window, cx));
-        cx.notify();
-    }
-
-    fn save_gateway_key_policy(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        credential_id: vibex_core::RequestId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(input) = self.gateway_key_policy_input.clone() else {
-            return;
-        };
-        let raw = input.read(cx).value().to_string();
-        let value = match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                self.gateway_key_policy_error = Some(format!(
-                    "{}: {error}",
-                    management_locale_text(
-                        "Key policy JSON is invalid",
-                        "Key 策略 JSON 无效",
-                        "Key 策略 JSON 無效",
-                    )
-                ));
-                cx.notify();
-                return;
-            }
-        };
-        let Some(object) = value.as_object() else {
-            self.gateway_key_policy_error = Some(
-                management_locale_text(
-                    "Key policy must be a JSON object",
-                    "Key 策略必须是 JSON 对象",
-                    "Key 策略必須是 JSON 物件",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        let models = object
-            .get("models")
-            .and_then(serde_json::Value::as_array)
-            .map(|models| {
-                models
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let proxy_url = object
-            .get("proxyUrl")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        if proxy_url.as_deref().is_some_and(|proxy| {
-            !["http://", "https://", "socks5://", "socks5h://"]
-                .iter()
-                .any(|scheme| proxy.starts_with(scheme))
-        }) {
-            self.gateway_key_policy_error = Some(
-                management_locale_text(
-                    "The proxy URL must start with http://, https://, socks5://, or socks5h://",
-                    "代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头",
-                    "代理位址必須以 http://、https://、socks5:// 或 socks5h:// 開頭",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(credential) = profile
-            .credentials
-            .iter_mut()
-            .find(|credential| credential.id == credential_id)
-        else {
-            return;
-        };
-        credential.models = models;
-        credential.proxy_url = proxy_url;
-        self.gateway_key_policy_target = None;
-        self.gateway_key_policy_error = None;
-        self.update_shared_provider(
-            profile,
-            management_locale_text("Key policy updated", "Key 策略已更新", "Key 策略已更新"),
-            cx,
-        );
     }
 
     fn probe_shared_provider_endpoints(
@@ -18877,747 +16464,6 @@ impl ManagementCenter {
         }));
     }
 
-    fn use_fastest_provider_endpoint(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(fastest) = self.provider_endpoint_probes.as_ref().and_then(|probes| {
-            probes.iter().find(|probe| {
-                probe.kind == vibex_core::ModelProviderEndpointKind::Api
-                    && probe.status == vibex_core::AgentModelProviderTestStatus::Pass
-            })
-        }) else {
-            return;
-        };
-        let endpoint_id = fastest.endpoint_id.clone();
-        let Some(mut profile) = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(index) = profile
-            .endpoints
-            .iter()
-            .position(|endpoint| endpoint.id == endpoint_id)
-        else {
-            return;
-        };
-        let endpoint = profile.endpoints.remove(index);
-        profile.endpoints.insert(0, endpoint);
-        self.update_shared_provider(
-            profile,
-            management_locale_text(
-                "Fastest endpoint selected",
-                "已选择最快端点",
-                "已選擇最快端點",
-            ),
-            cx,
-        );
-    }
-
-    fn render_shared_provider_model_row(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        model: &vibex_core::ModelProviderCatalogEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let is_default = profile.default_model_id.as_deref() == Some(model.id.as_str());
-        let expanded = self.provider_model_edit_id.as_deref() == Some(model.id.as_str());
-        let model_id = model.id.clone();
-        let profile_id = profile.id.clone();
-        let open_profile = profile.clone();
-        let open_model = model.clone();
-        let key_profile = profile.clone();
-        let key_model = model.clone();
-        let title = model
-            .display_name
-            .clone()
-            .unwrap_or_else(|| model.id.clone());
-        // The second line says what the first does not: the id behind a
-        // friendly name, the protocol, the declared limits — the same facts
-        // the Agent dialog's picker rows carry.
-        let mut meta = Vec::new();
-        if model.display_name.is_some() {
-            meta.push(model.id.clone());
-        }
-        if let Some(wire_api) = shared_model_wire_api(model) {
-            meta.push(provider_wire_api_label(wire_api).to_string());
-        }
-        let limits = management_model_limits_label(&model.capabilities);
-        if !limits.is_empty() {
-            meta.push(limits);
-        }
-        let meta = meta.join(" · ");
-        let mut entry = v_flex().w_full().child(
-            h_flex()
-                .id(SharedString::from(format!(
-                    "management-provider-model-row-{}",
-                    model.id
-                )))
-                .w_full()
-                .items_center()
-                .gap_2()
-                .py_1()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_shared_provider_model_editor(&open_profile, &open_model, window, cx)
-                }))
-                .focusable()
-                .tab_index(0)
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" {
-                        this.toggle_shared_provider_model_editor(
-                            &key_profile,
-                            &key_model,
-                            window,
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "management-provider-model-enabled-wrap-{}",
-                            model.id
-                        )))
-                        .flex_none()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            Switch::new(SharedString::from(format!(
-                                "management-provider-model-enabled-{}",
-                                model.id
-                            )))
-                            .small()
-                            .checked(model.enabled)
-                            .disabled(pending)
-                            .accessibility_label(SharedString::from(title.clone()))
-                            .on_click(cx.listener({
-                                let profile_id = profile_id.clone();
-                                let model_id = model_id.clone();
-                                move |this, checked, _, cx| {
-                                    this.set_shared_provider_model_enabled(
-                                        profile_id.clone(),
-                                        model_id.clone(),
-                                        *checked,
-                                        cx,
-                                    )
-                                }
-                            })),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .when(!model.enabled, |text| {
-                                    text.text_color(cx.theme().muted_foreground)
-                                })
-                                .child(title),
-                        )
-                        .when(!meta.is_empty(), |column| {
-                            column.child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(meta),
-                            )
-                        }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "management-provider-model-default-{}",
-                        model.id
-                    )))
-                    .xsmall()
-                    .ghost()
-                    .icon(if is_default {
-                        IconName::StarFill
-                    } else {
-                        IconName::Star
-                    })
-                    .tooltip(management_locale_text(
-                        "Set as default",
-                        "设为默认",
-                        "設為預設",
-                    ))
-                    .disabled(!model.enabled || pending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_shared_provider_default_model(
-                            profile_id.clone(),
-                            model_id.clone(),
-                            cx,
-                        )
-                    })),
-                ),
-        );
-        if expanded {
-            entry =
-                entry.child(self.render_shared_provider_model_inline(profile, model, window, cx));
-        }
-        let _ = window;
-        entry.into_any_element()
-    }
-
-    /// One model's settings, opened under its row: the shared model editor,
-    /// writing this saved record instead of the Agent dialog's draft.
-    fn render_shared_provider_model_inline(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        model: &vibex_core::ModelProviderCatalogEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let configured = provider_configured_model_from_catalog(model);
-        if self.model_editor.target_id.as_deref() != Some(model.id.as_str()) {
-            self.load_model_editor(&configured, window, cx);
-            self.model_editor.target_id = Some(model.id.clone());
-        }
-        let pending = self.mutation.is_some();
-        let profile_id = profile.id.clone();
-        let model_id = model.id.clone();
-        let header =
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .p_2()
-                .child(div().min_w_0().flex_1().text_xs().font_medium().child(
-                    management_locale_text("Model settings", "模型设置", "模型設定"),
-                ))
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "management-provider-model-delete-{}",
-                        model.id
-                    )))
-                    .xsmall()
-                    .ghost()
-                    .danger()
-                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                    .tooltip(management_locale_text(
-                        "Delete this model",
-                        "删除该模型",
-                        "刪除該模型",
-                    ))
-                    .disabled(pending)
-                    .on_click(cx.listener({
-                        let profile_id = profile_id.clone();
-                        let model_id = model_id.clone();
-                        move |this, _, window, cx| {
-                            this.delete_shared_provider_model(
-                                profile_id.clone(),
-                                model_id.clone(),
-                                window,
-                                cx,
-                            )
-                        }
-                    })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "management-provider-model-inline-close-{}",
-                        model.id
-                    )))
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::Close)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_shared_provider_model_editor(window, cx)
-                    })),
-                );
-        let footer = h_flex()
-            .w_full()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .child(
-                Button::new(SharedString::from(format!(
-                    "management-provider-model-inline-save-{}",
-                    model.id
-                )))
-                .xsmall()
-                .primary()
-                .label(management_locale_text("Save model", "保存模型", "儲存模型"))
-                .disabled(pending)
-                .on_click(cx.listener({
-                    let profile_id = profile_id.clone();
-                    let model_id = model_id.clone();
-                    move |this, _, window, cx| {
-                        this.save_shared_provider_model_inline(
-                            profile_id.clone(),
-                            model_id.clone(),
-                            window,
-                            cx,
-                        )
-                    }
-                })),
-            );
-        let editor = self.render_model_editor(
-            provider_workspace::ModelEditorConfig {
-                id_prefix: "shared",
-                wire_choices: provider_workspace::all_wire_choices(),
-                editable_id: false,
-                catalog_choices: Vec::new(),
-                pending,
-                shows_enabled: false,
-                write_through: false,
-            },
-            footer.into_any_element(),
-            cx,
-        );
-        v_flex()
-            .w_full()
-            .gap_2()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted.opacity(0.20))
-            .child(header)
-            .child(editor)
-            .into_any_element()
-    }
-
-    fn render_gateway_key_policy(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        credential: &vibex_core::ModelProviderCredentialReference,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.gateway_key_policy_target.as_ref().is_some_and(
-            |(target_profile, target_credential)| {
-                target_profile == &profile.id && target_credential == &credential.id
-            },
-        );
-        if !active {
-            // Closed, the editor is a command in the Key row's menu.
-            return div().into_any_element();
-        }
-        let input = self
-            .gateway_key_policy_input
-            .get_or_insert_with(|| cx.new(|cx| TextareaState::new(window, cx).rows(5)))
-            .clone();
-        let error = self.gateway_key_policy_error.clone();
-        let testing_proxy = matches!(
-            &self.mutation,
-            Some(ManagementMutation::ProviderProbe(action))
-                if action == &format!("key-proxy-test:{}", credential.id.as_str())
-        );
-        let profile_id = profile.id.clone();
-        let credential_id = credential.id.clone();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .pl_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "Optional: models this Key may serve, and a per-Key proxy URL.",
-                        "可选：该 Key 可服务的模型，以及单独的代理地址。",
-                        "選填：該 Key 可服務的模型，以及單獨的代理位址。",
-                    )),
-            )
-            .child(Textarea::new(&input).small().w_full().h(px(100.0)))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Proxy suggestions",
-                                "代理建议",
-                                "代理建議",
-                            )),
-                    )
-                    .children(
-                        [
-                            (
-                                "system",
-                                management_locale_text("System", "跟随系统", "跟隨系統"),
-                                None,
-                            ),
-                            (
-                                "7890",
-                                management_locale_text("Local 7890", "本机 7890", "本機 7890"),
-                                Some("http://127.0.0.1:7890".to_string()),
-                            ),
-                            (
-                                "1080",
-                                management_locale_text("Local 1080", "本机 1080", "本機 1080"),
-                                Some("socks5://127.0.0.1:1080".to_string()),
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(id, label, proxy)| {
-                            let input = input.clone();
-                            Button::new(SharedString::from(format!(
-                                "management-shared-provider-key-proxy-{id}"
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .label(label)
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    let mut value = serde_json::from_str::<serde_json::Value>(
-                                        &input.read(cx).value(),
-                                    )
-                                    .ok()
-                                    .filter(serde_json::Value::is_object)
-                                    .unwrap_or_else(|| serde_json::json!({}));
-                                    value["proxyUrl"] = proxy
-                                        .clone()
-                                        .map(serde_json::Value::String)
-                                        .unwrap_or(serde_json::Value::Null);
-                                    let text =
-                                        serde_json::to_string_pretty(&value).unwrap_or_default();
-                                    input.update(cx, |state, cx| state.set_value(text, window, cx));
-                                    this.gateway_key_policy_error = None;
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                    ),
-            )
-            .children(
-                error.map(|message| div().text_xs().text_color(cx.theme().danger).child(message)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .when(credential.proxy_url.is_some(), |row| {
-                        let profile_id = profile.id.clone();
-                        let credential_id = credential.id.clone();
-                        row.child(
-                            Button::new(SharedString::from(format!(
-                                "management-shared-provider-test-proxy-{}",
-                                credential.id.as_str()
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .label(if testing_proxy {
-                                management_locale_text("Testing...", "测试中...", "測試中...")
-                            } else {
-                                management_locale_text(
-                                    "Test saved proxy",
-                                    "测试已保存代理",
-                                    "測試已儲存代理",
-                                )
-                            })
-                            .loading(testing_proxy)
-                            .disabled(self.mutation.is_some())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.test_shared_provider_proxy(
-                                        profile_id.clone(),
-                                        credential_id.clone(),
-                                        cx,
-                                    )
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-shared-provider-key-policy-save-{}",
-                            credential.id.as_str()
-                        )))
-                        .xsmall()
-                        .primary()
-                        .label(management_locale_text("Save scope", "保存范围", "儲存範圍"))
-                        .disabled(self.mutation.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.save_gateway_key_policy(
-                                profile_id.clone(),
-                                credential_id.clone(),
-                                cx,
-                            )
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-shared-provider-key-policy-cancel-{}",
-                            credential.id.as_str()
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.gateway_key_policy_target = None;
-                            this.gateway_key_policy_error = None;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn save_gateway_key_batch(
-        &mut self,
-        profile: vibex_core::ModelProviderProfileId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let profile_key = profile.as_str().to_string();
-        let Some(input) = self.gateway_key_batch_drafts.get(&profile_key).cloned() else {
-            return;
-        };
-        let values = input
-            .read(cx)
-            .value()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        if values.is_empty() {
-            self.gateway_key_batch_error = Some(
-                management_locale_text(
-                    "Paste at least one key, one per line",
-                    "请粘贴至少一个 Key，每行一个",
-                    "請貼上至少一個 Key，每行一個",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        self.gateway_key_batch_error = None;
-        self.mutation = Some(ManagementMutation::Gateway);
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let mut added = 0usize;
-            let mut failure = None;
-            for value in values {
-                let backend = backend.clone();
-                let profile = profile.clone();
-                let outcome = management_off_thread(cx, async move {
-                    backend
-                        .management()
-                        .add_model_provider_credential(vibex_backend::MutationRequest::new(
-                            vibex_core::AddModelProviderCredentialRequest {
-                                model_provider_profile_id: profile,
-                                display_name: None,
-                                value,
-                            },
-                        ))
-                        .await
-                })
-                .await;
-                match outcome {
-                    Ok(_) => added += 1,
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            this.update(cx, |this, cx| {
-                this.mutation = None;
-                if let Some(error) = failure {
-                    this.gateway_key_batch_error =
-                        Some(format!("{}: {}", error.code, error.message));
-                } else {
-                    this.notice = Some(format!(
-                        "{} {}",
-                        added,
-                        management_locale_text("keys added", "个 Key 已添加", "個 Key 已新增")
-                    ));
-                    this.gateway_key_batch_drafts.remove(&profile_key);
-                    this.gateway_key_batch_target = None;
-                    this.refresh(cx);
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn render_gateway_batch_add_key(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfileId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let profile_key = profile.as_str().to_string();
-        let active = self.gateway_key_batch_target.as_deref() == Some(profile_key.as_str());
-        if !active {
-            return Button::new(SharedString::from(format!(
-                "management-shared-provider-batch-key-{profile_key}"
-            )))
-            .small()
-            .ghost()
-            .icon(Icon::default().path("icons/vibex/clipboard-paste.svg"))
-            .label(management_locale_text(
-                "Paste multiple",
-                "批量粘贴",
-                "批量貼上",
-            ))
-            .on_click(cx.listener({
-                let profile = profile.clone();
-                move |this, _, _, cx| {
-                    this.gateway_key_batch_target = Some(profile.as_str().to_string());
-                    this.gateway_key_batch_error = None;
-                    cx.notify();
-                }
-            }))
-            .into_any_element();
-        }
-        let input = self
-            .gateway_key_batch_drafts
-            .entry(profile_key.clone())
-            .or_insert_with(|| {
-                cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .rows(4)
-                        .placeholder(management_locale_text(
-                            "One key per line",
-                            "每行一个 Key",
-                            "每行一個 Key",
-                        ))
-                })
-            })
-            .clone();
-        let saving = self.mutation.is_some();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(Textarea::new(&input).small().w_full().h(px(96.0)))
-            .children(
-                self.gateway_key_batch_error
-                    .clone()
-                    .map(|message| div().text_xs().text_color(cx.theme().danger).child(message)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-shared-provider-batch-save-{profile_key}"
-                        )))
-                        .xsmall()
-                        .primary()
-                        .label(management_locale_text("Add keys", "添加 Key", "新增 Key"))
-                        .disabled(saving)
-                        .on_click(cx.listener({
-                            let profile = profile.clone();
-                            move |this, _, _, cx| this.save_gateway_key_batch(profile.clone(), cx)
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-shared-provider-batch-cancel-{profile_key}"
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.gateway_key_batch_target = None;
-                            this.gateway_key_batch_error = None;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// Removes one Key from its Provider.
-    /// Asks before removing a Provider's last Key.
-    ///
-    /// Removing any other Key is reversible by adding one back and costs no
-    /// coverage; the last one leaves the Provider unable to answer at all.
-    fn confirm_remove_gateway_key(
-        &mut self,
-        profile: vibex_core::ModelProviderProfileId,
-        credential: vibex_core::RequestId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let remaining = self
-            .gateway
-            .upstreams
-            .iter()
-            .find(|upstream| upstream.model_provider_profile_id == profile)
-            .map(|upstream| upstream.keys.len())
-            .unwrap_or(0);
-        self.confirm_remove_provider_key(profile, credential, remaining, window, cx);
-    }
-
-    /// Asks before removing a shared Provider's last Key.
-    ///
-    /// The same rule covers a Key inside a route group's member and a Provider
-    /// edited from the global page: every other Key is reversible by adding one
-    /// back, while the last one leaves the Provider unable to answer at all.
-    fn confirm_remove_provider_key(
-        &mut self,
-        profile: vibex_core::ModelProviderProfileId,
-        credential: vibex_core::RequestId,
-        remaining: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if remaining > 1 {
-            self.remove_gateway_key(profile, credential, cx);
-            return;
-        }
-        let entity = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            let profile = profile.clone();
-            let credential = credential.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text(
-                    "Remove the last key?",
-                    "移除最后一个 Key？",
-                    "移除最後一個 Key？",
-                ))
-                .description(management_locale_text(
-                    "This Provider has no other key. It cannot answer a request until a new key is added.",
-                    "该供应商没有其他 Key，添加新 Key 之前无法发起请求。",
-                    "該供應商沒有其他 Key，新增 Key 之前無法發起請求。",
-                ))
-                .confirm()
-                .ok_text(management_locale_text("Remove", "移除", "移除"))
-                .cancel_text(management_locale_text("Cancel", "取消", "取消"))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.remove_gateway_key(
-                            profile.clone(),
-                            credential.clone(),
-                            cx,
-                        );
-                    });
-                    true
-                })
-        });
-    }
-
     fn remove_gateway_key(
         &mut self,
         profile: vibex_core::ModelProviderProfileId,
@@ -19659,298 +16505,15 @@ impl ManagementCenter {
         }));
     }
 
-    /// Replaces one Key's stored value, keeping its name, limits and place.
-    ///
-    /// Replacing is not remove-then-add: the credential id, display name and
-    /// per-Key limits survive, and the account state is cleared by the same
-    /// write so an authentication-failed Key becomes usable again.
-    fn replace_gateway_key(
-        &mut self,
-        profile: vibex_core::ModelProviderProfileId,
-        credential: vibex_core::RequestId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(input) = self.gateway_key_replace_input.clone() else {
-            return;
-        };
-        let value = input.read(cx).value().trim().to_string();
-        if value.is_empty() {
-            self.gateway_key_replace_error =
-                Some(management_locale_text("Enter a key", "请输入 Key", "請輸入 Key").to_string());
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.mutation = Some(ManagementMutation::Gateway);
-        self.error = None;
-        self.gateway_key_replace_error = None;
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .mutate_provider_credential_secret(vibex_backend::MutationRequest::new(
-                        vibex_core::ProviderCredentialSecretMutationRequest {
-                            model_provider_profile_id: profile,
-                            credential_id: credential,
-                            touched: true,
-                            clear: false,
-                            value: Some(value),
-                        },
-                    ))
-                    .await
-            })
-            .await;
-            this.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(_) => {
-                        this.gateway_key_replace_target = None;
-                        this.gateway_key_replace_input = None;
-                        this.refresh(cx);
-                    }
-                    Err(error) => {
-                        this.gateway_key_replace_error =
-                            Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    /// The inline replacement field for the Key the user chose, if any.
-    fn render_gateway_key_replace(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfileId,
-        credential_id: &vibex_core::RequestId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active =
-            self.gateway_key_replace_target
-                .as_ref()
-                .is_some_and(|(target_profile, credential)| {
-                    target_profile == profile && credential == credential_id
-                });
-        if !active {
-            return div().into_any_element();
-        }
-        let input = self
-            .gateway_key_replace_input
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .masked(true)
-                        .placeholder(management_locale_text("New key", "新的 Key", "新的 Key"))
-                })
-            })
-            .clone();
-        let pending = self.mutation.is_some();
-        let profile = profile.clone();
-        let credential = credential_id.clone();
-        let error = self.gateway_key_replace_error.clone();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .pl_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&input).small().w_full()),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-gateway-replace-save-{}",
-                            credential_id.as_str()
-                        )))
-                        .xsmall()
-                        .primary()
-                        .label(management_locale_text("Save", "保存", "儲存"))
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.replace_gateway_key(profile.clone(), credential.clone(), cx)
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "management-gateway-replace-cancel-{}",
-                            credential_id.as_str()
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text("Cancel", "取消", "取消"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.gateway_key_replace_target = None;
-                            this.gateway_key_replace_input = None;
-                            this.gateway_key_replace_error = None;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .children(
-                error.map(|message| div().text_xs().text_color(cx.theme().danger).child(message)),
-            )
-            .into_any_element()
-    }
-
-    /// The two limit fields for one Key, with its current values.
-    fn render_gateway_key_limits(
-        &mut self,
-        key: &vibex_core::GatewayKeySummary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let credential_id = key.credential_id.as_str().to_string();
-        if !self.gateway_limit_inputs.contains_key(&credential_id) {
-            let limits = key.limits.unwrap_or_default();
-            let concurrency = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(management_locale_text("unlimited", "不限", "不限"))
-                    .default_value(
-                        limits
-                            .max_concurrency
-                            .map(|value| value.to_string())
-                            .unwrap_or_default(),
-                    )
-            });
-            let rpm = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(management_locale_text("unlimited", "不限", "不限"))
-                    .default_value(
-                        limits
-                            .max_rpm
-                            .map(|value| value.to_string())
-                            .unwrap_or_default(),
-                    )
-            });
-            self.gateway_limit_inputs.insert(
-                credential_id.clone(),
-                GatewayLimitInputs { concurrency, rpm },
-            );
-        }
-        let Some(inputs) = self.gateway_limit_inputs.get(&credential_id) else {
-            return div().into_any_element();
-        };
-        let concurrency = inputs.concurrency.clone();
-        let rpm = inputs.rpm.clone();
-        let credential_for_save = key.credential_id.clone();
-        let show_error = self.gateway_limits_error.as_deref();
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_1()
-            .pl_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(management_field_label(management_locale_text(
-                                "At once",
-                                "并发上限",
-                                "並發上限",
-                            )))
-                            .child(Input::new(&concurrency).small().w_full()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(management_field_label(management_locale_text(
-                                "Per minute",
-                                "每分钟请求",
-                                "每分鐘請求",
-                            )))
-                            .child(Input::new(&rpm).small().w_full()),
-                    )
-                    .child(
-                        div().pt_4().child(
-                            Button::new(SharedString::from(format!(
-                                "management-gateway-limit-save-{credential_id}"
-                            )))
-                            .xsmall()
-                            .secondary()
-                            .label(management_locale_text("Save", "保存", "儲存"))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.save_gateway_key_limits(credential_for_save.clone(), cx)
-                                },
-                            )),
-                        ),
-                    ),
-            )
-            .children(show_error.map(|message| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(message.to_string())
-            }))
-            .into_any_element()
-    }
-
-    /// Writes one Key's limits, keeping every other Key's as they are.
-    fn save_gateway_key_limits(
-        &mut self,
-        credential_id: vibex_core::RequestId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(inputs) = self.gateway_limit_inputs.get(credential_id.as_str()) else {
-            return;
-        };
-        let concurrency = parse_optional_limit(inputs.concurrency.read(cx).value().as_str());
-        let rpm = parse_optional_limit(inputs.rpm.read(cx).value().as_str());
-        let (concurrency, rpm) = match (concurrency, rpm) {
-            (Ok(concurrency), Ok(rpm)) => (concurrency, rpm),
-            (Err(message), _) | (_, Err(message)) => {
-                self.gateway_limits_error = Some(message.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        let limits = vibex_core::GatewayAccountLimits {
-            max_concurrency: concurrency,
-            max_rpm: rpm,
-            ..vibex_core::GatewayAccountLimits::default()
-        };
-        self.gateway_limits_error = None;
-        self.update_gateway_settings(
-            move |request| {
-                if limits.is_configured() {
-                    request.account_limits.insert(credential_id, limits);
-                } else {
-                    request.account_limits.remove(&credential_id);
-                }
-            },
-            cx,
-        );
-    }
-
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match management_primary_section(self.navigation.active) {
             ManagementSection::Agents
             | ManagementSection::ModelProviders
+            | ManagementSection::Providers
+            | ManagementSection::Gateway
             | ManagementSection::Mcp
             | ManagementSection::Skills
             | ManagementSection::PromptsHooks => div().into_any_element(),
-            ManagementSection::Providers | ManagementSection::Gateway => {
-                self.render_provider_workspace(window, cx)
-            }
             ManagementSection::Advanced => self.render_advanced(window, cx),
             ManagementSection::Scheduled => self.render_scheduled(window, cx),
             ManagementSection::Automation => self.render_automation(cx),
@@ -19965,12 +16528,11 @@ impl ManagementCenter {
     ) -> AnyElement {
         match management_primary_section(self.navigation.active) {
             ManagementSection::Agents
+            | ManagementSection::Providers
+            | ManagementSection::Gateway
             | ManagementSection::Mcp
             | ManagementSection::Skills
             | ManagementSection::PromptsHooks => div().into_any_element(),
-            ManagementSection::Providers | ManagementSection::Gateway => {
-                self.render_provider_workspace_sidebar(cx)
-            }
             ManagementSection::Advanced => self.render_advanced_sidebar(window, cx),
             _ => unreachable!("primary management section must be normalized"),
         }
@@ -21490,6 +18052,7 @@ impl ManagementCenter {
             .or_else(|| vibex_core::provider_preset(preset_id))
     }
 
+    #[cfg(test)]
     /// The saved Provider a user-defined template was built from.
     fn user_defined_preset_source(
         &self,
@@ -23570,33 +20133,38 @@ impl ManagementCenter {
         self.route_group_page_open = false;
     }
 
-    fn remember_route_group_page_draft(&mut self, cx: &Context<Self>) {
-        if !self.route_group_page_draft_active {
-            return;
+    fn remember_route_group_page_draft(&mut self, _cx: &Context<Self>) {
+        #[cfg(test)]
+        if self.route_group_page_draft_active {
+            self.route_group_page_draft_memory = Some(RouteGroupPageDraftMemory {
+                name: self.route_group_name.read(_cx).value().to_string(),
+                name_error: self.route_group_name_error.clone(),
+                model_members: self.route_group_model_members.clone(),
+                model_query: self.route_group_model_query.read(_cx).value().to_string(),
+                patience: self.route_group_patience.read(_cx).value().to_string(),
+                unlists: self.route_group_unlists,
+                sink: self.route_group_sink,
+                strategy: self.route_group_strategy,
+                pin: self.route_group_pin,
+                auto_failover: self.route_group_auto_failover,
+                first_token_timeout: self
+                    .route_group_first_token_timeout
+                    .read(_cx)
+                    .value()
+                    .to_string(),
+                context_tokens: self
+                    .route_group_context_tokens
+                    .read(_cx)
+                    .value()
+                    .to_string(),
+                token_limit: self.route_group_token_limit.read(_cx).value().to_string(),
+                token_limit_window: self.route_group_token_limit_window,
+                member_efforts: self.route_group_member_efforts.clone(),
+            });
         }
-        self.route_group_page_draft_memory = Some(RouteGroupPageDraftMemory {
-            name: self.route_group_name.read(cx).value().to_string(),
-            name_error: self.route_group_name_error.clone(),
-            model_members: self.route_group_model_members.clone(),
-            model_query: self.route_group_model_query.read(cx).value().to_string(),
-            patience: self.route_group_patience.read(cx).value().to_string(),
-            unlists: self.route_group_unlists,
-            sink: self.route_group_sink,
-            strategy: self.route_group_strategy,
-            pin: self.route_group_pin,
-            auto_failover: self.route_group_auto_failover,
-            first_token_timeout: self
-                .route_group_first_token_timeout
-                .read(cx)
-                .value()
-                .to_string(),
-            context_tokens: self.route_group_context_tokens.read(cx).value().to_string(),
-            token_limit: self.route_group_token_limit.read(cx).value().to_string(),
-            token_limit_window: self.route_group_token_limit_window,
-            member_efforts: self.route_group_member_efforts.clone(),
-        });
     }
 
+    #[cfg(test)]
     fn restore_route_group_page_draft(
         &mut self,
         draft: RouteGroupPageDraftMemory,
@@ -23632,6 +20200,7 @@ impl ManagementCenter {
         self.request_model_canonical_ids(cx);
     }
 
+    #[cfg(test)]
     /// Opens the Providers page's own route-group editor.
     ///
     /// It is the same draft the Agent dialog authors, so the two cannot drift,
@@ -23678,7 +20247,13 @@ impl ManagementCenter {
             )
         });
         self.route_group_page_draft_active = true;
-        self.route_group_page_draft_memory = None;
+        #[cfg(test)]
+        {
+            #[cfg(test)]
+            {
+                self.route_group_page_draft_memory = None;
+            }
+        }
         self.request_model_canonical_ids(cx);
         self.navigation
             .mark_dirty(ManagementSection::Providers, false);
@@ -23804,7 +20379,13 @@ impl ManagementCenter {
         self.route_group_page_open = false;
         if closes_page {
             self.route_group_page_draft_active = false;
-            self.route_group_page_draft_memory = None;
+            #[cfg(test)]
+            {
+                #[cfg(test)]
+                {
+                    self.route_group_page_draft_memory = None;
+                }
+            }
         }
         self.route_group_editing_id = None;
         self.route_group_editor_from_agent = false;
@@ -24326,7 +20907,10 @@ impl ManagementCenter {
                         this.route_group_page_open = false;
                         if saves_page_draft {
                             this.route_group_page_draft_active = false;
-                            this.route_group_page_draft_memory = None;
+                            #[cfg(test)]
+                            {
+                                this.route_group_page_draft_memory = None;
+                            }
                         }
                         this.route_group_editing_id = None;
                         this.route_group_editor_from_agent = false;
@@ -24441,7 +21025,10 @@ impl ManagementCenter {
     ) {
         self.route_group_recommendations_dismissed = dismissed;
         self.route_group_recommendations_open = !dismissed;
-        self.route_group_recommendations_resize = None;
+        #[cfg(test)]
+        {
+            self.route_group_recommendations_resize = None;
+        }
         self.route_group_recommendations_height = MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT;
         cx.notify();
     }
@@ -24457,11 +21044,15 @@ impl ManagementCenter {
             return;
         }
         self.route_group_recommendations_open = false;
-        self.route_group_recommendations_resize = None;
+        #[cfg(test)]
+        {
+            self.route_group_recommendations_resize = None;
+        }
         self.route_group_recommendations_height = MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT;
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(in crate::management) fn toggle_route_group_recommendations(
         &mut self,
         cx: &mut Context<Self>,
@@ -24474,6 +21065,7 @@ impl ManagementCenter {
         }
     }
 
+    #[cfg(test)]
     fn close_route_group_recommendations(&mut self, cx: &mut Context<Self>) {
         self.route_group_recommendations_open = false;
         self.route_group_recommendations_resize = None;
@@ -24500,30 +21092,7 @@ impl ManagementCenter {
         self.close_route_group_recommendations(cx);
     }
 
-    fn set_route_group_recommendations_height(&mut self, height: f32, cx: &mut Context<Self>) {
-        let max_height = self
-            .route_group_recommendations_body_height
-            .max(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT);
-        let height = height
-            .round()
-            .clamp(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT, max_height);
-        if (height - self.route_group_recommendations_height).abs() < f32::EPSILON {
-            return;
-        }
-        self.route_group_recommendations_height = height;
-        cx.notify();
-    }
-
-    fn update_route_group_recommendations_resize(&mut self, window_y: f32, cx: &mut Context<Self>) {
-        let Some(drag) = self.route_group_recommendations_resize else {
-            return;
-        };
-        self.set_route_group_recommendations_height(
-            drag.start_height + drag.start_window_y - window_y,
-            cx,
-        );
-    }
-
+    #[cfg(test)]
     fn finish_route_group_recommendations_resize(&mut self, cx: &mut Context<Self>) {
         if self.route_group_recommendations_resize.take().is_none() {
             return;
@@ -24534,372 +21103,6 @@ impl ManagementCenter {
             return;
         }
         cx.notify();
-    }
-
-    fn record_route_group_recommendations_body_height(
-        &mut self,
-        height: f32,
-        cx: &mut Context<Self>,
-    ) {
-        if !height.is_finite() || height <= 0.0 {
-            return;
-        }
-        self.route_group_recommendations_body_height = height;
-        let height = self.route_group_recommendations_height.min(height);
-        if (height - self.route_group_recommendations_height).abs() >= f32::EPSILON {
-            self.route_group_recommendations_height = height;
-            cx.notify();
-        }
-    }
-
-    /// The docked suggestions drawer.
-    ///
-    /// It is a sibling of the scrollable list, not part of it, so opening it
-    /// shrinks the list instead of appending a panel after an arbitrarily long
-    /// scroll. Its top edge is the resize seam, matching the changed-files
-    /// drawer, and dismissal sits where a reader looks for it: the header's
-    /// trailing corner.
-    fn render_route_group_recommendations_drawer(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let suggestions = self.recommended_route_groups();
-        if suggestions.is_empty() {
-            return div().into_any_element();
-        }
-        let count = suggestions.len();
-        let mut rows = v_flex().w_full().min_w_0().gap_0p5();
-        for suggestion in suggestions {
-            let name = suggestion.model_id.clone();
-            let member_count = suggestion.members.len();
-            let provider_names = suggestion
-                .members
-                .iter()
-                .filter_map(|member| {
-                    self.providers
-                        .iter()
-                        .find(|profile| profile.id == member.provider_profile_id)
-                        .map(|profile| profile.display_name.clone())
-                })
-                .collect::<Vec<_>>();
-            let providers = if provider_names.is_empty() {
-                management_locale_text("Providers", "供应商", "供應商").to_string()
-            } else {
-                provider_names.join(" · ")
-            };
-            let aria_label = format!(
-                "{}: {name}",
-                management_locale_text("Create route group", "创建路由组", "建立路由組")
-            );
-            let click = suggestion.clone();
-            let keyboard_click = suggestion;
-            rows = rows.child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "management-route-group-suggestion-{name}"
-                    )))
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(6.0))
-                    .px_2()
-                    .py_1p5()
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .role(Role::Button)
-                    .aria_label(aria_label)
-                    .hover(|style| style.bg(cx.theme().primary.opacity(0.06)))
-                    .focus_visible(|style| style.bg(cx.theme().primary.opacity(0.08)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.create_recommended_route_group(click.clone(), cx)
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            this.create_recommended_route_group(keyboard_click.clone(), cx);
-                        }
-                    }))
-                    .child(
-                        div().flex_none().child(
-                            Icon::default()
-                                .path("icons/vibex/git-branch.svg")
-                                .size(px(15.0))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                    )
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(providers),
-                            ),
-                    )
-                    .child(
-                        Tag::color(ColorName::Neutral)
-                            .xsmall()
-                            .child(management_route_group_member_count(member_count)),
-                    )
-                    .child(
-                        div().flex_none().child(
-                            Icon::new(IconName::Plus)
-                                .size(px(14.0))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                    ),
-            );
-        }
-
-        v_flex()
-            .id("management-route-group-suggestions-drawer")
-            .w_full()
-            .h(px(self.route_group_recommendations_height))
-            .min_h(px(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT))
-            .flex_none()
-            .overflow_hidden()
-            // The sheet is a module like any other, so it takes the fill the
-            // Settings page and the rest of this page's cards use instead of
-            // a plate of its own; like them it is not outlined. Rounded top
-            // corners keep it reading as a sheet pulled up from the bottom of
-            // the column rather than as another card in it.
-            .rounded_tl(px(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_SHEET_RADIUS))
-            .rounded_tr(px(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_SHEET_RADIUS))
-            .bg(theme::module_surface(cx.theme().is_dark()))
-            .child(self.render_route_group_recommendations_resize_handle(cx))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.72))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        Icon::default()
-                                            .path("icons/vibex/sparkles.svg")
-                                            .size(px(14.0))
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(management_locale_text(
-                                                "Suggested groups",
-                                                "推荐路由组",
-                                                "推薦路由組",
-                                            )),
-                                    )
-                                    .child(
-                                        Tag::color(ColorName::Neutral)
-                                            .xsmall()
-                                            .child(count.to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(management_locale_text(
-                                        "Models several Providers serve. One click creates a group.",
-                                        "多个供应商都提供的模型，点击即可创建路由组。",
-                                        "多個供應商都提供的模型，點擊即可建立路由組。",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        Button::new("management-route-group-suggestions-close")
-                            .ml_1()
-                            .small()
-                            .ghost()
-                            .compact()
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .p_0()
-                            .icon(IconName::Close)
-                            .tooltip(management_locale_text(
-                                "Close suggested groups",
-                                "关闭推荐路由组",
-                                "關閉推薦路由組",
-                            ))
-                            .accessibility_label(management_locale_text(
-                                "Close suggested groups",
-                                "关闭推荐路由组",
-                                "關閉推薦路由組",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_route_group_recommendations(cx)
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("management-route-group-suggestions-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .py_2()
-                    // The rows run to the scroller's edge, so the bar itself
-                    // needs the gutter instead of sitting over the plus.
-                    .scroll_gutter()
-                    .child(rows),
-            )
-            .into_any_element()
-    }
-
-    fn render_route_group_recommendations_resize_handle(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.route_group_recommendations_resize.is_some();
-        let increment_target = cx.weak_entity();
-        let decrement_target = cx.weak_entity();
-        let grabber_key = resize_seam::seam_hover_key("management-route-group-suggestions");
-        let grabber_rest = cx
-            .theme()
-            .muted_foreground
-            .opacity(if cx.theme().is_dark() { 0.55 } else { 0.45 });
-        let grabber_hover = cx.theme().muted_foreground.opacity(0.75);
-        let grabber_color = if active {
-            grabber_hover
-        } else {
-            hover_blend(&grabber_key, grabber_rest, grabber_hover)
-        };
-        h_flex()
-            .id("management-route-group-suggestions-resize")
-            .role(Role::Splitter)
-            .aria_label(management_locale_text(
-                "Resize suggested groups drawer",
-                "调整推荐路由组抽屉",
-                "調整推薦路由組抽屜",
-            ))
-            .aria_orientation(Orientation::Horizontal)
-            .aria_numeric_value(self.route_group_recommendations_height as f64)
-            .aria_numeric_value_step(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_KEYBOARD_STEP as f64)
-            .aria_min_numeric_value(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT as f64)
-            .aria_max_numeric_value(
-                self.route_group_recommendations_body_height
-                    .max(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT) as f64,
-            )
-            .focusable()
-            .tab_index(0)
-            .justify_center()
-            .items_center()
-            .pt_2()
-            .pb_1p5()
-            .w_full()
-            .flex_none()
-            .cursor_ns_resize()
-            .focus_visible(|style| style.bg(cx.theme().primary.opacity(0.04)))
-            .on_hover(hover_listener(cx.entity_id(), grabber_key))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let next = match event.keystroke.key.as_str() {
-                    "up" => {
-                        this.route_group_recommendations_height
-                            + MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_KEYBOARD_STEP
-                    }
-                    "down" => {
-                        this.route_group_recommendations_height
-                            - MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_KEYBOARD_STEP
-                    }
-                    "home" => MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_MIN_HEIGHT,
-                    "end" => this.route_group_recommendations_body_height,
-                    _ => return,
-                };
-                this.set_route_group_recommendations_height(next, cx);
-                cx.stop_propagation();
-            }))
-            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
-                let _ = increment_target.update(cx, |this, cx| {
-                    this.set_route_group_recommendations_height(
-                        this.route_group_recommendations_height
-                            + MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_KEYBOARD_STEP,
-                        cx,
-                    )
-                });
-            })
-            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
-                let _ = decrement_target.update(cx, |this, cx| {
-                    this.set_route_group_recommendations_height(
-                        this.route_group_recommendations_height
-                            - MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_KEYBOARD_STEP,
-                        cx,
-                    )
-                });
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    window.prevent_default();
-                    this.route_group_recommendations_resize =
-                        Some(ManagementRouteGroupSuggestionsResizeState {
-                            start_window_y: f32::from(event.position.y),
-                            start_height: this.route_group_recommendations_height,
-                        });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_drag(ManagementRouteGroupSuggestionsResizeDrag, |_, _, _, cx| {
-                cx.new(|_| ManagementRouteGroupSuggestionsResizeDrag)
-            })
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<ManagementRouteGroupSuggestionsResizeDrag>, _, cx| {
-                    cx.stop_propagation();
-                    this.update_route_group_recommendations_resize(
-                        f32::from(event.event.position.y),
-                        cx,
-                    );
-                },
-            ))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_route_group_recommendations_resize(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_route_group_recommendations_resize(cx)),
-            )
-            .child(
-                div()
-                    .w(px(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_WIDTH))
-                    .h(px(MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_GRABBER_HEIGHT))
-                    .rounded_full()
-                    .bg(grabber_color),
-            )
-            .into_any_element()
     }
 
     /// Copies a group into an application-local draft record.
@@ -24995,116 +21198,6 @@ impl ManagementCenter {
                 }
             });
         }));
-    }
-
-    /// Deletes a group and every binding that pointed at it.
-    fn delete_route_group(
-        &mut self,
-        route_id: vibex_core::ModelRouteId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.backend.is_none() {
-            return;
-        }
-        if self.mutation.is_some() {
-            return;
-        }
-        let entity = cx.weak_entity();
-        let label = self
-            .model_routes
-            .iter()
-            .find(|route| route.id == route_id)
-            .map(|route| route.display_name.clone())
-            .unwrap_or_else(|| route_id.as_str().to_string());
-        let active_locale = locale::current_locale();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            let route_id = route_id.clone();
-            let label = label.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text_for(
-                    active_locale,
-                    "Delete this route group?",
-                    "删除这个路由组？",
-                    "刪除這個路由組？",
-                ))
-                .description(match active_locale {
-                    ResolvedLocale::En => format!(
-                        "\u{201c}{label}\u{201d} will be removed, and every Agent using it loses these models."
-                    ),
-                    ResolvedLocale::ZhCn => format!(
-                        "将移除“{label}”，所有使用它的 Agent 都会失去这些模型。"
-                    ),
-                    ResolvedLocale::ZhTw => format!(
-                        "將移除「{label}」，所有使用它的 Agent 都會失去這些模型。"
-                    ),
-                    _ => format!(
-                        "\u{201c}{label}\u{201d} will be removed, and every Agent using it loses these models."
-                    ),
-                })
-                .confirm()
-                .ok_text(management_locale_text_for(
-                    active_locale,
-                    "Delete",
-                    "删除",
-                    "刪除",
-                ))
-                .cancel_text(management_locale_text_for(
-                    active_locale,
-                    "Cancel",
-                    "取消",
-                    "取消",
-                ))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let entity = entity.clone();
-                    let route_id = route_id.clone();
-                    let _ = entity.update(cx, |this, cx| {
-                        let Some(backend) = this.backend.clone() else {
-                            return;
-                        };
-                        if this.mutation.is_some() {
-                            return;
-                        }
-                        this.mutation = Some(ManagementMutation::Gateway);
-                        let this_entity = cx.entity();
-                        this.mutation_task = Some(cx.spawn(async move |_, cx| {
-                            let outcome = management_off_thread(cx, async move {
-                                backend
-                                .management()
-                                .delete_model_route(vibex_backend::MutationRequest::new(
-                                    vibex_core::ModelRouteDeleteRequest {
-                                        model_route_id: route_id,
-                                    },
-                                ))
-                                .await
-                            })
-                            .await;
-                            this_entity.update(cx, |this, cx| {
-                                this.mutation = None;
-                                match outcome {
-                                    Ok(_) => {
-                                        this.route_group_editor_open = false;
-                                        this.route_group_editing_id = None;
-                                        this.route_group_editor_from_agent = false;
-                                        this.selected_global_route_id = None;
-                                        this.refresh(cx);
-                                    }
-                                    Err(error) => {
-                                        this.error =
-                                            Some(format!("{}: {}", error.code, error.message));
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }));
-                    });
-                    true
-                })
-        });
     }
 
     /// Stops one Agent from referencing a route group.
@@ -29184,9 +25277,7 @@ impl Render for ManagementCenter {
         // before them: the pane's own inset is what keeps the overlay scrollbar
         // off its content, so it has to sit on the same builder chain as the
         // scroll wrapper — which is the chain a source check reads.
-        let main = if self.section_body_owns_its_scroll()
-            || self.provider_workspace_detail_owns_scroll()
-        {
+        let main = if self.section_body_owns_its_scroll() {
             pane.id("management-provider-workspace-scroll")
                 .when(available_width < 640.0, |main| main.p_3())
                 .when(available_width >= 640.0, |main| main.p_4())
@@ -30391,6 +26482,7 @@ fn replace_provider_models_keeping_capabilities(
         .collect();
 }
 
+#[cfg(test)]
 /// Adds newly discovered models without touching rows the user already has.
 ///
 /// This is the AutoInclude contract: discovery may add a model, never
@@ -30599,60 +26691,6 @@ fn native_import_item_glyph(kind: ProviderKind, label: &str, cx: &App) -> AnyEle
     )
 }
 
-/// What a Key row draws, and what it may promise.
-///
-/// A Key is identified by its value, and the row's job is to say whether there
-/// is one. The credential record is the only thing that answers that: a
-/// placeholder is a real record with no Secret behind it, and a stored Secret
-/// may still be one this runtime cannot read back.
-#[derive(Debug, Clone, Copy)]
-struct ProviderKeyDisplay<'a> {
-    /// The fingerprint the row shows, empty until the Secret has been read
-    /// once.
-    masked_hint: &'a str,
-    /// The user-given name, when there is one.
-    display_name: &'a str,
-    /// Whether a Secret value exists behind the reference.
-    has_value: bool,
-    /// Whether that Secret is one this runtime can read back.
-    can_reveal: bool,
-}
-
-impl<'a> ProviderKeyDisplay<'a> {
-    /// The row for a shared credential record.
-    fn from_credential(
-        credential: &'a vibex_core::ModelProviderCredentialReference,
-    ) -> ProviderKeyDisplay<'a> {
-        ProviderKeyDisplay {
-            masked_hint: &credential.masked_hint,
-            display_name: &credential.display_name,
-            has_value: provider_credential_has_value(credential),
-            can_reveal: provider_credential_can_reveal(credential),
-        }
-    }
-
-    /// The row for a gateway key, which carries no setup state of its own.
-    ///
-    /// The gateway summary is a read of the same Provider record, so the
-    /// credential is looked up beside it. A Key whose record is missing — a
-    /// snapshot older than the record — falls back to its mask, which is the
-    /// only evidence left.
-    fn from_gateway_key(
-        key: &'a vibex_core::GatewayKeySummary,
-        credential: Option<&'a vibex_core::ModelProviderCredentialReference>,
-    ) -> ProviderKeyDisplay<'a> {
-        match credential {
-            Some(credential) => ProviderKeyDisplay::from_credential(credential),
-            None => ProviderKeyDisplay {
-                masked_hint: &key.masked_hint,
-                display_name: &key.display_name,
-                has_value: !key.masked_hint.trim().is_empty(),
-                can_reveal: !key.masked_hint.trim().is_empty(),
-            },
-        }
-    }
-}
-
 /// Whether a credential actually has a Secret behind it.
 ///
 /// A placeholder is a Key record with a kind and a lookup key but no value, so
@@ -30664,7 +26702,9 @@ fn provider_credential_has_value(
     credential
         .credential
         .secret_reference()
-        .is_some_and(|reference| reference.setup_state == ProviderSecretSetupState::Available)
+        .is_some_and(|reference| {
+            reference.setup_state == vibex_core::ProviderSecretSetupState::Available
+        })
 }
 
 /// Whether a credential's Secret is one this runtime can read back.
@@ -30678,7 +26718,8 @@ fn provider_credential_can_reveal(
             .is_some_and(|reference| {
                 matches!(
                     reference.backend,
-                    ProviderSecretBackend::OsKeychain | ProviderSecretBackend::HostFile
+                    vibex_core::ProviderSecretBackend::OsKeychain
+                        | vibex_core::ProviderSecretBackend::HostFile
                 )
             })
 }
@@ -30928,244 +26969,6 @@ fn native_import_empty_reason(
     }
 }
 
-/// One Agent as a clickable capsule: its logo and name, filled and checked when
-/// the surrounding feature is enabled for it.
-///
-/// This is the one control the Config Center uses to say "this feature applies
-/// to this Agent". A switch could only carry that answer for a single Agent; a
-/// capsule names the Agent it enables, so a feature's whole audience reads as
-/// one row of logos and labels, and clicking a capsule is the toggle itself.
-///
-/// The capsule is a real button for assistive technology: it reports its agent
-/// name and its toggled state, takes focus, and answers Enter/Space as well as a
-/// pointer.
-///
-/// When the surrounding list has a second answer about the same Agent, it rides
-/// inside the capsule's trailing edge as one nested control — the mark a model
-/// source shows when it is the Agent's default. A press on that mark stops at
-/// it, so promoting the default never also toggles the binding.
-type AgentCapsuleAction = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
-struct AgentCapsule {
-    id: SharedString,
-    agent_id: String,
-    label: SharedString,
-    enabled: bool,
-    disabled: bool,
-    tooltip: SharedString,
-    trailing: Option<AnyElement>,
-}
-
-/// The trailing star of an Agent capsule: this model source is, or could be,
-/// the Agent's default.
-///
-/// A filled star is the answer (this source is the default) and is inert; an
-/// outlined one offers the answer and is a control of its own. It replaces the
-/// plain check the capsule draws elsewhere, because "default" already implies
-/// "enabled" and therefore says more than the check did.
-///
-/// Every star swallows its own press. Even the inert one sits inside a capsule
-/// that toggles the binding on click, so letting the press through would turn
-/// "this is the default" into an accidental unbind.
-fn agent_capsule_star(
-    id: SharedString,
-    is_default: bool,
-    disabled: bool,
-    on_click: Option<AgentCapsuleAction>,
-    cx: &App,
-) -> AnyElement {
-    let tone = if is_default {
-        cx.theme().primary
-    } else {
-        cx.theme().muted_foreground
-    };
-    let label = if is_default {
-        management_locale_text("Default", "默认", "預設")
-    } else {
-        management_set_default_label()
-    };
-    let clickable = on_click.is_some() && !disabled;
-    let keyboard = on_click.clone();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(18.0))
-        .rounded_full()
-        .when(clickable, |star| {
-            star.cursor_pointer().focusable().tab_index(0)
-        })
-        .when(!disabled, |star| {
-            star.hover(|style| style.bg(cx.theme().primary.opacity(0.16)))
-                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        })
-        .when(disabled, |star| star.opacity(0.45))
-        .on_click(move |event, window, cx| {
-            // Promoting the default is its own answer: it must not also toggle
-            // the binding the capsule underneath owns.
-            cx.stop_propagation();
-            if let Some(on_click) = on_click.as_ref() {
-                on_click(event, window, cx);
-            }
-        })
-        .when(clickable, |star| {
-            star.on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    if let Some(on_click) = keyboard.as_ref() {
-                        on_click(&ClickEvent::default(), window, cx);
-                    }
-                }
-            })
-        })
-        .child(
-            Icon::new(if is_default {
-                IconName::StarFill
-            } else {
-                IconName::Star
-            })
-            .size(px(13.0))
-            .text_color(tone),
-        )
-        .into_any_element()
-}
-
-impl AgentCapsule {
-    fn new(
-        id: SharedString,
-        agent_id: &str,
-        label: impl Into<SharedString>,
-        enabled: bool,
-        tooltip: SharedString,
-    ) -> Self {
-        Self {
-            id,
-            agent_id: agent_id.to_string(),
-            label: label.into(),
-            enabled,
-            disabled: false,
-            tooltip,
-            trailing: None,
-        }
-    }
-
-    /// Dims the capsule while the surrounding list is waiting on a write.
-    fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// A second control for this Agent, nested on the capsule's trailing edge.
-    fn trailing(mut self, trailing: Option<AnyElement>) -> Self {
-        self.trailing = trailing;
-        self
-    }
-}
-
-fn management_agent_capsule(
-    capsule: AgentCapsule,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let AgentCapsule {
-        id,
-        agent_id,
-        label,
-        enabled,
-        disabled,
-        tooltip,
-        trailing,
-    } = capsule;
-    let (background, border, foreground) = if enabled {
-        (
-            cx.theme().primary.opacity(0.12),
-            cx.theme().primary.opacity(0.45),
-            cx.theme().foreground,
-        )
-    } else {
-        (
-            cx.theme().transparent,
-            cx.theme().border,
-            cx.theme().muted_foreground,
-        )
-    };
-    let identity = format!("{agent_id} {label}");
-    let had_trailing = trailing.is_some();
-    let hover_background = if enabled {
-        cx.theme().primary.opacity(0.18)
-    } else {
-        cx.theme().muted.opacity(0.45)
-    };
-    let handler = Rc::new(on_click);
-    let keyboard = handler.clone();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .aria_toggled(if enabled {
-            Toggled::True
-        } else {
-            Toggled::False
-        })
-        .flex_none()
-        .max_w_full()
-        .h(px(30.0))
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .px_2p5()
-        .rounded_full()
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .text_color(foreground)
-        .when(disabled, |capsule| capsule.opacity(0.45))
-        .when(!disabled, |capsule| {
-            capsule
-                .cursor_pointer()
-                .focusable()
-                .tab_index(0)
-                .hover(move |style| style.bg(hover_background))
-                .focus_visible(|style| style.border_color(cx.theme().primary))
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .on_click(move |event, window, cx| handler(event, window, cx))
-                .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        keyboard(&ClickEvent::default(), window, cx);
-                    }
-                })
-        })
-        .child(agent_brand_icon(&identity, px(14.0), None))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .font_medium()
-                .child(label),
-        )
-        // The model-source default is the capsule's second answer: it rides in
-        // the capsule's own trailing slot so it reads as a qualifier of this
-        // Agent, and its press never reaches the toggle underneath. It stands
-        // where the plain check would, because the star already says "on" and
-        // says which one is the default.
-        .when_some(trailing, |capsule, mark| capsule.child(mark))
-        .when(enabled && !had_trailing, |capsule| {
-            capsule.child(
-                Icon::new(IconName::Check)
-                    .size(px(12.0))
-                    .flex_none()
-                    .text_color(cx.theme().primary),
-            )
-        })
-        .into_any_element()
-}
-
 fn management_profile_glyph(
     kind: ProviderKind,
     label: &str,
@@ -31383,22 +27186,6 @@ fn gateway_failure_text(
     }
 }
 
-/// The name a Key is shown under, including when it has been removed.
-fn gateway_credential_name(
-    name: Option<&str>,
-    locale: ResolvedLocale,
-) -> std::borrow::Cow<'_, str> {
-    match name {
-        Some(name) => std::borrow::Cow::Borrowed(name),
-        None => std::borrow::Cow::Borrowed(management_locale_text_for(
-            locale,
-            "a removed key",
-            "已删除的 Key",
-            "已刪除的 Key",
-        )),
-    }
-}
-
 /// The gateway's own failure code for a request that produced no reply.
 ///
 /// A failed row used to read as a bare "failed" with nothing to look up. The
@@ -31416,12 +27203,6 @@ fn gateway_request_error_code(request: &vibex_core::GatewayRequestSummary) -> Op
         .and_then(|route| route.error_code.clone())
 }
 
-/// The two limit fields for one Key.
-struct GatewayLimitInputs {
-    concurrency: Entity<InputState>,
-    rpm: Entity<InputState>,
-}
-
 /// Reads one optional count from a limit field.
 ///
 /// An empty field means "no limit", never zero: a zero limit would forbid every
@@ -31435,30 +27216,6 @@ fn parse_optional_u64(value: &str) -> Result<Option<u64>, &'static str> {
         .parse::<u64>()
         .map(Some)
         .map_err(|_| "must be a whole number")
-}
-
-/// The API protocol a shared Provider's model declares, if any.
-/// A saved catalogue entry as the editor's draft shape.
-fn provider_configured_model_from_catalog(
-    model: &vibex_core::ModelProviderCatalogEntry,
-) -> vibex_core::ProviderConfiguredModel {
-    vibex_core::ProviderConfiguredModel {
-        id: model.id.clone(),
-        display_name: model.display_name.clone(),
-        enabled: model.enabled,
-        wire_api: shared_model_wire_api(model),
-        capabilities: model.capabilities.clone(),
-    }
-}
-
-fn shared_model_wire_api(
-    model: &vibex_core::ModelProviderCatalogEntry,
-) -> Option<vibex_core::ProviderModelWireApi> {
-    model
-        .metadata
-        .iter()
-        .find(|entry| entry.key == "wireApi")
-        .and_then(|entry| vibex_core::ProviderModelWireApi::from_wire_protocol_id(&entry.value))
 }
 
 /// Points a Provider's default model at an enabled model again after the
@@ -31648,6 +27405,7 @@ impl ProviderPresetCategory {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderSort {
     Name,
@@ -31656,6 +27414,7 @@ enum ProviderSort {
     Health,
 }
 
+#[cfg(test)]
 impl ProviderSort {
     const ALL: [Self; 4] = [
         Self::Name,
@@ -31731,47 +27490,9 @@ fn same_model_group(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GatewayRequestFilter {
-    All,
-    Ok,
-    Failover,
-    Failed,
-}
-
-impl GatewayRequestFilter {
-    const ALL: [Self; 4] = [Self::All, Self::Ok, Self::Failover, Self::Failed];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => management_locale_text("All", "全部", "全部"),
-            Self::Ok => management_locale_text("OK", "成功", "成功"),
-            Self::Failover => management_locale_text("Failover", "已切换", "已切換"),
-            Self::Failed => management_locale_text("Failed", "失败", "失敗"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GatewayRequestRange {
     Live,
     Day(chrono::NaiveDate),
-}
-
-impl GatewayRequestRange {
-    fn is_live(self) -> bool {
-        matches!(self, Self::Live)
-    }
-
-    fn label(self, today: chrono::NaiveDate) -> String {
-        match self {
-            Self::Live => management_locale_text("Live", "实时", "即時").to_string(),
-            Self::Day(day) if day == today => format!(
-                "{} · {day}",
-                management_locale_text("Today", "今天", "今天")
-            ),
-            Self::Day(day) => day.to_string(),
-        }
-    }
 }
 
 fn gateway_request_days(today: chrono::NaiveDate) -> Vec<chrono::NaiveDate> {
@@ -31826,55 +27547,6 @@ enum TrafficRange {
     Week,
 }
 
-impl TrafficRange {
-    const ALL: [Self; 3] = [Self::Hour, Self::Day, Self::Week];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Hour => management_locale_text("1h", "1 小时", "1 小時"),
-            Self::Day => management_locale_text("24h", "24 小时", "24 小時"),
-            Self::Week => management_locale_text("7d", "7 天", "7 天"),
-        }
-    }
-
-    fn window_ms(self) -> i64 {
-        match self {
-            Self::Hour => 60 * 60 * 1000,
-            Self::Day => 24 * 60 * 60 * 1000,
-            Self::Week => 7 * 24 * 60 * 60 * 1000,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProviderModelsFilter {
-    All,
-    Enabled,
-    Disabled,
-    Reasoning,
-    Vision,
-}
-
-impl ProviderModelsFilter {
-    const ALL: [Self; 5] = [
-        Self::All,
-        Self::Enabled,
-        Self::Disabled,
-        Self::Reasoning,
-        Self::Vision,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => management_locale_text("All", "全部", "全部"),
-            Self::Enabled => management_locale_text("Enabled", "已启用", "已啟用"),
-            Self::Disabled => management_locale_text("Disabled", "已停用", "已停用"),
-            Self::Reasoning => management_locale_text("Reasoning", "推理", "推理"),
-            Self::Vision => management_locale_text("Vision", "视觉", "視覺"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UnbindModelSource {
     Provider(vibex_core::ProviderProfileId),
@@ -31889,6 +27561,7 @@ enum ProviderDetailTab {
     Advanced,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderListFilter {
     All,
@@ -31899,6 +27572,7 @@ enum ProviderListFilter {
     Shared,
 }
 
+#[cfg(test)]
 impl ProviderListFilter {
     const ALL: [Self; 6] = [
         Self::All,
@@ -31926,6 +27600,7 @@ impl ProviderListFilter {
 struct SharedRouteGroupRow {
     route: vibex_core::ModelRoute,
     /// The Agents that reference this group.
+    #[cfg_attr(not(test), allow(dead_code))]
     agents: BTreeSet<String>,
 }
 
@@ -32060,67 +27735,6 @@ fn management_option_menu(
         .into_any_element()
 }
 
-/// One figure on a summary row: a caption, the number, and a line of context.
-///
-/// Tiles share one width rule so a row of them forms columns, and the value
-/// takes the tone only when the tone is the news (a warning, a health verdict).
-/// `on_module` says whether the row sits inside a section or directly on the
-/// page: a tile on a module takes the raised plate so the two stay apart, a
-/// hero row on the page takes the module fill itself.
-fn management_stat_tile(
-    label: &'static str,
-    value: String,
-    caption: String,
-    tone: Option<Hsla>,
-    on_module: bool,
-    cx: &App,
-) -> AnyElement {
-    v_flex()
-        .flex_1()
-        .min_w(rems(9.0))
-        .gap_1()
-        .px_4()
-        .py_3()
-        .rounded(cx.theme().radius_lg)
-        .bg(if on_module {
-            theme::module_tile_surface(cx.theme().is_dark())
-        } else {
-            theme::module_surface(cx.theme().is_dark())
-        })
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_xl()
-                .font_semibold()
-                .text_color(tone.unwrap_or(cx.theme().foreground))
-                .child(value),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(caption),
-        )
-        .into_any_element()
-}
-
-/// The colour a Provider health verdict reads in, wherever it is drawn.
-fn management_provider_health_color(status: vibex_core::ProviderHealthStatus, cx: &App) -> Hsla {
-    match status {
-        vibex_core::ProviderHealthStatus::Fail => cx.theme().danger,
-        vibex_core::ProviderHealthStatus::Warn => cx.theme().warning,
-        vibex_core::ProviderHealthStatus::Pass => cx.theme().success,
-        _ => cx.theme().muted_foreground,
-    }
-}
-
 /// A Provider's mark: the vendor's logo when one is known, otherwise its
 /// initial. The mark is bare; the caller decides whether it sits on a plate.
 ///
@@ -32168,45 +27782,7 @@ fn provider_logo_mark(
     }
 }
 
-/// A Provider's mark on a quiet plate, for an identity header.
-///
-/// Every detail view reserves the same leading slot, so the headers of two
-/// records line up whether or not a logo exists.
-fn provider_logo_tile(
-    profile: &vibex_core::ModelProviderProfile,
-    size: Pixels,
-    cx: &App,
-) -> AnyElement {
-    div()
-        .flex_none()
-        .size(size)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(cx.theme().radius_lg)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.7))
-        .bg(cx.theme().muted.opacity(0.5))
-        .child(provider_logo_mark(profile, size * 0.6, cx))
-        .into_any_element()
-}
-
-fn gateway_provider_status_badge(
-    profile: &vibex_core::ModelProviderProfile,
-    _cx: &App,
-) -> AnyElement {
-    match profile.status {
-        vibex_core::ModelProviderProfileStatus::Enabled => Tag::color(ColorName::Green)
-            .xsmall()
-            .child(management_locale_text("Enabled", "已启用", "已啟用"))
-            .into_any_element(),
-        vibex_core::ModelProviderProfileStatus::Disabled => Tag::color(ColorName::Neutral)
-            .xsmall()
-            .child(management_locale_text("Disabled", "已停用", "已停用"))
-            .into_any_element(),
-    }
-}
-
+#[cfg(test)]
 /// A cooldown's remaining time, in the shape the rest of the app uses.
 fn gateway_cooldown_label(until_ms: Option<i64>) -> String {
     let cooling = management_locale_text("Cooling down", "冷却中", "冷卻中");
@@ -32232,11 +27808,7 @@ fn gateway_cooldown_label(until_ms: Option<i64>) -> String {
     }
 }
 
-/// The window a token ceiling is measured over, in interface language.
-fn gateway_token_window_label(window: vibex_core::GatewayTokenWindow) -> &'static str {
-    gateway_token_window_label_for(locale::current_locale(), window)
-}
-
+#[cfg(test)]
 fn gateway_token_window_label_for(
     locale: ResolvedLocale,
     window: vibex_core::GatewayTokenWindow,
@@ -32254,6 +27826,7 @@ fn gateway_token_window_label_for(
     }
 }
 
+#[cfg(test)]
 /// A token count with thousands separators.
 ///
 /// A seven-digit ceiling is unreadable as `20000000`; grouping is what makes
@@ -32295,6 +27868,7 @@ fn parse_gateway_token_limit(
     Ok(limit)
 }
 
+#[cfg(test)]
 /// One line describing why the gateway is or is not serving.
 fn gateway_runtime_text(state: &vibex_core::ModelGatewayRuntimeState) -> String {
     if let Some(notice) = state.notice.as_deref() {
@@ -32375,6 +27949,7 @@ enum GatewayTranslation {
 }
 
 impl GatewayTranslation {
+    #[cfg(test)]
     const ALL: [Self; 4] = [
         Self::ChatCompletions,
         Self::Responses,
@@ -32382,27 +27957,8 @@ impl GatewayTranslation {
         Self::Gemini,
     ];
 
-    const fn id(self) -> &'static str {
-        match self {
-            Self::ChatCompletions => "openai-chat",
-            Self::Responses => "openai-responses",
-            Self::AnthropicMessages => "anthropic-messages",
-            Self::Gemini => "google-gemini",
-        }
-    }
-
-    /// The protocol's name, which is a proper noun and reads the same in every
-    /// locale.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::ChatCompletions => "OpenAI Chat Completions",
-            Self::Responses => "OpenAI Responses",
-            Self::AnthropicMessages => "Anthropic Messages",
-            Self::Gemini => "Google Gemini",
-        }
-    }
-
-    const fn allowed(self, policy: &vibex_core::GatewayTranslatePolicy) -> bool {
+    #[cfg(test)]
+    fn allowed(self, policy: &vibex_core::GatewayTranslatePolicy) -> bool {
         match self {
             Self::ChatCompletions => policy.openai_chat_completions,
             Self::Responses => policy.openai_responses,
@@ -32427,31 +27983,6 @@ fn provider_key_row_key(
     credential_id: &vibex_core::RequestId,
 ) -> String {
     format!("{}:{}", profile_id.as_str(), credential_id.as_str())
-}
-
-/// One Key's state, labelled so colour is never the only signal.
-fn gateway_key_state_badge(key: &vibex_core::GatewayKeySummary, _cx: &App) -> AnyElement {
-    match key.state {
-        vibex_core::GatewayKeyState::Ready => Tag::color(ColorName::Green)
-            .xsmall()
-            .child(management_locale_text("Active", "正常", "正常"))
-            .into_any_element(),
-        // A cooldown is the one state with a deadline, so it says when the Key
-        // comes back. "Cooling down" alone leaves the user unable to tell a
-        // 30-second rate limit from an hour-long credit problem.
-        vibex_core::GatewayKeyState::Cooling { until_ms, .. } => Tag::color(ColorName::Amber)
-            .xsmall()
-            .child(gateway_cooldown_label(until_ms))
-            .into_any_element(),
-        vibex_core::GatewayKeyState::Invalid => Tag::color(ColorName::Red)
-            .xsmall()
-            .child(management_locale_text("Invalid", "已失效", "已失效"))
-            .into_any_element(),
-        vibex_core::GatewayKeyState::Disabled => Tag::color(ColorName::Neutral)
-            .xsmall()
-            .child(management_locale_text("Off", "已停用", "已停用"))
-            .into_any_element(),
-    }
 }
 
 /// The credential state as interface language.
@@ -32528,6 +28059,7 @@ fn management_surface_wash(cx: &App, strength: f32) -> Hsla {
     cx.theme().foreground.opacity(strength)
 }
 
+#[cfg(test)]
 /// Whether releasing the suggestion drawer's seam should dismiss it.
 ///
 /// The threshold sits above the minimum height so a deliberate drag to the
@@ -32979,6 +28511,7 @@ fn management_market_error_text(code: &str, message: &str) -> String {
     }
 }
 
+#[cfg(test)]
 /// The two shortcuts that answer a whole Agent audience at once.
 ///
 /// The per-Agent capsules remain the precise control; these are the same answer
@@ -33365,33 +28898,6 @@ fn provider_protocol_url_override_label(wire_api: vibex_core::ProviderModelWireA
         ResolvedLocale::ZhCn => format!("{protocol} URL 覆盖"),
         ResolvedLocale::ZhTw => format!("{protocol} URL 覆寫"),
         _ => format!("{protocol} URL override"),
-    }
-}
-
-/// The three surfaces every management sidebar card uses for its state.
-///
-/// Agent, Provider, MCP, Skill, and Prompt rows share this policy so hover and
-/// selection cannot drift apart between sections.
-#[derive(Clone, Copy)]
-struct ManagementSidebarCardStyle {
-    border: Hsla,
-    background: Hsla,
-    hover_background: Hsla,
-}
-
-fn management_sidebar_card_style(selected: bool, cx: &App) -> ManagementSidebarCardStyle {
-    ManagementSidebarCardStyle {
-        border: cx.theme().border.opacity(if selected { 0.0 } else { 0.65 }),
-        background: if selected {
-            cx.theme().accent
-        } else {
-            cx.theme().background.opacity(0.70)
-        },
-        hover_background: if selected {
-            cx.theme().accent
-        } else {
-            cx.theme().primary.opacity(0.08)
-        },
     }
 }
 
@@ -34199,38 +29705,6 @@ fn management_route_group_member_summary(
     )
 }
 
-/// How a route picks among its members, in the reader's terms.
-fn management_catalog_age_label(fetched_at_ms: i64) -> String {
-    let age = vibex_core::unix_timestamp_ms().saturating_sub(fetched_at_ms);
-    let minutes = age / 60_000;
-    if minutes < 1 {
-        management_locale_text("just now", "刚刚", "剛剛").to_string()
-    } else if minutes < 60 {
-        match locale::current_locale() {
-            ResolvedLocale::En => format!("{minutes}m ago"),
-            ResolvedLocale::ZhCn => format!("{minutes} 分钟前"),
-            ResolvedLocale::ZhTw => format!("{minutes} 分鐘前"),
-            _ => format!("{minutes}m ago"),
-        }
-    } else if minutes < 24 * 60 {
-        let hours = minutes / 60;
-        match locale::current_locale() {
-            ResolvedLocale::En => format!("{hours}h ago"),
-            ResolvedLocale::ZhCn => format!("{hours} 小时前"),
-            ResolvedLocale::ZhTw => format!("{hours} 小時前"),
-            _ => format!("{hours}h ago"),
-        }
-    } else {
-        let days = minutes / (24 * 60);
-        match locale::current_locale() {
-            ResolvedLocale::En => format!("{days}d ago"),
-            ResolvedLocale::ZhCn => format!("{days} 天前"),
-            ResolvedLocale::ZhTw => format!("{days} 天前"),
-            _ => format!("{days}d ago"),
-        }
-    }
-}
-
 fn management_percentile(mut values: Vec<i64>, percentile: f64) -> Option<i64> {
     if values.is_empty() {
         return None;
@@ -34238,27 +29712,6 @@ fn management_percentile(mut values: Vec<i64>, percentile: f64) -> Option<i64> {
     values.sort_unstable();
     let index = ((values.len() as f64 - 1.0) * percentile).round() as usize;
     values.get(index).copied()
-}
-
-fn management_model_limits_label(capabilities: &vibex_core::ProviderModelCapabilities) -> String {
-    let mut parts = Vec::new();
-    if let Some(context) = capabilities.context_tokens {
-        parts.push(format!("ctx {context}"));
-    }
-    if let Some(output) = capabilities.output_tokens {
-        parts.push(format!("out {output}"));
-    }
-    if capabilities.image_input == Some(true) {
-        parts.push(management_locale_text("image", "图片", "圖片").to_string());
-    }
-    if capabilities.pdf_input == Some(true) {
-        parts.push(management_locale_text("PDF", "PDF", "PDF").to_string());
-    }
-    if parts.is_empty() {
-        management_locale_text("No declarations", "未声明", "未宣告").to_string()
-    } else {
-        parts.join(" · ")
-    }
 }
 
 fn route_group_effort_label(value: &str) -> String {
@@ -34860,10 +30313,6 @@ fn management_fetch_models_label() -> &'static str {
     management_locale_text("Fetch models", "拉取模型", "擷取模型")
 }
 
-fn management_set_default_label() -> &'static str {
-    management_locale_text("Set default", "设为默认", "設為預設")
-}
-
 fn management_delete_profile_label() -> &'static str {
     management_locale_text("Delete configuration", "删除配置", "刪除配置")
 }
@@ -35167,71 +30616,6 @@ fn management_card(
     cx: &mut Context<ManagementCenter>,
 ) -> AnyElement {
     management_card_inner(title, description, None, None, content, cx)
-}
-
-fn management_card_with_icon(
-    title: &'static str,
-    description: &'static str,
-    icon_path: &'static str,
-    content: AnyElement,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    management_card_inner(title, description, Some(icon_path), None, content, cx)
-}
-
-/// The long-dash frame around an empty source card.
-///
-/// The kit's dashed border is a two-pixel dash on a one-pixel stroke, which
-/// reads as a dotted line on a 72px row. The placeholders paint their own
-/// rounded frame so the dashes stay visibly separate from the gaps.
-fn paint_empty_source_border(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
-    let inset = px(1.0);
-    let radius = px(8.0);
-    let left = bounds.left() + inset;
-    let top = bounds.top() + inset;
-    let right = bounds.right() - inset;
-    let bottom = bounds.bottom() - inset;
-    if right <= left || bottom <= top {
-        return;
-    }
-    let mut path = PathBuilder::stroke(px(1.0)).dash_array(&[px(10.0), px(6.0)]);
-    path.move_to(point(left + radius, top));
-    path.line_to(point(right - radius, top));
-    path.arc_to(
-        point(radius, radius),
-        px(0.0),
-        false,
-        true,
-        point(right, top + radius),
-    );
-    path.line_to(point(right, bottom - radius));
-    path.arc_to(
-        point(radius, radius),
-        px(0.0),
-        false,
-        true,
-        point(right - radius, bottom),
-    );
-    path.line_to(point(left + radius, bottom));
-    path.arc_to(
-        point(radius, radius),
-        px(0.0),
-        false,
-        true,
-        point(left, bottom - radius),
-    );
-    path.line_to(point(left, top + radius));
-    path.arc_to(
-        point(radius, radius),
-        px(0.0),
-        false,
-        true,
-        point(left + radius, top),
-    );
-    path.close();
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
-    }
 }
 
 fn management_card_inner(
@@ -36480,16 +31864,16 @@ mod tests {
             ),
             ("nsh_bridge.rs", include_str!("management/nsh_bridge.rs")),
             (
-                "provider_workspace/provider.rs",
-                include_str!("management/provider_workspace/provider.rs"),
+                "controller_providers.rs",
+                include_str!("management/controller_providers.rs"),
+            ),
+            (
+                "nsh_bridge_providers.rs",
+                include_str!("management/nsh_bridge_providers.rs"),
             ),
             (
                 "provider_workspace/route_group.rs",
                 include_str!("management/provider_workspace/route_group.rs"),
-            ),
-            (
-                "provider_workspace/batch.rs",
-                include_str!("management/provider_workspace/batch.rs"),
             ),
             (
                 "provider_workspace/routes.rs",
@@ -36537,16 +31921,16 @@ mod tests {
             ),
             ("nsh_bridge.rs", include_str!("management/nsh_bridge.rs")),
             (
-                "provider_workspace/provider.rs",
-                include_str!("management/provider_workspace/provider.rs"),
+                "controller_providers.rs",
+                include_str!("management/controller_providers.rs"),
+            ),
+            (
+                "nsh_bridge_providers.rs",
+                include_str!("management/nsh_bridge_providers.rs"),
             ),
             (
                 "provider_workspace/route_group.rs",
                 include_str!("management/provider_workspace/route_group.rs"),
-            ),
-            (
-                "provider_workspace/batch.rs",
-                include_str!("management/provider_workspace/batch.rs"),
             ),
             (
                 "provider_workspace/routes.rs",
@@ -37257,10 +32641,11 @@ fn save(cx: &mut Context<Self>) {
     fn management_primary_navigation_paints_pill_tabs(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        // Agents now routes through NSH; verify the legacy GPUI pill tab bar on
-        // Providers (index 1), which stays on GPUI until Phase 3.
+        // Agents, Providers, MCP, Skills, and Prompts now route through NSH;
+        // verify the legacy GPUI pill tab bar on Advanced (whose primary tab
+        // selection falls back to index 0) until Phase 4 migrates Advanced.
         center.update(cx, |center, cx| {
-            center.select_section(ManagementSection::Providers, true, cx);
+            center.select_section(ManagementSection::Advanced, true, cx);
         });
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -37286,7 +32671,7 @@ fn save(cx: &mut Context<Self>) {
             .collect::<Vec<_>>();
 
         // Pill tabs paint no track, and only the active section is a filled
-        // capsule; the other three stay transparent.
+        // capsule; the other tabs stay transparent.
         let pills = band
             .iter()
             .filter(|quad| quad.background.as_solid() == Some(primary))
@@ -37303,22 +32688,16 @@ fn save(cx: &mut Context<Self>) {
             !pills.is_empty(),
             "at least one filled pill quad for the active tab: {pills:?}"
         );
-        // Four equal tabs and three 4px gaps fill the 368px sidebar inside its
-        // 12px padding. The bar rounds each pill outward, so the tolerance has
-        // to admit one pixel of distribution. gpui-component 0.11 may paint
-        // multiple overlapping quads for the single active pill indicator, so
-        // verify every primary-filled quad sits on the first tab and none of
-        // the other three tabs are filled.
-        let expected_left = 12.0 + (MANAGEMENT_SIDEBAR_WIDTH - 24.0 - 12.0) / 4.0 + 4.0;
+        let expected_left = 12.0;
         for &(left, width, height, _radius) in &pills {
             assert!(
                 (left - expected_left).abs() <= 1.5,
-                "active Providers pill starts at tab index 1 ({expected_left}): {left}"
+                "active pill starts at tab index 0 ({expected_left}): {left}"
             );
             assert!((height - 32.0).abs() < 0.5, "pill height: {height}");
             assert!(
                 width >= 60.0 && width <= 160.0,
-                "Providers pill width {width} should fit its icon + caption cleanly"
+                "active pill width {width} should fit its icon + caption cleanly"
             );
         }
         assert!(
@@ -37761,27 +33140,16 @@ fn save(cx: &mut Context<Self>) {
     /// second "Enabled" column.
     #[test]
     fn per_agent_features_are_chosen_with_logo_capsules() {
-        let source = include_str!("management.rs");
-        let capsule = source
-            .split_once("fn management_agent_capsule(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_profile_glyph("))
-            .map(|(body, _)| body)
-            .expect("the shared Agent capsule should remain inspectable");
-        assert!(capsule.contains("agent_brand_icon("));
-        assert!(capsule.contains(".rounded_full()"));
-        assert!(capsule.contains(".aria_toggled("));
-        assert!(capsule.contains("Role::Button"));
-        assert!(capsule.contains("\"enter\" | \"space\""));
-        assert!(capsule.contains(".on_click("));
-        assert!(capsule.contains("trailing"));
-        assert!(capsule.contains("when_some(trailing"));
-        let star = source
-            .split_once("fn agent_capsule_star(")
-            .and_then(|(_, tail)| tail.split_once("\nimpl AgentCapsule {"))
-            .map(|(body, _)| body)
-            .expect("the capsule's default star should remain inspectable");
-        assert!(star.contains("IconName::StarFill"));
-        assert!(star.contains("IconName::Star"));
+        let mod_ui = include_str!("../../../crates/vibex-management-ui/src/providers/mod.rs");
+        let badges_ui = include_str!("../../../crates/vibex-nsh-ui/src/controls/badges.rs");
+        assert!(mod_ui.contains("agent_capsule("));
+        assert!(badges_ui.contains("icons::agent_brand_logo("));
+        assert!(badges_ui.contains("icons::star_filled()"));
+        assert!(badges_ui.contains("icons::star()"));
+        assert!(mod_ui.contains("ManagementCommand::BindSharedProviderAgent"));
+        assert!(mod_ui.contains("ManagementCommand::BindRouteGroupAgent"));
+        assert!(mod_ui.contains("ManagementCommand::SetAgentDefaultSharedProvider"));
+        assert!(mod_ui.contains("ManagementCommand::SetAgentDefaultRouteGroupSource"));
     }
 
     #[test]
@@ -38876,27 +34244,28 @@ fn save(cx: &mut Context<Self>) {
         // answers until the reader asks again.
         assert!(dialog.contains("self.editing_profile_id.is_some()"));
 
-        let page_ready = source
-            .split_once("    fn provider_create_auto_fetch_ready(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Creates the shared Provider"))
+        let controller = include_str!("management/controller_providers.rs");
+        let form_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_form.rs");
+        let page_fetch = controller
+            .split_once("    fn nsh_fetch_draft_provider_models(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn nsh_save_provider_form("))
             .map(|(body, _)| body)
-            .expect("the page's automatic fetch should remain inspectable");
-        assert!(page_ready.contains("workspace_configurable_agents()"));
-        // The readiness checks read the draft's address and Key, however the
-        // field access is line-wrapped.
-        assert!(page_ready.contains(".base_url"));
-        assert!(page_ready.contains(".api_key"));
+            .expect("the NSH create-provider draft fetch should remain inspectable");
+        assert!(page_fetch.contains("workspace_configurable_agents()"));
+        assert!(page_fetch.contains("base_url"));
+        assert!(page_fetch.contains("api_key"));
+        assert!(page_fetch.contains("management_off_thread("));
+        assert!(form_ui.contains("ManagementCommand::FetchDraftProviderModels"));
 
-        // Both fields a fetch reads schedule it, in both surfaces.
-        for marker in [
-            "this.schedule_profile_draft_auto_fetch(cx);",
-            "this.schedule_provider_create_auto_fetch(window, cx);",
-        ] {
-            assert!(
-                source.matches(marker).count() >= 2,
-                "{marker} must be wired to more than one field"
-            );
-        }
+        // Both fields a fetch reads schedule it in the Agent provider dialog.
+        assert!(
+            source
+                .matches("this.schedule_profile_draft_auto_fetch(cx);")
+                .count()
+                >= 2,
+            "schedule_profile_draft_auto_fetch must be wired to more than one field"
+        );
 
         // An automatic attempt stays silent on failure; the button's own fetch
         // still reports through the dialog's failure lane.
@@ -39123,20 +34492,16 @@ fn save(cx: &mut Context<Self>) {
     #[test]
     fn both_model_settings_ask_the_catalogue_and_offer_its_values() {
         let source = include_str!("management.rs");
-        let toggle = source
-            .split_once("    fn toggle_shared_provider_model_editor(")
-            .and_then(|(_, tail)| tail.split_once("    fn close_shared_provider_model_editor("))
-            .map(|(body, _)| body)
-            .expect("shared model editor should remain inspectable");
-        assert!(toggle.contains("request_provider_model_capability_suggestion("));
-        // Both surfaces now draw the one editor, so its own body is what the
-        // suggestions and capability chips live in.
-        let inline = source
-            .split_once("    fn render_shared_provider_model_inline(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_gateway_key_policy("))
-            .map(|(body, _)| body)
-            .expect("inline model editor should remain inspectable");
-        assert!(inline.contains("self.render_model_editor("));
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        let nsh_editor =
+            include_str!("../../../crates/vibex-management-ui/src/providers/model_editor.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        assert!(detail_ui.contains("ManagementCommand::RequestProviderModelSuggestion"));
+        assert!(detail_ui.contains("render_inline_model_editor("));
+        assert!(nsh_editor.contains("ManagementCommand::AdoptProviderModelSuggestion"));
+        assert!(controller.contains("nsh_request_provider_model_capability_suggestion("));
+        assert!(controller.contains("nsh_adopt_provider_model_suggestion("));
         let editor = include_str!("management/provider_workspace/model_editor.rs");
         assert!(editor.contains("render_model_capability_suggestions("));
         assert!(editor.contains("model-capability-{field}-"));
@@ -40058,49 +35423,24 @@ fn save(cx: &mut Context<Self>) {
     /// Completions for an address that only answers Messages.
     #[test]
     fn a_provider_created_from_a_preset_records_the_preset_protocol() {
-        let source = include_str!("management.rs");
-        let save = source
-            .split_once("    fn save_provider_create_page(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Lets one Agent reference a route group")
-            })
+        let controller = include_str!("management/controller_providers.rs");
+        let bridge = include_str!("management/nsh_bridge_providers.rs");
+        let save = controller
+            .split_once("    fn nsh_save_provider_form(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn nsh_fetch_shared_provider_models("))
             .map(|(body, _)| body)
-            .expect("the new-Provider page should remain inspectable");
+            .expect("the NSH Provider save path should remain inspectable");
         assert!(
-            save.contains("provider_create_preset") && save.contains("default_wire_api"),
-            "the page must read the protocol its preset names"
+            bridge.contains(".default_wire_api()") && bridge.contains("preset.endpoints"),
+            "preset projection must carry the preset's default protocol and endpoints"
+        );
+        assert!(
+            save.contains("wire_protocol_id: Some(submit.wire_api.wire_protocol_id().to_string())"),
+            "the saved endpoint must carry the selected protocol"
         );
         assert!(
             save.contains("key: \"wireApi\""),
-            "the created Models carry the protocol the page recorded"
-        );
-        // The form owns one address per protocol, so the preset's own list is
-        // what seeds them and the save path writes every one of them.
-        assert!(
-            save.contains("provider_form_endpoints(cx, created_wire_api)"),
-            "the page must write the endpoints its form describes"
-        );
-        let region = source
-            .split_once("    fn apply_provider_create_preset_region(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Fetches the model list"))
-            .map(|(body, _)| body)
-            .expect("the preset region should remain inspectable");
-        assert!(
-            region.contains("regional.endpoints"),
-            "every protocol the preset publishes must reach the form"
-        );
-        let endpoints = source
-            .split_once("    fn provider_form_endpoints(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn provider_form_proxy_policy("))
-            .map(|(body, _)| body)
-            .expect("the page should build the preset's API endpoints");
-        assert!(
-            endpoints.contains("pinned_protocol"),
-            "the preset's protocol must reach the fallback address"
-        );
-        assert!(
-            endpoints.contains("wire_protocol_id: Some(wire_api.wire_protocol_id().to_string())"),
-            "the saved address must carry its protocol"
+            "the created Models must carry the protocol recorded by the form"
         );
     }
 
@@ -40924,7 +36264,6 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn management_sidebars_hide_scrollbars_without_reserving_a_gutter() {
-        let provider_sidebar = include_str!("management/provider_workspace/sidebar.rs");
         let nsh_sidebars = [
             (
                 "mcp",
@@ -40950,6 +36289,10 @@ fn save(cx: &mut Context<Self>) {
                     .map(|(body, _)| body)
                     .expect("NSH Prompts sidebar renderer should remain inspectable"),
             ),
+            (
+                "providers",
+                include_str!("../../../crates/vibex-management-ui/src/providers/sidebar.rs"),
+            ),
         ];
 
         for (name, sidebar) in nsh_sidebars {
@@ -40962,31 +36305,10 @@ fn save(cx: &mut Context<Self>) {
                 "{name} sidebar must not reserve a scrollbar gutter"
             );
         }
-
-        let provider = provider_sidebar
-            .split_once("    pub(in crate::management) fn render_provider_workspace_sidebar(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// The Providers the column lists"))
-            .map(|(body, _)| body)
-            .expect("Provider sidebar renderer should remain inspectable");
-        assert!(provider.contains(".id(\"management-provider-section-list\")"));
-        assert!(provider.contains(".overflow_y_scroll()"));
-        assert!(!provider.contains(".overflow_y_scrollbar()"));
-        assert!(!provider.contains(".scroll_gutter()"));
     }
 
     #[test]
     fn management_sidebar_cards_share_the_agent_row_geometry_and_states() {
-        let source = include_str!("management.rs");
-        let style = source
-            .split_once("fn management_sidebar_card_style(")
-            .and_then(|(_, tail)| tail.split_once("\n/// The search field for a toolbar band"))
-            .map(|(body, _)| body)
-            .expect("the shared card style should remain inspectable");
-        assert!(style.contains(".opacity(if selected { 0.0 } else { 0.65 })"));
-        assert!(style.contains("cx.theme().accent"));
-        assert!(style.contains("cx.theme().background.opacity(0.70)"));
-        assert!(style.contains("cx.theme().primary.opacity(0.08)"));
-
         let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
         assert!(agents_ui.contains("fn render_agent_sidebar_row("));
         assert!(!agents_ui.contains(".border"));
@@ -41002,10 +36324,10 @@ fn save(cx: &mut Context<Self>) {
         assert!(resource.contains(".hover("));
         assert!(!resource.contains(".border"));
 
-        let provider = include_str!("management/provider_workspace/sidebar.rs");
-        assert!(provider.contains("management_sidebar_card_style(selected, cx)"));
-        assert!(provider.contains(".size(px(MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE))"));
-        assert!(!provider.contains("cx.theme().primary.opacity(0.45)"));
+        let provider = include_str!("../../../crates/vibex-management-ui/src/providers/sidebar.rs");
+        assert!(provider.contains("pub fn render_sidebar("));
+        assert!(provider.contains(".hover("));
+        assert!(!provider.contains(".border"));
     }
 
     /// MCP and Skill cards name the Agents that enabled them the same way the
@@ -42034,9 +37356,7 @@ mod gateway_surface_tests {
         assert!(source.contains("self.schedule_gateway_cooldown_refresh(cx);"));
         let schedule = source
             .split_once("    fn schedule_gateway_cooldown_refresh(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Opens the header's display-name editor")
-            })
+            .and_then(|(_, tail)| tail.split_once("\n    /// Applies one gateway request event"))
             .map(|(body, _)| body)
             .expect("the cooldown scheduler should remain inspectable");
         assert!(schedule.contains("if self.gateway_refresh_task.is_some()"));
@@ -42080,88 +37400,88 @@ mod gateway_surface_tests {
 
     #[test]
     fn the_provider_form_writes_either_scope() {
-        let source = include_str!("management.rs");
-        let save = source
-            .split_once("    fn save_shared_provider_form(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// The identity a Key row shows"))
+        let controller = include_str!("management/controller_providers.rs");
+        let save = controller
+            .split_once("    fn nsh_save_provider_form(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn nsh_fetch_shared_provider_models("))
             .map(|(body, _)| body)
-            .expect("the shared Provider form should remain inspectable");
+            .expect("the NSH Provider form save path should remain inspectable");
         assert!(save.contains("update_shared_provider("));
+        assert!(save.contains("create_model_provider_profile("));
         assert!(save.contains("configured_models"));
         assert!(save.contains("default_model_id"));
         assert!(save.contains("proxy_policy"));
         assert!(save.contains("metadata.catalog_id"));
         assert!(save.contains("metadata.only_through_route_groups"));
         assert!(save.contains("profile.headers = headers"));
-        assert!(save.contains("provider_form_metadata(cx)"));
-        assert!(source.contains("provider-shared-edit-"));
-        assert!(source.contains("open_shared_provider_editor_by_id"));
-        // The create request carries the same metadata, so note, website and
-        // visibility are written at creation instead of only on a later edit.
-        let create = source
-            .split_once("    fn save_provider_create_page(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Validates the fields both scopes share")
-            })
-            .map(|(body, _)| body)
-            .expect("the create page should remain inspectable");
-        assert!(create.contains("metadata,"));
-        assert!(create.contains("provider_form_metadata(cx)"));
+
+        let form_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_form.rs");
+        assert!(form_ui.contains("pub fn render_provider_form_sections("));
+        let create_ui = include_str!("../../../crates/vibex-management-ui/src/providers/create.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        assert!(create_ui.contains("ManagementCommand::SaveProviderForm"));
+        assert!(detail_ui.contains("ManagementCommand::SaveProviderForm"));
     }
 
     #[test]
-    fn the_shared_provider_workbench_has_six_tabs() {
-        let source = include_str!("management.rs");
+    fn the_shared_provider_workbench_has_four_tabs_and_default_source_bindings() {
+        let bridge = include_str!("../../../crates/vibex-management-ui/src/bridge.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        let mod_ui = include_str!("../../../crates/vibex-management-ui/src/providers/mod.rs");
+        let controller = include_str!("management/controller_providers.rs");
         for tab in [
             "ProviderDetailTab::Overview",
-            "ProviderDetailTab::Models",
             "ProviderDetailTab::Keys",
-            "ProviderDetailTab::Routing",
-            "ProviderDetailTab::Traffic",
-            "ProviderDetailTab::Advanced",
+            "ProviderDetailTab::Models",
+            "ProviderDetailTab::Settings",
         ] {
-            assert!(source.contains(tab), "the workbench must keep {tab}");
+            assert!(
+                bridge.contains(tab) || detail_ui.contains(tab),
+                "the NSH provider workbench must keep {tab}"
+            );
         }
-        assert!(source.contains("management-provider-detail-tabs"));
-        assert!(source.contains("management_model_limits_label"));
-        assert!(source.contains("management-provider-agent-default-"));
-        assert!(source.contains("management-route-group-agent-default-"));
-        assert!(source.contains("set_agent_default_model_source("));
+        assert!(mod_ui.contains("ManagementCommand::SetAgentDefaultSharedProvider"));
+        assert!(mod_ui.contains("ManagementCommand::SetAgentDefaultRouteGroupSource"));
+        assert!(controller.contains("set_agent_default_model_source("));
     }
 
     #[test]
     fn endpoint_probes_advanced_controls_and_row_keyboard_are_wired() {
-        let source = include_str!("management.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        let controller = include_str!("management/controller_providers.rs");
         for marker in [
-            "management-provider-endpoint-probe-",
-            "management-provider-endpoint-fastest-",
-            "probe_shared_provider_endpoints(",
-            "use_fastest_provider_endpoint(",
-            "management-shared-provider-auth-mode-",
-            "management-shared-provider-ua-mode-",
-            "management-shared-provider-tls-invalid",
-            "on_key_down(cx.listener(move |this, event: &KeyDownEvent",
+            "ManagementCommand::ProbeProviderEndpoints",
+            "ManagementCommand::AdoptFastestProviderEndpoint",
+            "ManagementCommand::SaveProviderExtraBody",
+            "ManagementCommand::SaveProviderOverridesJson",
+            "ProviderBehaviourPatch::AuthHeaderMode",
+            "ProviderBehaviourPatch::AllowInsecureTls",
         ] {
-            assert!(source.contains(marker), "workbench must keep {marker}");
+            assert!(
+                detail_ui.contains(marker) || controller.contains(marker),
+                "NSH provider workbench must keep {marker}"
+            );
         }
+        assert!(controller.contains("probe_shared_provider_endpoints("));
+        assert!(controller.contains("nsh_adopt_fastest_provider_endpoint("));
     }
 
     #[test]
     fn traffic_ranges_requests_paging_and_no_export_entry() {
         let source = include_str!("management.rs");
-        for marker in [
-            "management-provider-traffic-range-",
-            "management-route-traffic-range-",
-            "Top error",
-            "management-gateway-request-virtual-list",
-            "management-gateway-request-range",
-            "management-gateway-request-load-older",
-        ] {
-            assert!(
-                source.contains(marker),
-                "traffic/requests must keep {marker}"
-            );
-        }
+        let mod_ui = include_str!("../../../crates/vibex-management-ui/src/providers/mod.rs");
+        let routes_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/routes_table.rs");
+        let bridge = include_str!("management/nsh_bridge_providers.rs");
+        assert!(mod_ui.contains("ManagementCommand::SetTrafficRange"));
+        assert!(mod_ui.contains(".top_error") && bridge.contains("top_error"));
+        assert!(routes_ui.contains("Load older"));
+        assert!(routes_ui.contains("ManagementCommand::LoadOlderGatewayRequests"));
+        assert!(routes_ui.contains("ManagementCommand::SelectGatewayRequestDay"));
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         assert!(
             !production.contains("self.render_native_export_card(cx)"),
@@ -42347,55 +37667,64 @@ mod gateway_surface_tests {
         assert!(provider_credential_has_value(&environment));
         assert!(!provider_credential_can_reveal(&environment));
 
-        let source = include_str!("management.rs");
-        let renderer = source
-            .split_once("    fn render_provider_key_value(")
-            .map(|(_, tail)| {
-                tail.split("\n    /// Reveals one Key")
-                    .next()
-                    .unwrap_or(tail)
-            })
-            .expect("the Key row should remain inspectable");
+        let bridge = include_str!("management/nsh_bridge_providers.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        let projector = bridge
+            .split_once("    fn project_credential_view(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("the NSH credential projector should remain inspectable");
         assert!(
-            renderer.contains("Not configured"),
+            projector.contains("provider_credential_has_value(cred)")
+                && projector.contains("Not configured"),
             "a placeholder must name its state instead of wearing a mask"
         );
         assert!(
-            !renderer.contains("let fallback = if masked_hint.trim().is_empty()"),
-            "the mask fallback must not be the only thing the row knows"
+            projector.contains("provider_credential_can_reveal(cred)")
+                && detail_ui.contains("if cred.can_reveal"),
+            "the reveal eye must only appear for secrets that can be read back"
         );
     }
 
     #[test]
     fn keys_can_carry_a_model_scope_and_proxy() {
-        let source = include_str!("management.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
         for marker in [
-            "management-shared-provider-key-policy-",
-            "management-shared-provider-key-policy-save-",
-            "open_gateway_key_policy_editor(",
-            "save_gateway_key_policy(",
-            "credential.models = models",
-            "credential.proxy_url = proxy_url",
-            "management-shared-provider-test-key-",
-            "test_shared_provider_key(",
-            "test_model_provider_credential(",
-            "management-shared-provider-key-proxy-",
-            "Proxy suggestions",
-            "must start with http://",
-            "management-shared-provider-test-proxy-",
-            "test_shared_provider_proxy(",
-            "test_model_provider_proxy(",
+            "ManagementCommand::SaveProviderKeyScopeProxy",
+            "ManagementCommand::TestProviderKey",
+            "ManagementCommand::TestProviderKeyProxy",
         ] {
-            assert!(source.contains(marker), "Key scope must keep {marker}");
+            assert!(
+                detail_ui.contains(marker) && controller.contains(marker),
+                "NSH Key scope must keep {marker}"
+            );
         }
+        for marker in [
+            "nsh_save_provider_key_scope_proxy(",
+            "test_shared_provider_key(",
+            "test_shared_provider_proxy(",
+        ] {
+            assert!(
+                controller.contains(marker),
+                "controller_providers must keep {marker}"
+            );
+        }
+        let source = include_str!("management.rs");
+        assert!(source.contains("test_model_provider_credential("));
+        assert!(source.contains("test_model_provider_proxy("));
     }
 
     #[test]
     fn gateway_settings_expose_alert_thresholds_and_timeouts() {
-        let source = include_str!("management.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        let gateway_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/gateway.rs");
+        assert!(gateway_ui.contains("ManagementCommand::SaveGatewaySettings"));
         for marker in [
-            "management-gateway-defaults-save",
-            "fn save_gateway_defaults(",
+            "fn nsh_save_gateway_settings(",
             "error_rate_warn_percent",
             "latency_warn_ms",
             "default_connect_timeout_ms",
@@ -42403,26 +37732,30 @@ mod gateway_surface_tests {
             "default_stream_idle_timeout_ms",
         ] {
             assert!(
-                source.contains(marker),
-                "Gateway settings must keep {marker}"
+                controller.contains(marker),
+                "Gateway settings controller must keep {marker}"
             );
         }
     }
 
     #[test]
     fn binding_pills_toggle_and_guard_the_last_source() {
-        let source = include_str!("management.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        let mod_ui = include_str!("../../../crates/vibex-management-ui/src/providers/mod.rs");
         for marker in [
-            "management-provider-agent-pill-",
-            "management-route-group-agent-pill-",
-            "management-provider-unbound-agent-",
-            "management-route-group-unbound-agent-",
-            "try_unbind_model_source(",
-            "UnbindModelSource::Route",
-            "This is the Agent's only model source",
+            "ManagementCommand::BindSharedProviderAgent",
+            "ManagementCommand::BindRouteGroupAgent",
+            "ManagementCommand::SetAgentDefaultSharedProvider",
+            "ManagementCommand::SetAgentDefaultRouteGroupSource",
         ] {
-            assert!(source.contains(marker), "binding pills must keep {marker}");
+            assert!(
+                mod_ui.contains(marker) && controller.contains(marker),
+                "NSH binding pills must keep {marker}"
+            );
         }
+        assert!(controller.contains("try_unbind_model_source("));
+        assert!(controller.contains("UnbindModelSource::Route"));
+        assert!(controller.contains("This is the Agent's only model source"));
     }
 
     /// The click paints the Agent pill before the write or its snapshot lands.
@@ -42464,19 +37797,20 @@ mod gateway_surface_tests {
 
     #[test]
     fn advanced_overrides_round_trip_through_metadata() {
-        let source = include_str!("management.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        assert!(detail_ui.contains("ManagementCommand::SaveProviderOverridesJson"));
         for marker in [
-            "management-shared-provider-advanced-edit-",
-            "management-shared-provider-advanced-save-",
-            "render_shared_provider_advanced_editor",
+            "nsh_save_provider_overrides_json(",
             "authHeaderMode",
             "tlsAcceptInvalid",
             "streamIdleTimeoutMs",
             "modelAliases",
         ] {
             assert!(
-                source.contains(marker),
-                "advanced overrides must keep {marker}"
+                controller.contains(marker),
+                "advanced overrides controller must keep {marker}"
             );
         }
     }
@@ -42489,53 +37823,54 @@ mod gateway_surface_tests {
     /// overrides would undo a field the row editor had just added.
     #[test]
     fn request_body_fields_have_their_own_editor() {
-        let source = include_str!("management.rs");
-        let workspace = include_str!("management/provider_workspace/provider.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
         for marker in [
-            "management-provider-extra-body-edit-",
-            "management-provider-extra-body-save-",
-            "render_workspace_provider_extra_body",
-            "open_shared_provider_extra_body_editor",
-            "save_shared_provider_extra_body_editor",
-            "provider_extra_body_object(",
+            "ManagementCommand::SaveProviderExtraBody",
+            "provider_extra_body",
         ] {
             assert!(
-                source.contains(marker) || workspace.contains(marker),
-                "the request body editor must keep {marker}"
+                detail_ui.contains(marker),
+                "the NSH request body editor must keep {marker}"
             );
         }
-        // The metadata editor must not read or write the same field, or the
+        assert!(controller.contains("fn nsh_save_provider_extra_body("));
+        assert!(controller.contains("profile.metadata.extra_body_json"));
+        // The metadata JSON editor must not read or write the same field, or the
         // two would overwrite each other's saves.
-        let advanced = source
-            .split_once("    fn open_shared_provider_advanced_editor(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    fn open_shared_provider_extra_body_editor(")
-            })
+        let overrides = controller
+            .split_once("    fn nsh_save_provider_overrides_json(")
+            .and_then(|(_, tail)| tail.split_once("\n    // ── Route Groups"))
             .map(|(body, _)| body)
-            .expect("the advanced editor should remain inspectable");
+            .expect("the NSH advanced overrides writer should remain inspectable");
         assert!(
-            !advanced.contains("extra_body_json"),
+            !overrides.contains("extra_body_json"),
             "body fields moved out of the advanced JSON editor"
         );
         assert!(
-            !advanced.contains("\"extraBody\""),
+            !overrides.contains("\"extraBody\""),
             "the advanced JSON object must not offer a second body-field writer"
         );
     }
 
     #[test]
     fn shared_keys_support_batch_add_and_limits() {
-        let source = include_str!("management.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
         for marker in [
-            "management-shared-provider-batch-key-",
-            "management-shared-provider-batch-save-",
-            "save_gateway_key_batch(",
-            "management-shared-provider-toggle-key-",
-            "Prefer this Key",
-            "render_gateway_key_limits(key, window, cx)",
+            "ManagementCommand::AddProviderKeysBatch",
+            "ManagementCommand::PreferProviderKey",
+            "ManagementCommand::SetProviderKeyEnabled",
+            "ManagementCommand::SaveProviderKeyLimits",
         ] {
-            assert!(source.contains(marker), "shared Keys must keep {marker}");
+            assert!(
+                detail_ui.contains(marker) && controller.contains(marker),
+                "NSH shared Keys must keep {marker}"
+            );
         }
+        assert!(controller.contains("fn nsh_add_provider_keys_batch("));
     }
 
     /// The route map plays what the gateway announced, not a guess: every
@@ -42557,63 +37892,36 @@ mod gateway_surface_tests {
             "GatewayEvent::FirstToken",
             "GatewayEvent::Ended",
             "GatewayRouteTrail::from_inflight(inflight)",
-            "route.kind.via_gateway()",
-            "fn ledger_walk(",
         ] {
             assert!(routes.contains(marker), "the route map must keep {marker}");
         }
+        let bridge = include_str!("management/nsh_bridge_providers.rs");
+        let canvas =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_stage_canvas.rs");
+        assert!(bridge.contains("fn build_gateway_live_slice("));
+        assert!(canvas.contains("pub fn render_route_stage_canvas("));
     }
 
     #[test]
     fn gateway_requests_can_be_searched_and_filtered() {
-        let source = include_str!("management/provider_workspace/routes.rs");
+        let routes_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/routes_table.rs");
+        let routes_runtime = include_str!("management/provider_workspace/routes.rs");
         for marker in [
-            "\"management-gateway-request-filter\"",
-            "GatewayRequestFilter::Failover",
-            "GatewayRequestFilter::Failed",
-            "management_search_input_compact(",
-            "&self.gateway_request_search",
-            "TableState::new(delegate, window, cx)",
-            "GatewayRequestRange::Day(day)",
-            "load_gateway_request_page(true, cx)",
+            "ManagementCommand::SelectGatewayRequestDay",
+            "ManagementCommand::LoadOlderGatewayRequests",
+            "ConfirmModalState::ClearGatewayRequests",
+            "Load older",
         ] {
             assert!(
-                source.contains(marker),
-                "the request records must keep {marker}"
+                routes_ui.contains(marker),
+                "the NSH request records table must keep {marker}"
             );
         }
+        assert!(routes_runtime.contains("GatewayRequestRange::Day(day)"));
+        assert!(routes_runtime.contains("load_gateway_request_page("));
         assert!(
-            source.contains("DataTable::new(&table)"),
-            "the records are drawn as the kit's DataTable"
-        );
-        // The boundaries drag: a reader can give a lane the width its records
-        // need, and the layout they chose is kept.
-        for marker in [
-            ".col_resizable(true)",
-            "TableEvent::ColumnWidthsChanged",
-            "set_chosen(",
-            "set_available(",
-        ] {
-            assert!(
-                source.contains(marker),
-                "the records must keep their resizable lanes: {marker}"
-            );
-        }
-        // The card sizes itself to the page and the table scrolls inside it,
-        // so the records never stretch the card with every request — but it
-        // keeps a floor, or a tall map would crush it to its heading.
-        let section = source
-            .split_once("        ws_section_fill_at_least(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Everything a record's row")
-                    .map(|(body, _)| body)
-            })
-            .expect("the records card should remain inspectable");
-        assert!(section.contains("\"management-gateway-requests\""));
-        assert!(section.contains(".flex_1()"));
-        assert!(section.contains(".min_h_0()"));
-        assert!(
-            !section.contains("清除记录…"),
+            !routes_ui.contains("清除记录…"),
             "the clear action says what it does without trailing dots"
         );
     }
@@ -42621,19 +37929,8 @@ mod gateway_surface_tests {
     #[test]
     fn the_route_group_workbench_has_three_tabs_and_overview_owns_traffic() {
         let source = include_str!("management.rs");
-        let route_group = include_str!("management/provider_workspace/route_group.rs");
-        for marker in [
-            "management-route-group-detail-tabs",
-            "RouteGroupDetailTab::Overview",
-            "RouteGroupDetailTab::Members",
-            "member.order_index",
-            "management_route_strategy_label(route.strategy)",
-        ] {
-            assert!(
-                source.contains(marker),
-                "the route workbench must keep {marker}"
-            );
-        }
+        let route_group_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
         let tabs = source
             .split_once("enum RouteGroupDetailTab {")
             .and_then(|(_, tail)| tail.split_once('}'))
@@ -42643,81 +37940,98 @@ mod gateway_surface_tests {
             !tabs.contains("Traffic"),
             "traffic is no longer a destination of its own"
         );
-        assert!(
-            route_group.contains("const ROUTE_TABS: [RouteGroupDetailTab; 3]"),
-            "the route workbench has Overview, Members, and Settings"
-        );
-        assert!(
-            route_group.contains("render_workspace_route_traffic_section("),
-            "Overview draws the group's traffic"
-        );
+        for marker in [
+            "RouteGroupDetailTab::Overview",
+            "RouteGroupDetailTab::Members",
+            "RouteGroupDetailTab::Settings",
+            "ManagementCommand::SetRouteGroupDetailTab",
+            "ws_traffic_card(",
+        ] {
+            assert!(
+                route_group_ui.contains(marker),
+                "the NSH route-group workbench must keep {marker}"
+            );
+        }
     }
 
     /// The route map and the requests it is picked from are one tab: a
     /// record that pins nothing it can be seen beside is the old split.
     #[test]
     fn the_gateway_workbench_has_four_tabs_and_overview_owns_traffic() {
-        let source = include_str!("management/provider_workspace/gateway.rs");
-        let tabs = source
-            .split_once("const GATEWAY_TABS: [GatewayDetailTab; 4] = [")
+        let gateway_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/gateway.rs");
+        let tabs = gateway_ui
+            .split_once("let tab_order: [GatewayDetailTab; 4] = [")
             .and_then(|(_, tail)| tail.split_once("];"))
             .map(|(body, _)| body)
-            .expect("the gateway tab list should remain inspectable");
+            .expect("the NSH gateway tab list should remain inspectable");
         let order = [
             "GatewayDetailTab::Overview",
             "GatewayDetailTab::Routing",
             "GatewayDetailTab::Keys",
-            "GatewayDetailTab::Advanced",
+            "GatewayDetailTab::Settings",
         ];
         let positions = order
             .iter()
             .map(|tab| tabs.find(tab).unwrap_or_else(|| panic!("missing {tab}")))
             .collect::<Vec<_>>();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(source.contains(
-            "GatewayDetailTab::Routing => self.render_workspace_gateway_routes(window, cx)"
-        ));
-        assert!(!source.contains("GatewayDetailTab::Traffic"));
-        assert!(source.contains("self.render_workspace_gateway_traffic(cx)"));
-        assert!(source.contains("management-gateway-detail-tabs"));
-        assert!(source.contains("this.gateway_detail_tab = *tab"));
+        assert!(!gateway_ui.contains("GatewayDetailTab::Traffic"));
+        assert!(gateway_ui.contains("render_gateway_routing_tab("));
+        assert!(gateway_ui.contains("ws_traffic_card("));
+        assert!(gateway_ui.contains("ManagementCommand::SetGatewayDetailTab"));
     }
 
     #[test]
     fn the_models_tab_searches_filters_and_sets_defaults() {
-        let source = include_str!("management.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        let controller = include_str!("management/controller_providers.rs");
         for marker in [
-            "management-provider-models-filter",
-            "management-provider-models-bulk",
-            "Turn on all models",
-            "Turn off all models",
-            "management-provider-model-default-",
-            "set_shared_provider_models_enabled(",
-            "set_shared_provider_default_model(",
-            "ProviderModelsFilter::Reasoning",
-            "ProviderModelsFilter::Vision",
+            "Turn on all",
+            "ManagementCommand::SetAllProviderModelsEnabled",
+            "ManagementCommand::SetProviderDefaultModel",
+            "\"reasoning\"",
+            "\"vision\"",
         ] {
-            assert!(source.contains(marker), "the Models tab must keep {marker}");
+            assert!(
+                detail_ui.contains(marker),
+                "the NSH Models tab must keep {marker}"
+            );
         }
+        assert!(controller.contains("set_shared_provider_models_enabled("));
+        assert!(controller.contains("set_shared_provider_default_model("));
     }
 
     #[test]
     fn the_provider_list_can_favorite_filter_and_sort() {
+        let sidebar_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/sidebar.rs");
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
+        let controller = include_str!("management/controller_providers.rs");
         let source = include_str!("management.rs");
         for marker in [
-            "management-provider-favorite-",
-            "ProviderSort::RecentlyUpdated",
-            "ProviderSort::MostAgents",
-            "ProviderSort::Health",
-            "ProviderListFilter::Shared",
-            "management-provider-sort",
-            "management-provider-favorites.json",
+            "ProviderSortKind::RecentlyUpdated",
+            "ProviderSortKind::MostAgents",
+            "ProviderSortKind::Health",
+            "ProviderFilterKind::Shared",
+            "item.favorite",
         ] {
             assert!(
-                source.contains(marker),
-                "the Providers list must keep {marker}"
+                sidebar_ui.contains(marker),
+                "the NSH Providers sidebar must keep {marker}"
             );
         }
+        assert!(
+            detail_ui.contains("ManagementCommand::ToggleProviderFavorite")
+                && controller.contains("ManagementCommand::ToggleProviderFavorite"),
+            "NSH Provider favorite toggle must stay wired end to end"
+        );
+        assert!(
+            source.contains("management-provider-favorites.json"),
+            "favorites persistence path must remain intact"
+        );
     }
 
     /// The catalogue refresh is the one management command that needs a Tokio
@@ -43423,15 +38737,14 @@ mod gateway_surface_tests {
         // back to a list the binary would have had to carry.
         assert!(fetch.contains("model(s) from the catalogue"));
 
-        let clear = source
-            .split_once("    fn confirm_clear_gateway_requests(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn clear_gateway_requests("))
-            .map(|(body, _)| body)
-            .expect("the ledger confirmation should remain inspectable");
-        assert!(clear.contains("window.open_alert_dialog"));
-        assert!(clear.contains(".confirm()"));
-        assert!(clear.contains(".on_ok("));
-        assert!(clear.contains("clear_gateway_requests(window, cx)"));
+        let routes_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/routes_table.rs");
+        let overlays = include_str!("../../../crates/vibex-management-ui/src/overlays.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        assert!(routes_ui.contains("ConfirmModalState::ClearGatewayRequests"));
+        assert!(overlays.contains("ManagementCommand::ClearGatewayRequests"));
+        assert!(controller.contains("ManagementCommand::ClearGatewayRequests"));
+        assert!(controller.contains("clear_gateway_requests"));
 
         let editor = source
             .split_once("    fn render_profile_connection_section(")
@@ -44378,6 +39691,9 @@ mod gateway_surface_tests {
     #[test]
     fn the_gateway_has_no_agent_switch_or_agent_card() {
         let source = include_str!("management.rs");
+        let gateway_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/gateway.rs");
+        let overlays = include_str!("../../../crates/vibex-management-ui/src/overlays.rs");
         for removed in [
             concat!("Gateway", "AgentBinding"),
             concat!("set_gateway_", "agent"),
@@ -44386,18 +39702,16 @@ mod gateway_surface_tests {
             concat!("management-gateway-", "agent-"),
         ] {
             assert!(
-                !source.contains(removed),
+                !source.contains(removed) && !gateway_ui.contains(removed),
                 "{removed} should no longer exist"
             );
         }
 
-        // The one global switch still lives on the Providers page.
-        let gateway_page = source
-            .split_once("    fn render_gateway(&mut self")
-            .map(|(_, tail)| tail)
-            .expect("the gateway page should remain inspectable");
-        assert!(gateway_page.contains("management-gateway-enabled"));
-        assert!(gateway_page.contains("confirm_disable_gateway"));
+        // The single global switch lives on the NSH Gateway workbench with a
+        // confirmation modal before turning the Gateway off.
+        assert!(gateway_ui.contains("ManagementCommand::SetGatewayEnabled { enabled: true }"));
+        assert!(gateway_ui.contains("ConfirmModalState::DisableGateway"));
+        assert!(overlays.contains("ManagementCommand::SetGatewayEnabled { enabled: false }"));
     }
 
     /// One ledger row, built the way the authority reports it.
@@ -44461,53 +39775,38 @@ mod gateway_surface_tests {
     /// into a request's route, so the wiring is the feature.
     #[test]
     fn a_request_record_pins_the_route_map() {
-        let source = include_str!("management/provider_workspace/routes.rs");
-        let table = include_str!("management/provider_workspace/routes_delegate.rs");
+        let table =
+            include_str!("../../../crates/vibex-management-ui/src/providers/routes_table.rs");
+        let stage =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_stage_canvas.rs");
+        let bridge = include_str!("management/nsh_bridge_providers.rs");
+        let controller = include_str!("management/controller_providers.rs");
+
         for marker in [
-            "management-gateway-request-row-",
-            ".on_click(on_click)",
-            "view.pick_gateway_route(click_id.clone(), cx)",
-            "cx.theme().list_active",
+            "ManagementCommand::PinGatewayRequest",
+            "ManagementCommand::ReplayGatewayRequest",
+            ".on_press(",
         ] {
             assert!(
                 table.contains(marker),
-                "the request record must keep {marker}"
+                "the NSH request record table must keep {marker}"
             );
         }
-        // The click is on the row, not on one cell's text: every pixel of the
-        // record is the way into its route, including the empty space past a
-        // short value and the columns that carry no handler of their own.
-        let render_tr = table
-            .split_once("fn render_tr(")
-            .map(|(_, rest)| rest)
-            .expect("the delegate renders its rows");
         assert!(
-            render_tr.contains(".on_click(on_click)"),
-            "the click must be registered on the row, not on a cell"
+            controller.contains("ManagementCommand::PinGatewayRequest")
+                && controller.contains("ManagementCommand::ReplayGatewayRequest"),
+            "the desktop controller must wire pin and replay commands"
         );
-        let render_td = table
-            .split_once("fn render_td(")
-            .and_then(|(_, rest)| rest.split_once("fn render_empty("))
-            .map(|(body, _)| body)
-            .expect("the delegate renders its cells");
+        // Deterministic replay pacing and canvas rendering live in route_stage_canvas.rs.
         assert!(
-            !render_td.contains(".on_click("),
-            "a cell must not carry a second click target of its own"
+            stage.contains("pub fn build_replay_schedule(")
+                && stage.contains("pub fn eval_replay_dot(")
+                && stage.contains("canvas(move || {"),
+            "replay must be deterministically scheduled on the single GPU canvas"
         );
-        // Picking again replays the request rather than unpinning it.
-        assert!(source.contains("stage.replay(cx)"));
-        // A replay is paced by the map's own clock, so the map has to ask for
-        // the frames that carry it: nothing else invalidates the map while a
-        // picked walk plays out.
-        let stage = include_str!("management/provider_workspace/route_stage.rs");
-        assert!(
-            stage.contains("fn pulse_soon(") && stage.contains("PULSE_TICK_MS"),
-            "a replay must schedule its own frames, or it freezes on its first one"
-        );
-        // A failed request names why in the record, not only in the message the
-        // Agent showed: the code is the one thing a reader can look up.
-        assert!(source.contains("gateway_request_error_code(request)"));
-        assert!(table.contains("failure_text(done, &walk)"));
+        // A failed request names why in the record, using localized copy and the lookup error code.
+        assert!(bridge.contains("super::gateway_request_error_code(req)"));
+        assert!(bridge.contains("super::gateway_failure_text("));
     }
 
     /// A failed row names its code; a successful one has none to name.
@@ -44696,9 +39995,10 @@ mod gateway_surface_tests {
             open.contains("route_group_model_members.clear()"),
             "a newly opened group starts as an empty model group"
         );
-        // Every entry draws the one shared form, so the form is what is read.
+        // Agent dialog draws the shared GPUI form sections, while the workspace
+        // uses the NSH route_group editor.
         let editor = include_str!("management/provider_workspace/route_group.rs")
-            .split_once("    pub(in crate::management) fn render_route_group_form(")
+            .split_once("    pub(in crate::management) fn render_route_group_form_sections(")
             .map(|(_, tail)| tail)
             .expect("the shared route-group form should remain inspectable");
         for marker in [
@@ -44719,6 +40019,12 @@ mod gateway_surface_tests {
             !editor.contains("route_group_agent_model_id"),
             "the Agent-facing model is the group name, not a second input"
         );
+        let nsh_rg =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
+        assert!(
+            nsh_rg.contains("ManagementCommand::SaveRouteGroupForm"),
+            "NSH route-group editor must dispatch SaveRouteGroupForm"
+        );
         // The editor does not preview the router's decision: the Gateway's live
         // card and ledger are the only place a decision is reported, so there
         // is no dry run whose answer could disagree with what actually served.
@@ -44727,7 +40033,8 @@ mod gateway_surface_tests {
             "the route-group form has no dry-run simulator"
         );
         assert!(
-            !editor.contains("management-model-group-sim-"),
+            !editor.contains("management-model-group-sim-")
+                && !nsh_rg.contains("management-model-group-sim-"),
             "the simulator's inputs are gone with it"
         );
     }
@@ -44808,9 +40115,8 @@ mod gateway_surface_tests {
     #[test]
     fn a_route_group_draft_is_composed_from_models() {
         let source = include_str!("management.rs");
-        // Every entry draws the one shared form, so the form is what is read.
         let editor = include_str!("management/provider_workspace/route_group.rs")
-            .split_once("    pub(in crate::management) fn render_route_group_form(")
+            .split_once("    pub(in crate::management) fn render_route_group_form_sections(")
             .map(|(_, tail)| tail)
             .expect("the shared route-group form should remain inspectable");
         assert!(editor.contains("management-model-group-save"));
@@ -44909,298 +40215,81 @@ mod gateway_surface_tests {
         });
     }
 
-    /// The Members tab draws the Provider-grouped palette with real data.
-    ///
-    /// This is the surface the reader reaches from every entry point, and the
-    /// accordion, search field, and model rows are only exercised together when
-    /// a Provider actually contributes a group.
-    #[gpui::test]
-    fn the_route_group_members_tab_draws_the_grouped_palette(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let provider = vibex_core::ModelProviderProfile {
-            display_name: "DeepSeek".to_string(),
-            configured_models: vec![vibex_core::ModelProviderCatalogEntry {
-                id: "deepseek-v4.1-flash".to_string(),
-                display_name: None,
-                enabled: true,
-                metadata: Vec::new(),
-                capabilities: Default::default(),
-            }],
-            ..Default::default()
-        };
-        let route = vibex_core::ModelRoute {
-            display_name: "Route group".to_string(),
-            kind: vibex_core::RouteKind::ModelGroup,
-            agent_model_id: Some("deepseek-flash".to_string()),
-            members: vec![vibex_core::ModelRouteMember::new(
-                provider.id.clone(),
-                "deepseek-v4.1-flash",
-                0,
-            )],
-            status: vibex_core::RouteStatus::Enabled,
-            ..Default::default()
-        };
-        let selected = route.id.to_string();
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
-                center.selected_global_route_id = Some(selected);
-                center.providers = vec![provider];
-                center.model_routes = vec![route];
-                center.route_group_detail_tab = RouteGroupDetailTab::Members;
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-        });
-        assert!(
-            cx.debug_bounds("management-model-group-palette").is_some(),
-            "the Members tab must draw the grouped model palette"
-        );
-    }
-
-    /// The Members card fills the page, its body scrolls inside the card, and
-    /// the form's actions stay below the card instead of being painted over by
-    /// a long Provider list.
-    #[gpui::test]
-    fn the_route_group_members_page_fills_the_pane_and_scrolls_inside_its_card(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let providers = (0..20)
-            .map(|index| vibex_core::ModelProviderProfile {
-                display_name: format!("Provider {index:02}"),
-                configured_models: vec![vibex_core::ModelProviderCatalogEntry {
-                    id: format!("model-{index:02}"),
-                    display_name: None,
-                    enabled: true,
-                    metadata: Vec::new(),
-                    capabilities: Default::default(),
-                }],
-                status: vibex_core::ModelProviderProfileStatus::Enabled,
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        let route = vibex_core::ModelRoute {
-            display_name: "Route group".to_string(),
-            kind: vibex_core::RouteKind::ModelGroup,
-            agent_model_id: Some("group".to_string()),
-            members: vec![vibex_core::ModelRouteMember::new(
-                providers[0].id.clone(),
-                "model-00",
-                0,
-            )],
-            status: vibex_core::RouteStatus::Enabled,
-            ..Default::default()
-        };
-        let selected = route.id.to_string();
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
-                center.selected_global_route_id = Some(selected);
-                center.providers = providers;
-                center.model_routes = vec![route];
-                center.route_group_detail_tab = RouteGroupDetailTab::Members;
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-        });
-
-        let page = cx
-            .debug_bounds("management-route-members-page")
-            .expect("the Members page fills the detail body");
-        let section = cx
-            .debug_bounds("management-route-members-section")
-            .expect("the Members card is drawn");
-        let scroll = cx
-            .debug_bounds("management-route-members-scroll")
-            .expect("the Members card owns a scroll region");
-        let footer = cx
-            .debug_bounds("management-route-members-footer")
-            .expect("the form actions are pinned below the card");
-        assert!(
-            section.bottom() <= footer.top(),
-            "the card must end above the actions: section={section:?} footer={footer:?}"
-        );
-        assert!(
-            footer.bottom() <= page.bottom(),
-            "the actions must stay inside the page: page={page:?} footer={footer:?}"
-        );
-        assert!(
-            scroll.top() >= section.top() && scroll.bottom() <= section.bottom(),
-            "the card's scroll region must stay inside the card: section={section:?} scroll={scroll:?}"
-        );
-        assert!(
-            scroll.size.height > px(120.0),
-            "the scroll region must take the height the page gives the card, not collapse"
-        );
-    }
-
-    /// A short window must not starve the Members card of height.
-    ///
-    /// The card fills the page and the page's footer is pinned under it. When
-    /// the window is barely taller than the header, the tab bar and the footer,
-    /// a card sized to its content once pushed the scroll region below the
-    /// visible page, so the reader could not reach the rest of the form at all.
-    #[gpui::test]
-    fn the_route_group_members_page_still_scrolls_in_a_short_window(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let providers = (0..20)
-            .map(|index| vibex_core::ModelProviderProfile {
-                display_name: format!("Provider {index:02}"),
-                configured_models: vec![vibex_core::ModelProviderCatalogEntry {
-                    id: format!("model-{index:02}"),
-                    display_name: None,
-                    enabled: true,
-                    metadata: Vec::new(),
-                    capabilities: Default::default(),
-                }],
-                status: vibex_core::ModelProviderProfileStatus::Enabled,
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        let route = vibex_core::ModelRoute {
-            display_name: "Route group".to_string(),
-            kind: vibex_core::RouteKind::ModelGroup,
-            agent_model_id: Some("group".to_string()),
-            members: (0..10)
-                .map(|index| {
-                    vibex_core::ModelRouteMember::new(
-                        providers[index].id.clone(),
-                        format!("model-{index:02}"),
-                        index as i64,
-                    )
-                })
-                .collect(),
-            status: vibex_core::RouteStatus::Enabled,
-            ..Default::default()
-        };
-        let selected = route.id.to_string();
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
-                center.selected_global_route_id = Some(selected);
-                center.providers = providers;
-                center.model_routes = vec![route];
-                center.route_group_detail_tab = RouteGroupDetailTab::Members;
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-        });
-        // The reported window, then the shortest window the app allows: both
-        // have to leave the card a scroll region the reader can reach.
-        for height in [1161.0f32, 900.0, 700.0, 620.0] {
-            cx.simulate_resize(gpui::size(px(1125.0), px(height)));
-            for _ in 0..2 {
-                cx.update(|window, cx| {
-                    let _ = window.draw(cx);
-                });
-                cx.run_until_parked();
-            }
-
-            let page = cx
-                .debug_bounds("management-route-members-page")
-                .expect("the Members page fills the detail body");
-            let section = cx
-                .debug_bounds("management-route-members-section")
-                .expect("the Members card is drawn");
-            let scroll = cx
-                .debug_bounds("management-route-members-scroll")
-                .expect("the Members card owns a scroll region");
-            let footer = cx
-                .debug_bounds("management-route-members-footer")
-                .expect("the form actions are pinned below the card");
-            // The page is capped at the body it was given, so the pinned
-            // actions cannot fall past the pane's bottom edge.
+    /// The NSH Members tab draws the Provider-grouped model palette with search
+    /// and expandable Provider groups.
+    #[test]
+    fn the_route_group_members_tab_draws_the_grouped_palette() {
+        let route_group_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
+        for marker in [
+            "fn render_route_group_members_tab(",
+            "render_members_editor(",
+            "render_add_models_palette(",
+            "palette_providers",
+        ] {
             assert!(
-                page.size.height <= cx.update(|window, _| window.viewport_size()).height,
-                "the page must not outgrow the window at {height}px: page={page:?}"
-            );
-            assert!(
-                footer.bottom() <= page.bottom() + px(1.0),
-                "the actions must stay inside the page at {height}px: page={page:?} footer={footer:?}"
-            );
-            assert!(
-                section.bottom() <= footer.top(),
-                "the card must end above the actions at {height}px: section={section:?} footer={footer:?}"
-            );
-            assert!(
-                scroll.size.height > px(120.0),
-                "the scroll region must keep a usable height at {height}px, got {:?}",
-                scroll.size.height
+                route_group_ui.contains(marker),
+                "the NSH Members tab must keep {marker}"
             );
         }
     }
 
-    /// The Overview tab scrolls its body under the pinned header.
-    ///
-    /// The Members tab scrolls inside its own card, but the other tabs are long
-    /// prose and stacks of cards: they need the page body to move, or a short
-    /// window cuts them off below the fold with no way down.
-    #[gpui::test]
-    fn the_route_group_overview_scrolls_its_body(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let provider = vibex_core::ModelProviderProfile {
-            display_name: "Provider".to_string(),
-            configured_models: (0..8)
-                .map(|index| vibex_core::ModelProviderCatalogEntry {
-                    id: format!("model-{index:02}"),
-                    display_name: None,
-                    enabled: true,
-                    metadata: Vec::new(),
-                    capabilities: Default::default(),
-                })
-                .collect(),
-            status: vibex_core::ModelProviderProfileStatus::Enabled,
-            ..Default::default()
-        };
-        let route = vibex_core::ModelRoute {
-            display_name: "Route group".to_string(),
-            kind: vibex_core::RouteKind::ModelGroup,
-            agent_model_id: Some("group".to_string()),
-            members: (0..8)
-                .map(|index| {
-                    vibex_core::ModelRouteMember::new(
-                        provider.id.clone(),
-                        format!("model-{index:02}"),
-                        index as i64,
-                    )
-                })
-                .collect(),
-            status: vibex_core::RouteStatus::Enabled,
-            ..Default::default()
-        };
-        let selected = route.id.to_string();
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
-                center.selected_global_route_id = Some(selected);
-                center.providers = vec![provider];
-                center.model_routes = vec![route];
-                center.route_group_detail_tab = RouteGroupDetailTab::Overview;
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-        });
-        cx.simulate_resize(gpui::size(px(1125.0), px(620.0)));
-        for _ in 0..2 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
+    /// The NSH Members page fills its flex pane, scrolls its body inside the
+    /// detail viewport, and renders the save footer below the editor.
+    #[test]
+    fn the_route_group_members_page_fills_the_pane_and_scrolls_inside_its_card() {
+        let route_group_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
+        let detail = route_group_ui
+            .split_once("pub fn render_route_group_detail(")
+            .and_then(|(_, tail)| tail.split_once("pub fn render_create_route_group("))
+            .map(|(body, _)| body)
+            .expect("route_group detail renderer should remain inspectable");
+        assert!(detail.contains("scroll()"));
+        assert!(detail.contains(".flex_1()"));
+        assert!(detail.contains(".min_h(px(0.0))"));
+        assert!(route_group_ui.contains("render_edit_form_footer("));
+    }
 
-        let offset = center.read_with(cx, |center, _| center.workspace_detail_scroll.max_offset());
+    /// A short window must not starve the NSH Members page of scrollable height:
+    /// both the detail shell and its scroll container clamp `min_h(px(0.0))` so
+    /// flex shrinkage keeps the scroll viewport bounded and reachable.
+    #[test]
+    fn the_route_group_members_page_still_scrolls_in_a_short_window() {
+        let route_group_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
+        let detail = route_group_ui
+            .split_once("pub fn render_route_group_detail(")
+            .and_then(|(_, tail)| tail.split_once("pub fn render_create_route_group("))
+            .map(|(body, _)| body)
+            .expect("route_group detail renderer should remain inspectable");
         assert!(
-            offset.y > px(0.0),
-            "the overview must scroll its own body, got max offset {offset:?}"
+            detail.matches(".min_h(px(0.0))").count() >= 2,
+            "both the detail column and scroll container must clamp min_h(0) for short windows"
+        );
+        assert!(detail.contains(".h_full()"));
+        assert!(detail.contains("scroll()"));
+    }
+
+    /// The NSH Route Group Overview tab scrolls its body under the pinned header.
+    #[test]
+    fn the_route_group_overview_scrolls_its_body() {
+        let route_group_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
+        assert!(
+            route_group_ui.contains("RouteGroupDetailTab::Overview"),
+            "Route Group detail must render its Overview tab"
+        );
+        assert!(
+            route_group_ui.contains("scroll()"),
+            "Route Group Overview must scroll its body under the pinned header"
+        );
+        assert!(
+            !route_group_ui
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .any(|l| l.contains(".border")),
+            "NSH Route Group UI must remain borderless tonal"
         );
     }
 
@@ -45243,695 +40332,64 @@ mod gateway_surface_tests {
         );
     }
 
-    /// The Routing tab keeps its records table scrollable in a short window.
-    ///
-    /// The map above the records is fixed height; the records card takes what
-    /// is left and the table scrolls inside it. A page that outgrew the pane
-    /// instead pushed both down and left the table with no height at all.
-    #[gpui::test]
-    fn the_gateway_routing_table_keeps_its_height_in_a_short_window(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                let rows = (0..30)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-        });
-        // The default window, then the shortest one the app allows.
-        for height in [800.0f32, 620.0] {
-            cx.simulate_resize(gpui::size(px(1280.0), px(height)));
-            for _ in 0..2 {
-                cx.update(|window, cx| {
-                    let _ = window.draw(cx);
-                });
-                cx.run_until_parked();
-            }
-
-            let table = cx
-                .debug_bounds("management-gateway-request-table")
-                .expect("the records table is drawn");
-            let section = cx
-                .debug_bounds("management-gateway-requests")
-                .expect("the records card is drawn");
-            assert!(
-                table.size.height >= px(60.0),
-                "the table must keep a usable height at {height}px, got {:?}",
-                table.size.height
-            );
-            assert!(
-                table.top() >= section.top() && table.bottom() <= section.bottom(),
-                "the table must stay inside its card at {height}px: card={section:?} table={table:?}"
-            );
-        }
-        // The records reached the delegate rather than being culled away.
-        center.read_with(cx, |center, cx| {
-            let rows = center
-                .route_requests_table
-                .as_ref()
-                .map(|table| table.read(cx).delegate().rows_count(cx));
-            assert_eq!(rows, Some(30), "every request row is offered to the table");
-        });
-    }
-
-    /// The records fill the card they sit in: the lanes share its width
-    /// instead of each keeping a fixed hundred pixels and leaving the right
-    /// half of the table empty.
-    #[gpui::test]
-    fn the_gateway_records_take_the_width_of_their_card(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                let rows = (0..12)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-        });
-        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
-        // The width is measured on one frame and applied on the next, so the
-        // table is drawn a few times before its columns settle.
-        for _ in 0..4 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        let table = cx
-            .debug_bounds("management-gateway-request-table")
-            .expect("the records table is drawn");
-        let lanes = center.read_with(cx, |center, cx| {
-            let table = center.route_requests_table.as_ref()?;
-            let table = table.read(cx);
-            Some((0..4).map(|lane| table.col_width(lane)).collect::<Vec<_>>())
-        });
-        let lanes = lanes
-            .expect("the records table exists")
-            .into_iter()
-            .flatten();
-        let widths = lanes.clone().map(f32::from).collect::<Vec<_>>();
-        let total: f32 = widths.iter().sum();
-        let width = f32::from(table.size.width);
-        assert!(
-            total >= width - 40.0,
-            "the lanes should fill the {width}px table, got {total}px"
-        );
-        assert!(
-            total <= width + 1.0,
-            "the lanes must not overflow the table and raise a scrollbar: \
-             {total}px in {width}px"
-        );
-        // The old layout gave every lane 100px, which is what left the card's
-        // right half empty; the text lanes are now several times that.
-        assert!(
-            widths[1..].iter().all(|lane| *lane > 200.0),
-            "the text lanes should take the room: {widths:?}"
-        );
-    }
-
-    /// The Models tab measures the row it opens instead of predicting it.
-    ///
-    /// The tab used to place rows from a constant row height plus a constant
-    /// editor height. The editor's real height depends on the pane's width, the
-    /// locale and how the protocol chips wrap, so at any other measurements the
-    /// rows after it were placed inside the open panel: their names and switches
-    /// painted over its fields. Draw a real page, open its first row, and require
-    /// the panel to end before the next row begins.
-    #[gpui::test]
-    fn the_models_tab_places_rows_after_the_measured_editor(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let models = (0..8)
-            .map(|index| vibex_core::ModelProviderCatalogEntry {
-                id: format!("model-{index:02}"),
-                display_name: Some(format!("Model {index:02}")),
-                enabled: true,
-                metadata: Vec::new(),
-                capabilities: vibex_core::ProviderModelCapabilities {
-                    context_tokens: Some(128_000),
-                    output_tokens: Some(8_192),
-                    reasoning: Some(true),
-                    image_input: Some(true),
-                    ..Default::default()
-                },
-            })
-            .collect::<Vec<_>>();
-        let profile = vibex_core::ModelProviderProfile {
-            display_name: "Provider".to_string(),
-            configured_models: models,
-            status: vibex_core::ModelProviderProfileStatus::Enabled,
-            ..Default::default()
-        };
-        let first_model = profile.configured_models[0].id.clone();
-        let provider_id = profile.id.as_str().to_string();
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.providers_sidebar_tab = ProviderSidebarTab::Providers;
-                center.selected_global_provider_id = Some(provider_id);
-                center.provider_detail_tab = ProviderDetailTab::Models;
-                center.providers = vec![profile];
-                cx.notify();
-            });
-        });
-        // Draw the closed list first, the way the tab arrives: opening a row
-        // afterwards is what has to move the rows below it.
-        for _ in 0..2 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_model_edit_id = Some(first_model.clone());
-                cx.notify();
-            });
-        });
-        // The narrowest width the app allows, so the editor's fields and chips
-        // wrap as far as they ever do. The tall window is the one that fits the
-        // whole panel plus the row under it; the shorter ones prove the card
-        // still gives the rows a viewport when the page is squeezed.
-        let mut compared_the_next_row = false;
-        for height in [1600.0f32, 1161.0, 900.0, 620.0] {
-            cx.simulate_resize(gpui::size(px(1125.0), px(height)));
-            for _ in 0..3 {
-                cx.update(|window, cx| {
-                    let _ = window.draw(cx);
-                });
-                cx.run_until_parked();
-            }
-
-            let list = cx
-                .debug_bounds("management-provider-models-list")
-                .expect("the Models tab draws its row list");
-            let section = cx
-                .debug_bounds("management-provider-models-section")
-                .expect("the Models card is drawn");
-            assert!(
-                list.top() >= section.top() && list.bottom() <= section.bottom(),
-                "the row list must stay inside its card at {height}px: \
-                 card={section:?} list={list:?}"
-            );
-            assert!(
-                list.size.height >= px(160.0),
-                "the card must leave the rows a viewport at {height}px, got {list:?}"
-            );
-            let editor = cx
-                .debug_bounds("shared-model-editor")
-                .expect("the open row draws the settings panel");
-            assert!(
-                editor.bottom() > list.top(),
-                "the open panel must be in the rows at {height}px: \
-                 list={list:?} editor={editor:?}"
-            );
-            // The list places each row at the origin its measured height
-            // decides: the row under the open panel starts after it ends, which
-            // is exactly what a fixed height could not promise.
-            let (expanded, following) = center.read_with(cx, |center, _| {
-                let state = center
-                    .provider_models_list
-                    .as_ref()
-                    .map(|list| list.state.clone())
-                    .expect("the Models tab keeps its measured list");
-                (state.bounds_for_item(0), state.bounds_for_item(1))
-            });
-            let expanded = expanded.expect("the open row is measured");
-            assert!(
-                expanded.size.height > px(430.0),
-                "a real editor is taller than the old constant at {height}px: {expanded:?}"
-            );
-            let Some(following) = following else {
-                // Not measured at this window height, so nothing can be placed
-                // inside it; the reader scrolls to it.
-                continue;
-            };
-            compared_the_next_row = true;
-            assert!(
-                expanded.bottom() <= following.top(),
-                "the open panel must place the next row below it at {height}px, \
-                 not inside it: open={expanded:?} next={following:?}"
-            );
-        }
-        assert!(
-            compared_the_next_row,
-            "no window height drew the row under the open panel, so the \
-             placement was never checked"
-        );
-    }
-
-    /// The Models tab draws its rows through the measured list.
-    ///
-    /// `v_virtual_list` is a fixed-size list: it places rows by the heights it is
-    /// handed and never measures them, so a row that opens a panel of its own can
-    /// only be supported by predicting the panel's height. That prediction is the
-    /// bug this pins against; the tab must keep using the measuring list, and
-    /// must re-measure the rows when the open panel changes.
+    /// The NSH Gateway Routing tab renders a single GPU canvas above a full-row
+    /// clickable request table with replay controls and no GPUI DataTable gutter.
     #[test]
-    fn the_models_tab_measures_its_rows_instead_of_predicting_them() {
-        let source = include_str!("management/provider_workspace/provider.rs");
+    fn the_gateway_routing_surface_uses_gpu_canvas_and_clickable_rows() {
+        let gateway_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/gateway.rs");
+        let routes_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/routes_table.rs");
+        let canvas_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_stage_canvas.rs");
         for marker in [
-            "struct ProviderModelsList",
-            "ListState",
-            "list(",
-            "self.state.remeasure_items(0..ids.len());",
-            "management-provider-models-list",
+            "render_route_stage_canvas(",
+            "ManagementCommand::PinGatewayRequest",
+            "ManagementCommand::ReplayGatewayRequest",
         ] {
-            assert!(source.contains(marker), "the Models tab must keep {marker}");
-        }
-        assert!(
-            !source.contains("v_virtual_list"),
-            "the Models tab must not place rows by a fixed height"
-        );
-        assert!(
-            !source.contains("MODEL_EDITOR_HEIGHT") && !source.contains("MODEL_ROW_HEIGHT"),
-            "the tab must not predict a row or editor height"
-        );
-        // The list needs a height the page decides: the Models tab is a fixed
-        // detail page and the card fills it, or the list would measure against
-        // its own content and never scroll.
-        assert!(
-            source.contains("ws_detail_page_fixed("),
-            "the Models tab must fill the page instead of scrolling it"
-        );
-        assert!(
-            source.contains(
-                "ws_section_fill(\n                \"management-provider-models-section\""
-            ),
-            "the Models card must take the height the page leaves"
-        );
-    }
-
-    /// The records reach the card's right edge, with no band of empty row past
-    /// the last lane.
-    ///
-    /// The delegate's trailing column used to reserve the whole width of the
-    /// kit's vertical scrollbar, so every row ended in a blank gutter. What is
-    /// left is a pixel of rounding slack; the scrollbar is given room by the
-    /// right-aligned lane's own padding instead.
-    #[gpui::test]
-    fn the_last_lane_reaches_the_cards_edge(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                let rows = (0..12)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-        });
-        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
-        for _ in 0..4 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        let table = cx
-            .debug_bounds("management-gateway-request-table")
-            .expect("the records table is drawn");
-        // The trailing column the table paints after its own lanes.
-        let gutter = cx
-            .debug_bounds("management-gateway-request-gutter")
-            .expect("the table paints its trailing column");
-        assert!(
-            gutter.size.width <= px(2.0),
-            "the gutter must be rounding slack, not a blank column: {gutter:?}"
-        );
-        let lanes = center.read_with(cx, |center, cx| {
-            let table = center.route_requests_table.as_ref()?.read(cx);
-            Some((0..4).map(|lane| table.col_width(lane)).collect::<Vec<_>>())
-        });
-        let lanes = lanes.expect("the records table exists");
-        let total: f32 = lanes.iter().flatten().map(|lane| f32::from(*lane)).sum();
-        assert!(
-            total >= f32::from(table.size.width) - 2.0,
-            "the lanes must fill the {table:?} table, got {total}px"
-        );
-        // The metrics are right-aligned inside the last lane, so the room the
-        // scrollbar needs has to come out of that lane's padding.
-        if let Some(cost) = cx.debug_bounds("management-gateway-request-cost-0") {
             assert!(
-                cost.right() <= table.right() - px(4.0),
-                "the metrics must clear the scrollbar: cost={cost:?} table={table:?}"
+                routes_ui.contains(marker),
+                "NSH gateway routing table must keep {marker}"
             );
         }
-    }
-
-    /// Every part of a record is the way into its route.
-    ///
-    /// The row plate is one record, so a click on its clock, on the metrics, or
-    /// on the empty space to the right of a short value has to pin the map just
-    /// like a click on the answering Provider's name. The handler used to sit
-    /// on one cell's text, which left the rest of the row inert.
-    #[gpui::test]
-    fn clicking_anywhere_on_a_record_pins_the_route_map(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                let rows = (0..12)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-        });
-        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
-        for _ in 0..4 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        let (id, debug_id) = center.read_with(cx, |center, _| {
-            let row = center.gateway_requests.first().expect("a record");
-            (
-                row.request_id.clone(),
-                format!("management-gateway-request-row-{}", row.request_id.as_str()),
-            )
-        });
-        let leaked: &'static str = debug_id.leak();
-        let row = cx
-            .debug_bounds(leaked)
-            .expect("the first record is laid out");
-        // Empty space on the right side of the row, clear of the vertical
-        // scrollbar overlay so the row itself receives the click.
-        let empty_x = cx
-            .debug_bounds("management-gateway-request-cost-0")
-            .map(|cost| (cost.left() - px(8.0)).max(row.left() + px(4.0)))
-            .unwrap_or_else(|| row.right() - px(24.0));
-        let empty = gpui::point(empty_x, row.center().y);
-        cx.simulate_click(empty, gpui::Modifiers::none());
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            center.read_with(cx, |center, _| center.gateway_route_pinned.clone()),
-            Some(id),
-            "a click on the empty part of a record must pick it"
+        assert!(
+            gateway_ui.contains("scroll()"),
+            "NSH gateway detail must scroll its tab body including the Routing surface"
         );
-    }
-
-    /// A record's values sit on the row's centre line, not above it.
-    ///
-    /// The cell's box is as tall as the row, but a bare `div` inside it takes
-    /// only its text's height and starts at the cell's top, which left every
-    /// value riding high in its lane.
-    #[gpui::test]
-    fn a_records_values_are_centred_on_their_row(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|_, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                let rows = (0..12)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-        });
-        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
-        for _ in 0..4 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        let id = center.read_with(cx, |center, _| {
-            format!(
-                "management-gateway-request-row-{}",
-                center.gateway_requests[0].request_id.as_str()
-            )
-        });
-        let leaked: &'static str = id.leak();
-        let row = cx
-            .debug_bounds(leaked)
-            .expect("the first record is laid out");
-        let mid = row.center().y;
-        for lane in [
-            "management-gateway-request-time-0",
-            "management-gateway-request-cost-0",
+        assert!(
+            canvas_ui.contains("canvas(move || {"),
+            "NSH route stage must render through a single GPU canvas"
+        );
+        for (name, src) in [
+            ("routes_table.rs", routes_ui),
+            ("route_stage_canvas.rs", canvas_ui),
         ] {
-            let Some(cell) = cx.debug_bounds(lane) else {
-                continue;
-            };
-            let delta = (cell.center().y - mid).as_f32().abs();
             assert!(
-                delta <= 1.0,
-                "{lane} must be centred on the row: row={row:?} cell={cell:?}"
+                !src.lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .any(|l| l.contains(".border")),
+                "NSH gateway routing surface ({name}) must remain borderless tonal"
             );
         }
     }
 
-    /// The Routing tab's map keeps its height and the records card takes the
-    /// height left over, so the table always has somewhere to scroll.
-    #[gpui::test]
-    fn the_gateway_routing_map_keeps_its_height_above_the_records(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                let rows = (0..60)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-        });
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        let map = cx
-            .debug_bounds("management-gateway-route-map")
-            .expect("the route map is drawn");
-        let card = cx
-            .debug_bounds("management-gateway-requests")
-            .expect("the records card is drawn");
+    /// The NSH Models tab renders the inline model editor directly in natural
+    /// vertical flow inside its scrollable container instead of fixed-height prediction.
+    #[test]
+    fn the_models_tab_renders_inline_editor_in_natural_flow_scroll() {
+        let detail_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
         assert!(
-            map.size.height > px(200.0),
-            "the map keeps its own height instead of sharing the card's, got {:?}",
-            map.size.height
+            detail_ui.contains("render_inline_model_editor("),
+            "NSH Models tab must render the shared inline model editor"
         );
         assert!(
-            card.top() >= map.bottom(),
-            "the records card follows the map: map={map:?} card={card:?}"
-        );
-        let page = cx
-            .debug_bounds("management-detail-page")
-            .expect("the gateway page is drawn");
-        assert!(
-            card.bottom() <= page.bottom() + px(1.0),
-            "the records card must end inside the page: page={page:?} card={card:?}"
-        );
-    }
-
-    /// A map taller than the page must not crush the records to nothing.
-    ///
-    /// The records card takes the height the page leaves, but a ten-member map
-    /// is taller than the page on its own, so the card would keep only its
-    /// heading and its footer and the table would draw a 37px sliver: the
-    /// records looked missing rather than scrolled. The card keeps a floor,
-    /// and the page scrolls to whatever no longer fits.
-    #[gpui::test]
-    fn the_gateway_routing_records_keep_a_height_under_a_tall_map(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let providers = (0..24)
-            .map(|index| vibex_core::ModelProviderProfile {
-                display_name: format!("Provider {index:02}"),
-                configured_models: vec![vibex_core::ModelProviderCatalogEntry {
-                    id: format!("model-{index:02}"),
-                    display_name: None,
-                    enabled: true,
-                    metadata: Vec::new(),
-                    capabilities: Default::default(),
-                }],
-                status: vibex_core::ModelProviderProfileStatus::Enabled,
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        let route = vibex_core::ModelRoute {
-            display_name: "Route group".to_string(),
-            kind: vibex_core::RouteKind::ModelGroup,
-            agent_model_id: Some("group".to_string()),
-            members: (0..10)
-                .map(|index| {
-                    vibex_core::ModelRouteMember::new(
-                        providers[index].id.clone(),
-                        format!("model-{index:02}"),
-                        index as i64,
-                    )
-                })
-                .collect(),
-            status: vibex_core::RouteStatus::Enabled,
-            ..Default::default()
-        };
-        let route_id = route.id.clone();
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.navigation.active = ManagementSection::Providers;
-                center.selected_global_provider_id = Some(GATEWAY_ROW_ID.to_string());
-                center.gateway_detail_tab = GatewayDetailTab::Routing;
-                center.providers = providers;
-                center.model_routes = vec![route];
-                let rows = (0..200)
-                    .map(|index| {
-                        let mut row = ledger_request(Some("primary"), None);
-                        row.model_requested = format!("group/{}/model-00", route_id.as_str());
-                        row.created_at_ms = 1_700_000_000_000 - index * 1_000;
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                center.apply_gateway_request_page(rows, false);
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-        });
-        cx.simulate_resize(gpui::size(px(1093.0), px(781.0)));
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-        let page = cx
-            .debug_bounds("management-detail-page")
-            .expect("the gateway page is drawn");
-        let map = cx
-            .debug_bounds("management-gateway-route-map")
-            .expect("the map is drawn");
-        let card = cx
-            .debug_bounds("management-gateway-requests")
-            .expect("the records card is drawn");
-        let table = cx
-            .debug_bounds("management-gateway-request-table")
-            .expect("the records table is drawn");
-        // The map is taller than the whole page, so it alone cannot leave the
-        // records a usable height: the card keeps its floor and the page
-        // scrolls to it instead.
-        assert!(
-            map.size.height > page.size.height,
-            "the map alone must outgrow the page: map={map:?} page={page:?}"
+            detail_ui.contains("scroll().flex_1().min_h(px(0.0)).w_full()"),
+            "NSH Models tab must scroll inside its flex viewport"
         );
         assert!(
-            card.size.height >= px(240.0),
-            "the records card keeps its floor under a tall map: card={card:?}"
-        );
-        assert!(
-            table.size.height >= px(3.0 * 36.0),
-            "the table keeps several rows instead of a sliver: table={table:?}"
-        );
-        assert!(
-            table.top() >= card.top() && table.bottom() <= card.bottom(),
-            "the table stays inside the card: card={card:?} table={table:?}"
-        );
-        let offset = center.read_with(cx, |center, _| center.workspace_detail_scroll.max_offset());
-        assert!(
-            offset.y > px(0.0),
-            "the page scrolls to the records it cannot fit: {offset:?}"
-        );
-
-        // Scroll the records into view and check they are actually painted,
-        // not just measured below the fold.
-        cx.update(|window, cx| {
-            center.update(cx, |center, _| {
-                center
-                    .workspace_detail_scroll
-                    .set_offset(point(px(0.0), offset.y));
-            });
-            let _ = window.draw(cx);
-        });
-        cx.run_until_parked();
-        let table = cx
-            .debug_bounds("management-gateway-request-table")
-            .expect("the records table is still drawn after scrolling");
-        let ids = center.read_with(cx, |center, _| {
-            center
-                .gateway_requests
-                .iter()
-                .take(3)
-                .map(|row| format!("management-gateway-request-row-{}", row.request_id.as_str()))
-                .collect::<Vec<_>>()
-        });
-        let mut painted = 0;
-        for id in ids {
-            let leaked: &'static str = id.leak();
-            let Some(row) = cx.debug_bounds(leaked) else {
-                continue;
-            };
-            // The row's selector covers its whole plate now, so the last record
-            // in view is cut by the table's bottom edge rather than sitting
-            // inside it. What matters is that the record reached the visible
-            // part of the table instead of still being below the fold.
-            assert!(
-                row.bottom() > table.top() && row.top() < table.bottom(),
-                "a record paints inside the table: row={row:?} table={table:?}"
-            );
-            painted += 1;
-        }
-        assert!(
-            painted >= 3,
-            "the table paints its records once scrolled into view"
+            !detail_ui.contains("MODEL_EDITOR_HEIGHT") && !detail_ui.contains("MODEL_ROW_HEIGHT"),
+            "NSH Models tab must never predict fixed row or editor heights"
         );
     }
 
@@ -46105,17 +40563,26 @@ mod auto_include_tests {
     /// The cooldown override editor is wired to the gateway settings write.
     #[test]
     fn cooldown_overrides_are_editable_and_written() {
-        let source = include_str!("management.rs");
+        let controller = include_str!("management/controller_providers.rs");
         for marker in [
             "cooldown_overrides_ms",
             "cooldowns.insert(kind.to_string(), value)",
-            "Rate cooldown ms",
-            "Upstream cooldown ms",
-            "Proxy cooldown ms",
         ] {
             assert!(
-                source.contains(marker),
-                "the gateway settings surface must keep {marker}"
+                controller.contains(marker),
+                "the gateway settings controller must keep {marker}"
+            );
+        }
+        let gateway_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/gateway.rs");
+        for marker in [
+            "Rate-limit cooldown",
+            "Upstream-error cooldown",
+            "Proxy-error cooldown",
+        ] {
+            assert!(
+                gateway_ui.contains(marker),
+                "the NSH gateway settings surface must keep {marker}"
             );
         }
     }

@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod nav;
 pub mod overlays;
 pub mod prompts;
+pub mod providers;
 pub mod shared;
 pub mod skills;
 
@@ -29,14 +30,32 @@ pub use bridge::{
     AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
     AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
     AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, CustomAgentSubmit,
-    MARKET_PAGE_SIZE, ManagementBridge, ManagementCommand, ManagementSnapshot, McpEditorDraftInit,
-    McpEditorSubmit, McpSlice, NavSummarySlice, PromptEditorDraftInit, PromptsSlice,
+    GatewayDetailTab, GatewayDetailView, GatewayInflightView, GatewayLiveRequestView,
+    GatewayLiveSlice, GatewayRequestDayOption, GatewayRouteAttemptView, GatewayServedGroupView,
+    GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView, GatewayUpstreamKeysView,
+    MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS, ManagementBridge,
+    ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit, McpSlice,
+    ModelCapabilitySuggestionView, ModelCatalogFooterView, NavSummarySlice, PresetCategoryKind,
+    PromptEditorDraftInit, PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch,
+    ProviderCredentialView, ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView,
+    ProviderExtraBodyRow, ProviderFilterKind, ProviderFormSeed, ProviderFormSubmit,
+    ProviderHealthTone, ProviderModelEditSubmit, ProviderModelImportCandidate,
+    ProviderModelImportModalView, ProviderModelView, ProviderPresetRegionView, ProviderPresetView,
+    ProviderRouteGroupRefView, ProviderSidebarItem, ProviderSortKind, ProviderWorkspaceSelection,
+    ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView, RouteGroupDetailTab,
+    RouteGroupDetailView, RouteGroupFormSeed, RouteGroupFormSubmit, RouteGroupMemberSubmit,
+    RouteGroupMemberView, RouteGroupSidebarItem, RoutePaletteProviderView,
+    RoutePaletteSuggestionView, RouteRequestOutcomeFilter, RouteTemplateKind,
     SKILL_BUNDLE_VISIBLE_ROWS, SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit,
-    SkillsSlice, agent_matches_search, market_page_slice, market_timestamp_date,
-    mcp_market_command_preview, mcp_server_endpoint_summary, normalized_prompt_draft,
-    parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines, prompt_body_preview,
-    prompt_draft_differs_from, reorder_ids_by_step, resource_market_icon_url,
-    skill_market_repo_url, skill_market_search_query,
+    SkillsSlice, TrafficMetricsView, TrafficRangeKind, agent_matches_search,
+    classify_preset_category, format_compact_tokens, market_page_slice, market_timestamp_date,
+    mcp_market_command_preview, mcp_server_endpoint_summary, nearest_rank_percentile,
+    normalized_prompt_draft, parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines,
+    preset_matches_search, prompt_body_preview, prompt_draft_differs_from, provider_matches_filter,
+    provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
+    reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
+    served_model_safe_label, skill_market_repo_url, skill_market_search_query,
+    sort_provider_sidebar_items, validate_proxy_url, wire_api_short_label,
 };
 
 use crate::{
@@ -47,6 +66,7 @@ use crate::{
     },
     overlays::{ConfirmModalState, render_confirm_modal},
     prompts::PromptsLocalState,
+    providers::ProvidersLocalState,
     skills::SkillsLocalState,
 };
 
@@ -60,6 +80,7 @@ impl Component for ManagementRoot {
     fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
         let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
         let agents_local = AgentsLocalState::init();
+        let providers_local = ProvidersLocalState::init();
         let mcp_local = McpLocalState::init();
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
@@ -74,7 +95,7 @@ impl Component for ManagementRoot {
             let width = root_width.get();
             let section_scope = match snap.active_section {
                 ManagementSection::Agents => 1,
-                ManagementSection::Providers => 2,
+                ManagementSection::Providers | ManagementSection::Gateway => 2,
                 ManagementSection::Mcp => 3,
                 ManagementSection::Skills => 4,
                 ManagementSection::PromptsHooks => 5,
@@ -82,6 +103,7 @@ impl Component for ManagementRoot {
             };
             begin_page_render(section_scope, false);
             agents_local.sync_from_snapshot(&snap);
+            providers_local.sync_from_snapshot(&snap);
             mcp_local.sync_from_snapshot(&snap);
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
@@ -102,6 +124,22 @@ impl Component for ManagementRoot {
                     agents::render_agents_detail(
                         snap.clone(),
                         agents_local,
+                        confirm_modal,
+                        theme,
+                        b_main.clone(),
+                    ),
+                ),
+                ManagementSection::Providers | ManagementSection::Gateway => (
+                    providers::render_providers_sidebar(
+                        snap.clone(),
+                        providers_local,
+                        confirm_modal,
+                        theme,
+                        b_main.clone(),
+                    ),
+                    providers::render_providers_detail(
+                        snap.clone(),
+                        providers_local,
                         confirm_modal,
                         theme,
                         b_main.clone(),
@@ -238,7 +276,16 @@ impl Component for ManagementRoot {
         let modal_layer = dynamic(move || {
             let snap = snap_sig.get();
             let theme = NshTheme::from_palette(snap.theme);
-            render_confirm_modal(confirm_modal, snap.locale, theme, b_modal.clone())
+            let confirm = render_confirm_modal(confirm_modal, snap.locale, theme, b_modal.clone());
+            let provider_overlay =
+                providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .child(provider_overlay)
+                .child(confirm)
+                .into_element()
         });
 
         view()
@@ -283,6 +330,34 @@ mod tests {
                 "agents/custom_agent.rs",
                 include_str!("agents/custom_agent.rs"),
             ),
+            ("providers/mod.rs", include_str!("providers/mod.rs")),
+            ("providers/sidebar.rs", include_str!("providers/sidebar.rs")),
+            (
+                "providers/provider_form.rs",
+                include_str!("providers/provider_form.rs"),
+            ),
+            ("providers/create.rs", include_str!("providers/create.rs")),
+            (
+                "providers/model_editor.rs",
+                include_str!("providers/model_editor.rs"),
+            ),
+            (
+                "providers/provider_detail.rs",
+                include_str!("providers/provider_detail.rs"),
+            ),
+            (
+                "providers/route_group.rs",
+                include_str!("providers/route_group.rs"),
+            ),
+            (
+                "providers/route_stage_canvas.rs",
+                include_str!("providers/route_stage_canvas.rs"),
+            ),
+            (
+                "providers/routes_table.rs",
+                include_str!("providers/routes_table.rs"),
+            ),
+            ("providers/gateway.rs", include_str!("providers/gateway.rs")),
             ("mcp/mod.rs", include_str!("mcp/mod.rs")),
             ("mcp/editor.rs", include_str!("mcp/editor.rs")),
             ("mcp/market.rs", include_str!("mcp/market.rs")),
@@ -468,5 +543,200 @@ mod tests {
             Some("https://example.com/icon.png")
         );
         assert_eq!(resource_market_icon_url(&["market-icon: ".into()]), None);
+    }
+
+    #[test]
+    fn provider_sorting_keeps_favorites_first_across_all_modes() {
+        let mk = |id: &str,
+                  name: &str,
+                  updated: i64,
+                  agents: usize,
+                  health: ProviderHealthTone,
+                  fav: bool| ProviderSidebarItem {
+            id: id.into(),
+            display_name: name.into(),
+            brand_identity: id.into(),
+            enabled: true,
+            favorite: fav,
+            needs_key: false,
+            has_enabled_model: true,
+            route_groups_only: false,
+            updated_at_ms: updated,
+            health_tone: health,
+            health_label: "OK".into(),
+            endpoint_url: "https://api.example.com/v1".into(),
+            model_ids: vec!["m1".into()],
+            key_names: vec!["k1".into()],
+            bound_agent_ids: (0..agents).map(|i| format!("a{i}")).collect(),
+        };
+        let items = vec![
+            mk("a", "Alpha", 100, 1, ProviderHealthTone::Pass, false),
+            mk("z", "Zeta", 50, 0, ProviderHealthTone::Unknown, true),
+            mk("m", "Mid", 200, 3, ProviderHealthTone::Fail, false),
+        ];
+
+        for sort in [
+            ProviderSortKind::Name,
+            ProviderSortKind::RecentlyUpdated,
+            ProviderSortKind::MostAgents,
+            ProviderSortKind::Health,
+        ] {
+            let mut copy = items.clone();
+            sort_provider_sidebar_items(&mut copy, sort);
+            assert_eq!(copy[0].id, "z", "favorite must lead for sort {sort:?}");
+        }
+
+        let mut by_agents = items.clone();
+        sort_provider_sidebar_items(&mut by_agents, ProviderSortKind::MostAgents);
+        assert_eq!(by_agents[1].id, "m");
+        assert_eq!(by_agents[2].id, "a");
+
+        let mut by_health = items;
+        sort_provider_sidebar_items(&mut by_health, ProviderSortKind::Health);
+        assert_eq!(by_health[1].id, "m");
+        assert_eq!(by_health[2].id, "a");
+    }
+
+    #[test]
+    fn provider_domain_helpers_enforce_preset_proxy_tls_and_percentiles() {
+        assert_eq!(
+            classify_preset_category("custom", true, false, "https://api.example.com"),
+            PresetCategoryKind::UserDefined
+        );
+        assert_eq!(
+            classify_preset_category("ollama", false, true, "http://127.0.0.1:11434/v1"),
+            PresetCategoryKind::Local
+        );
+        assert_eq!(
+            classify_preset_category("openrouter", false, false, "https://openrouter.ai/api/v1"),
+            PresetCategoryKind::Relay
+        );
+        assert_eq!(
+            classify_preset_category("openai", false, false, "https://api.openai.com/v1"),
+            PresetCategoryKind::Vendor
+        );
+
+        assert!(validate_proxy_url("").is_ok());
+        assert!(validate_proxy_url("http://127.0.0.1:7890").is_ok());
+        assert!(validate_proxy_url("https://proxy.corp:443").is_ok());
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("socks5h://localhost:1080").is_ok());
+        assert!(validate_proxy_url("ftp://example.com").is_err());
+        assert!(validate_proxy_url("http://").is_err());
+        assert!(validate_proxy_url("http://has space").is_err());
+
+        assert!(provider_tls_override_locked(
+            Some("openai"),
+            Some("official")
+        ));
+        assert!(provider_tls_override_locked(Some("openrouter"), None));
+        assert!(!provider_tls_override_locked(Some("ollama"), Some("local")));
+        assert!(!provider_tls_override_locked(None, None));
+
+        assert_eq!(nearest_rank_percentile(vec![], 0.5), None);
+        assert_eq!(nearest_rank_percentile(vec![42], 0.5), Some(42));
+        assert_eq!(
+            nearest_rank_percentile(vec![10, 20, 30, 40, 50], 0.5),
+            Some(30)
+        );
+        assert_eq!(
+            nearest_rank_percentile(vec![10, 20, 30, 40, 50], 0.95),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn route_stage_canvas_math_and_replay_support_reduced_motion() {
+        use crate::providers::route_stage_canvas::{
+            ReplayDotState, StagePoint, build_replay_schedule, ease_in_out_sine, eval_replay_dot,
+            sample_cubic_bezier, shake_offset_px,
+        };
+
+        assert!((ease_in_out_sine(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_in_out_sine(0.5) - 0.5).abs() < 1e-6);
+        assert!((ease_in_out_sine(1.0) - 1.0).abs() < 1e-6);
+
+        let mid = sample_cubic_bezier(
+            StagePoint { x: 0.0, y: 0.0 },
+            StagePoint { x: 0.0, y: 100.0 },
+            StagePoint { x: 100.0, y: 100.0 },
+            StagePoint { x: 100.0, y: 0.0 },
+            0.5,
+        );
+        assert!((mid.x - 50.0).abs() < 1e-4);
+        assert!((mid.y - 75.0).abs() < 1e-4);
+
+        assert_eq!(shake_offset_px(0.0), 0.0);
+        assert_eq!(shake_offset_px(450.0), 0.0);
+        assert!(shake_offset_px(40.0).abs() > 0.0);
+
+        let schedule = build_replay_schedule(&[0, 1], true, false);
+        assert!(schedule.legs.len() >= 4);
+        assert_eq!(schedule.reveals_ms.len(), 2);
+        assert!(schedule.legs[1].start_ms >= schedule.legs[0].end_ms);
+
+        // Normal motion: travelling dot during first outbound leg.
+        let moving = eval_replay_dot(&schedule, schedule.legs[0].start_ms + 100.0);
+        assert!(matches!(moving, ReplayDotState::Moving { .. }));
+
+        // Reduced motion (`still = true`): immediately settled with all attempts revealed.
+        let still_schedule = build_replay_schedule(&[0, 1], true, true);
+        assert!(still_schedule.legs.is_empty());
+        assert_eq!(still_schedule.reveals_ms, vec![0.0, 0.0]);
+        assert_eq!(
+            eval_replay_dot(&still_schedule, 0.0),
+            ReplayDotState::Settled
+        );
+    }
+
+    #[test]
+    fn provider_workbench_forbids_price_cost_and_quota_displays() {
+        let sources: &[(&str, &str)] = &[
+            ("providers/mod.rs", include_str!("providers/mod.rs")),
+            ("providers/sidebar.rs", include_str!("providers/sidebar.rs")),
+            ("providers/create.rs", include_str!("providers/create.rs")),
+            (
+                "providers/provider_form.rs",
+                include_str!("providers/provider_form.rs"),
+            ),
+            (
+                "providers/model_editor.rs",
+                include_str!("providers/model_editor.rs"),
+            ),
+            (
+                "providers/provider_detail.rs",
+                include_str!("providers/provider_detail.rs"),
+            ),
+            (
+                "providers/route_group.rs",
+                include_str!("providers/route_group.rs"),
+            ),
+            (
+                "providers/route_stage_canvas.rs",
+                include_str!("providers/route_stage_canvas.rs"),
+            ),
+            (
+                "providers/routes_table.rs",
+                include_str!("providers/routes_table.rs"),
+            ),
+            ("providers/gateway.rs", include_str!("providers/gateway.rs")),
+        ];
+        let forbidden = [
+            "USD",
+            "$/1M",
+            "input_price",
+            "output_price",
+            "remaining_quota",
+            "remaining %",
+            "credit balance",
+        ];
+        for (name, src) in sources {
+            for token in forbidden {
+                assert!(
+                    !src.contains(token),
+                    "{name} must not display pricing/quota/balance marker `{token}` per provider-workbench.md"
+                );
+            }
+        }
     }
 }

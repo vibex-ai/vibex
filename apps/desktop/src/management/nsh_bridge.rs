@@ -27,10 +27,10 @@ use vibex_management_ui::{
     AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
     AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
     AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
-    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, ManagementBridge,
-    ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit, McpSlice,
-    NavSummarySlice, PromptEditorDraftInit, PromptsSlice, SelectedAgentDetailView,
-    SkillEditorDraftInit, SkillsSlice,
+    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, GatewayLiveSlice,
+    ManagementBridge, ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit,
+    McpSlice, NavSummarySlice, PromptEditorDraftInit, PromptsSlice, ProviderModelImportModalView,
+    ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit, SkillsSlice,
 };
 use vibex_nsh_ui::NshLocale;
 
@@ -67,10 +67,27 @@ pub(super) struct ManagementNshState {
     pub skill_market_query_nonce: u64,
     pub skill_install_nonce: u64,
     pub prompt_editor_nonce: u64,
+    // Phase 3: Providers & Gateway nonces, draft-fetch state, model import modal & live seq
+    pub provider_form_nonce: u64,
+    pub provider_create_nonce: u64,
+    pub route_group_form_nonce: u64,
+    pub create_route_group_nonce: u64,
+    pub gateway_settings_nonce: u64,
+    pub gateway_replay_nonce: u64,
+    pub gateway_event_seq: u64,
+    pub create_preset_id: Option<String>,
+    pub create_fetching_models: bool,
+    pub create_fetch_generation: u64,
+    pub create_fetched_models: Vec<String>,
+    pub model_import_nonce: u64,
+    pub model_import_modal: Option<ProviderModelImportModalView>,
+    pub model_import_catalog: BTreeMap<String, vibex_core::ModelProviderCatalogEntry>,
     pub market_icon_data_uris: BTreeMap<String, String>,
     cached_nav: Option<Arc<NavSummarySlice>>,
     cached_agents: Option<Arc<Vec<AgentTargetInfo>>>,
     cached_agents_section: Option<Arc<AgentsSlice>>,
+    cached_providers_section: Option<Arc<ProvidersSlice>>,
+    cached_gateway_live: Option<Arc<GatewayLiveSlice>>,
     cached_icons: Option<Arc<BTreeMap<String, String>>>,
     cached_mcp: Option<Arc<McpSlice>>,
     cached_skills: Option<Arc<SkillsSlice>>,
@@ -112,6 +129,30 @@ impl ManagementNshState {
 
     pub fn bump_prompt_editor(&mut self) {
         self.prompt_editor_nonce = self.prompt_editor_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_provider_form(&mut self) {
+        self.provider_form_nonce = self.provider_form_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_provider_create(&mut self) {
+        self.provider_create_nonce = self.provider_create_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_route_group_form(&mut self) {
+        self.route_group_form_nonce = self.route_group_form_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_create_route_group(&mut self) {
+        self.create_route_group_nonce = self.create_route_group_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_gateway_settings(&mut self) {
+        self.gateway_settings_nonce = self.gateway_settings_nonce.wrapping_add(1);
+    }
+
+    pub fn bump_gateway_replay(&mut self) {
+        self.gateway_replay_nonce = self.gateway_replay_nonce.wrapping_add(1);
     }
 
     /// Encode fetched raw icon bytes as a `data:<mime>;base64,...` URI and store
@@ -157,12 +198,13 @@ pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> O
 }
 
 /// Returns `true` when `section` is rendered by the NSH `ManagementRoot`
-/// surface (Phase 1–2: Agents, MCP, Skills, Prompts). Providers & Gateway
-/// remain in GPUI until Phase 3.
+/// surface (Phase 1–3: Agents, Providers & Gateway, MCP, Skills, Prompts).
+/// Advanced remains in GPUI until Phase 4.
 pub(super) fn section_uses_nsh(section: ManagementSection) -> bool {
     matches!(
         management_primary_section(section),
         ManagementSection::Agents
+            | ManagementSection::Providers
             | ManagementSection::Mcp
             | ManagementSection::Skills
             | ManagementSection::PromptsHooks
@@ -182,6 +224,12 @@ impl ManagementCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if management_primary_section(self.navigation.active) == ManagementSection::Providers {
+            self.ensure_provider_favorites_loaded();
+            self.ensure_dismissed_user_presets_loaded();
+            self.schedule_gateway_cooldown_refresh(cx);
+        }
+
         // Keep the interactive CLI auth terminal modal auto-opened whenever a
         // new PTY auth session starts, and reset cleanly when cleared.
         let current_terminal_id = self
@@ -381,6 +429,8 @@ impl ManagementCenter {
         };
 
         let agents_section_slice = self.build_agents_slice(&ordered_ids, locale);
+        let providers_section_slice = self.build_providers_slice(locale);
+        let gateway_live_slice = self.build_gateway_live_slice(locale);
 
         let mcp_busy = match &self.mutation {
             Some(ManagementMutation::McpAction(action)) => Some(action.clone()),
@@ -472,6 +522,14 @@ impl ManagementCenter {
             &mut self.nsh.cached_agents_section,
             agents_section_slice,
         );
+        let providers_section = ManagementNshState::reuse_or_update_arc(
+            &mut self.nsh.cached_providers_section,
+            providers_section_slice,
+        );
+        let gateway_live = ManagementNshState::reuse_or_update_arc(
+            &mut self.nsh.cached_gateway_live,
+            gateway_live_slice,
+        );
         let market_icons = ManagementNshState::reuse_or_update_arc(
             &mut self.nsh.cached_icons,
             self.nsh.market_icon_data_uris.clone(),
@@ -493,6 +551,8 @@ impl ManagementCenter {
             nav,
             agents: agents_arc,
             agents_section,
+            providers_section,
+            gateway_live,
             market_icons,
             mcp,
             skills,
@@ -1311,14 +1371,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase_two_routes_agents_mcp_skills_and_prompts_to_nsh() {
+    fn phase_three_routes_agents_providers_gateway_mcp_skills_and_prompts_to_nsh() {
         assert!(section_uses_nsh(ManagementSection::Agents));
+        assert!(section_uses_nsh(ManagementSection::Providers));
+        assert!(section_uses_nsh(ManagementSection::Gateway));
         assert!(section_uses_nsh(ManagementSection::Mcp));
         assert!(section_uses_nsh(ManagementSection::Skills));
         assert!(section_uses_nsh(ManagementSection::PromptsHooks));
 
-        assert!(!section_uses_nsh(ManagementSection::Providers));
         assert!(!section_uses_nsh(ManagementSection::Advanced));
+    }
+
+    #[test]
+    fn gateway_live_updates_preserve_providers_slice_arc_identity() {
+        let mut state = ManagementNshState::default();
+        let providers_a = ManagementNshState::reuse_or_update_arc(
+            &mut state.cached_providers_section,
+            ProvidersSlice::default(),
+        );
+        let live_a = ManagementNshState::reuse_or_update_arc(
+            &mut state.cached_gateway_live,
+            GatewayLiveSlice {
+                event_seq: 1,
+                ..GatewayLiveSlice::default()
+            },
+        );
+
+        let providers_b = ManagementNshState::reuse_or_update_arc(
+            &mut state.cached_providers_section,
+            ProvidersSlice::default(),
+        );
+        let live_b = ManagementNshState::reuse_or_update_arc(
+            &mut state.cached_gateway_live,
+            GatewayLiveSlice {
+                event_seq: 2,
+                inflight_count: 1,
+                ..GatewayLiveSlice::default()
+            },
+        );
+
+        assert!(
+            Arc::ptr_eq(&providers_a, &providers_b),
+            "high-frequency GatewayLiveSlice updates must keep ProvidersSlice Arc pointer unchanged"
+        );
+        assert!(
+            !Arc::ptr_eq(&live_a, &live_b),
+            "mutated GatewayLiveSlice must allocate a fresh Arc pointer"
+        );
     }
 
     #[test]
