@@ -1795,6 +1795,73 @@ impl BotWaitRepository {
             ))?;
         Ok(updated > 0)
     }
+
+    /// Atomically transitions a single `pending` wait owned by `bot_id` to `canceled`.
+    /// Returns `Some(wait)` when the row transitioned from `pending`, or `None` if it was
+    /// already non-pending or did not belong to `bot_id`.
+    pub fn cancel_pending_by_id(
+        conn: &Connection,
+        bot_id: &BotId,
+        wait_id: &BotWaitId,
+    ) -> VibexResult<Option<BotWait>> {
+        let now = unix_timestamp_ms();
+        conn.query_row(
+            "UPDATE bot_waits
+             SET status = 'canceled', updated_at_ms = ?3
+             WHERE id = ?1
+               AND bot_id = ?2
+               AND status = 'pending'
+             RETURNING *",
+            params![wait_id.as_str(), bot_id.as_str(), now],
+            map_bot_wait_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_wait_cancel_failed",
+            "failed to cancel pending bot wait",
+        ))
+    }
+
+    /// Atomically cancels all `pending` waits owned by `bot_id` and associated with `item_id`.
+    /// Returns the canceled wait records ordered by `due_at_ms ASC`.
+    pub fn cancel_pending_for_item(
+        conn: &Connection,
+        bot_id: &BotId,
+        item_id: &BotItemId,
+    ) -> VibexResult<Vec<BotWait>> {
+        let now = unix_timestamp_ms();
+        let mut stmt = conn
+            .prepare(
+                "UPDATE bot_waits
+                 SET status = 'canceled', updated_at_ms = ?3
+                 WHERE bot_id = ?1
+                   AND item_id = ?2
+                   AND status = 'pending'
+                 RETURNING *",
+            )
+            .map_err(storage_err(
+                "bot_wait_cancel_for_item_failed",
+                "failed to prepare cancel pending waits for item",
+            ))?;
+        let rows = stmt
+            .query_map(
+                params![bot_id.as_str(), item_id.as_str(), now],
+                map_bot_wait_row,
+            )
+            .map_err(storage_err(
+                "bot_wait_cancel_for_item_failed",
+                "failed to cancel pending waits for item",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_wait_cancel_for_item_failed",
+                "failed to map canceled bot wait row",
+            ))?);
+        }
+        out.sort_by_key(|wait| wait.due_at_ms);
+        Ok(out)
+    }
 }
 
 pub struct BotInboxMarkRepository;
@@ -2826,6 +2893,238 @@ mod tests {
         assert_eq!(due.len(), 2);
         assert!(due.iter().any(|w| w.id == quota_wait.id));
         assert!(due.iter().any(|w| w.id == active_wait.id));
+    }
+
+    #[test]
+    fn cancel_pending_waits_respects_bot_item_and_status_boundaries() {
+        let mut conn = migrated_conn();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &conn,
+            "~/tmp/vibex-db-wait-cancel-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Wait cancel test session".to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        crate::TimelineRepository::insert_session_and_append_many(&mut conn, &session, &[])
+            .unwrap();
+
+        let bot_a = sample_bot("wait-bot-a");
+        let bot_b = sample_bot("wait-bot-b");
+        BotRepository::insert(&conn, &bot_a).unwrap();
+        BotRepository::insert(&conn, &bot_b).unwrap();
+
+        let item_a1 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "Item A1",
+            None,
+            BotItemStatus::Waiting,
+            Some(session.id.clone()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let item_a2 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "Item A2",
+            None,
+            BotItemStatus::Waiting,
+            Some(session.id.clone()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let item_b1 = BotItemRepository::create(
+            &mut conn,
+            &bot_b.id,
+            "Item B1",
+            None,
+            BotItemStatus::Waiting,
+            Some(session.id.clone()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+
+        let make_wait = |bot_id: &BotId,
+                         item_id: Option<BotItemId>,
+                         kind: BotWaitKind,
+                         status: BotWaitStatus,
+                         due_offset: i64| BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot_id.clone(),
+            session_id: session.id.clone(),
+            item_id,
+            kind,
+            trigger: serde_json::json!({}),
+            prompt: "follow up".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now + due_offset,
+            status,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        let w_a1_check = make_wait(
+            &bot_a.id,
+            Some(item_a1.id.clone()),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            30_000,
+        );
+        let w_a1_pr = make_wait(
+            &bot_a.id,
+            Some(item_a1.id.clone()),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            10_000,
+        );
+        let w_a1_quota = make_wait(
+            &bot_a.id,
+            Some(item_a1.id.clone()),
+            BotWaitKind::QuotaResume,
+            BotWaitStatus::Pending,
+            20_000,
+        );
+        let w_a1_fired = make_wait(
+            &bot_a.id,
+            Some(item_a1.id.clone()),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Fired,
+            5_000,
+        );
+        let w_a2_pending = make_wait(
+            &bot_a.id,
+            Some(item_a2.id.clone()),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            40_000,
+        );
+        let w_a_unlinked = make_wait(
+            &bot_a.id,
+            None,
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            50_000,
+        );
+        let w_b1_pending = make_wait(
+            &bot_b.id,
+            Some(item_b1.id.clone()),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            60_000,
+        );
+
+        for wait in [
+            &w_a1_check,
+            &w_a1_pr,
+            &w_a1_quota,
+            &w_a1_fired,
+            &w_a2_pending,
+            &w_a_unlinked,
+            &w_b1_pending,
+        ] {
+            BotWaitRepository::insert(&conn, wait).unwrap();
+        }
+
+        // Wrong bot cannot cancel bot_a's item waits.
+        let wrong_bot_canceled =
+            BotWaitRepository::cancel_pending_for_item(&conn, &bot_b.id, &item_a1.id).unwrap();
+        assert!(wrong_bot_canceled.is_empty());
+
+        // Canceling pending waits for (bot_a, item_a1) cancels all 3 pending kinds ordered by due_at_ms.
+        let canceled =
+            BotWaitRepository::cancel_pending_for_item(&conn, &bot_a.id, &item_a1.id).unwrap();
+        let canceled_ids: Vec<&BotWaitId> = canceled.iter().map(|w| &w.id).collect();
+        assert_eq!(
+            canceled_ids,
+            vec![&w_a1_pr.id, &w_a1_quota.id, &w_a1_check.id]
+        );
+        assert!(canceled.iter().all(|w| w.status == BotWaitStatus::Canceled));
+
+        // Repeat cancel for the same item is an idempotent no-op.
+        let repeat =
+            BotWaitRepository::cancel_pending_for_item(&conn, &bot_a.id, &item_a1.id).unwrap();
+        assert!(repeat.is_empty());
+
+        // Non-pending wait on item_a1 keeps its original Fired status.
+        assert_eq!(
+            BotWaitRepository::get(&conn, &w_a1_fired.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotWaitStatus::Fired
+        );
+        // Other item, unlinked wait, and other bot wait remain Pending.
+        assert_eq!(
+            BotWaitRepository::get(&conn, &w_a2_pending.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotWaitStatus::Pending
+        );
+        assert_eq!(
+            BotWaitRepository::get(&conn, &w_a_unlinked.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotWaitStatus::Pending
+        );
+        assert_eq!(
+            BotWaitRepository::get(&conn, &w_b1_pending.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotWaitStatus::Pending
+        );
+
+        // cancel_pending_by_id enforces bot ownership and pending status.
+        assert!(
+            BotWaitRepository::cancel_pending_by_id(&conn, &bot_b.id, &w_a2_pending.id)
+                .unwrap()
+                .is_none()
+        );
+        let canceled_one =
+            BotWaitRepository::cancel_pending_by_id(&conn, &bot_a.id, &w_a2_pending.id)
+                .unwrap()
+                .expect("should cancel owned pending wait");
+        assert_eq!(canceled_one.status, BotWaitStatus::Canceled);
+        assert!(
+            BotWaitRepository::cancel_pending_by_id(&conn, &bot_a.id, &w_a2_pending.id)
+                .unwrap()
+                .is_none(),
+            "repeat cancel_pending_by_id must be idempotent"
+        );
+        assert!(
+            BotWaitRepository::cancel_pending_by_id(&conn, &bot_a.id, &w_a1_fired.id)
+                .unwrap()
+                .is_none(),
+            "already-fired wait must not be overwritten"
+        );
     }
 
     #[test]

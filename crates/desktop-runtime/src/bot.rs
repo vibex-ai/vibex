@@ -4750,6 +4750,9 @@ impl BotService {
             )?
         };
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
+        if matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled) {
+            self.cancel_pending_waits_for_item_inner(&conn, bot_id, &item.id)?;
+        }
         let pending_count = self.list_needs_you(Some(bot_id))?.len();
         self.emit(BotEvent::NeedsYouUpdated {
             bot_id: bot_id.clone(),
@@ -5220,11 +5223,39 @@ impl BotService {
 
     fn cancel_wait(&self, wait_id: &BotWaitId) -> VibexResult<bool> {
         let conn = self.open()?;
-        let changed = BotWaitRepository::set_status(&conn, wait_id, BotWaitStatus::Canceled)?;
-        if changed && let Some(wait) = BotWaitRepository::get(&conn, wait_id)? {
-            self.emit(BotEvent::WaitUpdated { wait });
+        let Some(existing) = BotWaitRepository::get(&conn, wait_id)? else {
+            return Ok(false);
+        };
+        if existing.status != BotWaitStatus::Pending {
+            return Ok(false);
         }
-        Ok(changed)
+        let Some(wait) = BotWaitRepository::cancel_pending_by_id(&conn, &existing.bot_id, wait_id)?
+        else {
+            return Ok(false);
+        };
+        self.emit(BotEvent::WaitUpdated { wait: wait.clone() });
+        if let Some(bot) = BotRepository::get(&conn, &wait.bot_id)? {
+            self.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(true)
+    }
+
+    fn cancel_pending_waits_for_item_inner(
+        &self,
+        conn: &DbConnection,
+        bot_id: &BotId,
+        item_id: &BotItemId,
+    ) -> VibexResult<Vec<BotWait>> {
+        let canceled = BotWaitRepository::cancel_pending_for_item(conn, bot_id, item_id)?;
+        if !canceled.is_empty() {
+            for wait in &canceled {
+                self.emit(BotEvent::WaitUpdated { wait: wait.clone() });
+            }
+            if let Some(bot) = BotRepository::get(conn, bot_id)? {
+                self.emit(BotEvent::BotUpdated { bot });
+            }
+        }
+        Ok(canceled)
     }
 
     /// Transactional `Hand to bot` flow (`P1-T10`):
@@ -6231,6 +6262,9 @@ impl BotService {
         item.updated_at_ms = unix_timestamp_ms();
         BotItemRepository::update(&conn, &item)?;
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
+        if matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled) {
+            self.cancel_pending_waits_for_item_inner(&conn, &item.bot_id, &item.id)?;
+        }
         let pending_count = self.list_needs_you(Some(&item.bot_id))?.len();
         self.emit(BotEvent::NeedsYouUpdated {
             bot_id: item.bot_id.clone(),
@@ -17608,5 +17642,362 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_bot_item_status_auto_cancels_linked_pending_waits_only() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let other_bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Wait Peer Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: bot.default_runtime.clone(),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create second bot");
+        let other_home_sid = other_bot
+            .home_session_id
+            .clone()
+            .expect("other bot home session");
+
+        let make_item = |target_bot: &BotId, title: &str, prs: Vec<BotPrRef>| {
+            bots.upsert_item(
+                target_bot,
+                None,
+                title.to_string(),
+                None,
+                BotItemStatus::Working,
+                Some(home_sid.clone()),
+                Vec::new(),
+                prs,
+                None,
+            )
+            .expect("create bot item")
+        };
+
+        let item_a1 = make_item(&bot.id, "Item A1 (upsert Done)", Vec::new());
+        let item_a2 = make_item(&bot.id, "Item A2 (update Canceled)", Vec::new());
+        let item_a3 = make_item(&bot.id, "Item A3 (upsert Canceled)", Vec::new());
+        let item_a4 = make_item(&bot.id, "Item A4 (update Done)", Vec::new());
+        let item_guarded = make_item(
+            &bot.id,
+            "Item Guarded (unmerged PR)",
+            vec![BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 42,
+                url: None,
+                state: Some("open".to_string()),
+            }],
+        );
+        let item_b1 = bots
+            .upsert_item(
+                &other_bot.id,
+                None,
+                "Other Bot Item".to_string(),
+                None,
+                BotItemStatus::Working,
+                Some(other_home_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create other bot item");
+
+        let now = unix_timestamp_ms();
+        let insert_wait = |bot_id: &BotId,
+                           session_id: &VibexSessionId,
+                           item_id: Option<&BotItemId>,
+                           kind: BotWaitKind,
+                           status: BotWaitStatus,
+                           due_offset_ms: i64|
+         -> BotWaitId {
+            let id = BotWaitId::new();
+            let conn = bots.service.open().expect("open db");
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: id.clone(),
+                    bot_id: bot_id.clone(),
+                    session_id: session_id.clone(),
+                    item_id: item_id.cloned(),
+                    kind,
+                    trigger: serde_json::json!({ "test": true }),
+                    prompt: "check progress".to_string(),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms: now + due_offset_ms,
+                    status,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )
+            .expect("insert wait");
+            id
+        };
+
+        let w_a1_check = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            60_000,
+        );
+        let w_a1_pr = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            120_000,
+        );
+        let w_a1_quota = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::QuotaResume,
+            BotWaitStatus::Pending,
+            180_000,
+        );
+        let w_a1_fired = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Fired,
+            10_000,
+        );
+        let w_a2_pr = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a2.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            240_000,
+        );
+        let w_a3_check = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a3.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            300_000,
+        );
+        let w_a4_check = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a4.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            360_000,
+        );
+        let w_guarded = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_guarded.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            420_000,
+        );
+        let w_unlinked = insert_wait(
+            &bot.id,
+            &home_sid,
+            None,
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            480_000,
+        );
+        let w_b1 = insert_wait(
+            &other_bot.id,
+            &other_home_sid,
+            Some(&item_b1.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            540_000,
+        );
+
+        let wait_status = |wait_id: &BotWaitId| -> BotWaitStatus {
+            let conn = bots.service.open().expect("open db");
+            BotWaitRepository::get(&conn, wait_id)
+                .expect("query wait")
+                .expect("wait exists")
+                .status
+        };
+
+        let mut events_rx = bots.subscribe_events();
+
+        // 1. Non-terminal transitions must NOT cancel pending waits or emit BotUpdated.
+        for status in [
+            BotItemStatus::Planned,
+            BotItemStatus::Working,
+            BotItemStatus::Waiting,
+            BotItemStatus::NeedsYou,
+        ] {
+            while events_rx.try_recv().is_ok() {}
+            bots.upsert_item(
+                &bot.id,
+                Some(item_a1.id.clone()),
+                item_a1.title.clone(),
+                None,
+                status,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("non-terminal upsert");
+            bots.update_item_status(&item_a1.id, status, None)
+                .expect("non-terminal update_item_status");
+            let mut saw_wait_or_bot_update = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(
+                    ev,
+                    BotEvent::WaitUpdated { .. } | BotEvent::BotUpdated { .. }
+                ) {
+                    saw_wait_or_bot_update = true;
+                }
+            }
+            assert!(
+                !saw_wait_or_bot_update,
+                "non-terminal status {status:?} must not cancel waits or emit BotUpdated"
+            );
+            assert_eq!(wait_status(&w_a1_check), BotWaitStatus::Pending);
+            assert_eq!(wait_status(&w_a1_pr), BotWaitStatus::Pending);
+            assert_eq!(wait_status(&w_a1_quota), BotWaitStatus::Pending);
+        }
+
+        // 2. upsert_item -> Done auto-cancels all pending waits for item_a1 and emits BotUpdated.
+        while events_rx.try_recv().is_ok() {}
+        bots.upsert_item(
+            &bot.id,
+            Some(item_a1.id.clone()),
+            item_a1.title.clone(),
+            Some("Completed".to_string()),
+            BotItemStatus::Done,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("upsert item_a1 Done");
+        assert_eq!(wait_status(&w_a1_check), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_pr), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_quota), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_fired), BotWaitStatus::Fired);
+        assert_eq!(wait_status(&w_a2_pr), BotWaitStatus::Pending);
+        assert_eq!(wait_status(&w_unlinked), BotWaitStatus::Pending);
+        assert_eq!(wait_status(&w_b1), BotWaitStatus::Pending);
+        let mut wait_events = 0usize;
+        let mut bot_updated_events = 0usize;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                BotEvent::WaitUpdated { wait } if wait.status == BotWaitStatus::Canceled => {
+                    wait_events += 1;
+                }
+                BotEvent::BotUpdated { bot: updated } if updated.id == bot.id => {
+                    bot_updated_events += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(wait_events, 3);
+        assert_eq!(bot_updated_events, 1);
+
+        // 3. update_item_status -> Canceled auto-cancels item_a2's pending wait.
+        while events_rx.try_recv().is_ok() {}
+        bots.update_item_status(
+            &item_a2.id,
+            BotItemStatus::Canceled,
+            Some("No longer needed".to_string()),
+        )
+        .expect("cancel item_a2");
+        assert_eq!(wait_status(&w_a2_pr), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_unlinked), BotWaitStatus::Pending);
+        assert_eq!(wait_status(&w_b1), BotWaitStatus::Pending);
+        let mut saw_bot_updated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BotEvent::BotUpdated { bot: updated } if updated.id == bot.id) {
+                saw_bot_updated = true;
+            }
+        }
+        assert!(
+            saw_bot_updated,
+            "update_item_status -> Canceled must emit BotUpdated"
+        );
+
+        // 4. upsert_item -> Canceled and update_item_status -> Done also auto-cancel.
+        bots.upsert_item(
+            &bot.id,
+            Some(item_a3.id.clone()),
+            item_a3.title.clone(),
+            None,
+            BotItemStatus::Canceled,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("upsert item_a3 Canceled");
+        assert_eq!(wait_status(&w_a3_check), BotWaitStatus::Canceled);
+
+        bots.update_item_status(&item_a4.id, BotItemStatus::Done, None)
+            .expect("update item_a4 Done");
+        assert_eq!(wait_status(&w_a4_check), BotWaitStatus::Canceled);
+
+        // 5. Blocked close guard must NOT cancel pending waits on that item.
+        let err = bots
+            .update_item_status(&item_guarded.id, BotItemStatus::Done, None)
+            .expect_err("unmerged PR close guard should block Done");
+        assert_eq!(err.code, "bot_item_close_guard_blocked");
+        assert_eq!(wait_status(&w_guarded), BotWaitStatus::Pending);
+
+        // 6. Status projection reflects remaining pending waits (w_guarded + w_unlinked).
+        let status = bots.get_bot_status(&bot.id).expect("bot status");
+        let remaining_ids: Vec<&BotWaitId> = status.pending_waits.iter().map(|w| &w.id).collect();
+        assert_eq!(remaining_ids.len(), 2);
+        assert!(remaining_ids.contains(&&w_guarded));
+        assert!(remaining_ids.contains(&&w_unlinked));
+        assert_eq!(wait_status(&w_b1), BotWaitStatus::Pending);
+
+        // 7. Direct cancel_wait atomically cancels pending waits, emits BotUpdated,
+        // and leaves already-fired or already-canceled waits unchanged.
+        while events_rx.try_recv().is_ok() {}
+        assert!(bots.cancel_wait(&w_unlinked).expect("cancel unlinked wait"));
+        assert!(
+            !bots
+                .cancel_wait(&w_unlinked)
+                .expect("repeat cancel returns false")
+        );
+        assert!(
+            !bots
+                .cancel_wait(&w_a1_fired)
+                .expect("fired wait cannot be canceled")
+        );
+        assert_eq!(wait_status(&w_unlinked), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_fired), BotWaitStatus::Fired);
+        let mut saw_cancel_bot_updated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BotEvent::BotUpdated { bot: updated } if updated.id == bot.id) {
+                saw_cancel_bot_updated = true;
+            }
+        }
+        assert!(saw_cancel_bot_updated, "cancel_wait must emit BotUpdated");
     }
 }
