@@ -626,8 +626,20 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
     let visible_items = items
         .iter()
         .filter(|item| {
-            item.kind != TimelineItemKind::SystemNotice
-                || vibex_core::is_agent_initiated_turn_notice(item)
+            if item.kind == TimelineItemKind::SystemNotice
+                && !vibex_core::is_agent_initiated_turn_notice(item)
+            {
+                return false;
+            }
+            match &item.payload {
+                TimelinePayload::UserMessage(message) => {
+                    !vibex_core::is_hidden_system_user_message(message)
+                }
+                TimelinePayload::AgentMessage(message) => {
+                    !vibex_core::is_bot_quiet_reply(&message.text)
+                }
+                _ => true,
+            }
         })
         .collect::<Vec<_>>();
     let mut rows_by_turn = BTreeMap::<String, Vec<TimelineRow>>::new();
@@ -1316,6 +1328,9 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                 }
             }
             TimelinePayload::AgentMessage(message) => {
+                if vibex_core::is_bot_quiet_reply(&message.text) {
+                    continue;
+                }
                 let message_text = compact_reconnect_progress_text(&message.text);
                 let key = correlation
                     .as_deref()
@@ -1342,15 +1357,20 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                     ));
                 }
             }
-            TimelinePayload::UserMessage(message) => rows.push(simple_row(
-                item,
-                format!("user:{}", item.id),
-                TimelineRowKind::UserMessage,
-                "You",
-                message.text.clone(),
-                false,
-                false,
-            )),
+            TimelinePayload::UserMessage(message) => {
+                if vibex_core::is_hidden_system_user_message(message) {
+                    continue;
+                }
+                rows.push(simple_row(
+                    item,
+                    format!("user:{}", item.id),
+                    TimelineRowKind::UserMessage,
+                    "You",
+                    message.text.clone(),
+                    false,
+                    false,
+                ));
+            }
             TimelinePayload::Reasoning(reasoning) => {
                 if !reasoning.is_final
                     && let Some(previous) = rows.last_mut().filter(|row| {
@@ -1518,6 +1538,7 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
             TimelinePayload::SystemNotice(notice) => {
                 if item.provider_correlation_id.as_deref().is_some_and(|id| {
                     id.starts_with(vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX)
+                        || id.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX)
                 }) {
                     continue;
                 }
@@ -4989,6 +5010,109 @@ mod tests {
                 .as_ref()
                 .map(|row| row.body.as_str()),
             Some("Background tests passed.")
+        );
+    }
+
+    #[test]
+    fn timeline_projection_hides_system_continuations_and_quiet_replies() {
+        let session_id = VibexSessionId::parse("session_hidden_system").unwrap();
+        let make_item = |seq: i64,
+                         source: TimelineSource,
+                         kind: TimelineItemKind,
+                         provider_correlation_id: Option<&str>,
+                         payload: TimelinePayload| TimelineItem {
+            id: TimelineItemId::parse(format!("timeline_hidden_{seq}")).unwrap(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: 1_700_000_000_000 + seq * 1_000,
+            source,
+            kind,
+            payload,
+            correlation_id: None,
+            provider_correlation_id: provider_correlation_id.map(str::to_string),
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        };
+
+        let items = vec![
+            make_item(
+                1,
+                TimelineSource::User,
+                TimelineItemKind::UserMessage,
+                None,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "[From Routine: Daily Check · routine · authority=owner_routine]\nCheck repo".into(),
+                    attachments: Vec::new(),
+                    delivery: vibex_core::UserMessageDelivery::Prompt,
+                    provenance: vibex_core::MessageProvenance::SystemContinuation {
+                        policy_id: "scheduled_task".into(),
+                        trigger_event_id: "run-1".into(),
+                    },
+                    mentions: Vec::new(),
+                }),
+            ),
+            make_item(
+                2,
+                TimelineSource::System,
+                TimelineItemKind::SystemNotice,
+                Some("vibex:bot:noop:wait-1"),
+                TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                    level: vibex_core::SystemNoticeLevel::Info,
+                    message: "Bot noop (silent): nothing to report".into(),
+                }),
+            ),
+            make_item(
+                3,
+                TimelineSource::Agent,
+                TimelineItemKind::AgentMessage,
+                None,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "[[QUIET]]".into(),
+                    is_final: true,
+                }),
+            ),
+            make_item(
+                4,
+                TimelineSource::User,
+                TimelineItemKind::UserMessage,
+                None,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "帮我看下最新提交".into(),
+                    attachments: Vec::new(),
+                    delivery: vibex_core::UserMessageDelivery::Prompt,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                    mentions: Vec::new(),
+                }),
+            ),
+            make_item(
+                5,
+                TimelineSource::Agent,
+                TimelineItemKind::AgentMessage,
+                None,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "最新提交一切正常。".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        let rows = timeline_rows_from_refs(&items.iter().collect::<Vec<_>>());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, TimelineRowKind::UserMessage);
+        assert_eq!(rows[0].body, "帮我看下最新提交");
+        assert_eq!(rows[1].kind, TimelineRowKind::AgentMessage);
+        assert_eq!(rows[1].body, "最新提交一切正常。");
+
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].user_row.as_ref().map(|r| r.body.as_str()),
+            Some("帮我看下最新提交")
+        );
+        assert_eq!(
+            turns[0].conclusion_row.as_ref().map(|r| r.body.as_str()),
+            Some("最新提交一切正常。")
         );
     }
 }

@@ -2423,6 +2423,7 @@ pub fn render_helper_ai_page(
         HelperAiSource::Off => 0,
         HelperAiSource::Gateway => 1,
         HelperAiSource::Provider => 2,
+        HelperAiSource::AgentAccount => 3,
     };
     let b_src = bridge.clone();
     let title = locale.tr("Helper AI", "辅助 AI", "輔助 AI");
@@ -2443,6 +2444,7 @@ pub fn render_helper_ai_page(
                 SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
                 SegmentItem::text(locale.tr("Model Gateway", "模型网关", "模型閘道")),
                 SegmentItem::text(locale.tr("Provider", "供应商", "供應商")),
+                SegmentItem::text(locale.tr("Agent CLI", "本机 Agent", "本機 Agent")),
             ],
             src_idx,
             true,
@@ -2453,6 +2455,7 @@ pub fn render_helper_ai_page(
                 let src = match idx {
                     1 => HelperAiSource::Gateway,
                     2 => HelperAiSource::Provider,
+                    3 => HelperAiSource::AgentAccount,
                     _ => HelperAiSource::Off,
                 };
                 b_src.send(SettingsCommand::SetHelperAiSource(src));
@@ -2662,6 +2665,139 @@ pub fn render_helper_ai_page(
                     theme,
                     move |v| {
                         b_pm.send(SettingsCommand::SetHelperAiProviderModel(
+                            (!v.is_empty()).then_some(v),
+                        ));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ));
+        }
+        HelperAiSource::AgentAccount => {
+            let agent_opts: Vec<DropdownOption> = cat
+                .agents
+                .iter()
+                .map(|a| DropdownOption::new(a.id.clone(), a.label.clone()))
+                .collect();
+            let sel_agent_id = helper.agent_id.as_deref().unwrap_or("");
+            let matched_agent = cat.agents.iter().find(|a| a.id == sel_agent_id);
+            if cat.agents_loaded && !sel_agent_id.is_empty() && matched_agent.is_none() {
+                source_rows.push(card_block(
+                    callout_banner(
+                        icons::alert_triangle(),
+                        locale.tr(
+                            "The selected local Agent CLI is not currently available. Pick another installed Agent below.",
+                            "之前选择的本机 Agent CLI 当前不可用，请在下方重新选择。",
+                            "先前選擇的本機 Agent CLI 目前不可用，請於下方重新選擇。",
+                        ),
+                        theme.warning,
+                        None,
+                        theme,
+                    ),
+                    false,
+                    theme,
+                ));
+            }
+            if cat.agents_loaded && cat.agents.is_empty() {
+                source_rows.push(card_block(
+                    callout_banner(
+                        icons::info(),
+                        locale.tr(
+                            "No supported local Agent CLI (Claude Code, Codex, Gemini CLI, OpenCode) was found on this machine.",
+                            "本机未检测到支持的 Agent CLI（Claude Code、Codex、Gemini CLI、OpenCode）。",
+                            "本機未偵測到支援的 Agent CLI（Claude Code、Codex、Gemini CLI、OpenCode）。",
+                        ),
+                        theme.fg_muted,
+                        None,
+                        theme,
+                    ),
+                    false,
+                    theme,
+                ));
+            }
+            let sel_agent_label = matched_agent.map(|a| a.label.clone()).unwrap_or_else(|| {
+                if sel_agent_id.is_empty() {
+                    locale
+                        .tr("Select a local Agent", "选择本机 Agent", "選擇本機 Agent")
+                        .to_string()
+                } else {
+                    sel_agent_id.to_string()
+                }
+            });
+            let b_agent = bridge.clone();
+            source_rows.push(setting_row(
+                locale.tr("Local Agent", "本机 Agent", "本機 Agent"),
+                Some(
+                    locale
+                        .tr(
+                            "Uses your signed-in local CLI directly in one-shot mode without saving chat history.",
+                            "直接使用已登录的本机 CLI 执行单次辅助任务，无需额外配 Key，也不写入会话历史。",
+                            "直接使用已登入的本機 CLI 執行單次輔助任務，無需額外設定 Key，也不寫入對話歷史。",
+                        )
+                        .to_string(),
+                ),
+                select_dropdown(
+                    "helper-ai-agent",
+                    sel_agent_label,
+                    sel_agent_id,
+                    agent_opts,
+                    false,
+                    cat.agents.is_empty(),
+                    240.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        b_agent.send(SettingsCommand::SetHelperAiAgentId(
+                            (!v.is_empty()).then_some(v),
+                        ));
+                    },
+                ),
+                stacked,
+                false,
+                theme,
+            ));
+
+            let default_model_label = locale
+                .tr("CLI default", "CLI 默认模型", "CLI 預設模型")
+                .to_string();
+            let mut model_opts = vec![DropdownOption::new(
+                String::new(),
+                default_model_label.clone(),
+            )];
+            if let Some(agent) = matched_agent {
+                for model in &agent.models {
+                    if !model.trim().is_empty() {
+                        model_opts.push(DropdownOption::new(model.clone(), model.clone()));
+                    }
+                }
+            }
+            let sel_model = helper.agent_model.as_deref().unwrap_or("");
+            let sel_model_label = if sel_model.is_empty() {
+                default_model_label
+            } else {
+                sel_model.to_string()
+            };
+            let b_am = bridge.clone();
+            source_rows.push(setting_row(
+                locale.tr("Model (optional)", "模型（可选）", "模型（選填）"),
+                None,
+                select_dropdown(
+                    "helper-ai-agent-model",
+                    sel_model_label,
+                    sel_model,
+                    model_opts,
+                    true,
+                    matched_agent.is_none(),
+                    240.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        b_am.send(SettingsCommand::SetHelperAiAgentModel(
                             (!v.is_empty()).then_some(v),
                         ));
                     },

@@ -1054,6 +1054,18 @@ fn handle_key(
                 return Ok(false);
             }
         }
+        // The Bot `Needs you` approval overlay owns plain navigation and action
+        // keys (`j`/`k`/arrows, `a` approve, `d` dismiss, `o`/`Enter` open,
+        // `q`/`Esc` close) while letting control/alt chords fall through.
+        if matches!(app.overlay, Some(Overlay::BotNeedsYou(_)))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            let outcome = app.handle_bot_needs_you_key(key);
+            dispatch_all(worker, &outcome);
+            return Ok(false);
+        }
         // The elicitation form is a set of controls, and two of its keys are
         // also text: a character the cursor's field types, and a digit that
         // chooses an option when the field offers them. Both are answered
@@ -2322,6 +2334,24 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                 app.bots = bots;
                 app.transcript
                     .set_known_entities(app.known_inline_entities());
+            }
+        }
+        AppMessage::BotStatuses(result) => {
+            if let Ok(statuses) = result {
+                app.apply_bot_statuses(&statuses);
+            }
+        }
+        AppMessage::BotEvent(event) => {
+            if matches!(
+                event,
+                vibex_core::BotEvent::BotCreated { .. }
+                    | vibex_core::BotEvent::BotUpdated { .. }
+                    | vibex_core::BotEvent::BotDeleted { .. }
+                    | vibex_core::BotEvent::BotExpressionChanged { .. }
+                    | vibex_core::BotEvent::ItemUpserted { .. }
+                    | vibex_core::BotEvent::NeedsYouUpdated { .. }
+            ) {
+                worker.dispatch(crate::app::Effect::RefreshBotNeedsYou);
             }
         }
         AppMessage::SessionTree {

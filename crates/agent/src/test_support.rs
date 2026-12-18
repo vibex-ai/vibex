@@ -33,7 +33,7 @@ use crate::runtime_switch::{
 
 pub(crate) struct TestRuntimeHarness {
     manager: Arc<AgentManager>,
-    _runtime_selection: Arc<RuntimeSelectionService>,
+    runtime_selection: Arc<RuntimeSelectionService>,
     _message_submission: Arc<MessageSubmissionCoordinator>,
 }
 
@@ -42,61 +42,76 @@ impl TestRuntimeHarness {
         self.manager.clone()
     }
 
+    pub(crate) fn runtime_selection(&self) -> Arc<RuntimeSelectionService> {
+        self.runtime_selection.clone()
+    }
+
     pub(crate) fn new(db_path: &Path, agent_id: AgentId, provider: Arc<dyn AgentProvider>) -> Self {
-        let adapter_id = default_adapter_for_agent(&agent_id);
+        Self::with_routes(db_path, Some(agent_id.clone()), vec![(agent_id, provider)])
+    }
+
+    pub(crate) fn with_routes(
+        db_path: &Path,
+        default_profile_agent: Option<AgentId>,
+        routes: Vec<(AgentId, Arc<dyn AgentProvider>)>,
+    ) -> Self {
         let mut manager = AgentManager::new(db_path).unwrap();
         let conn = manager.open_migrated().unwrap();
-        let profile =
-            ProviderProfileRepository::from_create_request(ProviderProfileCreateRequest {
-                agent_id: Some(agent_id.clone()),
-                kind: ProviderKind::Acp,
-                display_name: "Test ACP profile".to_string(),
-                account_alias: None,
-                base_url: None,
-                default_model: Some("test-model".to_string()),
-                small_model: None,
-                large_model: None,
-                configured_models: vec![ProviderConfiguredModel {
-                    id: "test-model".to_string(),
-                    display_name: Some("Test model".to_string()),
-                    enabled: true,
-                    wire_api: None,
-                    capabilities: Default::default(),
-                }],
-                reasoning_effort: None,
-                sandbox_defaults: None,
-                network_defaults: None,
-                permission_defaults: None,
-                provider_options: None,
-                secret_references: Vec::new(),
-            });
-        ProviderProfileRepository::insert(&conn, &profile).unwrap();
-        AgentDefaultModelProviderProfileRepository::set(
-            &conn,
-            ProviderProfileDefaultScope {
-                kind: ProviderDefaultScopeKind::Global,
-                project_id: None,
-                workspace_id: None,
-            },
-            agent_id.clone(),
-            profile.id,
-        )
-        .unwrap();
-        drop(conn);
-
-        manager
-            .register_runtime(
-                vibex_core::AgentRuntimeRouteKey {
-                    agent_id,
-                    transport_kind: TransportKind::Acp,
-                    adapter_id: adapter_id.clone(),
+        if let Some(agent_id) = default_profile_agent {
+            let profile =
+                ProviderProfileRepository::from_create_request(ProviderProfileCreateRequest {
+                    agent_id: Some(agent_id.clone()),
+                    kind: ProviderKind::Acp,
+                    display_name: "Test ACP profile".to_string(),
+                    account_alias: None,
+                    base_url: None,
+                    default_model: Some("test-model".to_string()),
+                    small_model: None,
+                    large_model: None,
+                    configured_models: vec![ProviderConfiguredModel {
+                        id: "test-model".to_string(),
+                        display_name: Some("Test model".to_string()),
+                        enabled: true,
+                        wire_api: None,
+                        capabilities: Default::default(),
+                    }],
+                    reasoning_effort: None,
+                    sandbox_defaults: None,
+                    network_defaults: None,
+                    permission_defaults: None,
+                    provider_options: None,
+                    secret_references: Vec::new(),
+                });
+            ProviderProfileRepository::insert(&conn, &profile).unwrap();
+            AgentDefaultModelProviderProfileRepository::set(
+                &conn,
+                ProviderProfileDefaultScope {
+                    kind: ProviderDefaultScopeKind::Global,
+                    project_id: None,
+                    workspace_id: None,
                 },
-                provider,
+                agent_id,
+                profile.id,
             )
             .unwrap();
+        }
+        drop(conn);
+
+        for (agent_id, provider) in routes {
+            let adapter_id = default_adapter_for_agent(&agent_id);
+            manager
+                .register_runtime(
+                    vibex_core::AgentRuntimeRouteKey {
+                        agent_id,
+                        transport_kind: TransportKind::Acp,
+                        adapter_id,
+                    },
+                    provider,
+                )
+                .unwrap();
+        }
         let manager = Arc::new(manager);
         let runtime = Arc::new(TestSwitchRuntime {
-            adapter_id,
             db_path: db_path.to_path_buf(),
         });
         let coordinator = RuntimeSwitchCoordinator::new(
@@ -142,7 +157,7 @@ impl TestRuntimeHarness {
 
         Self {
             manager,
-            _runtime_selection: runtime_selection,
+            runtime_selection,
             _message_submission: message_submission,
         }
     }
@@ -158,7 +173,6 @@ impl Deref for TestRuntimeHarness {
 
 #[derive(Clone)]
 struct TestSwitchRuntime {
-    adapter_id: AcpAdapterId,
     db_path: PathBuf,
 }
 
@@ -171,6 +185,24 @@ impl TestSwitchRuntime {
                 .expect("the test session exists before materialization")
                 .activation_generation
                 .saturating_add(1);
+        let config_values = intent
+            .target_selection
+            .config_values
+            .iter()
+            .map(|(key, value)| {
+                let value = vibex_core::ProviderSessionConfigValue {
+                    value: value.clone(),
+                    label: None,
+                };
+                (
+                    key.clone(),
+                    vibex_core::SessionRuntimeConfigValueState {
+                        preferred: Some(value.clone()),
+                        effective: Some(value),
+                    },
+                )
+            })
+            .collect();
         let mut config = SessionRuntimeConfigState {
             preferred_model: intent.target_selection.model_id().map(str::to_string),
             effective_model: intent.target_selection.model_id().map(str::to_string),
@@ -178,8 +210,9 @@ impl TestSwitchRuntime {
             effective_mode: intent.target_selection.mode_id.clone(),
             preferred_reasoning_effort: intent.target_selection.reasoning_effort.clone(),
             effective_reasoning_effort: intent.target_selection.reasoning_effort.clone(),
+            config_values,
             state_revision: 1,
-            ..SessionRuntimeConfigState::default()
+            applied_activation_generation: None,
         };
         config.mark_generation_if_converged(generation);
         let now = unix_timestamp_ms();
@@ -225,15 +258,15 @@ impl RuntimeSelectionResolver for TestSwitchRuntime {
     async fn resolve(
         &self,
         _session_id: &VibexSessionId,
-        _selection: &vibex_core::SessionRuntimeSelection,
+        selection: &vibex_core::SessionRuntimeSelection,
         preferred_adapter_id: Option<&AcpAdapterId>,
     ) -> VibexResult<ResolvedRuntimeSelection> {
         Ok(ResolvedRuntimeSelection {
             adapter_id: preferred_adapter_id
                 .cloned()
-                .unwrap_or_else(|| self.adapter_id.clone()),
+                .unwrap_or_else(|| default_adapter_for_agent(&selection.agent_id)),
             auth_source_revision: 1,
-            selection: _selection.clone(),
+            selection: selection.clone(),
             session_config: None,
         })
     }

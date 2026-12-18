@@ -4467,7 +4467,8 @@ impl SessionService {
             let TimelinePayload::UserMessage(message) = &item.payload else {
                 continue;
             };
-            if message.text.trim().is_empty() {
+            if vibex_core::is_hidden_system_user_message(message) || message.text.trim().is_empty()
+            {
                 continue;
             }
             history.push(ComposerHistoryEntry {
@@ -17911,11 +17912,7 @@ fn user_message_reaction(
 }
 
 fn is_hidden_internal_bot_trigger(msg: &vibex_core::UserMessagePayload) -> bool {
-    matches!(msg.provenance, MessageProvenance::SystemContinuation { .. })
-        || msg
-            .text
-            .trim_start()
-            .starts_with("[From Worker Coordinator · ")
+    vibex_core::is_hidden_system_user_message(msg)
 }
 
 fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) -> String {

@@ -16,7 +16,7 @@ use std::pin::Pin;
 use sha2::{Digest, Sha256};
 use vibex_core::{
     AutomationRuleMode, BotId, BotInputAuthority, BotOfferCard, ChangeRequestListQuery,
-    ChangeRequestState, CheckRollupState, CiRunListQuery, CiTriageAction,
+    ChangeRequestState, CheckRollupState, CiFailureClassification, CiRunListQuery, CiTriageAction,
     ForgeAutomationPolicyDecision, ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor,
     ForgeKind, IssueListQuery, RepoActorTrust, RepoEventStreamKind, RepoStewardBinding,
     RepoStewardEvent, ReviewCommentAuthorKind, RunAiPrReviewInput, TriageCiRunInput, VibexResult,
@@ -35,6 +35,7 @@ pub struct RepoWatcherTickReport {
     pub events_dispatched: usize,
     pub events_deduped: usize,
     pub events_budget_blocked: usize,
+    pub stuck_ci_runs_detected: usize,
     pub rate_limited: bool,
 }
 
@@ -193,7 +194,7 @@ pub async fn poll_steward_repos_once(
 ) -> VibexResult<RepoWatcherTickReport> {
     let dispatcher =
         make_runtime_steward_dispatcher(forge.clone(), bots.clone(), "github_steward_event");
-    poll_steward_repos_with_dispatcher(forge, now_ms, dispatcher).await
+    poll_steward_repos_inner(forge, Some(bots), now_ms, dispatcher).await
 }
 
 async fn run_runtime_steward_hooks(
@@ -340,6 +341,29 @@ async fn run_runtime_steward_hooks(
                         ),
                     )
                 }
+                CiTriageAction::EscalatedToOwner => match outcome.classification {
+                    CiFailureClassification::PermissionOrConfig => {
+                        // Billing/quota/token-scope error: alert owner without burning coding LLM turns.
+                        let card =
+                            forge_ci::build_ci_permission_escalation_offer_card(repo, &outcome);
+                        let _ = bots.record_offer(&binding.bot_id, card);
+                        StewardHookDisposition::SkipWakeBot
+                    }
+                    CiFailureClassification::TransientFlake => {
+                        // Flake retry cap reached: stage a manual 1-click rerun card and ask Bot to summarize.
+                        let card = forge_ci::build_flake_rerun_offer_card(repo, &outcome);
+                        let _ = bots.record_offer(&binding.bot_id, card);
+                        StewardHookDisposition::WakeBotWithPrompt(
+                            forge_ci::build_flake_exhausted_escalation_prompt(
+                                binding, &outcome, html_url,
+                            ),
+                        )
+                    }
+                    _ => StewardHookDisposition::WakeBotWithPrompt(format!(
+                        "{}\n\n[Stage-2 CI Triage Escalation]\n{}",
+                        payload.prompt, outcome.summary
+                    )),
+                },
                 CiTriageAction::NoAction
                     if outcome.is_default_branch
                         && binding.policy.ci_watch_default_branch == AutomationRuleMode::Off =>
@@ -533,8 +557,21 @@ where
 /// Core polling implementation parameterized by a dispatch callback so tests
 /// can exercise the entire cursor/dedup/budget/trust/escaping pipeline with
 /// `MockCliRunner` without launching live ACP sessions.
+#[cfg(test)]
 pub async fn poll_steward_repos_with_dispatcher<F>(
     forge: &ForgeHandle,
+    now_ms: i64,
+    dispatch: F,
+) -> VibexResult<RepoWatcherTickReport>
+where
+    F: FnMut(StewardDispatchPayload) -> StewardDispatchFuture<'static>,
+{
+    poll_steward_repos_inner(forge, None, now_ms, dispatch).await
+}
+
+async fn poll_steward_repos_inner<F>(
+    forge: &ForgeHandle,
+    bots: Option<&BotHandle>,
     now_ms: i64,
     mut dispatch: F,
 ) -> VibexResult<RepoWatcherTickReport>
@@ -629,15 +666,28 @@ where
         // 3. Poll CI runs stream (GitHub Actions / GitLab Pipelines; skip on Forgejo)
         if binding.repo.kind != ForgeKind::Forgejo {
             match poll_ci_stream(forge, &binding, now_ms).await {
-                Ok(StreamPollOutcome::ColdSeeded) => {
-                    report.cold_starts_seeded += 1;
-                }
-                Ok(StreamPollOutcome::Events(mut evs)) => {
-                    detected.append(&mut evs);
-                }
-                Ok(StreamPollOutcome::RateLimited) => {
-                    report.rate_limited = true;
-                    break;
+                Ok(ci_res) => {
+                    if !ci_res.stuck_offers.is_empty() {
+                        report.stuck_ci_runs_detected += ci_res.stuck_offers.len();
+                        for (stuck_run_id, card) in ci_res.stuck_offers {
+                            record_stuck_ci_audit(forge, &binding, stuck_run_id, &card, now_ms);
+                            if let Some(bots) = bots {
+                                let _ = bots.record_offer(&binding.bot_id, card);
+                            }
+                        }
+                    }
+                    match ci_res.outcome {
+                        StreamPollOutcome::ColdSeeded => {
+                            report.cold_starts_seeded += 1;
+                        }
+                        StreamPollOutcome::Events(mut evs) => {
+                            detected.append(&mut evs);
+                        }
+                        StreamPollOutcome::RateLimited => {
+                            report.rate_limited = true;
+                            break;
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::debug!(
@@ -662,10 +712,49 @@ where
     Ok(report)
 }
 
+fn record_stuck_ci_audit(
+    forge: &ForgeHandle,
+    binding: &RepoStewardBinding,
+    run_id: u64,
+    card: &BotOfferCard,
+    now_ms: i64,
+) {
+    let Ok(conn) = open_database(forge.db_path()) else {
+        return;
+    };
+    let run = ForgeAutomationRun {
+        id: format!("stuck_{run_id}_{now_ms}"),
+        repo_key: binding.repo_key.clone(),
+        bot_id: binding.bot_id.clone(),
+        event_kind: "ci_run_stuck".to_string(),
+        entity_kind: "ci_run".to_string(),
+        entity_ref: format!("run:{run_id}"),
+        dedup_digest: format!("ci_run_stuck:{}:{run_id}", binding.repo_key),
+        actor_login: None,
+        actor_trust: RepoActorTrust::Owner,
+        policy_decision: ForgeAutomationPolicyDecision::Ask,
+        status: ForgeAutomationRunStatus::WaitingApproval,
+        summary: Some(card.title.clone()),
+        linked_bot_item_id: None,
+        linked_session_id: None,
+        linked_offer_id: Some(card.offer_id.clone()),
+        tokens_used: 0,
+        estimated_cost_micro_usd: 0,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let _ = ForgeStewardRepository::try_insert_automation_run(&conn, &run);
+}
+
 enum StreamPollOutcome {
     ColdSeeded,
     Events(Vec<(RepoStewardEvent, Option<String>)>),
     RateLimited,
+}
+
+struct CiStreamPollResult {
+    outcome: StreamPollOutcome,
+    stuck_offers: Vec<(u64, BotOfferCard)>,
 }
 
 async fn poll_issues_stream(
@@ -1096,7 +1185,7 @@ async fn poll_ci_stream(
     forge: &ForgeHandle,
     binding: &RepoStewardBinding,
     now_ms: i64,
-) -> VibexResult<StreamPollOutcome> {
+) -> VibexResult<CiStreamPollResult> {
     let page = forge
         .list_ci_runs(CiRunListQuery {
             workspace_id: binding.primary_workspace_id.clone(),
@@ -1107,7 +1196,10 @@ async fn poll_ci_stream(
         })
         .await?;
     if page.rate_limit_reset_at_ms.is_some() {
-        return Ok(StreamPollOutcome::RateLimited);
+        return Ok(CiStreamPollResult {
+            outcome: StreamPollOutcome::RateLimited,
+            stuck_offers: Vec::new(),
+        });
     }
 
     let existing_cursor = {
@@ -1119,7 +1211,7 @@ async fn poll_ci_stream(
         )?
     };
 
-    let current_ids: Vec<String> = page
+    let mut current_ids: Vec<String> = page
         .items
         .iter()
         .map(|run| format!("run:{}:{:?}", run.run_id, run.status))
@@ -1138,7 +1230,10 @@ async fn poll_ci_stream(
                 updated_at_ms: now_ms,
             },
         )?;
-        return Ok(StreamPollOutcome::ColdSeeded);
+        return Ok(CiStreamPollResult {
+            outcome: StreamPollOutcome::ColdSeeded,
+            stuck_offers: Vec::new(),
+        });
     };
 
     let seen: HashSet<&str> = cursor.last_seen_ids.iter().map(String::as_str).collect();
@@ -1146,24 +1241,62 @@ async fn poll_ci_stream(
         || binding.policy.ci_auto_fix_pr != AutomationRuleMode::Off
         || binding.policy.ci_watch_default_branch != AutomationRuleMode::Off;
     let mut events = Vec::new();
+    let mut stuck_offers = Vec::new();
 
     if ci_enabled {
+        // Correlate polled CI runs with active PR steward workflows by `head_sha`
+        // purely from local SQLite state (zero extra GitHub API calls).
+        let sha_to_pr: HashMap<String, u64> = {
+            let mut map = HashMap::new();
+            if let Ok(conn) = open_database(forge.db_path())
+                && let Ok(workflows) =
+                    ForgeStewardRepository::list_workflows(&conn, Some(&binding.repo_key), true, 50)
+            {
+                for wf in workflows {
+                    if let (Some(pr_num), Some(sha)) = (wf.pr_number, wf.head_sha)
+                        && !sha.trim().is_empty()
+                    {
+                        map.entry(sha).or_insert(pr_num);
+                    }
+                }
+            }
+            map
+        };
+
         for run in &page.items {
             let token = format!("run:{}:{:?}", run.run_id, run.status);
             if run.status == CheckRollupState::Failing && !seen.contains(token.as_str()) {
+                let pr_number = sha_to_pr.get(run.head_sha.as_str()).copied();
                 events.push((
                     RepoStewardEvent::CiRunFailed {
                         repo: binding.repo.clone(),
                         run_id: run.run_id,
                         workflow_name: run.workflow_name.clone(),
                         branch: run.head_branch.clone(),
-                        pr_number: None,
+                        pr_number,
                         head_sha: run.head_sha.clone(),
                         html_url: run.html_url.clone(),
                     },
                     None,
                 ));
             }
+        }
+
+        for (stuck_run, elapsed_mins) in
+            forge_ci::detect_stuck_ci_runs(&page.items, now_ms, forge_ci::STUCK_CI_RUN_THRESHOLD_MS)
+        {
+            let stuck_token = format!("stuck_run:{}", stuck_run.run_id);
+            if !seen.contains(stuck_token.as_str()) {
+                stuck_offers.push((
+                    stuck_run.run_id,
+                    forge_ci::build_cancel_stuck_ci_offer_card(
+                        &binding.repo,
+                        stuck_run,
+                        elapsed_mins,
+                    ),
+                ));
+            }
+            current_ids.push(stuck_token);
         }
     }
 
@@ -1180,7 +1313,10 @@ async fn poll_ci_stream(
         },
     )?;
 
-    Ok(StreamPollOutcome::Events(events))
+    Ok(CiStreamPollResult {
+        outcome: StreamPollOutcome::Events(events),
+        stuck_offers,
+    })
 }
 
 /// Checks whether a comment was produced by Vibex (`<!-- vibex-op:`) or by the
@@ -2034,6 +2170,154 @@ mod tests {
                 ..
             } if branch == "main"
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_ci_stream_correlates_pr_number_from_steward_workflow_head_sha() {
+        let (dir, mock, forge, bot_id, repo) = setup_steward_fixture(None);
+        let t1 = 1_776_000_000_000_i64;
+
+        // Seed an active PR steward workflow matching `sha_pr_55` -> PR #55.
+        {
+            let conn = open_database(forge.db_path()).expect("db");
+            ForgeStewardRepository::upsert_workflow(
+                &conn,
+                &vibex_core::ForgeStewardWorkflow {
+                    id: "wf_pr_55".to_string(),
+                    repo_key: repo.repo_key(),
+                    bot_id: bot_id.clone(),
+                    issue_number: Some(10),
+                    pr_number: Some(55),
+                    branch_name: Some("feat/pr-55".to_string()),
+                    head_sha: Some("sha_pr_55".to_string()),
+                    worker_session_id: None,
+                    worktree_path: None,
+                    bot_item_id: None,
+                    stage: vibex_core::StewardWorkflowStage::PrOpen,
+                    ci_retry_count: 0,
+                    review_retry_count: 0,
+                    conflict_retry_count: 0,
+                    last_feedback_digest: None,
+                    approval_offer_id: None,
+                    last_summary: None,
+                    created_at_ms: t1,
+                    updated_at_ms: t1,
+                },
+            )
+            .expect("insert steward workflow");
+        }
+
+        // Tick 1: cold seed.
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json("run", "[]");
+        poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("seed");
+
+        // Tick 2: failing run with headSha == sha_pr_55.
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+        );
+        mock.push_ok_json(
+            "run",
+            r#"[{"databaseId":990,"name":"CI","headBranch":"feat/pr-55","headSha":"sha_pr_55","event":"pull_request","status":"completed","conclusion":"failure","url":"https://github.com/vibex-ai/vibex/actions/runs/990","createdAt":"2026-12-17T01:00:00Z","updatedAt":"2026-12-17T01:01:00Z"}]"#,
+        );
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<RepoStewardEvent>::new()));
+        let captured_ref = captured.clone();
+        let report = poll_steward_repos_with_dispatcher(&forge, t1 + 60_000, move |payload| {
+            let captured_ref = captured_ref.clone();
+            Box::pin(async move {
+                captured_ref.lock().expect("lock").push(payload.event);
+                Ok(())
+            })
+        })
+        .await
+        .expect("tick 2");
+
+        assert_eq!(report.events_detected, 1);
+        let events = captured.lock().expect("lock");
+        assert!(matches!(
+            &events[0],
+            RepoStewardEvent::CiRunFailed {
+                run_id: 990,
+                pr_number: Some(55),
+                ..
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_ci_stream_detects_stuck_pending_run_once_and_deduplicates() {
+        let (dir, mock, forge, _bot_id, repo) = setup_steward_fixture(None);
+        // Pick a `now_ms` 120 minutes after `2026-12-17T01:00:00Z` (1797469200000 ms).
+        let run_created_ms = chrono::DateTime::parse_from_rfc3339("2026-12-17T01:00:00Z")
+            .expect("parse ts")
+            .timestamp_millis();
+        let t1 = run_created_ms + 30 * 60_000; // +30m (fresh, cold seed)
+        let t2 = run_created_ms + 120 * 60_000; // +120m (stuck!)
+        let t3 = run_created_ms + 130 * 60_000; // +130m (already reported -> deduped!)
+
+        let stuck_run_json = r#"[{"databaseId":995,"name":"Slow Build","headBranch":"main","headSha":"stucksha","event":"push","status":"in_progress","conclusion":null,"url":"https://github.com/vibex-ai/vibex/actions/runs/995","createdAt":"2026-12-17T01:00:00Z","updatedAt":"2026-12-17T01:01:00Z"}]"#;
+
+        for _ in 0..3 {
+            mock.push_ok_json(
+                "graphql",
+                r#"{"data":{"repository":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+            );
+            mock.push_ok_json(
+                "graphql",
+                r#"{"data":{"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+            );
+            mock.push_ok_json("run", stuck_run_json);
+        }
+
+        // Tick 1: cold seed.
+        let r1 = poll_steward_repos_with_dispatcher(&forge, t1, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("tick 1");
+        assert_eq!(r1.cold_starts_seeded, 3);
+        assert_eq!(r1.stuck_ci_runs_detected, 0);
+
+        // Tick 2: +120m -> stuck detected once and audited.
+        let r2 = poll_steward_repos_with_dispatcher(&forge, t2, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("tick 2");
+        assert_eq!(r2.stuck_ci_runs_detected, 1);
+
+        let conn = open_database(forge.db_path()).expect("db");
+        let audit_runs =
+            ForgeStewardRepository::list_automation_runs(&conn, Some(&repo.repo_key()), 20)
+                .expect("list runs");
+        assert!(
+            audit_runs
+                .iter()
+                .any(|r| r.event_kind == "ci_run_stuck" && r.entity_ref == "run:995"),
+            "must record ci_run_stuck audit entry"
+        );
+        drop(conn);
+
+        // Tick 3: +130m -> still pending, must be deduplicated (0 new detections).
+        let r3 = poll_steward_repos_with_dispatcher(&forge, t3, |_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("tick 3");
+        assert_eq!(r3.stuck_ci_runs_detected, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -162,7 +162,7 @@ pub enum TuiNeedsYouAction {
 }
 
 /// Keyboard-driven `Needs you` approval overlay state (`P2-T10`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TuiNeedsYouOverlayState {
     pub open: bool,
     pub entries: Vec<BotNeedsYouEntry>,
@@ -174,6 +174,22 @@ impl TuiNeedsYouOverlayState {
         self.entries = entries;
         self.selected = 0;
         self.open = true;
+    }
+
+    /// Replaces the displayed entries while preserving selection on the same
+    /// entry id when still present (otherwise clamping `selected` in-bounds).
+    pub fn sync_entries(&mut self, entries: Vec<BotNeedsYouEntry>) {
+        let prev_id = self.selected_entry().map(|entry| entry.id.clone());
+        self.entries = entries;
+        if let Some(prev_id) = prev_id
+            && let Some(pos) = self.entries.iter().position(|e| e.id == prev_id)
+        {
+            self.selected = pos;
+        } else if self.entries.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.entries.len() {
+            self.selected = self.entries.len() - 1;
+        }
     }
 
     pub fn close(&mut self) {
@@ -238,6 +254,82 @@ impl TuiNeedsYouOverlayState {
             _ => TuiNeedsYouAction::None,
         }
     }
+}
+
+/// Projects `BotStatusSnapshot` records into unified `BotNeedsYouEntry` rows
+/// for the TUI `Needs you` overlay and status-bar badge.
+///
+/// Merges direct `needs_you` entries (items and permission requests) with
+/// unaccepted `pending_offers` (such as M6 Forge CI/release/write approvals),
+/// skipping locally dismissed offer IDs, deduplicating by `(bot_id, id)`, and
+/// sorting newest-first.
+pub fn collect_needs_you_entries_from_statuses(
+    statuses: &[vibex_core::BotStatusSnapshot],
+    dismissed_offer_ids: &std::collections::HashSet<String>,
+) -> Vec<BotNeedsYouEntry> {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut entries: Vec<BotNeedsYouEntry> = Vec::new();
+
+    for status in statuses {
+        for entry in &status.needs_you {
+            let key = (entry.bot_id.as_str().to_string(), entry.id.clone());
+            if seen.insert(key) {
+                entries.push(entry.clone());
+            }
+        }
+        for offer in &status.pending_offers {
+            if offer.accepted
+                || status.bot.accepted_offers.contains(&offer.offer_id)
+                || dismissed_offer_ids.contains(&offer.offer_id)
+            {
+                continue;
+            }
+            let entry_id = format!("offer:{}", offer.offer_id);
+            let key = (status.bot.id.as_str().to_string(), entry_id.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            let session_id = status
+                .bot
+                .home_session_id
+                .clone()
+                .or_else(|| {
+                    status
+                        .active_workers
+                        .iter()
+                        .find_map(|worker| worker.child_session_id.clone())
+                })
+                .unwrap_or_else(VibexSessionId::new);
+            let detail = if offer.description.trim().is_empty() {
+                offer.action_label.clone()
+            } else if offer.action_label.trim().is_empty() {
+                offer.description.clone()
+            } else {
+                format!("[{}] {}", offer.action_label, offer.description)
+            };
+            entries.push(BotNeedsYouEntry {
+                id: entry_id,
+                bot_id: status.bot.id.clone(),
+                bot_name: status.bot.name.clone(),
+                item_id: None,
+                item_number: None,
+                session_id,
+                worker_session_id: None,
+                title: offer.title.clone(),
+                detail,
+                approval_request_id: None,
+                unread: true,
+                created_at_ms: status.bot.updated_at_ms,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    entries
 }
 
 /// Renders the `Needs you` approval overlay in a centered modal rectangle.
@@ -651,5 +743,75 @@ mod tests {
                 line.contains("Release Room") && line.contains("Nova") && line.contains("Atlas")
             );
         }
+    }
+
+    #[test]
+    fn collect_needs_you_merges_direct_entries_and_pending_offers() {
+        let mut bot = sample_bot("Steward", false);
+        bot.updated_at_ms = 200;
+        let direct = sample_needs_you(&bot, "item:1", "Approve PR comment");
+        let status = BotStatusSnapshot {
+            bot: bot.clone(),
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![direct],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 1,
+            first_look: None,
+            authority_host_label: "local".to_string(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: vec![
+                vibex_core::BotOfferCard {
+                    offer_id: "offer-dispatch-1".to_string(),
+                    kind: "forge_dispatch_workflow".to_string(),
+                    title: "Run deploy.yml on main".to_string(),
+                    description: "Workflow dispatch requires owner approval".to_string(),
+                    action_label: "Run Workflow".to_string(),
+                    payload: serde_json::json!({}),
+                    accepted: false,
+                },
+                vibex_core::BotOfferCard {
+                    offer_id: "offer-accepted".to_string(),
+                    kind: "forge_write_approval".to_string(),
+                    title: "Already accepted".to_string(),
+                    description: "Should be skipped".to_string(),
+                    action_label: "Approve".to_string(),
+                    payload: serde_json::json!({}),
+                    accepted: true,
+                },
+                vibex_core::BotOfferCard {
+                    offer_id: "offer-dismissed".to_string(),
+                    kind: "forge_cancel_ci_run".to_string(),
+                    title: "Locally dismissed".to_string(),
+                    description: "Should be skipped".to_string(),
+                    action_label: "Cancel".to_string(),
+                    payload: serde_json::json!({}),
+                    accepted: false,
+                },
+            ],
+        };
+
+        let mut dismissed = std::collections::HashSet::new();
+        dismissed.insert("offer-dismissed".to_string());
+
+        let merged = collect_needs_you_entries_from_statuses(&[status], &dismissed);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "offer:offer-dispatch-1");
+        assert_eq!(merged[0].title, "Run deploy.yml on main");
+        assert!(merged[0].detail.contains("Run Workflow"));
+        assert_eq!(merged[1].id, "item:1");
+
+        let mut overlay = TuiNeedsYouOverlayState::default();
+        overlay.open_with(merged.clone());
+        overlay.selected = 1; // "item:1"
+        overlay.sync_entries(vec![merged[1].clone()]);
+        assert_eq!(overlay.selected, 0);
+        assert_eq!(
+            overlay.selected_entry().map(|e| e.id.as_str()),
+            Some("item:1")
+        );
     }
 }

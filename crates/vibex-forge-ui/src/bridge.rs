@@ -302,6 +302,7 @@ pub struct ForgeHubSnapshot {
     pub releases: Vec<ForgeReleaseSummary>,
     pub selected_release_tag: Option<String>,
     pub selected_release_detail: Option<ForgeReleaseDetail>,
+    pub create_release_draft_open: bool,
 
     pub project_boards: Vec<ForgeProjectBoard>,
     pub selected_board_id: Option<String>,
@@ -380,6 +381,7 @@ impl Default for ForgeHubSnapshot {
             releases: Vec::new(),
             selected_release_tag: None,
             selected_release_detail: None,
+            create_release_draft_open: false,
             project_boards: Vec::new(),
             selected_board_id: None,
             steward_binding: None,
@@ -511,9 +513,19 @@ pub enum ForgeHubCommand {
     DispatchWorkflow {
         workflow_id: String,
         git_ref: String,
+        inputs: std::collections::BTreeMap<String, String>,
     },
 
     SelectRelease(String),
+    OpenCreateReleaseDraftModal,
+    CloseCreateReleaseDraftModal,
+    CreateReleaseDraft {
+        tag_name: String,
+        target_commitish: Option<String>,
+        title: String,
+        notes: String,
+        prerelease: bool,
+    },
     SelectProjectBoard(String),
     MoveProjectItemStatus {
         board_id: String,
