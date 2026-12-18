@@ -1381,24 +1381,26 @@ impl ForgeHubView {
 
             let options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.forge-hub".to_owned(),
-                appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
             let overrides_init = theme_overrides_json.clone();
             let nsh_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(options, window, cx);
+                view.set_appearance(appearance, cx);
+                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<ForgeHubRoot>().app_id("ai.vibex.forge-hub");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
                 view
             });
 
@@ -5155,6 +5157,7 @@ impl Render for ForgeHubView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .bg(cx.theme().background)
             .child(nsh_view)
     }
 }

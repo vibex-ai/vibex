@@ -190,15 +190,15 @@ where
     let nsh_view = cx.new(|cx| {
         let view = nsh_platform_gpui::AppView::new(options, window, cx);
         view.set_appearance(nsh_appearance, cx);
+        let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+        view.set_ui_scale(ui_scale, cx);
+        view.set_font_scale(Some(font_scale), cx);
+        view.set_locale(nsh_locale, cx);
         let mut root = nsh_platform_gpui::Root::of::<C>().app_id(app_id);
         if let Ok(tokens) = nsh_base::tokens_of(None) {
             root = root.tokens(tokens);
         }
         view.load(nsh_platform_gpui::App::Rust(root));
-        let _ = view.set_theme_overrides(Some(&overrides_init), cx);
-        view.set_ui_scale(ui_scale, cx);
-        view.set_font_scale(Some(font_scale), cx);
-        view.set_locale(nsh_locale, cx);
         view
     });
 
