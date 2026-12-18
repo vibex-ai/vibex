@@ -23974,6 +23974,11 @@ impl AcpClient for AcpRuntimeClient {
                 level: SystemNoticeLevel::Info,
                 message: format!("ACP turn stopped: {stop_reason}"),
             });
+        } else if user_initiated_stop {
+            events.push(AcpEvent::SystemNotice {
+                level: SystemNoticeLevel::Info,
+                message: "ACP turn stopped: cancelled".to_string(),
+            });
         }
 
         Ok(AcpTurn {

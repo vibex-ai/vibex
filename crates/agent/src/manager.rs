@@ -4587,7 +4587,7 @@ impl AgentManager {
     ///
     /// Returns `true` once no turn is in flight, or `false` if the previous
     /// turn is still active when the wait expires.
-    async fn wait_for_active_turn_to_settle(
+    pub(crate) async fn wait_for_active_turn_to_settle(
         &self,
         session_id: &VibexSessionId,
         max_wait: Duration,
@@ -19350,6 +19350,331 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn queued_submission_waits_for_active_continue_turn_and_dispatches_cleanly() {
+        struct ContinueThenSendProvider {
+            identity: ProviderTurnExecutionIdentity,
+            first_turn_started: Arc<tokio::sync::Notify>,
+            release_first_turn: Arc<tokio::sync::Notify>,
+            turns: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for ContinueThenSendProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "continue-then-send-test")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("binding is pre-seeded in test")
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                _request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+                Ok(Some(self.identity.clone()))
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                let is_first = {
+                    let mut turns = self.turns.lock().unwrap();
+                    turns.push(request.text.clone());
+                    turns.len() == 1
+                };
+                if is_first {
+                    self.first_turn_started.notify_one();
+                    self.release_first_turn.notified().await;
+                }
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
+                        vibex_core::AgentMessagePayload {
+                            text: format!("done: {}", request.text),
+                            is_final: true,
+                        },
+                    ))],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        struct StaticRuntimeSelection {
+            selection: SessionRuntimeSelection,
+            binding_id: RuntimeBindingId,
+        }
+
+        #[async_trait]
+        impl crate::MessageRuntimeSelection for StaticRuntimeSelection {
+            fn get_selection_state(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+                Ok(vibex_core::AgentSessionRuntimeSelectionState {
+                    desired: self.selection.clone(),
+                    effective: self.selection.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: Some(self.binding_id.clone()),
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                })
+            }
+
+            async fn resolve_desired_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                desired: &SessionRuntimeSelection,
+            ) -> VibexResult<SessionRuntimeSelection> {
+                Ok(desired.clone())
+            }
+
+            async fn set_desired_runtime(
+                &self,
+                _request: vibex_core::SetDesiredAgentSessionRuntimeRequest,
+            ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+                unreachable!("runtime already ready")
+            }
+
+            async fn force_fresh_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                _idempotency_key: String,
+                _target: SessionRuntimeSelection,
+            ) -> VibexResult<vibex_core::SwitchAgentSessionRuntimeResponse> {
+                unreachable!("runtime already ready")
+            }
+
+            async fn initialize_session_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                _desired: SessionRuntimeSelection,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        let db_path = temp_db_path("queued-waits-for-continue-turn");
+        let workspace_root = temp_workspace_path("queued-waits-for-continue-turn");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("continue-wait-test-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("continue-wait-test-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session = insert_session(
+            &conn,
+            "Continue then queued send",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id,
+            "continue-wait-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "continue-wait-test-acp@1".to_string(),
+            native_session_id: Some("native-continue-wait".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "continue-wait-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "initial interrupted turn".to_string(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let first_turn_started = Arc::new(tokio::sync::Notify::new());
+        let release_first_turn = Arc::new(tokio::sync::Notify::new());
+        let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(ContinueThenSendProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: binding.binding_id.clone(),
+                activation_generation: binding.activation_generation,
+                model_id: Some(selection.model_id().unwrap().to_string()),
+            },
+            first_turn_started: first_turn_started.clone(),
+            release_first_turn: release_first_turn.clone(),
+            turns: turns.clone(),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider,
+            )
+            .unwrap();
+
+        let manager = Arc::new(manager);
+        let runtime_selection: Arc<dyn crate::MessageRuntimeSelection> =
+            Arc::new(StaticRuntimeSelection {
+                selection: selection.clone(),
+                binding_id: binding.binding_id.clone(),
+            });
+        let coordinator = Arc::new(
+            crate::MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime_selection,
+                crate::manager_message_dispatcher(&manager),
+                crate::MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(10),
+                    fallback_poll_interval: Duration::from_millis(50),
+                },
+            )
+            .unwrap(),
+        );
+        manager
+            .install_message_submission_coordinator(&coordinator)
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.continue_turn_until_dispatched(ContinueAgentTurnRequest {
+                session_id: session.id.clone(),
+                correlation_id: None,
+            }),
+        )
+        .await
+        .expect("continue_turn should start")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), first_turn_started.notified())
+            .await
+            .expect("continue_turn provider call should be active");
+        assert!(manager.session_turn_in_flight(&session.id));
+
+        let submission_id = coordinator
+            .prepare_submission(SendAgentMessageRequest {
+                session_id: session.id.clone(),
+                message_idempotency_key: "follow-up-after-continue".to_string(),
+                desired_runtime: selection,
+                text: "follow-up prompt".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                reasoning_effort: None,
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            })
+            .unwrap();
+        let wait_handle = {
+            let coordinator = coordinator.clone();
+            let submission_id = submission_id.clone();
+            tokio::spawn(async move { coordinator.wait_for_submission(&submission_id).await })
+        };
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(turns.lock().unwrap().len(), 1);
+        assert_eq!(
+            coordinator
+                .get_submission_by_id(&submission_id)
+                .unwrap()
+                .status,
+            MessageSubmissionStatus::ReadyToDispatch
+        );
+
+        release_first_turn.notify_one();
+        let items = tokio::time::timeout(Duration::from_secs(3), wait_handle)
+            .await
+            .expect("queued submission should dispatch after continue_turn finishes")
+            .unwrap()
+            .unwrap();
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(msg) if msg.text.contains("follow-up prompt")
+        )));
+        assert_eq!(turns.lock().unwrap().len(), 2);
+        assert_eq!(
+            coordinator
+                .get_submission_by_id(&submission_id)
+                .unwrap()
+                .status,
+            MessageSubmissionStatus::Completed
+        );
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
