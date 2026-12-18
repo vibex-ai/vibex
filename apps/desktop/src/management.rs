@@ -1389,7 +1389,7 @@ enum AgentAuthTerminalCompletion {
         catalog: Option<AgentAuthCatalog>,
         refresh_error: Option<VibexError>,
     },
-    AgentAccount(AgentAuthContextMutationResult),
+    AgentAccount(Box<AgentAuthContextMutationResult>),
     AuthenticationRequired(VibexError),
 }
 
@@ -5660,7 +5660,7 @@ impl ManagementCenter {
                 await_agent_auth_terminal_exit(&transport, &terminal_id_for_runner).await;
             let completion = wait_for_agent_auth_completion(&backend, &operation_id_for_runner)
                 .await
-                .map(AgentAuthTerminalCompletion::AgentAccount);
+                .map(|result| AgentAuthTerminalCompletion::AgentAccount(Box::new(result)));
             match terminal_error {
                 Some(error) => {
                     Ok::<_, VibexError>(AgentAuthTerminalCompletion::AuthenticationRequired(error))

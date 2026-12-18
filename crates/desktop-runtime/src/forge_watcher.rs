@@ -1838,10 +1838,12 @@ mod tests {
         let (dir, mock, forge, bot_id, repo) = setup_steward_fixture(None);
 
         // Disable PR/flake CI rules and enable ONLY default-branch CI patrol.
-        let mut policy = vibex_core::RepoAutomationPolicy::default();
-        policy.ci_triage_and_rerun_flake = AutomationRuleMode::Off;
-        policy.ci_auto_fix_pr = AutomationRuleMode::Off;
-        policy.ci_watch_default_branch = AutomationRuleMode::DraftOrAsk;
+        let policy = vibex_core::RepoAutomationPolicy {
+            ci_triage_and_rerun_flake: AutomationRuleMode::Off,
+            ci_auto_fix_pr: AutomationRuleMode::Off,
+            ci_watch_default_branch: AutomationRuleMode::DraftOrAsk,
+            ..Default::default()
+        };
         forge
             .bind_repo_steward(vibex_core::BindRepoStewardInput {
                 repo: repo.clone(),

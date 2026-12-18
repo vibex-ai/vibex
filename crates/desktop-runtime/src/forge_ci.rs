@@ -695,8 +695,10 @@ mod tests {
         }
 
         let (_dir, forge, bot_id) = test_forge_with_mock(mock.clone());
-        let mut policy = RepoAutomationPolicy::default();
-        policy.ci_triage_and_rerun_flake = AutomationRuleMode::Auto;
+        let policy = RepoAutomationPolicy {
+            ci_triage_and_rerun_flake: AutomationRuleMode::Auto,
+            ..RepoAutomationPolicy::default()
+        };
         bind_steward(&forge, bot_id, policy);
 
         let make_input = || TriageCiRunInput {
@@ -762,8 +764,10 @@ mod tests {
         );
 
         let (_dir, forge, bot_id) = test_forge_with_mock(mock);
-        let mut policy = RepoAutomationPolicy::default();
-        policy.ci_triage_and_rerun_flake = AutomationRuleMode::DraftOrAsk;
+        let policy = RepoAutomationPolicy {
+            ci_triage_and_rerun_flake: AutomationRuleMode::DraftOrAsk,
+            ..RepoAutomationPolicy::default()
+        };
         bind_steward(&forge, bot_id, policy);
 
         let out = triage_failed_ci_run(
@@ -808,8 +812,10 @@ mod tests {
         );
 
         let (_dir, forge, bot_id) = test_forge_with_mock(mock.clone());
-        let mut policy = RepoAutomationPolicy::default();
-        policy.ci_watch_default_branch = AutomationRuleMode::DraftOrAsk;
+        let policy = RepoAutomationPolicy {
+            ci_watch_default_branch: AutomationRuleMode::DraftOrAsk,
+            ..RepoAutomationPolicy::default()
+        };
         bind_steward(&forge, bot_id, policy);
 
         let out = triage_failed_ci_run(
